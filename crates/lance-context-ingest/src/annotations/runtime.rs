@@ -73,6 +73,8 @@ struct Publisher {
     index_preparation: Option<materializer::annotation_index::Preparation>,
     compaction_preparation: Option<materializer::annotation_compaction::Preparation>,
     compaction_retry_serial: bool,
+    /// The last publish turn found no ready batch and no maintenance work.
+    idle: bool,
     reclamation: Option<reclamation::Collector>,
 }
 
@@ -518,6 +520,7 @@ impl Runtime {
             index_preparation: None,
             compaction_preparation: None,
             compaction_retry_serial: false,
+            idle: false,
             reclamation: None,
         };
         let mut view = publisher.catalog.state().await?;
@@ -675,7 +678,23 @@ impl Publisher {
                 }
                 return Err(error);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if self.idle {
+                // Nothing was ready: do not re-read catalog state and
+                // re-select maintenance every 5ms. Wake on apply pressure (which
+                // forces a freeze) or after a bounded interval that still
+                // honors the batch wait and idle maintenance.
+                let idle = self
+                    .options
+                    .max_batch_wait
+                    .clamp(Duration::from_millis(5), Duration::from_millis(250));
+                let mut progress = self.service.shared.progress.subscribe();
+                tokio::select! {
+                    _ = tokio::time::sleep(idle) => {}
+                    _ = progress.wait_for(|p| p.backpressure.is_some() || p.stopped) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
     }
 
@@ -703,6 +722,7 @@ impl Publisher {
     }
 
     async fn publish_next(&mut self) -> Result<()> {
+        self.idle = false;
         let phases = self.service.shared.phases.clone();
         let mut view = self.catalog.state().await?;
         if phases
@@ -733,6 +753,7 @@ impl Publisher {
             let source = self.service.source_observation();
             if source.records == 0 {
                 self.batch_started = None;
+                self.idle = true;
                 return Ok(());
             }
             let started = self
@@ -745,6 +766,7 @@ impl Publisher {
                 && started.elapsed() < self.options.max_batch_wait
                 && !self.service.retirement_demanded()
             {
+                self.idle = true;
                 return Ok(());
             }
             // Clear before freezing: a later demand targets a later tail.

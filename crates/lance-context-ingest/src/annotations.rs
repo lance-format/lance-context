@@ -1158,6 +1158,9 @@ impl Driver {
     /// values. Pressure alone retains the decoded batch for the next attempt.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(shutdown);
+        // Back off exponentially while the source stays empty, so an idle
+        // owner does not issue a ReadSource RPC every 5ms. Reset on progress.
+        let mut idle = Duration::from_millis(5);
         let result = loop {
             let before = self.service.shared.progress.borrow().through;
             tokio::select! {
@@ -1168,11 +1171,11 @@ impl Driver {
                 // Idle backoff still drives the retained successor lookup.
                 tokio::select! {
                     _ = &mut shutdown => break Ok(()),
-                    _ = pipeline::drive(
-                        tokio::time::sleep(Duration::from_millis(5)),
-                        &mut self.ahead,
-                    ) => {}
+                    _ = pipeline::drive(tokio::time::sleep(idle), &mut self.ahead) => {}
                 }
+                idle = (idle * 2).min(Duration::from_millis(100));
+            } else {
+                idle = Duration::from_millis(5);
             }
         };
         self.service
