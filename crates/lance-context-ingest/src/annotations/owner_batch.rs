@@ -604,32 +604,22 @@ fn cluster(
         drop(chunk);
         return Ok(selected);
     }
-    let mut order = Vec::with_capacity(rows);
+    let mut keyed = Vec::with_capacity(rows);
     for (b, batch) in selected.iter().enumerate() {
-        for row in 0..batch.num_rows() {
-            order.push((b, row));
+        for (row, key) in spec.keys_and_routes(batch, value_bytes)?.enumerate() {
+            let (id, routing) = key?;
+            keyed.push(((routing, id), (b, row)));
         }
     }
-    {
-        let body = spec.body_schema().clone();
-        let mut keyed = order
-            .into_iter()
-            .map(|(b, row)| {
-                let original = RecordBatch::try_new(body.clone(), selected[b].columns().to_vec())?;
-                let id = spec.row_key(&original, row, value_bytes)?;
-                Ok(((spec.routing_key(&id)?, id), (b, row)))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        order = keyed.into_iter().map(|(_, at)| at).collect();
-        service
-            .shared
-            .batch_metrics
-            .lock()
-            .unwrap()
-            .observed
-            .clustered_chunks += 1;
-    }
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let order = keyed.into_iter().map(|(_, at)| at).collect::<Vec<_>>();
+    service
+        .shared
+        .batch_metrics
+        .lock()
+        .unwrap()
+        .observed
+        .clustered_chunks += 1;
     let refs = selected.iter().collect::<Vec<_>>();
     // Copies only the surviving rows of this chunk; the refetched bodies and
     // their reservations are released when `chunk` drops below.
