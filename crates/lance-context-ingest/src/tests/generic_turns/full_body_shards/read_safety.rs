@@ -437,3 +437,5 @@ async fn publish_and_retire(
     }
     Ok(())
 }
+
+mod isolated_voter;

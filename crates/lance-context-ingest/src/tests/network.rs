@@ -97,6 +97,21 @@ pub(super) struct Cluster {
     #[cfg(feature = "service")]
     pub application: crate::application::Config,
 }
+#[cfg(all(feature = "http-client", feature = "service"))]
+pub(super) struct IsolatedVoter {
+    pub id: u64,
+    runtime: Runtime,
+    rpc: client::Server,
+}
+
+#[cfg(all(feature = "http-client", feature = "service"))]
+impl IsolatedVoter {
+    pub async fn shutdown(self) -> Result<()> {
+        self.rpc.shutdown().await?;
+        self.runtime.shutdown().await
+    }
+}
+
 type Signers = (
     Arc<lance_context_wal::replication::source::CatalogSigner>,
     BTreeMap<u64, Arc<lance_context_wal::replication::source::SourceSigner>>,
@@ -355,6 +370,20 @@ impl Cluster {
             application,
         })
     }
+    #[cfg(all(feature = "http-client", feature = "service"))]
+    pub(super) async fn isolate_source_follower(&mut self, group: u64) -> Result<IsolatedVoter> {
+        ensure!(
+            self.nodes.len() == 3,
+            "isolation requires three live voters"
+        );
+        let leader = self.nodes[0].0.handle().observation(group)?.status.leader;
+        ensure!((1..=3).contains(&leader), "source has no leader");
+        let id = (1..=3).find(|&node| node != leader).unwrap();
+        let (runtime, peer, rpc) = self.nodes.remove(id as usize - 1);
+        peer.shutdown().await?;
+        Ok(IsolatedVoter { id, runtime, rpc })
+    }
+
     #[cfg(all(feature = "http-client", feature = "service"))]
     pub(super) async fn stop_source_leader(&mut self, group: u64) -> Result<u64> {
         ensure!(
