@@ -18,7 +18,9 @@ async fn check_data_pressure(below_limit: bool) -> Result<()> {
         Some(disk()),
         crate::raft_log::LogOptions {
             target_file_bytes: 64 << 10,
-            purge_threshold_bytes: 64 << 10,
+            // A valid data ceiling can be smaller than the normal native
+            // purge threshold. Physical reclamation must still be possible.
+            purge_threshold_bytes: if below_limit { 64 << 10 } else { 128 << 20 },
         },
     )?;
     c.elect(1, 10).await?;

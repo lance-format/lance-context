@@ -133,7 +133,10 @@ where
             )?;
         }
 
-        if self.needs_rewrite_log_files(LogQueue::Append) {
+        // Under caller-reported disk pressure, a closed segment can hold
+        // admission even below the ordinary append purge threshold. The
+        // watermarks still exclude the active file and honor the captured cap.
+        if force_append || self.needs_rewrite_log_files(LogQueue::Append) {
             if let (Some(rewrite_watermark), Some(compact_watermark)) =
                 self.append_queue_watermarks()
             {
