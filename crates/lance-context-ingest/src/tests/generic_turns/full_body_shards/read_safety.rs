@@ -1,6 +1,7 @@
 //! Full-body HTTP reads across WAL retirement, owner takeover, and restart.
 use super::*;
 use crate::http::annotations::PointRequest;
+use datafusion_common::arrow::compute::concat_batches;
 use lance_context_core::MergeReservation;
 
 pub(super) async fn idle_budget(budget: &Arc<MergeMemoryBudget>) -> Result<MergeReservation> {
@@ -192,14 +193,16 @@ async fn full_body_http_uses_installed_cut_when_apply_memory_is_full() -> Result
 
 async fn read_across_retirement(apply_pressure: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
-    let layout = layout();
-    let input = body("session", "retired-before-fetch", 7)?;
+    let layout = crate::tests::annotation_publication::one_shard();
+    let session = "z-\"session";
+    let input = body(session, "retired-before-fetch", 7)?;
+    let earlier = body("a-session", "second-body", 9)?;
     let spec = TurnIngestionSpec::new(
         input.schema(),
         vec!["session_id".into(), "id".into()],
         "session_id",
     )?;
-    let shard = Shard::for_session(&layout, &binding(), "session")?;
+    let shard = Shard::for_session(&layout, &binding(), session)?;
     let c = network::Cluster::open_signed(root.path(), layout.clone()).await?;
     let storage = fixture::storage(root.path(), "bodies.lance").await?;
     let limits = lance_context_core::annotation_staging::Limits {
@@ -229,7 +232,10 @@ async fn read_across_retirement(apply_pressure: bool) -> Result<()> {
     let (service, runtime) = physical
         .owner_with_limits(&c, &layout, &spec, MergeMemoryBudget::new(32 << 20), limits)
         .await?;
-    let mut runtime = runtime.with_owner_batch(Default::default())?;
+    let mut runtime = runtime.with_owner_batch(crate::annotations::owner_batch::Options {
+        cluster_rows: 1,
+        ..Default::default()
+    })?;
     let lane = service
         .open_producer(ProducerOpen {
             bucket: shard.bucket,
@@ -238,7 +244,8 @@ async fn read_across_retirement(apply_pressure: bool) -> Result<()> {
             operation: Uuid::new_v4(),
         })
         .await?;
-    let append = super::super::request(&service, &lane, 1, physical.wire(&spec, &input)?).await?;
+    let batch = concat_batches(&input.schema(), [&input, &earlier])?;
+    let append = super::super::request(&service, &lane, 1, physical.wire(&spec, &batch)?).await?;
     let ack = {
         let submitted = service.submit(&append, DEADLINE);
         tokio::pin!(submitted);
@@ -276,6 +283,17 @@ async fn read_across_retirement(apply_pressure: bool) -> Result<()> {
     assert!(!read.is_finished());
 
     publish_and_retire(&c, &physical, &service, &mut runtime, ack.index, None).await?;
+    assert!(service.owner_batch_observation().clustered_chunks > 0);
+    let selected = service.selected_full_body(DEADLINE).await?;
+    let dataset = crate::annotations::checkpoint::load(
+        service.ingress(),
+        &physical.storage,
+        selected.manifest.version,
+    )
+    .await?;
+    let published = dataset.scan().scan_in_order(true).try_into_batch().await?;
+    let expected = concat_batches(&input.schema(), [&earlier, &input])?;
+    assert_eq!(published.columns(), expected.columns());
     assert_eq!(service.observation().await.0.readers, 1);
     let apply_hold = if apply_pressure {
         let budget = service.apply_budget_for_test();
