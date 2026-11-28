@@ -347,7 +347,8 @@ fn worker<F: FileSystem>(
             requests.push(next);
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-            let physical = footprint(Path::new(engine.path()))?;
+            let path = Path::new(engine.path());
+            let mut physical = footprint(path)?;
             if physical >= 2 * settings.file_bytes as u64 {
                 let start = Instant::now();
                 engine.purge_expired_files()?;
@@ -355,9 +356,10 @@ fn worker<F: FileSystem>(
                     .maintenance_ns
                     .fetch_add(nanos(start), Ordering::Relaxed);
                 counters.maintenance_calls.fetch_add(1, Ordering::Relaxed);
+                physical = footprint(path)?;
             }
             let ceiling = settings.log_bytes - settings.reserve();
-            if footprint(Path::new(engine.path()))? + bytes as u64 > ceiling {
+            if bytes as u64 > ceiling.saturating_sub(physical) {
                 // The engine's ordinary rewrite heuristic counts stale keys,
                 // not their bytes. A few replaced payloads can fill the budget
                 // while many tiny cold values keep that ratio below its gate.
@@ -371,9 +373,12 @@ fn worker<F: FileSystem>(
                     .fetch_add(nanos(start), Ordering::Relaxed);
                 counters.maintenance_calls.fetch_add(1, Ordering::Relaxed);
                 counters.pressure_rewrites.fetch_add(1, Ordering::Relaxed);
+                physical = footprint(path)?;
             }
+            // This worker is the sole engine writer. Reuse the measurement
+            // until a purge or rewrite changes the files.
             ensure!(
-                footprint(Path::new(engine.path()))? + bytes as u64 <= ceiling,
+                bytes as u64 <= ceiling.saturating_sub(physical),
                 "client journal disk admission closed"
             );
             let mut total: usize = lengths.iter().sum();
