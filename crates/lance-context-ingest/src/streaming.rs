@@ -84,7 +84,7 @@ pub struct Config {
     pub spill_dir: PathBuf,
     /// Spill byte budget; 0 disables spill (RAM full backpressures directly).
     pub spill_bytes: u64,
-    /// Concurrent `/applied` waits at a fence.
+    /// Concurrent `/applied` requests at a fence.
     pub applied_parallelism: usize,
     pub transient: Transient,
 }
@@ -403,14 +403,22 @@ impl StreamingProducer {
                 })
                 .collect(),
         );
-        use futures::{StreamExt, TryStreamExt};
-        let results: Result<Vec<(Arc<LaneSlot>, LaneApplied)>> =
-            futures::stream::iter(touched.into_iter().map(|(slot, latest, records, rows)| {
+        use futures::{stream::FuturesUnordered, TryStreamExt};
+        // Limit active RPCs. A lane waiting to retry must let the other lanes
+        // attempt their receipts, including ones with a terminal outcome.
+        let permits = tokio::sync::Semaphore::new(self.applied_parallelism.min(touched.len()));
+        let results: Result<Vec<(Arc<LaneSlot>, LaneApplied)>> = touched
+            .into_iter()
+            .map(|(slot, latest, records, rows)| {
                 let shared = self.shared.clone();
+                let permits = &permits;
                 async move {
                     let started = std::time::Instant::now();
-                    let reply =
-                        lane::retry(&shared, || slot.client.wait_applied(slot.key, &latest)).await;
+                    let reply = lane::retry(&shared, || async {
+                        let _permit = permits.acquire().await?;
+                        slot.client.wait_applied(slot.key, &latest).await
+                    })
+                    .await;
                     shared
                         .metrics
                         .applied_wait(started.elapsed(), reply.is_ok());
@@ -428,8 +436,8 @@ impl StreamingProducer {
                         },
                     ))
                 }
-            }))
-            .buffer_unordered(self.applied_parallelism)
+            })
+            .collect::<FuturesUnordered<_>>()
             .try_collect()
             .await;
         drop(observing);
