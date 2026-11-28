@@ -231,23 +231,6 @@ impl TurnIngestionSpec {
         self.business_key(&values, maximum)
     }
 
-    #[cfg(feature = "materializer")]
-    pub(crate) fn row_identity<'a>(
-        &self,
-        body: &'a RecordBatch,
-        row: usize,
-        maximum: usize,
-    ) -> Result<(String, &'a str)> {
-        let key = self.row_key(body, row, maximum)?;
-        // row_key has already validated the routing column as part of the tuple.
-        let routing = body
-            .column(self.routing_index)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .context("invalid routing column")?;
-        Ok((key, routing.value(row)))
-    }
-
     /// Includes the actual body schema and its metadata, ordered key columns,
     /// and routing rule. It is not a rollout/mixed wire-schema fingerprint.
     pub fn fingerprint(&self) -> Result<[u8; 32]> {
@@ -294,6 +277,28 @@ impl TurnIngestionSpec {
             body.schema() == self.body_schema,
             "foreign turn body schema"
         );
+        let keys = self
+            .keys_and_routes(&body, max_key_bytes)?
+            .map(|pair| pair.map(|(key, _)| key))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PreparedTurns {
+            body,
+            keys,
+            routing_index: self.routing_index,
+        })
+    }
+
+    /// Build canonical keys and borrow the routing value from the same Arrow
+    /// row. Wire batches and body batches use the same fields.
+    pub(crate) fn keys_and_routes<'a>(
+        &'a self,
+        body: &'a RecordBatch,
+        max_key_bytes: usize,
+    ) -> Result<impl Iterator<Item = Result<(String, &'a str)>> + 'a> {
+        ensure!(
+            body.schema_ref().fields() == self.body_schema.fields(),
+            "foreign turn row schema"
+        );
         let columns = self
             .key_indices
             .iter()
@@ -307,18 +312,21 @@ impl TurnIngestionSpec {
                 Ok(values)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut keys = Vec::with_capacity(body.num_rows());
+        let routing_position = self
+            .key_indices
+            .iter()
+            .position(|&index| index == self.routing_index)
+            .expect("routing column is a primary-key column");
+        let routing = columns[routing_position];
         let mut values = Vec::with_capacity(columns.len());
-        for row in 0..body.num_rows() {
+        Ok((0..body.num_rows()).map(move |row| {
             values.clear();
             values.extend(columns.iter().map(|column| column.value(row)));
-            keys.push(self.business_key(&values, max_key_bytes)?);
-        }
-        Ok(PreparedTurns {
-            body,
-            keys,
-            routing_index: self.routing_index,
-        })
+            Ok((
+                self.business_key(&values, max_key_bytes)?,
+                routing.value(row),
+            ))
+        }))
     }
 }
 

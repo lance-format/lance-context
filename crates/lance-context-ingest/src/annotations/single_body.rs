@@ -141,19 +141,15 @@ pub(super) fn decode(
                 "null required body field"
             );
         }
-        let (_, columns, _) = batch.into_parts();
-        // The wire and original fields compare equal but come from separate
-        // schemas. Using the original schema avoids comparing them per row.
-        let original = RecordBatch::try_new(spec.body_schema().clone(), columns)?;
-        for row in 0..original.num_rows() {
-            let (turn, routing) = spec.row_identity(&original, row, key_bytes)?;
+        for identity in spec.keys_and_routes(&batch, key_bytes)? {
+            let (turn, routing) = identity?;
             rows.push(mixed::Created {
                 turn,
                 rollout_id: routing.to_owned(),
                 annotation: TurnAnnotation::default(),
             });
         }
-        let (_, columns, _) = original.into_parts();
+        let (_, columns, _) = batch.into_parts();
         bodies.push(RecordBatch::try_new(stored.clone(), columns)?);
     }
     Ok(mixed::Decoded::Creates { rows, bodies })

@@ -115,6 +115,10 @@ pub fn bucket_for(tenant: &str, table: &str, session: &str, bucket_count: u32) -
         bucket_count.is_power_of_two(),
         "bucket count must be a power of two"
     );
+    // The v1 mask is zero for a one-bucket layout.
+    if bucket_count == 1 {
+        return Ok(0);
+    }
     let mut hash = Sha256::new();
     hash.update(b"lance-context/session-route/v1");
     for part in [tenant, table, session] {
@@ -201,6 +205,7 @@ mod tests {
         let layout = synthetic_layout();
         let restored: Layout = serde_json::from_slice(&serde_json::to_vec(&layout)?)?;
         for session in ["session-1", "session-2", "训练会话", ""] {
+            assert_eq!(bucket_for("tenant", "namespace/table", session, 1)?, 0);
             let bucket = layout.session_bucket("tenant", "namespace/table", session)?;
             assert_eq!(
                 restored.session_bucket("tenant", "namespace/table", session)?,
