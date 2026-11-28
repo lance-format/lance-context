@@ -57,7 +57,7 @@ mod metrics;
 
 use buffer::Buffer;
 pub use key_cache::AppliedKeyCache;
-pub use metrics::{Metrics, MetricsSnapshot};
+pub use metrics::{FenceObservation, FenceReceipt, FenceStage, Metrics, MetricsSnapshot};
 
 /// One canonical producer lane of a physical shard.
 pub struct Lane {
@@ -302,6 +302,11 @@ impl StreamingProducer {
         self.shared.metrics.snapshot()
     }
 
+    /// A cloneable handle for sampling while a producer call is pending.
+    pub fn metrics_handle(&self) -> Arc<Metrics> {
+        self.shared.metrics.clone()
+    }
+
     /// Route one turn batch into the shared buffer. Returns once every row is
     /// buffered (RAM or spill); waits while both budgets are full.
     pub async fn send(&self, batch: RecordBatch) -> Result<()> {
@@ -406,6 +411,7 @@ impl StreamingProducer {
     /// decides. Pending state is cleared only for lanes that resolved.
     pub async fn fence(&self) -> Result<Fence> {
         let _order = self.sender.lock().await;
+        let observing = self.shared.metrics.begin_fence();
         // Fails if any lane failed a commit (the failure is sticky), so an
         // empty fence never hides failed or uncommitted records.
         self.shared.buffer.drained().await?;
@@ -424,6 +430,19 @@ impl StreamingProducer {
                 // keys stay in the slot until the outcome is known
             })
             .collect();
+        observing.applied(
+            touched
+                .iter()
+                .map(|(slot, latest, _, _)| FenceReceipt {
+                    bucket: slot.shard.bucket,
+                    lane: slot.index,
+                    index: latest.index,
+                    stream: latest.meta.stream,
+                    producer: latest.meta.producer,
+                    sequence: latest.meta.sequence,
+                })
+                .collect(),
+        );
         use futures::StreamExt;
         let results: Vec<Result<(Arc<LaneSlot>, LaneApplied)>> =
             futures::stream::iter(touched.into_iter().map(|(slot, latest, records, rows)| {
@@ -435,6 +454,9 @@ impl StreamingProducer {
                     shared
                         .metrics
                         .applied_wait(started.elapsed(), reply.is_ok());
+                    shared
+                        .metrics
+                        .applied_finished(slot.shard.bucket, slot.index, reply.is_err());
                     let reply = reply?;
                     Ok((
                         slot.clone(),
@@ -450,6 +472,7 @@ impl StreamingProducer {
             .buffer_unordered(self.applied_parallelism)
             .collect()
             .await;
+        drop(observing);
         let mut fence = Fence::default();
         let mut resolved = Vec::new();
         let mut first_error = None;
