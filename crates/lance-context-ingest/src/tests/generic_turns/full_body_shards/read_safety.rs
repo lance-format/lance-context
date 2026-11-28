@@ -1,6 +1,7 @@
 //! Full-body HTTP reads across WAL retirement, owner takeover, and restart.
 use super::*;
 use crate::http::annotations::PointRequest;
+use datafusion_common::arrow::compute::concat_batches;
 use lance_context_core::MergeReservation;
 
 pub(super) async fn idle_budget(budget: &Arc<MergeMemoryBudget>) -> Result<MergeReservation> {
@@ -243,7 +244,7 @@ async fn read_across_retirement(apply_pressure: bool) -> Result<()> {
             operation: Uuid::new_v4(),
         })
         .await?;
-    let batch = arrow_select::concat::concat_batches(&input.schema(), [&input, &earlier])?;
+    let batch = concat_batches(&input.schema(), [&input, &earlier])?;
     let append = super::super::request(&service, &lane, 1, physical.wire(&spec, &batch)?).await?;
     let ack = {
         let submitted = service.submit(&append, DEADLINE);
@@ -291,7 +292,7 @@ async fn read_across_retirement(apply_pressure: bool) -> Result<()> {
     )
     .await?;
     let published = dataset.scan().scan_in_order(true).try_into_batch().await?;
-    let expected = arrow_select::concat::concat_batches(&input.schema(), [&earlier, &input])?;
+    let expected = concat_batches(&input.schema(), [&earlier, &input])?;
     assert_eq!(published.columns(), expected.columns());
     assert_eq!(service.observation().await.0.readers, 1);
     let apply_hold = if apply_pressure {
