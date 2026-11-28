@@ -81,12 +81,21 @@ pub(super) async fn read(
     storage: &Storage,
     version: Option<u64>,
 ) -> Result<Arc<Dataset>> {
+    read_incarnation(c, storage, version, binding().incarnation).await
+}
+
+pub(super) async fn read_incarnation(
+    c: &network::Cluster,
+    storage: &Storage,
+    version: Option<u64>,
+    incarnation: Uuid,
+) -> Result<Arc<Dataset>> {
     let handler = p::lance::ManagedManifest::reader(
         Arc::new(c.client.manifest_catalog()),
         storage.base.clone(),
         &one_shard(),
         binding().table,
-        binding().incarnation,
+        incarnation,
     )?;
     let mut builder = DatasetBuilder::from_uri(&storage.uri).with_commit_handler(Arc::new(handler));
     if let Some(version) = version {

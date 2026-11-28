@@ -175,6 +175,49 @@ impl AnnotationStaging {
             .map(|(outcome, inserted)| (outcome, inserted.len())))
     }
 
+    /// Apply the next request using the exact key map from this captured
+    /// lookup. When the request immediately follows the covered cut, its first
+    /// creates extend the membership proof through this request. The remaining
+    /// answers survive verified publication of that prefix on the same lineage.
+    pub async fn register_immutable_window<'a>(
+        &self,
+        after: u64,
+        through: u64,
+        record_keys: impl IntoIterator<Item = &'a str>,
+        window_keys: &mut BTreeMap<String, bool>,
+        lookup: &mut ImmutableBase,
+    ) -> Result<Option<(ApplyOutcome, Vec<u32>)>> {
+        let rows = record_keys
+            .into_iter()
+            .map(|key| {
+                let exists_in_base = window_keys
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| invalid("unqueried immutable body key"))?;
+                Ok(ImmutableRegistration {
+                    key,
+                    exists_in_base,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let outcome = self
+            .register_immutable_committed_with_rows(after, through, &rows, lookup)
+            .await?;
+        let (Some((decision, inserted)), Some((_, covered))) = (&outcome, &mut lookup.covered)
+        else {
+            return Ok(outcome);
+        };
+        if *covered == after && !matches!(decision, ApplyOutcome::Backpressure) {
+            for row in inserted {
+                *window_keys
+                    .get_mut(rows[*row as usize].key)
+                    .expect("registration key already validated") = true;
+            }
+            *covered = through;
+        }
+        Ok(outcome)
+    }
+
     /// The same atomic registration, also returning the ordinals of the
     /// source rows that became first creates (ascending). Empty unless
     /// Applied. A streaming owner records exactly these rows as its write
