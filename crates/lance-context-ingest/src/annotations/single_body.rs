@@ -2,7 +2,7 @@
 //! runtime. One native dataset holds body rows, covered WAL cut, and outcomes.
 use super::*;
 use crate::turn_ingestion::{TurnIngestionSpec, TurnLookup};
-use lance_context_core::annotation_staging::{ImmutableBase, ImmutableRegistration};
+use lance_context_core::annotation_staging::ImmutableBase;
 
 const KEY: &str = "lance-context.immutable-turn-body.v1";
 
@@ -266,7 +266,7 @@ impl Service {
         &self,
         after: u64,
         pending: &Pending,
-        lookup: &Lookup,
+        lookup: &mut Lookup,
     ) -> Result<Option<(ApplyOutcome, Vec<u32>)>> {
         let mixed::Decoded::Creates { rows, .. } = &pending.decoded else {
             bail!("immutable body cannot apply patches")
@@ -275,19 +275,16 @@ impl Service {
             lookup.keys.matches(lookup.base.dataset()),
             "foreign body lookup"
         );
-        let rows = rows
-            .iter()
-            .map(|row| {
-                Ok(ImmutableRegistration {
-                    key: row.turn.as_str(),
-                    exists_in_base: lookup.keys.get(&row.turn).context("unqueried body key")?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         Ok(self
             .shared
             .staging
-            .register_immutable_committed_with_rows(after, pending.index, &rows, &lookup.base)
+            .register_immutable_window(
+                after,
+                pending.index,
+                rows.iter().map(|row| row.turn.as_str()),
+                lookup.keys.keys_mut(),
+                &mut lookup.base,
+            )
             .await?)
     }
 

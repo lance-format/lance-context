@@ -1484,7 +1484,7 @@ impl Driver {
                     // base; exactness still comes from apply-time staged and
                     // covered-publication validation (stale => fresh lookup).
                     pipeline::drive(
-                        service.apply_bodies(after, pending, self.lookup.bodies.as_ref().unwrap()),
+                        service.apply_bodies(after, pending, self.lookup.bodies.as_mut().unwrap()),
                         &mut self.ahead,
                     ),
                 )

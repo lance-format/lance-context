@@ -91,9 +91,9 @@ pub struct TurnLookupObservation {
     pub index_used: bool,
 }
 
-/// Key-only results for one exact captured base. A miss is meaningful only for
-/// a queried key, and only while applying against that same base. This does not
-/// retain historical key state or carry a publication/GC decision.
+/// Key-only results for a bounded window on one captured base, augmented by
+/// first creates proved by ordered application. The staging lookup guards
+/// reuse of negative answers across publication.
 pub struct TurnLookup {
     base: Arc<Dataset>,
     keys: BTreeMap<String, bool>,
@@ -117,6 +117,11 @@ impl TurnLookup {
 
     pub fn get(&self, key: &str) -> Option<bool> {
         self.keys.get(key).copied()
+    }
+
+    /// Ordered apply can add proven positives while extending the covered cut.
+    pub(crate) fn keys_mut(&mut self) -> &mut BTreeMap<String, bool> {
+        &mut self.keys
     }
 
     pub fn observation(&self) -> &TurnLookupObservation {
