@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     http::journal::AppendResponseError,
-    streaming::{Config, Lane, ShardLanes, StreamingProducer},
+    streaming::{Config, FenceReceipt, FenceStage, Lane, ShardLanes, StreamingProducer},
 };
 use axum::{
     extract::Request,
@@ -13,6 +13,7 @@ use axum::{
 use lance_context_core::MergeReservation;
 use lance_context_wal::replication::runtime::client::payload_memory::{Pool, Reservation};
 use std::collections::BTreeMap;
+use tokio::sync::Notify;
 
 struct Memory(Arc<MergeMemoryBudget>);
 
@@ -34,6 +35,19 @@ impl Reservation for Charge {
 
     fn set_backed_bytes(&mut self, bytes: usize) {
         assert!(bytes <= self.bytes());
+    }
+}
+
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    resume: Notify,
+}
+
+impl Gate {
+    async fn pause(&self) {
+        self.entered.notify_one();
+        self.resume.notified().await;
     }
 }
 
@@ -62,7 +76,9 @@ async fn exercise_error() -> Result<()> {
         "session_id",
     )?;
     let c = network::Cluster::open_signed(root.path(), layout.clone()).await?;
-    let pending_entered = Arc::new(tokio::sync::Notify::new());
+    let pending_entered = Arc::new(Notify::new());
+    let commit_gate = Arc::new(Gate::default());
+    let applied_gate = Arc::new(Gate::default());
     let mut owners = Vec::new();
     let mut lanes = BTreeMap::new();
     for bucket in 0..2 {
@@ -100,11 +116,22 @@ async fn exercise_error() -> Result<()> {
             .owner(&c, &layout, &spec, MergeMemoryBudget::new(32 << 20))
             .await?;
         let pending_entered = pending_entered.clone();
+        let commit_gate = commit_gate.clone();
+        let applied_gate = applied_gate.clone();
         let router = Owner::new(&runtime, keys()?, Default::default())?
             .router()
             .layer(middleware::from_fn(move |request: Request, next: Next| {
                 let pending_entered = pending_entered.clone();
+                let commit_gate = commit_gate.clone();
+                let applied_gate = applied_gate.clone();
                 async move {
+                    if bucket == 0
+                        && request
+                            .headers()
+                            .contains_key(crate::http::annotations::ACK_MODE)
+                    {
+                        commit_gate.pause().await;
+                    }
                     if !request.uri().path().ends_with("/applied") {
                         return next.run(request).await;
                     }
@@ -117,6 +144,7 @@ async fn exercise_error() -> Result<()> {
                         )
                     } else {
                         pending_entered.notified().await;
+                        applied_gate.pause().await;
                         (StatusCode::CONFLICT, "prior_request_rejected", "rejected")
                     };
                     (
@@ -148,6 +176,10 @@ async fn exercise_error() -> Result<()> {
         );
         owners.push((runtime, server));
     }
+    let clients: Vec<_> = lanes
+        .iter()
+        .map(|(&bucket, shard)| (bucket, shard.lanes[0].client.clone()))
+        .collect();
     let producer = StreamingProducer::open(Config {
         spec,
         limits: fixture::limits(),
@@ -166,13 +198,64 @@ async fn exercise_error() -> Result<()> {
     for batch in input {
         producer.send(batch).await?;
     }
-    while producer.metrics().records < 2 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let error = tokio::time::timeout(Duration::from_secs(2), producer.fence())
-        .await
-        .context("terminal error was hidden by a pending lane")?
-        .expect_err("terminal receipt error must fail the fence");
+    let metrics = producer.metrics_handle();
+    let observe = async {
+        tokio::time::timeout(Duration::from_secs(5), commit_gate.entered.notified())
+            .await
+            .with_context(|| format!("commit gate not reached: {:?}", metrics.snapshot()))?;
+        let drain = metrics
+            .fence_observation()
+            .context("missing commit drain")?;
+        assert_eq!(drain.stage, FenceStage::CommitDrain);
+        assert!(drain.awaiting.is_empty());
+        assert!(drain.commit_drain_seconds.is_none());
+        commit_gate.resume.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), applied_gate.entered.notified())
+            .await
+            .with_context(|| {
+                format!(
+                    "Applied gate not reached: {:?}",
+                    metrics.fence_observation()
+                )
+            })?;
+        let applied = metrics
+            .fence_observation()
+            .context("missing Applied wait")?;
+        assert_eq!(applied.stage, FenceStage::Applied);
+        assert!(applied.commit_drain_seconds.is_some());
+        let mut expected = Vec::new();
+        for (bucket, client) in clients {
+            let committed = client.last_committed(0).await?.context("missing receipt")?;
+            expected.push(FenceReceipt {
+                bucket,
+                lane: 0,
+                index: committed.index,
+                stream: committed.meta.stream,
+                producer: committed.meta.producer,
+                sequence: committed.meta.sequence,
+            });
+        }
+        assert_eq!(applied.awaiting, expected);
+        applied_gate.resume.notify_one();
+        Ok::<(), anyhow::Error>(())
+    };
+    let error = {
+        let fence = producer.fence();
+        tokio::pin!(fence);
+        tokio::select! {
+            result = &mut fence => bail!("fence resolved before the gates opened: {}", match result {
+                Ok(_) => "unexpected success".into(),
+                Err(error) => format!("{error:#}"),
+            }),
+            result = observe => result?,
+        }
+        tokio::time::timeout(Duration::from_secs(2), &mut fence)
+            .await
+            .context("terminal error was hidden by a pending lane")?
+            .expect_err("terminal receipt error must fail the fence")
+    };
+    assert!(metrics.fence_observation().is_none());
     assert_eq!(
         error
             .downcast_ref::<AppendResponseError>()

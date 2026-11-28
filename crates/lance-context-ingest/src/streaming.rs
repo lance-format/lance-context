@@ -52,7 +52,7 @@ mod lane;
 mod metrics;
 
 use buffer::Buffer;
-pub use metrics::{Metrics, MetricsSnapshot};
+pub use metrics::{FenceObservation, FenceReceipt, FenceStage, Metrics, MetricsSnapshot};
 
 /// One canonical producer lane of a physical shard.
 pub struct Lane {
@@ -283,6 +283,11 @@ impl StreamingProducer {
         self.shared.metrics.snapshot()
     }
 
+    /// A cloneable handle for sampling while a producer call is pending.
+    pub fn metrics_handle(&self) -> Arc<Metrics> {
+        self.shared.metrics.clone()
+    }
+
     /// Route one turn batch into the shared buffer. Returns once every row is
     /// buffered (RAM or spill); waits while both budgets are full.
     pub async fn send(&self, batch: RecordBatch) -> Result<()> {
@@ -373,6 +378,7 @@ impl StreamingProducer {
     /// stops the producer before any source can advance past that fence.
     pub async fn fence(&self) -> Result<Fence> {
         let _order = self.sender.lock().await;
+        let observing = self.shared.metrics.begin_fence();
         self.shared.buffer.drained().await?;
         let touched: Vec<_> = self
             .lanes
@@ -384,6 +390,19 @@ impl StreamingProducer {
                     .map(|p| (slot.clone(), p.latest.clone(), p.records, p.rows))
             })
             .collect();
+        observing.applied(
+            touched
+                .iter()
+                .map(|(slot, latest, _, _)| FenceReceipt {
+                    bucket: slot.shard.bucket,
+                    lane: slot.index,
+                    index: latest.index,
+                    stream: latest.meta.stream,
+                    producer: latest.meta.producer,
+                    sequence: latest.meta.sequence,
+                })
+                .collect(),
+        );
         use futures::{StreamExt, TryStreamExt};
         let results: Result<Vec<(Arc<LaneSlot>, LaneApplied)>> =
             futures::stream::iter(touched.into_iter().map(|(slot, latest, records, rows)| {
@@ -396,6 +415,9 @@ impl StreamingProducer {
                         .metrics
                         .applied_wait(started.elapsed(), reply.is_ok());
                     let reply = reply?;
+                    shared
+                        .metrics
+                        .applied_resolved(slot.shard.bucket, slot.index);
                     Ok((
                         slot.clone(),
                         LaneApplied {
@@ -410,6 +432,7 @@ impl StreamingProducer {
             .buffer_unordered(self.applied_parallelism)
             .try_collect()
             .await;
+        drop(observing);
         let resolved = match results {
             Ok(resolved) => resolved,
             Err(error) => {

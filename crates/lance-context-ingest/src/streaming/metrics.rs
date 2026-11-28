@@ -1,6 +1,9 @@
 //! Lock-free producer counters; `snapshot` derives rates since open.
 use std::{
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -8,6 +11,7 @@ use serde::Serialize;
 
 pub struct Metrics {
     opened: Instant,
+    fence: Mutex<Option<ActiveFence>>,
     buffer_ram_bytes: AtomicU64,
     buffer_spill_bytes: AtomicU64,
     turns_buffered: AtomicU64,
@@ -35,6 +39,7 @@ impl Default for Metrics {
     fn default() -> Self {
         Self {
             opened: Instant::now(),
+            fence: Mutex::new(None),
             buffer_ram_bytes: AtomicU64::new(0),
             buffer_spill_bytes: AtomicU64::new(0),
             turns_buffered: AtomicU64::new(0),
@@ -88,6 +93,58 @@ pub struct MetricsSnapshot {
     pub dropped_known_rows: u64,
 }
 
+/// The current stage of a serialized producer fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FenceStage {
+    CommitDrain,
+    Applied,
+}
+
+/// WAL position of one lane whose latest receipt still needs an Applied result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct FenceReceipt {
+    pub bucket: u32,
+    pub lane: usize,
+    pub index: u64,
+    pub stream: uuid::Uuid,
+    pub producer: uuid::Uuid,
+    pub sequence: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FenceObservation {
+    pub stage: FenceStage,
+    pub stage_seconds: f64,
+    pub commit_drain_seconds: Option<f64>,
+    pub awaiting: Vec<FenceReceipt>,
+}
+
+struct ActiveFence {
+    stage_started: Instant,
+    commit_drain: Option<Duration>,
+    awaiting: Vec<FenceReceipt>,
+}
+
+pub(super) struct ObservedFence<'a>(&'a Metrics);
+
+impl ObservedFence<'_> {
+    pub(super) fn applied(&self, awaiting: Vec<FenceReceipt>) {
+        let now = Instant::now();
+        let mut state = self.0.fence.lock().unwrap();
+        let active = state.as_mut().expect("active producer fence");
+        active.commit_drain = Some(now.duration_since(active.stage_started));
+        active.stage_started = now;
+        active.awaiting = awaiting;
+    }
+}
+
+impl Drop for ObservedFence<'_> {
+    fn drop(&mut self) {
+        *self.0.fence.lock().unwrap() = None;
+    }
+}
+
 pub(super) struct Backpressure<'a>(&'a Metrics, Instant);
 
 impl Drop for Backpressure<'_> {
@@ -103,6 +160,40 @@ fn nanos(d: Duration) -> u64 {
 }
 
 impl Metrics {
+    // The sender lock serializes this guard with every other producer fence.
+    pub(super) fn begin_fence(&self) -> ObservedFence<'_> {
+        *self.fence.lock().unwrap() = Some(ActiveFence {
+            stage_started: Instant::now(),
+            commit_drain: None,
+            awaiting: Vec::new(),
+        });
+        ObservedFence(self)
+    }
+
+    pub(super) fn applied_resolved(&self, bucket: u32, lane: usize) {
+        if let Some(active) = self.fence.lock().unwrap().as_mut() {
+            active
+                .awaiting
+                .retain(|entry| (entry.bucket, entry.lane) != (bucket, lane));
+        }
+    }
+
+    /// Sample an in-flight fence without taking the sender lock.
+    pub fn fence_observation(&self) -> Option<FenceObservation> {
+        let state = self.fence.lock().unwrap();
+        let active = state.as_ref()?;
+        Some(FenceObservation {
+            stage: if active.commit_drain.is_some() {
+                FenceStage::Applied
+            } else {
+                FenceStage::CommitDrain
+            },
+            stage_seconds: active.stage_started.elapsed().as_secs_f64(),
+            commit_drain_seconds: active.commit_drain.map(|elapsed| elapsed.as_secs_f64()),
+            awaiting: active.awaiting.clone(),
+        })
+    }
+
     pub(super) fn buffered(&self, ram: usize, spill: u64, turns: usize) {
         self.buffer_ram_bytes.store(ram as u64, Relaxed);
         self.buffer_spill_bytes.store(spill, Relaxed);
