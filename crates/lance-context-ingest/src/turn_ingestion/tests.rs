@@ -111,6 +111,41 @@ async fn key_scan_reports_native_work_for_missing_composite_key() -> Result<()> 
     Ok(())
 }
 
+#[cfg(feature = "materializer")]
+#[tokio::test]
+async fn key_scan_preserves_literal_names_and_values() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("SessionID", DataType::Utf8, false),
+        Field::new("IdKey", DataType::Utf8, false),
+    ]));
+    let spec = TurnIngestionSpec::new(
+        schema.clone(),
+        vec!["SessionID".into(), "IdKey".into()],
+        "SessionID",
+    )?;
+    let rows = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["s'1", "s.2"])),
+            Arc::new(StringArray::from(vec!["id`2", "id'3"])),
+        ],
+    )?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("body.lance");
+    let reader = arrow_array::RecordBatchIterator::new(vec![Ok(rows)], schema);
+    let base = Arc::new(lance::Dataset::write(reader, path.to_str().unwrap(), None).await?);
+    let hit = spec.business_key(&["s'1", "id`2"], 1024)?;
+    let miss = spec.business_key(&["s'1", "id'3"], 1024)?;
+    let budget = lance_context_core::MergeMemoryBudget::new(1 << 20);
+    let result = spec
+        .lookup_existing(base, &[&hit, &miss], &budget)
+        .await?
+        .context("lookup workspace not admitted")?;
+    assert_eq!(result.get(&hit), Some(true));
+    assert_eq!(result.get(&miss), Some(false));
+    Ok(())
+}
+
 // TurnLookup exists only with the materializer feature.
 #[cfg(feature = "materializer")]
 #[tokio::test]

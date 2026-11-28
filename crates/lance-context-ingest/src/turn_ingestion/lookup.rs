@@ -1,9 +1,11 @@
 //! Bounded composite-key probes against the full body dataset.
 use super::*;
+use datafusion_common::Column;
 use datafusion_physical_plan::ExecutionPlan;
 use futures::TryStreamExt;
 use lance::{
     dataset::scanner::DatasetRecordBatchStream,
+    deps::datafusion::{logical_expr::Expr, prelude::lit},
     io::exec::filtered_read::{FilteredReadExec, FilteredReadThreadingMode},
     Dataset,
 };
@@ -312,15 +314,11 @@ impl TurnIngestionSpec {
         let predicate = members
             .into_iter()
             .map(|(name, values)| {
-                let values = values
-                    .into_iter()
-                    .map(|value| format!("'{}'", value.replace('\'', "''")))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("`{}` IN ({values})", name.replace('`', "``"))
+                Expr::Column(Column::from_name(name.as_str()))
+                    .in_list(values.into_iter().map(lit).collect(), false)
             })
-            .collect::<Vec<_>>()
-            .join(" AND ");
+            .reduce(Expr::and)
+            .context("body lookup has no key columns")?;
         let mut scan = base.scan();
         scan.project(
             &self
@@ -329,7 +327,7 @@ impl TurnIngestionSpec {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
         )?;
-        scan.filter(&predicate)?;
+        scan.filter_expr(predicate);
         // The filter is a per-column IN list on exactly the key columns, so a
         // ZoneMap/Bloom index on any of them prunes fragments/zones before
         // reading. Enable scalar index use explicitly and record coverage.
