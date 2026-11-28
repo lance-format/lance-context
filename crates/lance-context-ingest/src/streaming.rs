@@ -291,6 +291,15 @@ impl StreamingProducer {
             batch.schema() == *self.shared.spec.body_schema(),
             "foreign turn body schema"
         );
+        let shared = &self.shared;
+        if shared.layout.buckets.len() == 1
+            && batch.num_rows() <= shared.max_rows
+            && batch.get_array_memory_size() <= shared.max_bytes
+        {
+            // Moving the batch keeps its Arrow buffers. Charge the full
+            // allocation, including any backing retained by a slice.
+            return self.admit(0, batch).await;
+        }
         for (bucket, rows) in self.route(&batch)? {
             let part = arrow_select::take::take_record_batch(&batch, &rows)?;
             self.admit(bucket, part).await?;
@@ -478,3 +487,6 @@ fn encode(shared: &Shared, shard: Shard, body: &RecordBatch) -> Result<Bytes> {
 
 const BACKOFF_MIN: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests;
