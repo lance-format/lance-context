@@ -147,11 +147,18 @@ impl std::fmt::Display for PayloadRetired {
 }
 impl std::error::Error for PayloadRetired {}
 
-pub(super) async fn fetch(
+struct FetchedPayload {
+    body: Bytes,
+    capacity: Option<usize>,
+    reservation: MergeReservation,
+}
+
+async fn fetch_payload(
     service: &Service,
     index: u64,
-    meta: BatchMeta,
-) -> Result<Option<Pending>> {
+    meta: &BatchMeta,
+    include_row_keys: bool,
+) -> Result<Option<FetchedPayload>> {
     let ingress = &service.ingress;
     ensure!(
         meta.stream == ingress.scope.table
@@ -159,20 +166,24 @@ pub(super) async fn fetch(
             && meta.kind == RecordKind::Data,
         "foreign annotation source"
     );
-    let producer_slot = slot(&meta, ingress.client.producer_slots())?;
+    let producer_slot = slot(meta, ingress.client.producer_slots())?;
     let bytes = usize::try_from(meta.body_bytes)?;
     ensure!(
         bytes <= ingress.scope.contract.max_record_bytes as usize,
         "oversized annotation WAL record"
     );
-    let Some(mut reservation) = service.apply_budget.try_reserve(decode_workspace(
-        &ingress.scope.contract,
-        &service.limits,
-        bytes,
-    )?) else {
+    let workspace = if include_row_keys {
+        decode_workspace(&ingress.scope.contract, &service.limits, bytes)?
+    } else {
+        // Keep the frame allowance and omit the per-row key workspace.
+        bytes
+            .checked_mul(3)
+            .context("body frame workspace overflow")?
+    };
+    let Some(mut reservation) = service.apply_budget.try_reserve(workspace) else {
         return Ok(None);
     };
-    let (body, capacity) = match service.shared.local_payloads.body(producer_slot, &meta) {
+    let (body, capacity) = match service.shared.local_payloads.body(producer_slot, meta) {
         Some(body) => body,
         None => {
             let group = service.group()?;
@@ -195,7 +206,7 @@ pub(super) async fn fetch(
                 return Err(anyhow::Error::new(PayloadRetired { index }));
             }
             ensure!(
-                matches!(response.reply, Reply::Record(Some(ref observed)) if observed == &meta),
+                matches!(response.reply, Reply::Record(Some(ref observed)) if observed == meta),
                 "committed annotation payload unavailable"
             );
             // RPC reception owns this complete payload allocation, unlike a
@@ -219,7 +230,54 @@ pub(super) async fn fetch(
             return Ok(None);
         }
     }
+    Ok(Some(FetchedPayload {
+        body,
+        capacity,
+        reservation,
+    }))
+}
+
+/// Decode already-applied bodies for publication. The frozen batch pins the
+/// exact source metadata and row ordinals established by ordered apply.
+pub(super) async fn fetch_frozen_bodies(
+    service: &Service,
+    index: u64,
+    meta: &BatchMeta,
+) -> Result<Option<(Vec<RecordBatch>, MergeReservation)>> {
+    let Some(FetchedPayload {
+        body, reservation, ..
+    }) = fetch_payload(service, index, meta, false).await?
+    else {
+        return Ok(None);
+    };
+    let schema = service.ingress.schema.clone();
+    let max_rows = service.ingress.scope.contract.max_rows;
+    let (bodies, _) = service
+        .shared
+        .phases
+        .measure(Phase::AnnotationDecode, async {
+            tokio::task::spawn_blocking(move || single_body::decode_frames(body, schema, max_rows))
+                .await?
+        })
+        .await?;
+    Ok(Some((bodies, reservation)))
+}
+
+pub(super) async fn fetch(
+    service: &Service,
+    index: u64,
+    meta: BatchMeta,
+) -> Result<Option<Pending>> {
+    let Some(FetchedPayload {
+        body,
+        capacity,
+        reservation,
+    }) = fetch_payload(service, index, &meta, true).await?
+    else {
+        return Ok(None);
+    };
     let input_allocation = capacity.map(|capacity| (body.as_ptr() as usize, capacity));
+    let ingress = &service.ingress;
     let schema = ingress.schema.clone();
     let max_rows = ingress.scope.contract.max_rows;
     let value_bytes = service.limits.value_bytes;

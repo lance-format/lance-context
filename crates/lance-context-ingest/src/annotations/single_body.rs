@@ -112,15 +112,13 @@ pub fn batch(
     )?)
 }
 
-pub(super) fn decode(
+/// Validate the complete IPC frames without constructing per-row keys.
+pub(super) fn decode_frames(
     body: Bytes,
     schema: SchemaRef,
     maximum: u32,
-    key_bytes: usize,
-) -> Result<mixed::Decoded> {
+) -> Result<(Vec<RecordBatch>, usize)> {
     ensure!(is_schema(&schema), "not an immutable body transport");
-    let spec =
-        TurnIngestionSpec::from_schema(&schema)?.context("body identity specification missing")?;
     let decoded = ipc::decode(body, schema)?;
     let count = decoded
         .iter()
@@ -130,17 +128,31 @@ pub(super) fn decode(
         count > 0 && count <= maximum as usize,
         "invalid body batch rows"
     );
-    let stored = storage_schema(&spec)?;
-    let mut rows = Vec::with_capacity(count);
-    let mut bodies = Vec::with_capacity(decoded.len());
-    for batch in decoded {
-        for (field, array) in spec.body_schema().fields().iter().zip(batch.columns()) {
+    for batch in &decoded {
+        for (field, array) in batch.schema_ref().fields().iter().zip(batch.columns()) {
             array.to_data().validate_full()?;
             ensure!(
                 field.is_nullable() || array.logical_null_count() == 0,
                 "null required body field"
             );
         }
+    }
+    Ok((decoded, count))
+}
+
+pub(super) fn decode(
+    body: Bytes,
+    schema: SchemaRef,
+    maximum: u32,
+    key_bytes: usize,
+) -> Result<mixed::Decoded> {
+    let spec =
+        TurnIngestionSpec::from_schema(&schema)?.context("body identity specification missing")?;
+    let (decoded, count) = decode_frames(body, schema, maximum)?;
+    let stored = storage_schema(&spec)?;
+    let mut rows = Vec::with_capacity(count);
+    let mut bodies = Vec::with_capacity(decoded.len());
+    for batch in decoded {
         for identity in spec.keys_and_routes(&batch, key_bytes)? {
             let (turn, routing) = identity?;
             rows.push(mixed::Created {
