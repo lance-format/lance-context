@@ -66,7 +66,10 @@ async fn check_data_pressure(below_limit: bool) -> Result<()> {
         maintenance::Options {
             checkpoint_interval_ms: 60_000,
             checkpoint_trailing_bytes: 128 << 10,
-            log_interval_ms: 25,
+            // Once the data budget is exhausted the producer should recover
+            // before the next ordinary native purge. Keep the below-limit
+            // case on the regular cadence to isolate checkpoint eligibility.
+            log_interval_ms: if below_limit { 25 } else { 60_000 },
             ..options()
         },
         progress.clone(),

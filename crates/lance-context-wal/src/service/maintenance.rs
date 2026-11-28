@@ -91,6 +91,7 @@ pub(crate) async fn run(
         stop: &mut stop,
         tick,
         last_log: Instant::now(),
+        last_log_attempt: Instant::now(),
         suggested: BTreeSet::new(),
         rewrite_blocked: false,
     };
@@ -237,6 +238,7 @@ struct Background<'a> {
     stop: &'a mut tokio::sync::watch::Receiver<bool>,
     tick: tokio::time::Interval,
     last_log: Instant,
+    last_log_attempt: Instant,
     suggested: BTreeSet<u64>,
     rewrite_blocked: bool,
 }
@@ -308,8 +310,21 @@ impl Background<'_> {
         if *self.stop.borrow() {
             return;
         }
-        if self.last_log.elapsed() >= Duration::from_millis(self.options.log_interval_ms) {
+        let scheduled =
+            self.last_log.elapsed() >= Duration::from_millis(self.options.log_interval_ms);
+        // Installing an image makes the old prefix eligible for physical
+        // removal, but the segment still counts towards producer admission.
+        // On retained-byte exhaustion, give the existing purge one attempt
+        // per scheduler interval. Ignore in-flight reservations here.
+        let exhausted = !scheduled
+            && self.last_log_attempt.elapsed() >= Duration::from_millis(self.options.interval_ms)
+            && self
+                .handle
+                .disk_budget()
+                .is_some_and(|disk| disk.accounted_disk_bytes >= disk.data_limit);
+        if scheduled || exhausted {
             let start = Instant::now();
+            self.last_log_attempt = start;
             let result: Result<Vec<u64>> = async {
                 let task = self.handle.prepare_log_maintenance()?.await?;
                 tokio::task::spawn_blocking(move || task.run()).await?
