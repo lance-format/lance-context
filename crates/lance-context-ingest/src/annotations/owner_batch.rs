@@ -494,7 +494,7 @@ impl Service {
                     // Never wait for apply memory while this chunk holds
                     // some: flush it first so its reservations are released.
                     let (bodies, reservation) = loop {
-                        let fetched = service.try_refetch_bodies(survivors.index, survivors.meta.clone())
+                        let fetched = prefetch::fetch_frozen_bodies(&service, survivors.index, &survivors.meta)
                             .await
                             .map_err(external)?;
                         if let Some(bodies) = fetched {
