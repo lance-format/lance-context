@@ -301,3 +301,6 @@ async fn exercise() -> Result<()> {
     new_task.await??;
     c.shutdown().await
 }
+
+#[cfg(unix)]
+mod frozen_process;
