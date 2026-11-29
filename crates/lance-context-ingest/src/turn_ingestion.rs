@@ -249,6 +249,16 @@ impl TurnIngestionSpec {
     /// Canonical tuple encoding; delimiters, escaping and non-ASCII values do
     /// not alias. Original IDs and relationship columns stay in the body.
     pub fn business_key(&self, values: &[&str], max_key_bytes: usize) -> Result<String> {
+        self.validate_key_values(values, max_key_bytes)?;
+        let key = serde_json::to_string(values)?;
+        ensure!(
+            key.len() <= max_key_bytes,
+            "encoded turn key exceeds value limit"
+        );
+        Ok(key)
+    }
+
+    fn validate_key_values(&self, values: &[&str], max_key_bytes: usize) -> Result<()> {
         ensure!(
             values.len() == self.primary_key.len() && values.iter().all(|v| !v.is_empty()),
             "turn key arity differs or a key component is empty"
@@ -260,12 +270,7 @@ impl TurnIngestionSpec {
         // Bound input before escaping can allocate. Encoded length is checked
         // independently because JSON escaping may expand the tuple.
         ensure!(input_bytes <= max_key_bytes, "turn key exceeds value limit");
-        let key = serde_json::to_string(values)?;
-        ensure!(
-            key.len() <= max_key_bytes,
-            "encoded turn key exceeds value limit"
-        );
-        Ok(key)
+        Ok(())
     }
 
     /// Preserve all rows, including duplicate keys and their original order.

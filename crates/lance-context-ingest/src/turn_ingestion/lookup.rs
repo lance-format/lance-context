@@ -373,6 +373,7 @@ impl TurnIngestionSpec {
                 ..Default::default()
             },
         )?);
+        let mut encoded_key = Vec::new();
         while let Some(batch) = stream.try_next().await? {
             observation.first_result_us.get_or_insert_with(|| {
                 started
@@ -391,27 +392,29 @@ impl TurnIngestionSpec {
                 .columns()
                 .iter()
                 .map(|column| {
-                    column
+                    let column = column
                         .as_any()
                         .downcast_ref::<StringArray>()
-                        .context("invalid body key projection")
+                        .context("invalid body key projection")?;
+                    ensure!(column.null_count() == 0, "null materialized body key");
+                    Ok(column)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let mut values = Vec::with_capacity(columns.len());
             for row in 0..batch.num_rows() {
+                values.clear();
+                values.extend(columns.iter().map(|column| column.value(row)));
+                self.validate_key_values(&values, MAX_KEY_BYTES)?;
+                encoded_key.clear();
+                serde_json::to_writer(&mut encoded_key, &values)?;
                 ensure!(
-                    columns.iter().all(|column| !column.is_null(row)),
-                    "null materialized body key"
+                    encoded_key.len() <= MAX_KEY_BYTES,
+                    "encoded turn key exceeds value limit"
                 );
-                let values = columns
-                    .iter()
-                    .map(|column| column.value(row))
-                    .collect::<Vec<_>>();
-                let key = self.business_key(&values, MAX_KEY_BYTES)?;
-                if let Some(found) = requested.get_mut(&key) {
-                    if !*found {
-                        *found = true;
-                        remaining -= 1;
-                    }
+                let key = std::str::from_utf8(&encoded_key)?;
+                if let Some(found @ false) = requested.get_mut(key) {
+                    *found = true;
+                    remaining -= 1;
                 }
             }
             if remaining == 0 {
