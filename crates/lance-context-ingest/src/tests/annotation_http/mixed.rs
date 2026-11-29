@@ -172,7 +172,7 @@ async fn exercise() -> Result<()> {
     let direct = std::mem::replace(&mut c.client, proxy.client.clone());
     let (service, runtime) = fixture::owner(&c, &narrow, &body).await?;
     let owner = Owner::new(&runtime, keys()?, options())?;
-    let (_stop, task) = annotation_runtime::run_owner(runtime);
+    let (stop, task) = annotation_runtime::run_owner(runtime);
     let server = Server::start(owner.router(), None).await?;
     let address = server.address;
     let a = frontend(&c, &server.uri(), &narrow, &body, root.path()).await?;
@@ -245,11 +245,10 @@ async fn exercise() -> Result<()> {
     // paths have returned later successes. Reuse the durable native pair.
     proxy.release.notify_one();
     // The proxy blocks all voter observations for the unchanged 30-second RPC deadline.
-    let error = tokio::time::timeout(Duration::from_secs(45), task)
-        .await??
-        .unwrap_err();
+    proxy.wait_for_blocked_observations().await?;
+    stop.send(()).unwrap();
+    task.await??;
     proxy.restore_observations();
-    assert!(format!("{error:#}").contains("outcome unknown"));
     c.client = direct;
     let (new_service, runtime) = fixture::owner(&c, &narrow, &body).await?;
     let new_owner = Owner::new(&runtime, keys()?, options())?;

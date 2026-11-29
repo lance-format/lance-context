@@ -22,13 +22,12 @@ async fn exercise(case: Case) -> Result<()> {
     let mut cluster = network::Cluster::open_signed(root.path(), layout()).await?;
     bootstrap(&cluster, &path, &binding()).await?;
     let execute = matches!(case, Case::Committed | Case::Fenced | Case::Unobservable);
-    let proxy = Proxy::open_prepare(
-        &cluster,
-        root.path(),
-        execute,
-        !matches!(case, Case::Unobservable),
-    )
-    .await?;
+    let outage = matches!(case, Case::Unobservable);
+    let proxy = if outage {
+        Proxy::open_prepare_observation_outage(&cluster, root.path(), true, true).await?
+    } else {
+        Proxy::open_prepare(&cluster, root.path(), execute, true).await?
+    };
     if matches!(case, Case::AbsentFenced | Case::PersistentUnknown) {
         proxy
             .pause_uncommitted_prepare
@@ -43,7 +42,7 @@ async fn exercise(case: Case) -> Result<()> {
     )
     .await?;
     let budget = MergeMemoryBudget::new(32 << 20);
-    let publisher = publisher(&ingress, &storage, &budget, 1).await?;
+    let publisher = Arc::new(publisher(&ingress, &storage, &budget, 1).await?);
     let before = publisher.state().await?;
     let plan = p::Plan {
         transaction: Uuid::new_v4(),
@@ -85,9 +84,8 @@ async fn exercise(case: Case) -> Result<()> {
         }
     }
     let authority = publisher.authority().clone();
-    if matches!(case, Case::Unobservable) {
-        // Warm every destination: the confirmation must still fail after
-        // reconnecting and trying every voter within its original deadline.
+    if outage {
+        // Warm every destination before the outage covers all three voters.
         for node in 1..=3 {
             proxy
                 .client
@@ -103,7 +101,8 @@ async fn exercise(case: Case) -> Result<()> {
                 .await?;
         }
     }
-    let operation = tokio::spawn(async move { publisher.record_preparation(request).await });
+    let recorder = publisher.clone();
+    let mut operation = tokio::spawn(async move { recorder.record_preparation(request).await });
     if execute || matches!(case, Case::AbsentFenced | Case::PersistentUnknown) {
         tokio::time::timeout(Duration::from_secs(10), proxy.committed.notified()).await?;
         if matches!(case, Case::Fenced | Case::AbsentFenced) {
@@ -117,13 +116,23 @@ async fn exercise(case: Case) -> Result<()> {
         }
         proxy.release.notify_one();
     }
-    let result = tokio::time::timeout(Duration::from_secs(45), operation).await??;
-    if matches!(case, Case::Unobservable) {
+    if outage {
+        tokio::select! {
+            result = &mut operation => bail!("Prepare ended during the observation outage: {result:?}"),
+            observed = tokio::time::timeout(Duration::from_secs(8), async {
+                while !publisher.phase_observation().iter().any(|phase| {
+                    phase.phase == "state" && phase.failed >= 2
+                }) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }) => observed?,
+        }
         proxy.restore_observations();
     }
+    let result = tokio::time::timeout(Duration::from_secs(45), operation).await??;
     assert_eq!(
         result.is_ok(),
-        matches!(case, Case::Committed | Case::Absent),
+        matches!(case, Case::Committed | Case::Absent | Case::Unobservable),
         "{result:?}"
     );
     assert_eq!(
@@ -149,7 +158,7 @@ async fn exercise(case: Case) -> Result<()> {
             1
         }
     );
-    if !matches!(case, Case::Unobservable) {
+    if !outage {
         assert_eq!(proxy.blocked_reads.load(Ordering::SeqCst), 0);
     }
     let response = direct
@@ -206,7 +215,7 @@ async fn unknown_preparation_cannot_bypass_owner_fencing() -> Result<()> {
     exercise(Case::Fenced).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unavailable_preparation_observation_preserves_failure() -> Result<()> {
+async fn unavailable_preparation_observation_resumes_without_resubmitting() -> Result<()> {
     exercise(Case::Unobservable).await
 }
 

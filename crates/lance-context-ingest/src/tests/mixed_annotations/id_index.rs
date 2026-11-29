@@ -254,7 +254,7 @@ async fn lost_prepare() -> Result<()> {
     let proxy = Proxy::open(&c, root.path()).await?;
     let direct = std::mem::replace(&mut c.client, proxy.client.clone());
     let (a, runtime) = indexed_owner(&c, &narrow, &body, false).await?;
-    let (_stop, task) = annotation_runtime::run_owner(runtime);
+    let (stop, task) = annotation_runtime::run_owner(runtime);
     tokio::time::timeout(Duration::from_secs(30), proxy.committed.notified()).await?;
     let p = producer(&a, 2).await?;
     let q = producer(&a, 3).await?;
@@ -288,11 +288,10 @@ async fn lost_prepare() -> Result<()> {
     assert!(updated.index > through && inserted.index > through);
     proxy.release.notify_one();
     // The proxy blocks all voter observations for the unchanged 30-second RPC deadline.
-    let error = tokio::time::timeout(Duration::from_secs(45), task)
-        .await??
-        .unwrap_err();
+    proxy.wait_for_blocked_observations().await?;
+    stop.send(()).unwrap();
+    task.await??;
     proxy.restore_observations();
-    assert!(format!("{error:#}").contains("outcome unknown"));
     assert_eq!(proxy.dropped.load(Ordering::SeqCst), 1);
     assert_eq!(
         annotation_publication::state(&c).await?.progress.prepared,
