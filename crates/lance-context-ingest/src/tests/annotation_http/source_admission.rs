@@ -80,6 +80,15 @@ async fn exercise() -> Result<()> {
     let body = super::super::annotations::wire(&limits, &["T"], 0, None, 1, Some(0.5))?;
     let prepared =
         super::super::annotations::request(&service, &second_producer, 1, body.clone()).await?;
+    let owner_fences_started = || {
+        service
+            .phase_observation()
+            .into_iter()
+            .find(|phase| phase.phase == "annotation_owner_fence")
+            .unwrap()
+            .started
+    };
+    let fences_before = owner_fences_started();
     let refusal = tokio::time::timeout(Duration::from_secs(1), async {
         let response = update(&client, &b, &second, 1, body.len())
             .body(body.clone())
@@ -90,6 +99,7 @@ async fn exercise() -> Result<()> {
         Ok::<_, anyhow::Error>((status, value))
     })
     .await;
+    let fences_during_refusal = owner_fences_started() - fences_before;
     let (_, durable) = crate::reader::observe(
         service.ingress(),
         10,
@@ -132,6 +142,10 @@ async fn exercise() -> Result<()> {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(rejection["error"], "annotation_apply_capacity");
     assert_eq!(rejection["operation_outcome"], "not_submitted");
+    assert_eq!(
+        fences_during_refusal, 0,
+        "pre-submit refusal queried the owner"
+    );
     assert!(matches!(
         durable,
         lance_context_wal::replication::query::Value::Producer(None)
