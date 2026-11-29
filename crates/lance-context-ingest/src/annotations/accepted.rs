@@ -11,6 +11,22 @@ impl Service {
             Err(error)
                 if matches!(
                     error.downcast_ref::<AppendFailure>(),
+                    Some(AppendFailure::DiskBudgetNotSubmitted)
+                ) =>
+            {
+                // Refusal only covers this attempt. A previous attempt with
+                // the same identity may already have reached the quorum.
+                match self.observe_accepted(prepared).await {
+                    Ok(Some(accepted)) => Ok(accepted),
+                    Ok(None) => Err(error),
+                    Err(observation) => {
+                        Err(error.context(format!("append observation failed: {observation:#}")))
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<AppendFailure>(),
                     Some(AppendFailure::Unknown)
                 ) =>
             {
