@@ -39,7 +39,17 @@ impl Publisher {
             let observed: Result<Option<Arc<p::Published>>> = async {
                 // state() checks the quorum observation, current owner, binding
                 // and incarnation. Files alone never prove Confirm committed.
-                let view = self.state().await?;
+                let view = loop {
+                    match self.state().await {
+                        Err(error) if uncertain && transport::uncertain(&error) => {
+                            // Keep the original confirmation and its frozen
+                            // generation. Wait for authority before deciding
+                            // whether to resend the control command.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        result => break result?,
+                    }
+                };
                 if let Some(published) = view
                     .progress
                     .published
