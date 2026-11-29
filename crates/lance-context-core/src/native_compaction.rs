@@ -41,7 +41,8 @@ pub fn withdraws_bloom_filter_coverage(index: &lance_table::format::IndexMetadat
 
 /// A covered segment that a native rewrite withdraws rather than remaps.
 pub fn withdraws_coverage(index: &lance_table::format::IndexMetadata) -> bool {
-    withdraws_zone_map_coverage(index) || withdraws_bloom_filter_coverage(index)
+    index.results_are_row_addrs()
+        && (withdraws_zone_map_coverage(index) || withdraws_bloom_filter_coverage(index))
 }
 
 /// Name of the managed annotation turn-ID index.
@@ -138,15 +139,15 @@ pub async fn prepare_rewrite(
             .fragment_bitmap
             .as_ref()
             .ok_or_else(|| invalid("compaction index coverage is unknown"))?;
+        if withdraws_coverage(index) {
+            continue;
+        }
         let covered = coverage.contains(old_ids[0]);
         if old_ids.iter().any(|id| coverage.contains(*id) != covered) {
             return Err(invalid("compaction mixes index coverage"));
         }
         if covered && index.results_are_row_addrs() {
             if !index.supports_eager_remap() {
-                if withdraws_coverage(index) {
-                    continue;
-                }
                 return Err(invalid("compaction cannot preserve this address index"));
             }
             required_remaps.insert(index.uuid);
@@ -249,15 +250,15 @@ pub async fn validate_index_remaps(base: &Dataset, operation: &Operation) -> Res
             .fragment_bitmap
             .as_ref()
             .ok_or_else(|| invalid("prepared compaction index coverage is unknown"))?;
+        if withdraws_coverage(index) {
+            continue;
+        }
         let covered = coverage.contains(old_ids[0]);
         if old_ids.iter().any(|id| coverage.contains(*id) != covered) {
             return Err(invalid("prepared compaction mixes index coverage"));
         }
         if covered && index.results_are_row_addrs() {
             if !index.supports_eager_remap() {
-                if withdraws_coverage(index) {
-                    continue;
-                }
                 return Err(invalid(
                     "prepared compaction cannot preserve this address index",
                 ));

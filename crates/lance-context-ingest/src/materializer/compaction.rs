@@ -72,7 +72,12 @@ impl SmallFileCompaction {
         indices: &[IndexMetadata],
         row_limit: Option<usize>,
     ) -> Option<Vec<Fragment>> {
-        // A rewrite must have uniform coverage in every native index segment.
+        // Lance withdraws fragment-address coverage for these skipping indices.
+        // Remapped and row-ID indices still need uniform coverage in each segment.
+        let retained_indices: Vec<_> = indices
+            .iter()
+            .filter(|index| !lance_context_core::native_compaction::withdraws_coverage(index))
+            .collect();
         let mut groups: BTreeMap<Vec<bool>, (Vec<Fragment>, usize, usize)> = BTreeMap::new();
         for fragment in dataset.manifest().fragments.iter() {
             // Managed ingest creates append-only, sized fragments. Unknown
@@ -86,7 +91,7 @@ impl SmallFileCompaction {
             let Some(size) = size.filter(|n| *n > 0 && *n < self.target_file_bytes / 2) else {
                 continue;
             };
-            let coverage = indices
+            let coverage = retained_indices
                 .iter()
                 .map(|index| {
                     index
@@ -485,7 +490,10 @@ pub(crate) async fn validate_result(dataset: &Dataset, result: &RewriteResult) -
                 "compaction fragment IDs differ from fixed snapshot"
             );
         }
-        for index in indices.iter() {
+        for index in indices
+            .iter()
+            .filter(|index| !lance_context_core::native_compaction::withdraws_coverage(index))
+        {
             let bitmap = index.fragment_bitmap.as_ref().unwrap();
             let covered = bitmap.contains(result.original_fragments[0].id as u32);
             ensure!(
@@ -655,4 +663,87 @@ async fn validate_native_transaction(
     lance_context_core::native_compaction::validate_index_remaps(base, &transaction.operation)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+    use lance::dataset::WriteParams;
+    use lance_index::{
+        scalar::{BuiltinIndexType, ScalarIndexParams},
+        IndexType,
+    };
+
+    #[tokio::test]
+    async fn small_file_selection_crosses_skipping_index_segment_boundaries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("turns.lance");
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d"])) as arrow_array::ArrayRef,
+        )])?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            path.to_str().context("test path is not UTF-8")?,
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                max_rows_per_group: 1,
+                enable_stable_row_ids: true,
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ids = dataset
+            .fragments()
+            .iter()
+            .map(|f| f.id as u32)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 4);
+        for (name, kind, builtin, fragment_ids) in [
+            (
+                "id_bloom",
+                IndexType::BloomFilter,
+                BuiltinIndexType::BloomFilter,
+                vec![ids[0], ids[1]],
+            ),
+            (
+                "id_zonemap",
+                IndexType::ZoneMap,
+                BuiltinIndexType::ZoneMap,
+                vec![ids[0], ids[2]],
+            ),
+        ] {
+            let params = ScalarIndexParams::for_builtin(builtin);
+            dataset
+                .create_index_builder(&["id"], kind, &params)
+                .name(name.into())
+                .fragments(fragment_ids)
+                .await?;
+        }
+        let options = SmallFileCompaction {
+            target_file_bytes: 64 << 10,
+            min_fragments: 4,
+            ..Default::default()
+        };
+        let indices = supported_indices(&dataset).await?;
+        assert_eq!(indices.len(), 2);
+        assert!(indices
+            .iter()
+            .all(|index| index.fragment_bitmap.as_ref().unwrap().len() == 2));
+        let picked = options
+            .fragments(&dataset, &indices, None)
+            .context("no eligible small files")?;
+        assert_eq!(picked.iter().map(|f| f.id as u32).collect::<Vec<_>>(), ids);
+
+        dataset
+            .create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+            .name("id_btree".into())
+            .fragments(ids[..2].to_vec())
+            .await?;
+        let indices = supported_indices(&dataset).await?;
+        assert!(options.fragments(&dataset, &indices, None).is_none());
+        Ok(())
+    }
 }
