@@ -325,8 +325,8 @@ impl StreamingProducer {
         snapshot
     }
 
-    /// Route one turn batch into the shared buffer. Returns once every row is
-    /// buffered (RAM or spill); waits while both budgets are full.
+    /// Route one turn batch into the shared buffer. With a key cache, filter
+    /// duplicates before gathering bodies. Wait while both budgets are full.
     pub async fn send(&self, batch: RecordBatch) -> Result<()> {
         let _order = self.sender.lock().await;
         ensure!(
@@ -334,11 +334,11 @@ impl StreamingProducer {
             "foreign turn body schema"
         );
         for (bucket, rows) in self.route(&batch)? {
-            let part = arrow_select::take::take_record_batch(&batch, &rows)?;
-            let (part, keys) = self.drop_known(bucket, part).await?;
-            if part.num_rows() == 0 {
+            let (rows, keys) = self.drop_known(bucket, &batch, rows).await?;
+            if rows.is_empty() {
                 continue;
             }
+            let part = arrow_select::take::take_record_batch(&batch, &rows)?;
             self.admit(bucket, part).await?;
             // Mark in flight only once admitted: a duplicate may be dropped
             // only if its original is already in the shared buffer (or a
@@ -352,17 +352,18 @@ impl StreamingProducer {
 
     /// Drop rows of one routed shard whose scoped key is already in flight
     /// (pending), Applied and proven (applied tiers), or repeats an earlier
-    /// row of the same batch, before they are buffered. Returns the kept rows
-    /// and their keys.
+    /// row of the same batch. Return retained source row indices and keys
+    /// without touching the body columns.
     async fn drop_known(
         &self,
         bucket: u32,
-        batch: RecordBatch,
-    ) -> Result<(RecordBatch, Option<Vec<key_cache::Key>>)> {
+        batch: &RecordBatch,
+        rows: UInt32Array,
+    ) -> Result<(UInt32Array, Option<Vec<key_cache::Key>>)> {
         let Some(cache) = self.shared.key_cache.clone() else {
-            return Ok((batch, None));
+            return Ok((rows, None));
         };
-        let keys = cache.batch_keys(bucket, &batch, &self.shared.key_columns)?;
+        let keys = cache.routed_keys(bucket, batch, &self.shared.key_columns, rows.values())?;
         let pending = cache.pending_many(&keys);
         let mut seen = std::collections::HashSet::with_capacity(keys.len());
         let mut drop = vec![false; keys.len()];
@@ -393,20 +394,18 @@ impl StreamingProducer {
             .key_hits(pending_hits, applied_hits, dups);
         let dropped = pending_hits + applied_hits + dups;
         if dropped == 0 {
-            return Ok((batch, Some(keys)));
+            return Ok((rows, Some(keys)));
         }
         self.shared.metrics.dropped_known(dropped);
-        let keep = arrow_array::BooleanArray::from(drop.iter().map(|d| !d).collect::<Vec<_>>());
-        let kept = keys
-            .into_iter()
-            .zip(&drop)
-            .filter(|(_, d)| !**d)
-            .map(|(k, _)| k)
-            .collect();
-        Ok((
-            arrow_select::filter::filter_record_batch(&batch, &keep)?,
-            Some(kept),
-        ))
+        let mut kept_rows = Vec::with_capacity(rows.len() - dropped);
+        let mut kept_keys = Vec::with_capacity(kept_rows.capacity());
+        for ((&row, key), skip) in rows.values().iter().zip(keys).zip(drop) {
+            if !skip {
+                kept_rows.push(row);
+                kept_keys.push(key);
+            }
+        }
+        Ok((UInt32Array::from(kept_rows), Some(kept_keys)))
     }
 
     fn route(&self, batch: &RecordBatch) -> Result<BTreeMap<u32, UInt32Array>> {
