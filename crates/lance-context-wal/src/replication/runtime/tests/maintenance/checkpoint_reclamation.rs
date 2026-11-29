@@ -151,3 +151,106 @@ fn due_log_reclamation_precedes_another_groups_checkpoint() -> Result<()> {
     assert_eq!(progress.lock().unwrap().attempts_failed, 0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_file_refusal_reclaims_closed_segments_before_retry() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let c = Cluster::open_with_storage(
+        root.path(),
+        Options::default(),
+        Some(disk()),
+        crate::raft_log::LogOptions {
+            target_file_bytes: 64 << 10,
+            purge_threshold_bytes: 128 << 20,
+        },
+    )?;
+    c.elect(1, 10).await?;
+    c.elect(1, 20).await?;
+    let mut records = Vec::new();
+    for sequence in 1..=16 {
+        let value = Batch::new(
+            Uuid::from_u128(2),
+            0,
+            Uuid::from_u128(3),
+            sequence,
+            Bytes::from(vec![sequence as u8; 256 << 10]),
+        );
+        records.push((commit(&c.handles[&1], 10, value.clone()).await?, value));
+    }
+    let first = records.last().unwrap().0;
+    let mut value = batch(1);
+    value.meta.bucket = 1;
+    let second = commit(&c.handles[&1], 20, value.clone()).await?;
+    let handle = &c.handles[&3];
+    wait_for(|| {
+        handle.observation(10).unwrap().status.applied >= first
+            && handle.observation(20).unwrap().status.applied >= second
+    })
+    .await?;
+
+    let captured = handle.prepare_checkpoint(10, Uuid::new_v4())?.await?;
+    let built = captured.run()?;
+    handle.install_checkpoint(built)?.await?;
+    let directory = root.path().join("3");
+    let before = native_bytes(&directory)?;
+    let used = handle
+        .prepare_disk_measurement()?
+        .await?
+        .run()?
+        .accounted_disk_bytes;
+    let budget = handle.disk.as_ref().unwrap();
+    budget.limit_data(usize::try_from(used - (64 << 10))?)?;
+    budget.limit_files(usize::try_from(used)?)?;
+    let refused = handle.prepare_checkpoint(20, Uuid::new_v4())?.await?;
+    let Err(error) = refused.run() else {
+        anyhow::bail!("expected initial checkpoint file admission to be refused");
+    };
+    let decision = error
+        .downcast_ref::<crate::admission::DiskBudgetExhausted>()
+        .unwrap();
+    assert_eq!(decision.limit_bytes, used);
+    assert_eq!(decision.accounted_bytes, used);
+    assert!(decision.requested_bytes > 0);
+
+    let progress = Arc::new(Mutex::new(maintenance::Progress::default()));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(maintenance::run(
+        handle.clone(),
+        vec![20],
+        maintenance::Options {
+            checkpoint_entries: 1,
+            ..options()
+        },
+        progress.clone(),
+        stopped,
+    ));
+    let result = wait_for(|| handle.observation(20).unwrap().checkpoint_index >= second).await;
+    stop.send(true)?;
+    task.await??;
+    c.shutdown().await?;
+    result?;
+    let progress = progress.lock().unwrap();
+    assert_eq!(progress.checkpoints, 1);
+    assert_eq!(
+        progress.attempts_failed,
+        0,
+        "{}",
+        progress.last_error.as_deref().unwrap_or("")
+    );
+    assert!(progress.log_passes > 0);
+    assert!(native_bytes(&directory)? + (1 << 20) < before);
+
+    for id in 1..=3 {
+        let node = Node::open(
+            &root.path().join(id.to_string()),
+            layout(),
+            id,
+            Limits::default(),
+        )?;
+        for (index, expected) in &records {
+            assert_eq!(node.read_accepted(10, *index)?, Some(expected.clone()));
+        }
+        assert_eq!(node.read_accepted(20, second)?, Some(value.clone()));
+    }
+    Ok(())
+}
