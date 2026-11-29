@@ -44,13 +44,29 @@ async fn single_shard_admission_reuses_body_buffers_and_charges_their_backing() 
     let bytes = batch.get_array_memory_size();
     let max_bytes = 1 << 20;
     assert!(bytes >= payload.len() * 2);
+    let producer = test_producer(schema, 8, max_bytes, 1)?;
+    producer.send(batch).await?;
+    assert_eq!(producer.metrics().buffer_ram_bytes as usize, bytes);
+    let pulled = producer.shared.buffer.pull(0, 8, max_bytes).await?.unwrap();
+    assert_eq!(pulled.rows, 1);
+    assert!(Arc::ptr_eq(&body, pulled.batches[0].column(2)));
+    producer.shared.buffer.done();
+    Ok(())
+}
+
+fn test_producer(
+    schema: arrow_schema::SchemaRef,
+    max_rows: usize,
+    max_bytes: usize,
+    buckets: usize,
+) -> Result<StreamingProducer> {
     let layout = Layout {
         cluster: uuid::Uuid::new_v4(),
         nodes: (1..=3)
             .map(|id| (id, format!("wal-{id}.example.invalid:7000")))
             .collect(),
         groups: BTreeMap::from([(1, vec![1, 2, 3])]),
-        buckets: vec![1],
+        buckets: vec![1; buckets],
     };
     layout.validate()?;
     let metrics = Arc::new(Metrics::default());
@@ -61,16 +77,17 @@ async fn single_shard_admission_reuses_body_buffers_and_charges_their_backing() 
         0,
         metrics.clone(),
     )?;
-    buffer.register(0);
-    // Inspect admission before any lane pulls or serializes the queued batch.
-    let producer = StreamingProducer {
+    for bucket in 0..buckets as u32 {
+        buffer.register(bucket);
+    }
+    Ok(StreamingProducer {
         shared: Arc::new(Shared {
             spec: TurnIngestionSpec::new(schema, vec!["session".into(), "id".into()], "session")?,
             limits: Limits::default(),
             layout: Arc::new(layout),
             tenant: "tenant".into(),
             table: "turns".into(),
-            max_rows: 8,
+            max_rows,
             max_bytes,
             buffer,
             metrics,
@@ -81,12 +98,63 @@ async fn single_shard_admission_reuses_body_buffers_and_charges_their_backing() 
         tasks: Vec::new(),
         sender: tokio::sync::Mutex::new(()),
         applied_parallelism: 1,
-    };
-    producer.send(batch).await?;
-    assert_eq!(producer.metrics().buffer_ram_bytes as usize, bytes);
-    let pulled = producer.shared.buffer.pull(0, 8, max_bytes).await?.unwrap();
-    assert_eq!(pulled.rows, 1);
-    assert!(Arc::ptr_eq(&body, pulled.batches[0].column(2)));
-    producer.shared.buffer.done();
+    })
+}
+
+#[tokio::test]
+async fn oversized_streaming_batch_admits_compact_slices_in_an_empty_buffer() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("session", DataType::Utf8, false),
+        Field::new("id", DataType::Utf8, false),
+        Field::new("body", DataType::LargeBinary, false),
+    ]));
+    let payloads = (0..12).map(|row| vec![row; 128 << 10]);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["s"; 12])),
+            Arc::new(StringArray::from_iter_values(
+                (0..12).map(|row| row.to_string()),
+            )),
+            Arc::new(LargeBinaryArray::from_iter_values(payloads)),
+        ],
+    )?;
+    let max_bytes = 1 << 20;
+    assert!(batch.get_array_memory_size() > max_bytes);
+    for buckets in [1, 8] {
+        let producer = test_producer(schema.clone(), 4, max_bytes, buckets)?;
+        let bucket = producer
+            .shared
+            .layout
+            .session_bucket("tenant", "turns", "s")?;
+        let consume = async {
+            for first in (0..12).step_by(4) {
+                let frame = producer
+                    .shared
+                    .buffer
+                    .pull(bucket, 4, max_bytes)
+                    .await?
+                    .unwrap();
+                assert_eq!(frame.rows, 4);
+                assert_eq!(frame.batches, [batch.slice(first, 4)]);
+                assert!(frame.batches[0].get_array_memory_size() < max_bytes);
+                producer.shared.buffer.done();
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(producer.send(batch.clone()), consume)
+        })
+        .await
+        .context("compact slices must make bounded queue progress")??;
+        assert_eq!(producer.metrics().buffer_ram_bytes, 0);
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            producer.shared.buffer.push(bucket, batch.clone()),
+        )
+        .await?
+        .expect_err("an entry that cannot fit an empty queue must fail");
+        assert!(error.to_string().contains("above both queue capacities"));
+    }
     Ok(())
 }
