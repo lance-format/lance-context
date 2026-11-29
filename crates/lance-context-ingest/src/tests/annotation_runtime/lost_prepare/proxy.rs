@@ -124,6 +124,7 @@ enum Point {
     Confirm {
         execute: bool,
         rpc_unknown: bool,
+        observe: bool,
     },
 }
 impl Frame {
@@ -427,6 +428,7 @@ impl Proxy {
             Point::Confirm {
                 execute,
                 rpc_unknown: false,
+                observe: true,
             },
         )
         .await
@@ -443,7 +445,26 @@ impl Proxy {
             Point::Confirm {
                 execute,
                 rpc_unknown: true,
+                observe: true,
             },
+        )
+        .await
+    }
+
+    pub async fn open_confirm_observation_outage(
+        c: &network::Cluster,
+        root: &FsPath,
+        execute: bool,
+    ) -> Result<Self> {
+        Self::open_at_with_timeout(
+            c,
+            root,
+            Point::Confirm {
+                execute,
+                rpc_unknown: true,
+                observe: false,
+            },
+            Duration::from_secs(1),
         )
         .await
     }
@@ -625,7 +646,7 @@ impl Proxy {
                                 let mut upstream = connector.connect(name, TcpStream::connect(address).await?).await?;
                                 while let Some(mut request) = Frame::read(&mut downstream, matches!(point, Point::Append { .. })).await? {
                                     if matches!(point, Point::Append { .. }) { request.payload(&mut downstream, true).await?; }
-                                    if (matches!(point, Point::Prepare { observe: false, .. } | Point::Pin { observe: false, .. }) || (matches!(point, Point::Advance { .. }) && block_advance_observations.load(Ordering::SeqCst))) && dropped.load(Ordering::SeqCst) > 0 && request.observation_query(point)? && !observations_restored.load(Ordering::SeqCst) {
+                                    if (matches!(point, Point::Prepare { observe: false, .. } | Point::Pin { observe: false, .. } | Point::Confirm { observe: false, .. }) || (matches!(point, Point::Advance { .. }) && block_advance_observations.load(Ordering::SeqCst))) && dropped.load(Ordering::SeqCst) > 0 && request.observation_query(point)? && !observations_restored.load(Ordering::SeqCst) {
                                         // Keep every voter unavailable across reconnects and
                                         // rerouting until the original query deadline expires.
                                         // A single dropped connection now permits confirmation

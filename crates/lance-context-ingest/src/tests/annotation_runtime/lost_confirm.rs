@@ -48,6 +48,27 @@ async fn cancelled_rpc_unknown_confirm_recovers_original_files_and_acked_suffix(
 }
 
 async fn exercise(execute: bool, persistent: bool, restart: bool, rpc_unknown: bool) -> Result<()> {
+    exercise_with_observation(execute, persistent, restart, rpc_unknown, true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirm_observation_outage_preserves_original_publication_and_suffix() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for execute in [true, false] {
+            exercise_with_observation(execute, false, false, true, false).await?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+async fn exercise_with_observation(
+    execute: bool,
+    persistent: bool,
+    restart: bool,
+    rpc_unknown: bool,
+    observe: bool,
+) -> Result<()> {
     let root = tempfile::tempdir()?;
     let storage = Storage::resolve(
         root.path().join("turns.lance").to_str().unwrap().into(),
@@ -66,7 +87,10 @@ async fn exercise(execute: bool, persistent: bool, restart: bool, rpc_unknown: b
     annotation_publication::seed_contract(&c, &storage, Service::contract(&binding(), &limits)?)
         .await?;
     let base = annotation_publication::read(&c, &storage, None).await?;
-    let proxy = if rpc_unknown {
+    let proxy = if !observe {
+        lost_prepare::proxy::Proxy::open_confirm_observation_outage(&c, root.path(), execute)
+            .await?
+    } else if rpc_unknown {
         lost_prepare::proxy::Proxy::open_rpc_unknown_confirm(&c, root.path(), execute).await?
     } else {
         lost_prepare::proxy::Proxy::open_confirm(&c, root.path(), execute).await?
@@ -134,6 +158,24 @@ async fn exercise(execute: bool, persistent: bool, restart: bool, rpc_unknown: b
         proxy.unknown_confirms.store(true, Ordering::SeqCst);
     }
     proxy.release.notify_one();
+    if !observe {
+        tokio::select! {
+            result = &mut task => bail!("Confirm observation deadline stopped owner: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(8), async {
+                while !service.phase_observation().iter().any(|phase| {
+                    phase.phase == "state" && phase.failed > 0
+                }) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }) => result?,
+        }
+        assert_eq!(proxy.confirm_requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            service.get("T", Duration::from_secs(5)).await?.unwrap(),
+            current
+        );
+        proxy.restore_observations();
+    }
     let mut pressure_ack = None;
     if persistent {
         tokio::select! {
@@ -157,6 +199,12 @@ async fn exercise(execute: bool, persistent: bool, restart: bool, rpc_unknown: b
             service.get("T", Duration::from_secs(10)).await?.unwrap(),
             current
         );
+        if !observe {
+            assert_eq!(
+                annotation_publication::state(&c).await?.authority,
+                retained.authority
+            );
+        }
         if !restart {
             // A third source record cannot be ACKed while the two-record
             // active budget is full behind the held frozen publication.
