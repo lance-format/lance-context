@@ -22,7 +22,7 @@
 //! Neither a commit ACK nor a fence result is a source checkpoint; callers
 //! decide what an Applied cut means for their own cursor.
 use std::{
-    collections::BTreeMap,
+    collections::{btree_map::Entry, BTreeMap},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -321,16 +321,31 @@ impl StreamingProducer {
             .downcast_ref::<StringArray>()
             .context("invalid routing column")?;
         let mut groups = BTreeMap::<u32, Vec<u32>>::new();
+        let mut previous = None;
         for row in 0..batch.num_rows() {
-            let bucket =
-                shared
-                    .layout
-                    .session_bucket(&shared.tenant, &shared.table, sessions.value(row))?;
-            ensure!(
-                shared.buffer.has_shard(bucket),
-                "turn routed to unconfigured shard {bucket}"
-            );
-            groups.entry(bucket).or_default().push(row.try_into()?);
+            let session = sessions.value(row);
+            let bucket = match previous {
+                Some((last, bucket)) if last == session => bucket,
+                _ => {
+                    let bucket =
+                        shared
+                            .layout
+                            .session_bucket(&shared.tenant, &shared.table, session)?;
+                    previous = Some((session, bucket));
+                    bucket
+                }
+            };
+            let rows = match groups.entry(bucket) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    ensure!(
+                        shared.buffer.has_shard(bucket),
+                        "turn routed to unconfigured shard {bucket}"
+                    );
+                    entry.insert(Vec::new())
+                }
+            };
+            rows.push(row.try_into()?);
         }
         Ok(groups
             .into_iter()
