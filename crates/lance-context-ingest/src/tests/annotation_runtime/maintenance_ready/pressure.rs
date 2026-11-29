@@ -3,6 +3,76 @@ use crate::annotations::{ApplyBackpressure, Completed};
 
 mod prepared;
 
+#[tokio::test]
+async fn empty_published_window_with_latched_pressure_keeps_poll_delay() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let c = network::Cluster::open_signed(root.path(), annotation_publication::one_shard()).await?;
+    let storage = Storage::resolve(
+        root.path().join("turns.lance").to_str().unwrap().into(),
+        Default::default(),
+        Arc::new(lance::session::Session::default()),
+    )
+    .await?;
+    let limits = Limits {
+        retained_bytes: 256 << 10,
+        retained_entries: 128,
+        value_bytes: 4096,
+        readers: 16,
+    };
+    annotation_publication::seed_contract(&c, &storage, Service::contract(&binding(), &limits)?)
+        .await?;
+    let (service, mut runtime) = owner(&c, &storage, &limits).await?;
+    let producer = producer(&service, 1).await?;
+    apply(
+        &mut runtime,
+        &service,
+        &producer,
+        1,
+        wire(&limits, &["T"], 1, Some("reviewed"), 0, None)?,
+    )
+    .await?;
+    apply(
+        &mut runtime,
+        &service,
+        &producer,
+        2,
+        wire(&limits, &["T"], 0, None, 1, Some(0.5))?,
+    )
+    .await?;
+    let pending = blocked_update(
+        &mut runtime,
+        &service,
+        &producer,
+        3,
+        wire(&limits, &["T"], 0, None, 1, Some(0.9))?,
+    )
+    .await?;
+    runtime.publish_once_for_test().await?;
+    assert_eq!(service.source_observation().records, 0);
+    assert_eq!(
+        service.apply_backpressure(),
+        Some(ApplyBackpressure::SourceWindow)
+    );
+
+    runtime.publish_once_for_test().await?;
+    assert!(
+        !runtime.publisher_uses_idle_wait_for_test(),
+        "the existing pressure would immediately resolve the idle wait"
+    );
+    assert!(!pending.is_finished());
+
+    let completed = finish_update(&mut runtime, pending).await?;
+    assert_eq!(completed.result, MutationResult::Applied);
+    runtime.publish_once_for_test().await?;
+    assert_eq!(service.apply_backpressure(), None);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    runtime.publish_once_for_test().await?;
+    assert_eq!(service.source_observation().records, 0);
+    runtime.publish_once_for_test().await?;
+    assert!(runtime.publisher_uses_idle_wait_for_test());
+    c.shutdown().await
+}
+
 async fn blocked_update(
     runtime: &mut Runtime,
     service: &Service,

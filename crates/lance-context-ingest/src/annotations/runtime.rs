@@ -182,6 +182,11 @@ impl Runtime {
     }
 
     #[cfg(test)]
+    pub(crate) fn publisher_uses_idle_wait_for_test(&self) -> bool {
+        self.publisher.idle
+    }
+
+    #[cfg(test)]
     pub(crate) fn index_preparation_finished_for_test(&self) -> Option<bool> {
         self.publisher
             .index_preparation
@@ -796,7 +801,7 @@ impl Publisher {
             let source = self.service.source_observation();
             if source.records == 0 {
                 self.batch_started = None;
-                self.idle = true;
+                self.idle = self.service.apply_backpressure().is_none();
                 return Ok(());
             }
             let started = self
