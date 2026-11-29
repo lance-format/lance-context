@@ -784,36 +784,50 @@ impl Service {
         let bucket = self.bucket();
         let spec = self.ingress.turn_spec.clone();
         tokio::task::spawn_blocking(move || {
-            let decoded = if single_body::is_schema(&schema) {
-                single_body::decode(
+            let (rows, annotation_kind) = if single_body::is_schema(&schema) {
+                let spec = spec
+                    .as_deref()
+                    .context("body identity specification missing")?;
+                let (frames, rows) = single_body::decode_frames(
                     body.clone(),
                     schema,
                     upload.scope.contract.max_rows,
-                    value_bytes,
-                )?
-            } else if mixed {
-                mixed::wire::decode(
-                    body.clone(),
-                    schema,
-                    upload.scope.contract.max_rows,
-                    value_bytes,
-                )?
+                )?;
+                // Upload admits the original IPC bytes. Only apply needs
+                // owned registrations or batches with the storage schema.
+                for frame in &frames {
+                    for identity in spec.keys_and_routes(frame, value_bytes)? {
+                        let (_, routing) = identity?;
+                        if let Some(shard) = shard {
+                            shard.validate_turn(&layout, &upload.scope.contract, routing)?;
+                        }
+                    }
+                }
+                (rows, WriteKind::Create)
             } else {
-                mixed::Decoded::Patches(wire::decode(
-                    body.clone(),
-                    schema,
-                    upload.scope.contract.max_rows,
-                    value_bytes,
-                )?)
+                let decoded = if mixed {
+                    mixed::wire::decode(
+                        body.clone(),
+                        schema,
+                        upload.scope.contract.max_rows,
+                        value_bytes,
+                    )?
+                } else {
+                    mixed::Decoded::Patches(wire::decode(
+                        body.clone(),
+                        schema,
+                        upload.scope.contract.max_rows,
+                        value_bytes,
+                    )?)
+                };
+                decoded.validate_shard(shard, &layout, &upload.scope.contract, spec.as_deref())?;
+                let kind = match &decoded {
+                    mixed::Decoded::Creates { .. } => WriteKind::Create,
+                    mixed::Decoded::Patches(_) => WriteKind::Patch,
+                };
+                (decoded.rows(), kind)
             };
-            decoded.validate_shard(shard, &layout, &upload.scope.contract, spec.as_deref())?;
-            let rows = decoded.rows() as u32;
-            let annotation_kind = Some(match &decoded {
-                mixed::Decoded::Creates { .. } => WriteKind::Create,
-                mixed::Decoded::Patches(_) => WriteKind::Patch,
-            });
-            drop(decoded);
-            // Validation owns decoded patches only inside this blocking task.
+            // Validation owns decoded data only inside this blocking task.
             // The prepared batch and local apply registration share these Bytes.
             // WAL transport and apply decoding have their own reservations, so
             // only a known complete payload allocation may release decode credit.
@@ -824,8 +838,8 @@ impl Service {
             }
             Ok(PreparedAppend {
                 batch: Batch::new(upload.scope.table, bucket, producer, sequence, body),
-                rows,
-                annotation_kind,
+                rows: rows as u32,
+                annotation_kind: Some(annotation_kind),
                 payload_capacity,
                 scope: upload.scope,
                 _reservation: reservation,
