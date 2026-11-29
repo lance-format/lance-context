@@ -94,6 +94,9 @@ pub struct Config {
     pub transient: Transient,
     /// Optional applied-key cache consulted while splitting turns.
     pub key_cache: Option<Arc<AppliedKeyCache>>,
+    /// Bound of the in-flight (pending) key layer in keys; 0 disables it.
+    /// Its RAM is charged to `memory`.
+    pub pending_keys: usize,
 }
 
 /// Applied outcome of one lane's latest record at a fence. Records on one lane
@@ -187,6 +190,8 @@ struct Shared {
     stop: AtomicBool,
     key_cache: Option<Arc<AppliedKeyCache>>,
     key_columns: Vec<String>,
+    /// Fence epoch: incremented after each successful fence; tags pending keys.
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 pub struct StreamingProducer {
@@ -245,6 +250,9 @@ impl StreamingProducer {
             for (bucket, shard) in &config.shards {
                 cache.check_binding(*bucket, &shard.binding, &config.spec)?;
             }
+            if config.pending_keys > 0 {
+                cache.attach_pending_pool(config.memory.clone(), config.pending_keys);
+            }
         }
         let key_columns = config.spec.primary_key().to_vec();
         let shared = Arc::new(Shared {
@@ -261,6 +269,7 @@ impl StreamingProducer {
             stop: AtomicBool::new(false),
             key_cache: config.key_cache,
             key_columns,
+            epoch: std::sync::atomic::AtomicU64::new(0),
         });
         let mut lanes = Vec::new();
         let mut tasks = Vec::new();
@@ -299,7 +308,14 @@ impl StreamingProducer {
     }
 
     pub fn metrics(&self) -> MetricsSnapshot {
-        self.shared.metrics.snapshot()
+        let mut snapshot = self.shared.metrics.snapshot();
+        if let Some(cache) = &self.shared.key_cache {
+            let p = cache.pending_snapshot();
+            snapshot.pending_entries = p.pending_entries;
+            snapshot.promoted_keys = p.promoted_keys;
+            snapshot.cleared_keys = p.cleared_keys;
+        }
+        snapshot
     }
 
     /// Route one turn batch into the shared buffer. Returns once every row is
@@ -312,33 +328,73 @@ impl StreamingProducer {
         );
         for (bucket, rows) in self.route(&batch)? {
             let part = arrow_select::take::take_record_batch(&batch, &rows)?;
-            let part = self.drop_known(bucket, part).await?;
+            let (part, keys) = self.drop_known(bucket, part).await?;
             if part.num_rows() == 0 {
                 continue;
             }
             self.admit(bucket, part).await?;
+            // Mark in flight only once admitted: a duplicate may be dropped
+            // only if its original is already in the shared buffer (or a
+            // lane), hence covered by the next fence. See `PendingKeys`.
+            if let (Some(cache), Some(keys)) = (&self.shared.key_cache, keys) {
+                cache.add_pending(&keys, self.shared.epoch.load(Ordering::Acquire))?;
+            }
         }
         Ok(())
     }
 
-    /// Drop rows of one routed shard whose scoped key the applied-key cache
-    /// already holds, before they are buffered. Within-batch duplicates are
-    /// left to the owner.
-    async fn drop_known(&self, bucket: u32, batch: RecordBatch) -> Result<RecordBatch> {
+    /// Drop rows of one routed shard whose scoped key is already in flight
+    /// (pending), Applied and proven (applied tiers), or repeats an earlier
+    /// row of the same batch, before they are buffered. Returns the kept rows
+    /// and their keys.
+    async fn drop_known(
+        &self,
+        bucket: u32,
+        batch: RecordBatch,
+    ) -> Result<(RecordBatch, Option<Vec<key_cache::Key>>)> {
         let Some(cache) = self.shared.key_cache.clone() else {
-            return Ok(batch);
+            return Ok((batch, None));
         };
         let keys = cache.batch_keys(bucket, &batch, &self.shared.key_columns)?;
-        let found = tokio::task::spawn_blocking(move || cache.contains_many(&keys)).await??;
-        let hits = found.iter().filter(|hit| **hit).count();
-        self.shared.metrics.cache_lookup(hits, found.len() - hits);
-        if hits == 0 {
-            return Ok(batch);
+        let pending = cache.pending_many(&keys);
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        let mut drop = vec![false; keys.len()];
+        let mut lookup = Vec::new();
+        let (mut pending_hits, mut dups) = (0, 0);
+        for (i, key) in keys.iter().enumerate() {
+            if pending[i] {
+                drop[i] = true;
+                pending_hits += 1;
+            } else if !seen.insert(*key) {
+                drop[i] = true;
+                dups += 1;
+            } else {
+                lookup.push(i);
+            }
         }
-        self.shared.metrics.dropped_known(hits);
-        let keep =
-            arrow_array::BooleanArray::from(found.iter().map(|hit| !hit).collect::<Vec<_>>());
-        Ok(arrow_select::filter::filter_record_batch(&batch, &keep)?)
+        let probe: Vec<_> = lookup.iter().map(|&i| keys[i]).collect();
+        let found = tokio::task::spawn_blocking(move || cache.contains_many(&probe)).await??;
+        let applied_hits = found.iter().filter(|hit| **hit).count();
+        self.shared
+            .metrics
+            .cache_lookup(applied_hits + pending_hits, found.len() - applied_hits);
+        for (&i, hit) in lookup.iter().zip(found) {
+            drop[i] |= hit;
+        }
+        self.shared.metrics.key_hits(pending_hits, applied_hits, dups);
+        let dropped = pending_hits + applied_hits + dups;
+        if dropped == 0 {
+            return Ok((batch, Some(keys)));
+        }
+        self.shared.metrics.dropped_known(dropped);
+        let keep = arrow_array::BooleanArray::from(drop.iter().map(|d| !d).collect::<Vec<_>>());
+        let kept = keys
+            .into_iter()
+            .zip(&drop)
+            .filter(|(_, d)| !**d)
+            .map(|(k, _)| k)
+            .collect();
+        Ok((arrow_select::filter::filter_record_batch(&batch, &keep)?, Some(kept)))
     }
 
     fn route(&self, batch: &RecordBatch) -> Result<BTreeMap<u32, UInt32Array>> {
@@ -408,6 +464,34 @@ impl StreamingProducer {
         let _order = self.sender.lock().await;
         // Fails if any lane failed a commit (the failure is sticky), so an
         // empty fence never hides failed or uncommitted records.
+        let result = self.fence_inner().await;
+        let failed = match &result {
+            Err(_) => true,
+            Ok(fence) => fence.rejected().is_some(),
+        };
+        if let Some(cache) = &self.shared.key_cache {
+            if failed {
+                // A dropped duplicate's original may be unwritten: forget every
+                // in-flight key and poison the producer so no checkpoint can
+                // advance past it. Replay after restart re-sends.
+                cache.clear_pending();
+                if let Ok(fence) = &result {
+                    if let Some((cut, lane)) = fence.rejected() {
+                        self.shared.buffer.fail(&anyhow::anyhow!(
+                            "streaming fence: shard {} lane {} rejected",
+                            cut.shard.bucket,
+                            lane.lane
+                        ));
+                    }
+                }
+            } else {
+                self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        result
+    }
+
+    async fn fence_inner(&self) -> Result<Fence> {
         self.shared.buffer.drained().await?;
         anyhow::ensure!(
             self.tasks.iter().all(|task| !task.is_finished()),

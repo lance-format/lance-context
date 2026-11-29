@@ -32,6 +32,9 @@ pub struct Metrics {
     cache_hit: AtomicU64,
     cache_miss: AtomicU64,
     cache_skipped: AtomicU64,
+    pending_hit: AtomicU64,
+    applied_hit: AtomicU64,
+    batch_dup: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -62,6 +65,9 @@ impl Default for Metrics {
             cache_hit: AtomicU64::new(0),
             cache_miss: AtomicU64::new(0),
             cache_skipped: AtomicU64::new(0),
+            pending_hit: AtomicU64::new(0),
+            applied_hit: AtomicU64::new(0),
+            batch_dup: AtomicU64::new(0),
         }
     }
 }
@@ -97,6 +103,16 @@ pub struct MetricsSnapshot {
     pub cache_miss_turns: u64,
     /// Turns whose keys were never offered to the cache (non-Applied outcome).
     pub cache_skipped_turns: u64,
+    /// Turns dropped because their key was in flight (pending layer).
+    pub pending_hit_turns: u64,
+    /// Turns dropped because their key was Applied and proven.
+    pub applied_hit_turns: u64,
+    /// Turns dropped as repeats of an earlier row of the same send batch.
+    pub batch_duplicate_turns: u64,
+    /// Filled by the producer from its key cache.
+    pub pending_entries: u64,
+    pub promoted_keys: u64,
+    pub cleared_keys: u64,
 }
 
 pub(super) struct Backpressure<'a>(&'a Metrics, Instant);
@@ -164,6 +180,12 @@ impl Metrics {
         self.cache_skipped.fetch_add(rows as u64, Relaxed);
     }
 
+    pub(super) fn key_hits(&self, pending: usize, applied: usize, dup: usize) {
+        self.pending_hit.fetch_add(pending as u64, Relaxed);
+        self.applied_hit.fetch_add(applied as u64, Relaxed);
+        self.batch_dup.fetch_add(dup as u64, Relaxed);
+    }
+
     pub(super) fn dropped_known(&self, rows: usize) {
         self.dropped_known.fetch_add(rows as u64, Relaxed);
     }
@@ -205,6 +227,12 @@ impl Metrics {
             cache_hit_turns: self.cache_hit.load(Relaxed),
             cache_miss_turns: self.cache_miss.load(Relaxed),
             cache_skipped_turns: self.cache_skipped.load(Relaxed),
+            pending_hit_turns: self.pending_hit.load(Relaxed),
+            applied_hit_turns: self.applied_hit.load(Relaxed),
+            batch_duplicate_turns: self.batch_dup.load(Relaxed),
+            pending_entries: 0,
+            promoted_keys: 0,
+            cleared_keys: 0,
         }
     }
 }

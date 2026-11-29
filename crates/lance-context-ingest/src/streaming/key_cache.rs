@@ -150,6 +150,48 @@ pub struct AppliedKeyCache {
     #[cfg(feature = "applied-key-cache")]
     disk: Option<rocksdb::DB>,
     metrics: CacheMetrics,
+    pending: Mutex<PendingKeys>,
+}
+
+/// In-flight key layer: keys of turns this process has admitted to the shared
+/// turn buffer but whose record is not yet Applied AND proven. A fresh replay
+/// repeats a (session_id, id) turn seconds or minutes after its first copy,
+/// i.e. while that copy is still in flight; without this layer the duplicate
+/// misses the applied tier and costs an owner history lookup.
+///
+/// Why dropping a pending hit is safe: the original was admitted to the same
+/// producer's shared buffer BEFORE the duplicate was dropped (sends are
+/// serialized). Every fence drains that whole buffer across all lanes and
+/// waits Applied on every touched lane, so any fence that could advance the
+/// caller's checkpoint past the duplicate also covers the original (same or an
+/// earlier fence). If any fence fails or any lane reports Rejected, pending is
+/// cleared and the producer is failed, so no checkpoint advances over a
+/// dropped duplicate whose original was not written. On restart pending is
+/// empty and the source replay re-sends from the last checkpoint. Keys leave
+/// pending only by promotion (after `prove`, into RAM + RocksDB), by losing
+/// their unproven staging (owner dedup takes over), or by a clear.
+///
+/// Memory is charged in chunks to the producer's streaming memory pool; when
+/// the pool refuses, inserts stop and misses fall back to owner dedup.
+#[derive(Default)]
+struct PendingKeys {
+    map: HashMap<Key, u64>,
+    pool: Option<std::sync::Arc<dyn lance_context_wal::replication::runtime::client::payload_memory::Pool>>,
+    charges: Vec<Box<dyn lance_context_wal::replication::runtime::client::payload_memory::Reservation>>,
+    charged_keys: usize,
+    max_keys: usize,
+}
+
+/// Approximate RAM per pending entry (hash map slot + overhead).
+const PENDING_ENTRY_BYTES: usize = 48;
+const PENDING_CHUNK_KEYS: usize = 16 * 1024;
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PendingSnapshot {
+    pub pending_entries: u64,
+    pub promoted_keys: u64,
+    pub cleared_keys: u64,
+    pub pending_full_refusals: u64,
 }
 
 #[derive(Default)]
@@ -171,6 +213,9 @@ struct CacheMetrics {
     warm_fragments: AtomicU64,
     warm_complete_shards: AtomicU64,
     warm: Mutex<std::collections::BTreeMap<u32, WarmProgress>>,
+    promoted_keys: AtomicU64,
+    cleared_keys: AtomicU64,
+    pending_full: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -207,6 +252,8 @@ pub struct CacheSnapshot {
     pub warm_fragments: u64,
     pub warm_complete_shards: u64,
     pub warm: std::collections::BTreeMap<u32, WarmProgress>,
+    #[serde(flatten)]
+    pub pending: PendingSnapshot,
 }
 
 #[cfg(feature = "applied-key-cache")]
@@ -250,6 +297,7 @@ impl AppliedKeyCache {
             #[cfg(feature = "applied-key-cache")]
             disk,
             metrics: CacheMetrics::default(),
+            pending: Mutex::default(),
         })
     }
 
@@ -356,6 +404,7 @@ impl AppliedKeyCache {
                 break;
             };
             let n = old.len() as u64;
+            self.unpend(&old, false);
             total -= n;
             self.metrics.staged_keys.fetch_sub(n, Relaxed);
             self.metrics.unproven_dropped.fetch_add(n, Relaxed);
@@ -397,6 +446,8 @@ impl AppliedKeyCache {
             keys
         };
         self.insert(&proven, Reason::Proven)?;
+        // Promotion: proven keys now answer from the applied tiers.
+        self.unpend(&proven, true);
         Ok(proven.len() as u64)
     }
 
@@ -408,9 +459,114 @@ impl AppliedKeyCache {
             .flat_map(|q| q.iter())
             .map(|(_, k)| k.len())
             .sum();
+        let keys: Vec<Key> = staged
+            .values()
+            .flat_map(|q| q.iter())
+            .flat_map(|(_, k)| k.iter().copied())
+            .collect();
         staged.clear();
+        drop(staged);
+        self.unpend(&keys, false);
         self.metrics.staged_keys.fetch_sub(n as u64, Relaxed);
         self.metrics.unproven_dropped.fetch_add(n as u64, Relaxed);
+    }
+
+    /// Charge pending entries to `pool`, at most `max_keys` entries.
+    pub fn attach_pending_pool(
+        &self,
+        pool: std::sync::Arc<dyn lance_context_wal::replication::runtime::client::payload_memory::Pool>,
+        max_keys: usize,
+    ) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.pool = Some(pool);
+        pending.max_keys = max_keys;
+    }
+
+    /// Which keys are in flight (pending). RAM only, nonblocking.
+    pub fn pending_many(&self, keys: &[Key]) -> Vec<bool> {
+        let pending = self.pending.lock().unwrap();
+        keys.iter().map(|k| pending.map.contains_key(k)).collect()
+    }
+
+    /// Mark admitted keys in flight under fence `epoch`. Stops silently when
+    /// the bound or the memory pool is exhausted.
+    pub fn add_pending(&self, keys: &[Key], epoch: u64) -> Result<()> {
+        let mut guard = self.pending.lock().unwrap();
+        let p = &mut *guard;
+        let Some(pool) = p.pool.clone() else {
+            return Ok(());
+        };
+        for &key in keys {
+            if p.map.contains_key(&key) {
+                continue;
+            }
+            if p.map.len() >= p.max_keys {
+                self.metrics.pending_full.fetch_add(1, Relaxed);
+                break;
+            }
+            if p.map.len() >= p.charged_keys {
+                let bytes = PENDING_CHUNK_KEYS * PENDING_ENTRY_BYTES;
+                match pool.try_reserve(bytes)? {
+                    Some(mut charge) => {
+                        charge.set_backed_bytes(bytes);
+                        p.charges.push(charge);
+                        p.charged_keys += PENDING_CHUNK_KEYS;
+                    }
+                    None => {
+                        self.metrics.pending_full.fetch_add(1, Relaxed);
+                        break;
+                    }
+                }
+            }
+            p.map.insert(key, epoch);
+        }
+        Ok(())
+    }
+
+    fn unpend(&self, keys: &[Key], promoted: bool) {
+        let mut guard = self.pending.lock().unwrap();
+        let p = &mut *guard;
+        let mut n = 0u64;
+        for key in keys {
+            n += u64::from(p.map.remove(key).is_some());
+        }
+        let counter = if promoted {
+            &self.metrics.promoted_keys
+        } else {
+            &self.metrics.cleared_keys
+        };
+        counter.fetch_add(n, Relaxed);
+        Self::release_charges(p);
+    }
+
+    fn release_charges(p: &mut PendingKeys) {
+        while p.charged_keys >= p.map.len() + 2 * PENDING_CHUNK_KEYS {
+            if p.charges.pop().is_none() {
+                break;
+            }
+            p.charged_keys -= PENDING_CHUNK_KEYS;
+        }
+    }
+
+    /// Drop every in-flight key (fence failure or Rejected outcome).
+    pub fn clear_pending(&self) {
+        let mut guard = self.pending.lock().unwrap();
+        let p = &mut *guard;
+        self.metrics
+            .cleared_keys
+            .fetch_add(p.map.len() as u64, Relaxed);
+        p.map = HashMap::new();
+        p.charges.clear();
+        p.charged_keys = 0;
+    }
+
+    pub fn pending_snapshot(&self) -> PendingSnapshot {
+        PendingSnapshot {
+            pending_entries: self.pending.lock().unwrap().map.len() as u64,
+            promoted_keys: self.metrics.promoted_keys.load(Relaxed),
+            cleared_keys: self.metrics.cleared_keys.load(Relaxed),
+            pending_full_refusals: self.metrics.pending_full.load(Relaxed),
+        }
     }
 
     /// Remove keys of a record later reported Rejected.
@@ -490,6 +646,7 @@ impl AppliedKeyCache {
             warm_fragments: m.warm_fragments.load(Relaxed),
             warm_complete_shards: m.warm_complete_shards.load(Relaxed),
             warm: m.warm.lock().unwrap().clone(),
+            pending: self.pending_snapshot(),
         }
     }
 
