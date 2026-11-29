@@ -115,6 +115,10 @@ impl Buffer {
 
     pub async fn push(&self, bucket: u32, batch: RecordBatch) -> Result<()> {
         let bytes = batch.get_array_memory_size();
+        ensure!(
+            bytes <= self.ram_budget || bytes as u64 <= self.spill_budget,
+            "streaming batch requires {bytes} bytes, above both queue capacities"
+        );
         let rows = batch.num_rows();
         loop {
             let freed = self.freed.notified();

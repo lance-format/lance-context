@@ -14,8 +14,8 @@
 //! fence and returns per-shard Applied cuts.
 //!
 //! A turn batch larger than the cap goes through the oversize split path: it is
-//! cut into cap-sized slices before admission, so it is never rejected for its
-//! size and can never wait for buffer space larger than the budget. A single
+//! cut into cap-sized slices before admission. Admission rejects an entry
+//! whose backing allocation cannot fit either configured queue capacity. A single
 //! row that still encodes above `max_record_bytes` cannot be represented as one
 //! WAL record; it fails the lane with [`RowExceedsRecord`].
 //!
@@ -299,14 +299,11 @@ impl StreamingProducer {
         let shared = &self.shared;
         // Moving the batch keeps its Arrow buffers. Charge the full
         // allocation, including any backing retained by a slice.
-        let fits = |batch: &RecordBatch| {
-            batch.num_rows() <= shared.max_rows && batch.get_array_memory_size() <= shared.max_bytes
-        };
-        if shared.layout.buckets.len() == 1 && fits(&batch) {
+        if shared.layout.buckets.len() == 1 {
             return self.admit(0, batch).await;
         }
         for (bucket, rows) in self.route(&batch)? {
-            if rows.len() == batch.num_rows() && fits(&batch) {
+            if rows.len() == batch.num_rows() {
                 return self.admit(bucket, batch).await;
             }
             let part = arrow_select::take::take_record_batch(&batch, &rows)?;
@@ -365,8 +362,14 @@ impl StreamingProducer {
                 }
                 count /= 2;
             };
-            // Compact so the slice does not retain the whole parent buffer.
-            let compact = arrow_select::concat::concat_batches(&slice.schema(), [&slice])?;
+            // A slice can keep a parent allocation larger than one record.
+            // Copy its selected rows before charging the queue in that case.
+            let compact = if slice.get_array_memory_size() > shared.max_bytes {
+                let rows = UInt32Array::from_iter_values(0..u32::try_from(count)?);
+                arrow_select::take::take_record_batch(&slice, &rows)?
+            } else {
+                slice
+            };
             shared.metrics.oversize_slice();
             shared.buffer.push(bucket, compact).await?;
             offset += count;
