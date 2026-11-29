@@ -158,3 +158,70 @@ async fn oversized_streaming_batch_admits_compact_slices_in_an_empty_buffer() ->
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn mixed_routing_splits_rows_and_skewed_bytes_in_bucket_order() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("session", DataType::Utf8, false),
+        Field::new("id", DataType::Utf8, false),
+        Field::new("body", DataType::LargeBinary, false),
+    ]));
+    let max_bytes = 1 << 20;
+    let producer = test_producer(schema.clone(), 3, max_bytes, 2)?;
+    let layout = &producer.shared.layout;
+    let sessions = (0..2)
+        .map(|bucket| {
+            (0..1024)
+                .map(|i| format!("session-{i}"))
+                .find(|s| layout.session_bucket("tenant", "turns", s).unwrap() == bucket)
+                .context("missing routed session")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let kib = [256, 256, 256, 640, 512, 128, 256];
+    let row_count = 2 * kib.len();
+    let bodies = (0..row_count).map(|row| vec![row as u8; kib[row / 2] << 10]);
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                (0..row_count).map(|row| sessions[row % 2].as_str()),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..row_count).map(|row| row.to_string()),
+            )),
+            Arc::new(LargeBinaryArray::from_iter_values(bodies)),
+        ],
+    )?;
+    let consume = async {
+        for bucket in 0..2 {
+            let mut rows = (bucket as usize..row_count).step_by(2);
+            let mut remaining = kib.len();
+            while remaining != 0 {
+                let frame = producer
+                    .shared
+                    .buffer
+                    .pull(bucket, 3, max_bytes)
+                    .await?
+                    .context("streaming buffer closed")?;
+                assert!((1..=3).contains(&frame.rows));
+                for part in frame.batches {
+                    assert!(part.get_array_memory_size() <= max_bytes);
+                    for row in 0..part.num_rows() {
+                        assert_eq!(part.slice(row, 1), batch.slice(rows.next().unwrap(), 1));
+                    }
+                }
+                remaining -= frame.rows;
+                producer.shared.buffer.done();
+            }
+            assert!(rows.next().is_none());
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(producer.send(batch.clone()), consume)
+    })
+    .await??;
+    assert_eq!(producer.metrics().oversize_turns, 2);
+    assert_eq!(producer.metrics().buffer_ram_bytes, 0);
+    Ok(())
+}
