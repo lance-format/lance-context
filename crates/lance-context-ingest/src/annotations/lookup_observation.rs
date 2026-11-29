@@ -153,6 +153,11 @@ pub struct BodyLookupObservation {
     pub history_hits: u64,
     pub history_misses: u64,
     pub scans_started: u64,
+    /// Completed native scans whose execution plan used a scalar index.
+    pub indexed_native_scans: u64,
+    /// Manifest version of the latest completed native scan. Staging-only
+    /// windows leave this value in place.
+    pub last_native_scan_version: Option<u64>,
     /// Returned key columns, including candidates removed by composite matching.
     /// These are not physical storage bytes or all scanned source rows.
     pub projected_rows: u64,
@@ -208,6 +213,12 @@ impl BodyLookupObservation {
             .history_misses
             .saturating_add(value.history_misses as u64);
         self.scans_started = self.scans_started.saturating_add(value.scans_started);
+        if let Some(version) = value.native_scan_version {
+            self.indexed_native_scans = self
+                .indexed_native_scans
+                .saturating_add(u64::from(value.index_used));
+            self.last_native_scan_version = Some(version);
+        }
         self.projected_rows = self.projected_rows.saturating_add(value.projected_rows);
         self.projected_array_bytes = self
             .projected_array_bytes
@@ -262,9 +273,12 @@ mod tests {
         });
         assert_eq!(totals.fragments_scanned.samples, 0);
         assert_eq!(totals.native_summaries, 0);
-        for rows in [None, Some(0), Some(7)] {
+        for (offset, rows) in [None, Some(0), Some(7)].into_iter().enumerate() {
             totals.record(&TurnLookupObservation {
                 scans_started: 1,
+                native_scan_version: Some(5 + offset as u64),
+                indexed_key_columns: 1,
+                index_used: offset == 1,
                 lance_bytes_read: Some(0),
                 lance_requests: Some(0),
                 lance_indices_loaded: Some(0),
@@ -276,6 +290,9 @@ mod tests {
         }
         assert_eq!(totals.completed_lookups, 4);
         assert_eq!(totals.native_summaries, 3);
+        totals.record(&TurnLookupObservation::default());
+        assert_eq!(totals.indexed_native_scans, 1);
+        assert_eq!(totals.last_native_scan_version, Some(7));
         assert_eq!(
             totals.fragments_scanned,
             LookupMetricObservation {
