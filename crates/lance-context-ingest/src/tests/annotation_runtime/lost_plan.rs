@@ -5,19 +5,28 @@ use std::sync::atomic::Ordering;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn annotation_unknown_plan_keeps_concurrent_updates_and_drains() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(60), exercise(true, false)).await?
+    tokio::time::timeout(Duration::from_secs(60), exercise(true, false, true)).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn annotation_uncommitted_unknown_plan_preserves_selected_cut_and_suffix() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(120), async {
-        exercise(false, false).await?;
-        exercise(false, true).await
+        exercise(false, false, true).await?;
+        exercise(false, true, true).await
     })
     .await?
 }
 
-async fn exercise(execute: bool, rpc_unknown: bool) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_observation_outage_preserves_original_cut_and_acked_suffix() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        exercise(true, true, false).await?;
+        exercise(false, true, false).await
+    })
+    .await?
+}
+
+async fn exercise(execute: bool, rpc_unknown: bool, observe: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let storage = Storage::resolve(
         root.path().join("turns.lance").to_str().unwrap().into(),
@@ -35,12 +44,18 @@ async fn exercise(execute: bool, rpc_unknown: bool) -> Result<()> {
         network::Cluster::open_signed(root.path(), annotation_publication::one_shard()).await?;
     annotation_publication::seed_contract(&c, &storage, Service::contract(&binding(), &limits)?)
         .await?;
-    let proxy = lost_prepare::proxy::Proxy::open_plan(&c, root.path(), execute).await?;
+    let proxy = if observe {
+        lost_prepare::proxy::Proxy::open_plan(&c, root.path(), execute).await?
+    } else {
+        lost_prepare::proxy::Proxy::open_plan_observation_outage(&c, root.path(), execute).await?
+    };
     proxy.rpc_unknown_plans.store(rpc_unknown, Ordering::SeqCst);
-    proxy.pause_plan_retry.store(!execute, Ordering::SeqCst);
+    proxy
+        .pause_plan_retry
+        .store(!execute && observe, Ordering::SeqCst);
     c.client = proxy.client.clone();
     let (service, runtime) = owner(&c, &storage, &limits).await?;
-    let (stop, task) = run_owner(runtime);
+    let (stop, mut task) = run_owner(runtime);
     let a = producer(&service, 1).await?;
     let b = producer(&service, 2).await?;
     let d = producer(&service, 3).await?;
@@ -100,7 +115,34 @@ async fn exercise(execute: bool, rpc_unknown: bool) -> Result<()> {
     assert_eq!(current.status.as_deref(), Some("approved"));
     assert_eq!(current.score, Some(0.9));
     proxy.release.notify_one();
+    if !observe {
+        tokio::select! {
+            result = &mut task => bail!("Plan observation deadline stopped owner: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(8), async {
+                while !service.phase_observation().iter().any(|phase| {
+                    phase.phase == "state" && phase.failed >= 2
+                }) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }) => result?,
+        }
+        assert_eq!(
+            proxy.plan_requests.lock().unwrap().as_slice(),
+            std::slice::from_ref(&original)
+        );
+        assert_eq!(
+            service.get("T", Duration::from_secs(5)).await?.unwrap(),
+            current
+        );
+        proxy.restore_observations();
+    }
     drained(&c, &service, score.index.max(status.index)).await?;
+    if !observe {
+        assert_eq!(
+            annotation_publication::state(&c).await?.authority,
+            original.authority
+        );
+    }
     assert_eq!(
         service.get("T", Duration::from_secs(10)).await?.unwrap(),
         current
