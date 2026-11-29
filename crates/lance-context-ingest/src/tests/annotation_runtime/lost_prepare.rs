@@ -10,22 +10,30 @@ pub(in crate::tests) mod proxy;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn annotation_unknown_prepare_preserves_acked_suffix_and_reuses_original_files() -> Result<()>
 {
-    tokio::time::timeout(Duration::from_secs(60), exercise(false, true)).await?
+    tokio::time::timeout(Duration::from_secs(60), exercise(false, true, true)).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn committed_unknown_prepare_keeps_owner_live_and_preserves_concurrent_updates() -> Result<()>
 {
-    tokio::time::timeout(Duration::from_secs(60), exercise(true, true)).await?
+    tokio::time::timeout(Duration::from_secs(60), exercise(true, true, false)).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unrecorded_prepare_resumes_original_files_and_preserves_concurrent_updates() -> Result<()>
 {
-    tokio::time::timeout(Duration::from_secs(60), exercise(true, false)).await?
+    tokio::time::timeout(Duration::from_secs(60), exercise(true, false, false)).await?
 }
 
-async fn exercise(confirm: bool, recorded: bool) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepare_observation_outage_preserves_original_files_and_suffix() -> Result<()> {
+    for recorded in [true, false] {
+        tokio::time::timeout(Duration::from_secs(30), exercise(true, recorded, true)).await??;
+    }
+    Ok(())
+}
+
+async fn exercise(confirm: bool, recorded: bool, outage: bool) -> Result<()> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("annotation-lost-prepare-");
     let root = if let Ok(parent) = std::env::var("INGEST_TEST_ARTIFACTS") {
@@ -51,10 +59,10 @@ async fn exercise(confirm: bool, recorded: bool) -> Result<()> {
     annotation_publication::seed_contract(&c, &storage, Service::contract(&binding(), &limits)?)
         .await?;
     let base = annotation_publication::read(&c, &storage, None).await?;
-    let proxy = if confirm {
-        proxy::Proxy::open_prepare(&c, root.path(), recorded, true).await?
+    let proxy = if outage {
+        proxy::Proxy::open_prepare_observation_outage(&c, root.path(), recorded, confirm).await?
     } else {
-        proxy::Proxy::open(&c, root.path()).await?
+        proxy::Proxy::open_prepare(&c, root.path(), recorded, true).await?
     };
     if !recorded {
         proxy
@@ -63,7 +71,7 @@ async fn exercise(confirm: bool, recorded: bool) -> Result<()> {
     }
     let direct = std::mem::replace(&mut c.client, proxy.client.clone());
     let (service, runtime) = owner(&c, &storage, &limits).await?;
-    let (stop, task) = run_owner(runtime);
+    let (stop, mut task) = run_owner(runtime);
     let a = producer(&service, 1).await?;
     let b = producer(&service, 2).await?;
     let d = producer(&service, 3).await?;
@@ -131,7 +139,30 @@ async fn exercise(confirm: bool, recorded: bool) -> Result<()> {
     assert!(pending.plan.sources[&10].through < score_result.index.min(status_result.index));
 
     proxy.release.notify_one();
+    if outage {
+        tokio::select! {
+            result = &mut task => bail!("Prepare observation deadline stopped owner: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(8), async {
+                while !service.phase_observation().iter().any(|phase| {
+                    phase.phase == "state" && phase.failed >= 2
+                }) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }) => result?,
+        }
+        assert_eq!(
+            proxy.prepare_requests.lock().unwrap().as_slice(),
+            std::slice::from_ref(&preparation)
+        );
+        assert_eq!(
+            service.get("T", Duration::from_secs(5)).await?.unwrap(),
+            current
+        );
+    }
     if confirm {
+        if outage {
+            proxy.restore_observations();
+        }
         let through = score_result.index.max(status_result.index);
         drained(&c, &service, through).await?;
         assert!(!task.is_finished(), "confirmed Prepare stopped the owner");
@@ -153,7 +184,7 @@ async fn exercise(confirm: bool, recorded: bool) -> Result<()> {
             .collect();
         assert_eq!(original.len(), if recorded { 1 } else { 2 });
         assert!(original.iter().all(|p| **p == preparation));
-        assert_eq!(proxy.blocked_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy.blocked_reads.load(Ordering::SeqCst) > 0, outage);
         stop.send(()).unwrap();
         task.await??;
         c.client = direct;
@@ -161,19 +192,13 @@ async fn exercise(confirm: bool, recorded: bool) -> Result<()> {
         return c.shutdown().await;
     }
     let prepared = prepared.unwrap();
-    // The proxy blocks all voter observations for the unchanged 30-second RPC deadline.
-    let error = tokio::time::timeout(Duration::from_secs(45), task)
-        .await??
-        .unwrap_err();
+    // Stop while quorum observations are unavailable. Recovery must select
+    // the same descriptors and preserve the already acknowledged suffix.
+    stop.send(()).unwrap();
+    task.await??;
     proxy.restore_observations();
     assert_eq!(proxy.dropped.load(Ordering::SeqCst), 1);
     assert!(proxy.blocked_reads.load(Ordering::SeqCst) >= 3);
-    let context = format!("{error:#}");
-    assert!(
-        context.contains("WAL RPC prepare") && context.contains("outcome unknown"),
-        "{context}"
-    );
-    assert!(service.get("T", Duration::from_secs(1)).await.is_err());
     let stopped = annotation_publication::state(&c)
         .await
         .context("inspect the retained preparation after losing its reply")?;

@@ -26,7 +26,7 @@ async fn exercise() -> Result<()> {
     let proxy = Proxy::open(&c, root.path()).await?;
     let direct = std::mem::replace(&mut c.client, proxy.client.clone());
     let (a, runtime) = owner(&c, &narrow, &body).await?;
-    let (_stop, task) = annotation_runtime::run_owner(runtime);
+    let (stop, task) = annotation_runtime::run_owner(runtime);
     let p = producer(&a, 1).await?;
     let q = producer(&a, 2).await?;
     let r = producer(&a, 3).await?;
@@ -104,16 +104,11 @@ async fn exercise() -> Result<()> {
 
     proxy.release.notify_one();
     // The proxy blocks all voter observations for the unchanged 30-second RPC deadline.
-    let error = tokio::time::timeout(Duration::from_secs(45), task)
-        .await??
-        .unwrap_err();
+    proxy.wait_for_blocked_observations().await?;
+    stop.send(()).unwrap();
+    task.await??;
     proxy.restore_observations();
     assert_eq!(proxy.dropped.load(Ordering::SeqCst), 1);
-    let context = format!("{error:#}");
-    assert!(
-        context.contains("WAL RPC prepare") && context.contains("outcome unknown"),
-        "{context}"
-    );
     assert!(a.get_turn("A", Duration::from_secs(1)).await.is_err());
     let stopped = annotation_publication::state(&c).await?;
     assert_eq!(stopped.progress.prepared.as_ref(), Some(&prepared));

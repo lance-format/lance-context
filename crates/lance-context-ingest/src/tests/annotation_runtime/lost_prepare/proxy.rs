@@ -337,6 +337,16 @@ impl Proxy {
     }
 
     /// Restore catalog reads only after the owner has observed the full outage.
+    pub async fn wait_for_blocked_observations(&self) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while self.blocked_nodes.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("Prepare authority reads were not blocked at each voter")
+    }
+
     pub fn restore_observations(&self) {
         assert_eq!(
             *self.blocked_nodes.lock().unwrap(),
@@ -376,6 +386,25 @@ impl Proxy {
                 observe,
                 structured: true,
             },
+        )
+        .await
+    }
+
+    pub async fn open_prepare_observation_outage(
+        c: &network::Cluster,
+        root: &FsPath,
+        execute: bool,
+        structured: bool,
+    ) -> Result<Self> {
+        Self::open_at_with_timeout(
+            c,
+            root,
+            Point::Prepare {
+                execute,
+                observe: false,
+                structured,
+            },
+            Duration::from_secs(1),
         )
         .await
     }
