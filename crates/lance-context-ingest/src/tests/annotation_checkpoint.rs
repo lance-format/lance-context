@@ -237,6 +237,7 @@ async fn roundtrip(lost_reply: bool) -> Result<()> {
     let a = producer(&service, 1).await?;
     let b = producer(&service, 2).await?;
     let suffix_producer = producer(&service, 3).await?;
+    let clear_producer = producer(&service, 4).await?;
     let rejected = request(
         &service,
         &a,
@@ -269,6 +270,20 @@ async fn roundtrip(lost_reply: bool) -> Result<()> {
     )
     .await?;
     let suffix_result = service.submit(&suffix, Duration::from_secs(5)).await?;
+    // Clearing the field that the old batch set must survive its later install.
+    let clear_score = request(
+        &service,
+        &clear_producer,
+        1,
+        wire(&limits, &["T"], 0, None, 2, None)?,
+    )
+    .await?;
+    let clear_result = service.submit(&clear_score, Duration::from_secs(5)).await?;
+    assert_eq!(clear_result.result, MutationResult::Applied);
+    assert!(clear_result.index > suffix_result.index);
+    let live = service.get("T", Duration::from_secs(5)).await?.unwrap();
+    assert_eq!(live.status.as_deref(), Some("reviewed"));
+    assert_eq!(live.score, None);
     let catalog: Arc<dyn p::lance::ManifestCatalog> = if lost_reply {
         Arc::new(annotation_publication::LostReply::new(Arc::new(
             c.client.manifest_catalog(),
@@ -310,8 +325,7 @@ async fn roundtrip(lost_reply: bool) -> Result<()> {
     drop(frozen);
     annotation_publication::finish(&c).await?;
     let current = service.get("T", Duration::from_secs(5)).await?.unwrap();
-    assert_eq!(current.status.as_deref(), Some("reviewed"));
-    assert_eq!(current.score, Some(0.9));
+    assert_eq!(current, live);
     assert_eq!(
         service.submit(&rejected, Duration::from_secs(5)).await?,
         rejected_result
@@ -324,6 +338,10 @@ async fn roundtrip(lost_reply: bool) -> Result<()> {
     assert_eq!(
         service.submit(&suffix, Duration::from_secs(5)).await?,
         suffix_result
+    );
+    assert_eq!(
+        service.submit(&clear_score, Duration::from_secs(5)).await?,
+        clear_result
     );
     let (observed, _) = service.observation().await;
     assert_eq!(
@@ -391,6 +409,10 @@ async fn roundtrip(lost_reply: bool) -> Result<()> {
     assert_eq!(
         service.submit(&suffix, Duration::from_secs(5)).await?,
         suffix_result
+    );
+    assert_eq!(
+        service.submit(&clear_score, Duration::from_secs(5)).await?,
+        clear_result
     );
     assert!(service
         .submit(&rejected, Duration::from_secs(5))
