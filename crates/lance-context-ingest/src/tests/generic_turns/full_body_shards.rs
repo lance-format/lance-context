@@ -252,7 +252,10 @@ async fn exercise() -> Result<()> {
         "session_id",
     )?;
     let c = network::Cluster::open_signed(root.path(), layout.clone()).await?;
-    let faults = Arc::new(fault_store::Faults::default());
+    let faults = [
+        Arc::new(fault_store::Faults::default()),
+        Arc::new(fault_store::Faults::default()),
+    ];
     let mut shards = Vec::new();
     for bucket in 0..2 {
         let mut table = binding();
@@ -261,11 +264,7 @@ async fn exercise() -> Result<()> {
         table.destination.dataset = format!("full-body-{bucket}.lance");
         let storage = fault_store::storage(
             &root.path().join(&table.destination.dataset),
-            if bucket == 0 {
-                faults.clone()
-            } else {
-                Arc::default()
-            },
+            faults[bucket as usize].clone(),
         )
         .await?;
         let shard = Shard { bucket };
@@ -290,9 +289,8 @@ async fn exercise() -> Result<()> {
             storage,
         });
     }
-    // Both HTTP layers share this test budget. Admit one owner's scan/output
-    // workspace plus the forwarding response for the 5 MiB record contract.
-    let uploads = MergeMemoryBudget::new(32 << 20);
+    // Admit the owner and forwarding workspaces for both 5 MiB contracts.
+    let uploads = MergeMemoryBudget::new(64 << 20);
     let (a, ra) = shards[0].owner(&c, &layout, &spec, uploads.clone()).await?;
     let (b, rb) = shards[1].owner(&c, &layout, &spec, uploads.clone()).await?;
     let oa = Owner::new(&ra, keys()?, Default::default())?;
@@ -317,7 +315,7 @@ async fn exercise() -> Result<()> {
     )?;
     let ingress_a = Server::start(first.router()).await?;
     let ingress_b = Server::start(second.router()).await?;
-    let (entered, resume) = faults.pause_data_write();
+    let (entered, resume) = faults[0].pause_data_write();
     let (pause_apply, pause_requested) = tokio::sync::oneshot::channel();
     let (apply_paused, paused) = tokio::sync::oneshot::channel();
     let task_a = tokio::spawn(async move {
@@ -425,9 +423,21 @@ async fn exercise() -> Result<()> {
     .await;
     let error = wrong.err().context("foreign session entered this shard")?;
     assert!(error.to_string().contains("another shard"), "{error:#}");
+    let (entered_b, resume_b) = faults[1].pause_data_write();
     let ack_b = writer_b
         .append(0, shards[1].wire(&spec, &input[1])?)
         .await?;
+    assert_eq!(ack_b.completion.result, MutationResult::Applied);
+    tokio::time::timeout(DEADLINE, entered_b).await??;
+    assert_eq!(other_a.selected_full_body().await?.rows, Some(0));
+    assert_eq!(writer_b.selected_full_body().await?.rows, Some(0));
+    tokio::try_join!(
+        http_check(&ingress_b.base, &spec, &input[0]),
+        http_check(&ingress_a.base, &spec, &input[1]),
+    )?;
+    assert_eq!(other_a.selected_full_body().await?.rows, Some(0));
+    assert_eq!(writer_b.selected_full_body().await?.rows, Some(0));
+    resume_b.send(()).unwrap();
     shards[1].drained(&c, &b, ack_b.completion.index).await?;
     assert_eq!(writer_b.selected_full_body().await?.rows, Some(1));
     assert_eq!(other_a.selected_full_body().await?.rows, Some(0));
