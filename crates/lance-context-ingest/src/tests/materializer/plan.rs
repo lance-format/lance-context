@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 enum Case {
     Committed,
     Absent,
+    Disconnected,
     DelayedCommit,
     DifferentContent,
     Fenced,
@@ -27,6 +28,9 @@ async fn exercise(case: Case, rpc_unknown: bool) -> Result<()> {
     )
     .await?;
     proxy.rpc_unknown_plans.store(rpc_unknown, Ordering::SeqCst);
+    proxy
+        .disconnect_controls
+        .store(matches!(case, Case::Disconnected), Ordering::SeqCst);
     proxy
         .unknown_plans
         .store(matches!(case, Case::Cancelled), Ordering::SeqCst);
@@ -99,13 +103,19 @@ async fn exercise(case: Case, rpc_unknown: bool) -> Result<()> {
         let result = tokio::time::timeout(Duration::from_secs(10), operation).await??;
         assert_eq!(
             result.is_ok(),
-            matches!(case, Case::Committed | Case::Absent | Case::DelayedCommit),
+            matches!(
+                case,
+                Case::Committed | Case::Absent | Case::Disconnected | Case::DelayedCommit
+            ),
             "{result:?}"
         );
         assert_eq!(proxy.dropped.load(Ordering::SeqCst), 1);
         assert_eq!(
             proxy.plans.load(Ordering::SeqCst),
-            if matches!(case, Case::Absent | Case::DelayedCommit | Case::FencedRetry) {
+            if matches!(
+                case,
+                Case::Absent | Case::Disconnected | Case::DelayedCommit | Case::FencedRetry
+            ) {
                 2
             } else {
                 1
@@ -188,6 +198,10 @@ async fn committed_unknown_plan_is_observed_without_resubmission() -> Result<()>
 async fn absent_unknown_plan_reissues_identical_selection() -> Result<()> {
     exercise(Case::Absent, false).await?;
     exercise(Case::Absent, true).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnected_plan_reissues_identical_selection() -> Result<()> {
+    exercise(Case::Disconnected, false).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_plan_requires_full_content_match() -> Result<()> {

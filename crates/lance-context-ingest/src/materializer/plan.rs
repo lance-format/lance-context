@@ -22,7 +22,10 @@ impl Publisher {
                     true,
                 ),
                 Ok(reply) => bail!("publication selection rejected: {reply:?}"),
-                Err(error) => (error, false),
+                Err(error) => {
+                    let uncertain = transport::uncertain(&error);
+                    (error, uncertain)
+                }
             };
             let observed: Result<bool> = async {
                 // This quorum observation also checks owner, table binding and
@@ -45,7 +48,8 @@ impl Publisher {
                 Ok(false) => {
                     // Catalog::plan checks authority before accepting an exact
                     // duplicate and returns its original index. Retain the same
-                    // request even if the first attempt commits after our read.
+                    // request after an unknown reply or lost transport, even if
+                    // the first attempt commits after our read.
                     // No new selection, upload or business mutation occurs here.
                     // Dropping this future cancels retries; staging keeps its
                     // existing bounds while this one control request is pending.
