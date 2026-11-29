@@ -54,6 +54,60 @@ async fn single_shard_admission_reuses_body_buffers_and_charges_their_backing() 
     Ok(())
 }
 
+#[tokio::test]
+async fn routing_reuses_consecutive_sessions_and_rejects_an_unconfigured_bucket() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("session", DataType::Utf8, false),
+        Field::new("id", DataType::Utf8, false),
+    ]));
+    let producer = test_producer(schema.clone(), 32, 1 << 20, 2)?;
+    let layout = &producer.shared.layout;
+    let mut sessions = [String::new(), String::new()];
+    for id in 0..1024 {
+        let session = format!("session-{id}");
+        let bucket = layout.session_bucket("tenant", "turns", &session)? as usize;
+        if sessions[bucket].is_empty() {
+            sessions[bucket] = session;
+        }
+        if sessions.iter().all(|session| !session.is_empty()) {
+            break;
+        }
+    }
+    assert!(sessions.iter().all(|session| !session.is_empty()));
+    let order = [0, 0, 1, 1, 0, 1, 0, 0];
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                order.map(|bucket| sessions[bucket].as_str()),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..order.len()).map(|row| row.to_string()),
+            )),
+        ],
+    )?;
+    let groups = producer.route(&batch)?;
+    assert_eq!(groups[&0].values().as_ref(), &[0, 1, 4, 6, 7]);
+    assert_eq!(groups[&1].values().as_ref(), &[2, 3, 5]);
+
+    let mut sparse = test_producer(schema, 32, 1 << 20, 2)?;
+    let shared = Arc::get_mut(&mut sparse.shared).context("test producer has background tasks")?;
+    shared.buffer = Buffer::new(
+        Arc::new(Memory),
+        1 << 20,
+        PathBuf::new(),
+        0,
+        shared.metrics.clone(),
+    )?;
+    shared.buffer.register(0);
+    let error = tokio::time::timeout(Duration::from_secs(2), sparse.send(batch))
+        .await?
+        .expect_err("missing bucket must fail routing");
+    assert!(error.to_string().contains("unconfigured shard 1"));
+    assert_eq!(sparse.metrics().turns_buffered, 0);
+    Ok(())
+}
+
 fn test_producer(
     schema: arrow_schema::SchemaRef,
     max_rows: usize,
