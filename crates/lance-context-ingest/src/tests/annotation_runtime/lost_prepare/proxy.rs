@@ -110,6 +110,7 @@ enum Point {
     },
     Plan {
         execute: bool,
+        observe: bool,
     },
     Advance {
         execute: bool,
@@ -393,7 +394,32 @@ impl Proxy {
     }
 
     pub async fn open_plan(c: &network::Cluster, root: &FsPath, execute: bool) -> Result<Self> {
-        Self::open_at(c, root, Point::Plan { execute }).await
+        Self::open_at(
+            c,
+            root,
+            Point::Plan {
+                execute,
+                observe: true,
+            },
+        )
+        .await
+    }
+
+    pub async fn open_plan_observation_outage(
+        c: &network::Cluster,
+        root: &FsPath,
+        execute: bool,
+    ) -> Result<Self> {
+        Self::open_at_with_timeout(
+            c,
+            root,
+            Point::Plan {
+                execute,
+                observe: false,
+            },
+            Duration::from_secs(1),
+        )
+        .await
     }
 
     pub async fn open_advance(c: &network::Cluster, root: &FsPath, execute: bool) -> Result<Self> {
@@ -656,6 +682,15 @@ impl Proxy {
                                         return Ok(());
                                     }
                                     let hold = request.matches_command(point)?;
+                                    if matches!(point, Point::Plan { observe: false, .. })
+                                        && dropped.load(Ordering::SeqCst) > 0
+                                        && !observations_restored.load(Ordering::SeqCst)
+                                        && request.observation_query(point)?
+                                    {
+                                        blocked_reads.fetch_add(1, Ordering::SeqCst);
+                                        blocked_nodes.lock().unwrap().insert(id);
+                                        return Ok(());
+                                    }
                                     if hold && matches!(point, Point::Append { .. }) {
                                         let (_, _, _, meta): (WireScope, u32, u64, BatchMeta) = codec().reject_trailing_bytes().deserialize(&request.meta)?;
                                         append_requests.lock().unwrap().push((meta, request.body.clone()));
@@ -809,7 +844,11 @@ impl Proxy {
                                             committed.notify_one();
                                             release.notified().await;
                                         }
-                                        if unknown_plans.load(Ordering::SeqCst) || (matches!(point, Point::Plan { execute: false }) && armed.swap(false, Ordering::SeqCst)) {
+                                        if unknown_plans.load(Ordering::SeqCst) || (matches!(point, Point::Plan { execute: false, .. }) && armed.swap(false, Ordering::SeqCst)) {
+                                            if matches!(point, Point::Plan { observe: false, .. }) {
+                                                committed.notify_one();
+                                                release.notified().await;
+                                            }
                                             dropped.fetch_add(1, Ordering::SeqCst);
                                             if disconnect_controls.load(Ordering::SeqCst) {
                                                 return Ok(());

@@ -30,7 +30,17 @@ impl Publisher {
             let observed: Result<bool> = async {
                 // This quorum observation also checks owner, table binding and
                 // incarnation. A matching UUID alone does not confirm the plan.
-                let view = self.state().await?;
+                let view = loop {
+                    match self.state().await {
+                        Err(error) if uncertain && transport::uncertain(&error) => {
+                            // Keep the frozen cut while the quorum read is
+                            // unavailable. Do not retry Plan without a fresh
+                            // observation of its authority and predecessor.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        result => break result?,
+                    }
+                };
                 if let Some(pending) = &view.progress.pending {
                     ensure!(
                         pending.plan == request.plan,
