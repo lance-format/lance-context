@@ -697,6 +697,9 @@ impl Proxy {
                                             committed.notify_one();
                                             release.notified().await;
                                             dropped.fetch_add(1, Ordering::SeqCst);
+                                            if disconnect_controls.load(Ordering::SeqCst) {
+                                                return Ok(());
+                                            }
                                             let reply = if matches!(point, Point::Confirm { rpc_unknown: true, .. }) {
                                                 request.reply(Reply::Unknown)?
                                             } else {
@@ -815,7 +818,7 @@ impl Proxy {
                                         committed.notify_one();
                                         release.notified().await;
                                         dropped.fetch_add(1, Ordering::SeqCst);
-                                        if matches!(point, Point::Pin { .. } | Point::Retire { .. }) && disconnect_controls.load(Ordering::SeqCst) {
+                                        if matches!(point, Point::Pin { .. } | Point::Retire { .. } | Point::Confirm { .. }) && disconnect_controls.load(Ordering::SeqCst) {
                                             return Ok(());
                                         }
                                         if matches!(point, Point::Plan { .. } | Point::Advance { .. } | Point::Reserve { .. } | Point::Retire { .. } | Point::Confirm { .. } | Point::Append { .. } | Point::Pin { .. } | Point::Prepare { structured: true, .. }) {
