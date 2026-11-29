@@ -24,6 +24,40 @@ impl Reservation for Charge {
 }
 
 #[tokio::test]
+async fn pending_keys_filter_before_body_gather_and_fall_back_when_full() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("session", DataType::Utf8, false),
+        Field::new("id", DataType::Utf8, false),
+        Field::new("body", DataType::LargeBinary, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["s", "s", "other", "s"])),
+            Arc::new(StringArray::from(vec!["a", "a", "a", "b"])),
+            Arc::new(LargeBinaryArray::from_iter_values([b"a", b"x", b"c", b"b"])),
+        ],
+    )?;
+    let producer = test_producer(schema, 16, 1 << 20, 1)?;
+    // Track one exact key. The untracked keys must still reach the owner.
+    *producer.sender.lock().await = PendingKeys::reserve(&Memory, 200)?;
+    producer.send(batch.clone()).await?;
+    let input = producer.shared.buffer.pull(0, 16, 1 << 20).await?.unwrap();
+    assert_eq!(input.rows, 3);
+    let expected =
+        arrow_select::take::take_record_batch(&batch, &UInt32Array::from(vec![0, 2, 3]))?;
+    assert_eq!(input.batches, [expected]);
+    producer.shared.buffer.done();
+
+    producer.send(batch.clone()).await?;
+    let input = producer.shared.buffer.pull(0, 16, 1 << 20).await?.unwrap();
+    assert_eq!(input.rows, 2);
+    assert_eq!(input.batches, [batch.slice(2, 2)]);
+    producer.shared.buffer.done();
+    Ok(())
+}
+
+#[tokio::test]
 async fn single_shard_admission_reuses_body_buffers_and_charges_their_backing() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("session", DataType::Utf8, false),
@@ -150,7 +184,7 @@ fn test_producer(
         }),
         lanes: Vec::new(),
         tasks: Vec::new(),
-        sender: tokio::sync::Mutex::new(()),
+        sender: tokio::sync::Mutex::new(None),
         applied_parallelism: 1,
     })
 }

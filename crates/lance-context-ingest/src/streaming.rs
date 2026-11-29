@@ -50,9 +50,11 @@ use crate::{
 mod buffer;
 mod lane;
 mod metrics;
+mod pending_keys;
 
 use buffer::Buffer;
 pub use metrics::{FenceObservation, FenceReceipt, FenceStage, Metrics, MetricsSnapshot};
+use pending_keys::PendingKeys;
 
 /// One canonical producer lane of a physical shard.
 pub struct Lane {
@@ -183,7 +185,7 @@ pub struct StreamingProducer {
     lanes: Vec<Arc<LaneSlot>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     // Serializes send/fence so per-shard buffer order is the caller's order.
-    sender: tokio::sync::Mutex<()>,
+    sender: tokio::sync::Mutex<Option<PendingKeys>>,
     applied_parallelism: usize,
 }
 
@@ -191,6 +193,13 @@ impl StreamingProducer {
     /// Reserve every lane's fixed slot, then start one task per lane. Resume
     /// recovered journal intents on the clients before opening.
     pub fn open(config: Config) -> Result<Self> {
+        Self::open_with_pending_keys(config, 0)
+    }
+
+    /// Skip exact duplicate keys already queued by this producer for its
+    /// next Applied fence. Reserve the key budget alongside lane and queue
+    /// workspace. A zero budget uses the ordinary producer.
+    pub fn open_with_pending_keys(config: Config, key_bytes: usize) -> Result<Self> {
         ensure!(
             !config.shards.is_empty(),
             "streaming producer has no shards"
@@ -264,7 +273,8 @@ impl StreamingProducer {
                 reserved.push((slot, reservation));
             }
         }
-        // Check shared capacity while all fixed slots are held. If spill
+        let pending = PendingKeys::reserve(&*config.memory, key_bytes)?;
+        // Check shared capacity while the fixed slots and keys are held. If spill
         // cannot hold one maximum-sized record, the queue must fit it in RAM.
         // Leave the queue's actual reservations to admission.
         if config.spill_bytes < max_bytes as u64 {
@@ -289,7 +299,7 @@ impl StreamingProducer {
             shared,
             lanes,
             tasks,
-            sender: tokio::sync::Mutex::new(()),
+            sender: tokio::sync::Mutex::new(pending),
             applied_parallelism: config.applied_parallelism,
         })
     }
@@ -303,14 +313,17 @@ impl StreamingProducer {
         self.shared.metrics.clone()
     }
 
-    /// Route one turn batch into the shared buffer. Returns once every row is
-    /// buffered (RAM or spill); waits while both budgets are full.
+    /// Route one turn batch into the shared buffer. If pending keys are
+    /// enabled, filter duplicate keys before gathering the bodies.
     pub async fn send(&self, batch: RecordBatch) -> Result<()> {
-        let _order = self.sender.lock().await;
+        let mut order = self.sender.lock().await;
         ensure!(
             batch.schema() == *self.shared.spec.body_schema(),
             "foreign turn body schema"
         );
+        if let Some(keys) = order.as_mut() {
+            return self.send_pending(batch, keys).await;
+        }
         let shared = &self.shared;
         // Moving the batch keeps its Arrow buffers. Charge the full
         // allocation, including any backing retained by a slice.
@@ -322,6 +335,32 @@ impl StreamingProducer {
                 return self.admit(bucket, batch).await;
             }
             self.admit_routed(bucket, &batch, &rows).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_pending(&self, batch: RecordBatch, pending: &mut PendingKeys) -> Result<()> {
+        let routes = self.route(&batch)?;
+        for (bucket, rows) in routes {
+            for offset in (0..rows.len()).step_by(self.shared.max_rows) {
+                let count = (rows.len() - offset).min(self.shared.max_rows);
+                let selected = pending.select(
+                    &self.shared.spec,
+                    &batch,
+                    &rows.values()[offset..offset + count],
+                    self.shared.limits.value_bytes,
+                )?;
+                if selected.rows.is_empty() {
+                    continue;
+                }
+                if selected.rows.len() == batch.num_rows() {
+                    self.admit(bucket, batch).await?;
+                    pending.record(selected.keys);
+                    return Ok(());
+                }
+                self.admit_routed(bucket, &batch, &selected.rows).await?;
+                pending.record(selected.keys);
+            }
         }
         Ok(())
     }
@@ -448,7 +487,7 @@ impl StreamingProducer {
     /// decides. A terminal wait error retains every pending receipt and
     /// stops the producer before any source can advance past that fence.
     pub async fn fence(&self) -> Result<Fence> {
-        let _order = self.sender.lock().await;
+        let mut order = self.sender.lock().await;
         let observing = self.shared.metrics.begin_fence();
         self.shared.buffer.drained().await?;
         let touched: Vec<_> = self
@@ -538,6 +577,16 @@ impl StreamingProducer {
         }
         for cut in fence.shards.values_mut() {
             cut.lanes.sort_by_key(|lane| lane.lane);
+        }
+        if let Some(keys) = order.as_mut() {
+            keys.clear();
+            if fence.rejected().is_some() {
+                // Pending hits depended on this fence covering their first
+                // copy. A later empty fence cannot make it successful.
+                self.shared
+                    .buffer
+                    .fail(&anyhow::anyhow!("streaming fence rejected pending turns"));
+            }
         }
         Ok(fence)
     }
