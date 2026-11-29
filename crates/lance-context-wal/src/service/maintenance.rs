@@ -103,6 +103,7 @@ pub(crate) async fn run(
         if !background.collect_images().await? {
             return Ok(());
         }
+        let mut reclaimed_for_checkpoint = false;
         for &group in &groups {
             // A previous checkpoint can make native segments reclaimable.
             // Do not defer an already due pass behind every remaining group's
@@ -163,17 +164,49 @@ pub(crate) async fn run(
                 continue;
             }
             let start = Instant::now();
-            let Some(prepared) = background
-                .admit(handle.prepare_checkpoint_wait(group, uuid::Uuid::new_v4()))
-                .await
-            else {
+            let Some(mut built) = background.build_checkpoint(group).await else {
                 return Ok(());
             };
+            if let Some(refusal) = built
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<crate::admission::DiskBudgetExhausted>())
+            {
+                // A failed build released its image permit and wrote no files.
+                // Reclaim closed segments before retrying an image that cannot
+                // fit even without outstanding reservations. Keep this to one
+                // pass per sweep so pinned or uncheckpointed bytes still
+                // produce normal backpressure.
+                if !reclaimed_for_checkpoint
+                    && refusal.requested_bytes <= refusal.limit_bytes
+                    && refusal
+                        .accounted_bytes
+                        .saturating_add(refusal.requested_bytes)
+                        > refusal.limit_bytes
+                {
+                    reclaimed_for_checkpoint = true;
+                    background.maintain_log().await;
+                    if *background.stop.borrow() {
+                        return Ok(());
+                    }
+                    if handle.disk_budget().is_some_and(|disk| {
+                        disk.accounted_disk_bytes
+                            .saturating_add(disk.reserved_proposal_bytes)
+                            .saturating_add(disk.reserved_file_bytes)
+                            .saturating_add(refusal.requested_bytes)
+                            <= disk.file_limit
+                    }) {
+                        let Some(retried) = background.build_checkpoint(group).await else {
+                            return Ok(());
+                        };
+                        built = retried;
+                    }
+                }
+            }
             let result: Result<bool> = async {
-                let Some(capture) = prepared?.await? else {
+                let Some(built) = built? else {
                     return Ok(false);
                 };
-                let built = tokio::task::spawn_blocking(move || capture.run()).await??;
                 {
                     let image = built.image();
                     let mut p = progress.lock().unwrap();
@@ -306,6 +339,27 @@ impl Background<'_> {
         }
     }
 
+    async fn build_checkpoint(
+        &mut self,
+        group: u64,
+    ) -> Option<Result<Option<crate::replication::PreparedCheckpoint>>> {
+        let handle = self.handle;
+        let prepared = self
+            .admit(handle.prepare_checkpoint_wait(group, uuid::Uuid::new_v4()))
+            .await?;
+        Some(
+            async {
+                let Some(capture) = prepared?.await? else {
+                    return Ok(None);
+                };
+                Ok(Some(
+                    tokio::task::spawn_blocking(move || capture.run()).await??,
+                ))
+            }
+            .await,
+        )
+    }
+
     async fn maintain(&mut self) {
         if *self.stop.borrow() {
             return;
@@ -323,30 +377,7 @@ impl Background<'_> {
                 .disk_budget()
                 .is_some_and(|disk| disk.accounted_disk_bytes >= disk.data_limit);
         if scheduled || exhausted {
-            let start = Instant::now();
-            self.last_log_attempt = start;
-            let result: Result<Vec<u64>> = async {
-                let task = self.handle.prepare_log_maintenance()?.await?;
-                tokio::task::spawn_blocking(move || task.run()).await?
-            }
-            .await;
-            match result {
-                Ok(next) => {
-                    self.rewrite_blocked = false;
-                    self.last_log = Instant::now();
-                    self.suggested
-                        .extend(next.into_iter().filter(|group| self.groups.contains(group)));
-                    let mut p = self.progress.lock().unwrap();
-                    p.log_passes = p.log_passes.saturating_add(1);
-                    p.log_micros = p.log_micros.saturating_add(micros(start));
-                }
-                Err(e) => {
-                    if e.is::<crate::admission::DiskBudgetExhausted>() {
-                        self.rewrite_blocked = true;
-                    }
-                    error(self.progress, e);
-                }
-            }
+            self.maintain_log().await;
         }
         if *self.stop.borrow() {
             return;
@@ -359,6 +390,33 @@ impl Background<'_> {
         .await;
         if let Err(e) = result {
             error(self.progress, e);
+        }
+    }
+
+    async fn maintain_log(&mut self) {
+        let start = Instant::now();
+        self.last_log_attempt = start;
+        let result: Result<Vec<u64>> = async {
+            let task = self.handle.prepare_log_maintenance()?.await?;
+            tokio::task::spawn_blocking(move || task.run()).await?
+        }
+        .await;
+        match result {
+            Ok(next) => {
+                self.rewrite_blocked = false;
+                self.last_log = Instant::now();
+                self.suggested
+                    .extend(next.into_iter().filter(|group| self.groups.contains(group)));
+                let mut p = self.progress.lock().unwrap();
+                p.log_passes = p.log_passes.saturating_add(1);
+                p.log_micros = p.log_micros.saturating_add(micros(start));
+            }
+            Err(e) => {
+                if e.is::<crate::admission::DiskBudgetExhausted>() {
+                    self.rewrite_blocked = true;
+                }
+                error(self.progress, e);
+            }
         }
     }
 }
