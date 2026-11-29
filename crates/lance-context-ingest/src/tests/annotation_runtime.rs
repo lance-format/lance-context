@@ -123,6 +123,70 @@ pub(super) fn run_owner(
 }
 
 #[tokio::test]
+async fn idle_annotation_publisher_limits_state_reads_and_drains_a_small_batch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cluster =
+        network::Cluster::open_signed(root.path(), annotation_publication::one_shard()).await?;
+    let storage = Storage::resolve(
+        root.path().join("turns.lance").to_str().unwrap().into(),
+        Default::default(),
+        Arc::new(lance::session::Session::default()),
+    )
+    .await?;
+    let limits = Limits {
+        retained_bytes: 256 << 10,
+        retained_entries: 128,
+        value_bytes: 4096,
+        readers: 16,
+    };
+    annotation_publication::seed_contract(
+        &cluster,
+        &storage,
+        Service::contract(&binding(), &limits)?,
+    )
+    .await?;
+    let (service, runtime) =
+        owner_with_wait(&cluster, &storage, &limits, Duration::from_millis(500)).await?;
+    let (stop, owner) = run_owner(runtime);
+    let state_reads = || {
+        service
+            .phase_observation()
+            .into_iter()
+            .find(|phase| phase.phase == "state")
+            .unwrap()
+            .started
+    };
+    let before = state_reads();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let idle_reads = state_reads() - before;
+    eprintln!("idle annotation publisher: {idle_reads} state reads in 600 ms");
+    assert!(
+        (1..=8).contains(&idle_reads),
+        "idle state reads: {idle_reads}"
+    );
+
+    let producer = producer(&service, 1).await?;
+    let update = request(
+        &service,
+        &producer,
+        1,
+        wire(&limits, &["T"], 1, Some("reviewed"), 0, None)?,
+    )
+    .await?;
+    let completed = service.submit(&update, Duration::from_secs(5)).await?;
+    let turn = service.get("T", Duration::from_secs(5)).await?.unwrap();
+    assert_eq!(turn.status.as_deref(), Some("reviewed"));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        drained(&cluster, &service, completed.index),
+    )
+    .await??;
+    stop.send(()).unwrap();
+    owner.await??;
+    cluster.shutdown().await
+}
+
+#[tokio::test]
 async fn annotation_runtime_replays_only_the_retained_unprepared_cut_then_drains() -> Result<()> {
     resume(0).await
 }
