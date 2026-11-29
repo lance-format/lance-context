@@ -73,6 +73,7 @@ struct Publisher {
     index_preparation: Option<materializer::annotation_index::Preparation>,
     compaction_preparation: Option<materializer::annotation_compaction::Preparation>,
     compaction_retry_serial: bool,
+    idle: bool,
     reclamation: Option<reclamation::Collector>,
 }
 
@@ -510,6 +511,7 @@ impl Runtime {
             index_preparation: None,
             compaction_preparation: None,
             compaction_retry_serial: false,
+            idle: false,
             reclamation: None,
         };
         let mut view = publisher.catalog.state().await?;
@@ -667,7 +669,27 @@ impl Publisher {
                 }
                 return Err(error);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            let short_poll = Duration::from_millis(5);
+            if !self.idle
+                || self.index_preparation.is_some()
+                || self.compaction_preparation.is_some()
+                || reclamation
+                    .as_ref()
+                    .is_some_and(|job| job.has_pending_delete())
+            {
+                tokio::time::sleep(short_poll).await;
+                continue;
+            }
+            let batch_wait = self.options.max_batch_wait;
+            let remaining = self.batch_started.map_or(batch_wait, |start| {
+                batch_wait.saturating_sub(start.elapsed())
+            });
+            let poll = remaining.clamp(short_poll, Duration::from_millis(250));
+            let mut progress = self.service.shared.progress.subscribe();
+            tokio::select! {
+                _ = tokio::time::sleep(poll) => {}
+                _ = progress.wait_for(|p| p.backpressure.is_some() || p.stopped) => {}
+            }
         }
     }
 
@@ -695,6 +717,7 @@ impl Publisher {
     }
 
     async fn publish_next(&mut self) -> Result<()> {
+        self.idle = false;
         let phases = self.service.shared.phases.clone();
         let mut view = match self.catalog.state().await {
             Ok(view) => view,
@@ -731,6 +754,8 @@ impl Publisher {
             let source = self.service.source_observation();
             if source.records == 0 {
                 self.batch_started = None;
+                // A latched pressure marker would wake the watch immediately.
+                self.idle = self.service.apply_backpressure().is_none();
                 return Ok(());
             }
             let started = self
@@ -743,6 +768,7 @@ impl Publisher {
                 && started.elapsed() < self.options.max_batch_wait
                 && !self.service.retirement_demanded()
             {
+                self.idle = true;
                 return Ok(());
             }
             // Clear before freezing: a later demand targets a later tail.
