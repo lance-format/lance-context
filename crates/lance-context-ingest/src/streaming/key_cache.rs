@@ -28,7 +28,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -166,20 +166,35 @@ pub struct AppliedKeyCache {
 /// caller's checkpoint past the duplicate also covers the original (same or an
 /// earlier fence). If any fence fails or any lane reports Rejected, pending is
 /// cleared and the producer is failed, so no checkpoint advances over a
-/// dropped duplicate whose original was not written. On restart pending is
-/// empty and the source replay re-sends from the last checkpoint. Keys leave
-/// pending only by promotion (after `prove`, into RAM + RocksDB), by losing
-/// their unproven staging (owner dedup takes over), or by a clear.
+/// dropped duplicate whose original was not written. The writer guard
+/// clears pending when a producer closes or is dropped. A replacement must
+/// reoffer uncommitted keys even when it reuses the proven cache.
 ///
 /// Memory is charged in chunks to the producer's streaming memory pool; when
 /// the pool refuses, inserts stop and misses fall back to owner dedup.
 #[derive(Default)]
 struct PendingKeys {
     map: HashMap<Key, u64>,
-    pool: Option<std::sync::Arc<dyn lance_context_wal::replication::runtime::client::payload_memory::Pool>>,
-    charges: Vec<Box<dyn lance_context_wal::replication::runtime::client::payload_memory::Reservation>>,
+    pool: Option<
+        std::sync::Arc<dyn lance_context_wal::replication::runtime::client::payload_memory::Pool>,
+    >,
+    charges:
+        Vec<Box<dyn lance_context_wal::replication::runtime::client::payload_memory::Reservation>>,
     charged_keys: usize,
     max_keys: usize,
+}
+
+/// Gives one live producer exclusive access to this cache's in-flight set.
+/// Proof and warmup can still share the cache itself.
+pub(super) struct PendingWriter(Arc<AppliedKeyCache>);
+
+impl Drop for PendingWriter {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap();
+        self.0.clear_pending_locked(&mut pending);
+        pending.pool = None;
+        pending.max_keys = 0;
+    }
 }
 
 /// Approximate RAM per pending entry (hash map slot + overhead).
@@ -472,14 +487,21 @@ impl AppliedKeyCache {
     }
 
     /// Charge pending entries to `pool`, at most `max_keys` entries.
-    pub fn attach_pending_pool(
-        &self,
-        pool: std::sync::Arc<dyn lance_context_wal::replication::runtime::client::payload_memory::Pool>,
+    pub(super) fn attach_pending_writer(
+        self: &Arc<Self>,
+        pool: std::sync::Arc<
+            dyn lance_context_wal::replication::runtime::client::payload_memory::Pool,
+        >,
         max_keys: usize,
-    ) {
+    ) -> Result<PendingWriter> {
         let mut pending = self.pending.lock().unwrap();
+        anyhow::ensure!(
+            pending.pool.is_none(),
+            "applied-key cache already has a streaming producer"
+        );
         pending.pool = Some(pool);
         pending.max_keys = max_keys;
+        Ok(PendingWriter(self.clone()))
     }
 
     /// Which keys are in flight (pending). RAM only, nonblocking.
@@ -550,8 +572,10 @@ impl AppliedKeyCache {
 
     /// Drop every in-flight key (fence failure or Rejected outcome).
     pub fn clear_pending(&self) {
-        let mut guard = self.pending.lock().unwrap();
-        let p = &mut *guard;
+        self.clear_pending_locked(&mut self.pending.lock().unwrap());
+    }
+
+    fn clear_pending_locked(&self, p: &mut PendingKeys) {
         self.metrics
             .cleared_keys
             .fetch_add(p.map.len() as u64, Relaxed);
