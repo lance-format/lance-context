@@ -2,57 +2,109 @@ use super::*;
 use crate::tests::annotation_runtime::lost_prepare::proxy::Proxy;
 use std::sync::atomic::Ordering;
 
+#[derive(Clone, Copy)]
+enum Fault {
+    CommandUnknown,
+    RpcUnknown,
+    Disconnect,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn materializer_unknown_confirm_finishes_original_publication() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), exercise(false, true, false)).await?
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise(false, true, Fault::CommandUnknown),
+    )
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn materializer_unknown_confirm_cannot_bypass_owner_fencing() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), exercise(true, true, false)).await?
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise(true, true, Fault::CommandUnknown),
+    )
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn materializer_uncommitted_confirm_resumes_exact_selected_publication() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), exercise(false, false, false)).await?
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise(false, false, Fault::CommandUnknown),
+    )
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn materializer_uncommitted_confirm_does_not_resubmit_after_fencing() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), exercise(true, false, false)).await?
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise(true, false, Fault::CommandUnknown),
+    )
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn materializer_rpc_unknown_confirm_finishes_original_publication() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), exercise(false, true, true)).await?
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise(false, true, Fault::RpcUnknown),
+    )
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn materializer_rpc_unknown_confirm_cannot_bypass_owner_fencing() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), exercise(true, true, true)).await?
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise(true, true, Fault::RpcUnknown),
+    )
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn materializer_uncommitted_rpc_unknown_confirm_resumes_exact_publication() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), exercise(false, false, true)).await?
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise(false, false, Fault::RpcUnknown),
+    )
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn materializer_uncommitted_rpc_unknown_confirm_does_not_resubmit_after_fencing() -> Result<()>
 {
-    tokio::time::timeout(Duration::from_secs(30), exercise(true, false, true)).await?
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise(true, false, Fault::RpcUnknown),
+    )
+    .await?
 }
 
-async fn exercise(fenced: bool, execute: bool, rpc_unknown: bool) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn materializer_disconnected_confirm_reconciles_original_publication() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        exercise(false, false, Fault::Disconnect).await?;
+        exercise(false, true, Fault::Disconnect).await?;
+        exercise(true, false, Fault::Disconnect).await
+    })
+    .await?
+}
+
+async fn exercise(fenced: bool, execute: bool, fault: Fault) -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("confirm.lance");
     let mut cluster = network::Cluster::open_signed(root.path(), layout()).await?;
     bootstrap(&cluster, &path, &binding()).await?;
-    let proxy = if rpc_unknown {
+    let proxy = if matches!(fault, Fault::RpcUnknown) {
         Proxy::open_rpc_unknown_confirm(&cluster, root.path(), execute).await?
     } else {
         Proxy::open_confirm(&cluster, root.path(), execute).await?
     };
+    proxy
+        .disconnect_controls
+        .store(matches!(fault, Fault::Disconnect), Ordering::SeqCst);
     let direct = std::mem::replace(&mut cluster.client, proxy.client.clone());
     let ingress = connect(&cluster, binding()).await?;
     let storage = Storage::resolve(
