@@ -64,7 +64,7 @@ pub(in crate::tests) struct Proxy {
     pub closes: Arc<AtomicUsize>,
     pub unknown_closes: Arc<AtomicBool>,
     pub unknown_retirements: Arc<AtomicBool>,
-    /// Drop the TLS connection instead of replying Unknown to Pin/Retire faults.
+    /// Drop the TLS connection instead of replying Unknown to selected control faults.
     pub disconnect_controls: Arc<AtomicBool>,
     pub close_permits:
         Arc<std::sync::Mutex<Vec<lance_context_wal::replication::source::ClosurePermit>>>,
@@ -787,6 +787,9 @@ impl Proxy {
                                         }
                                         if unknown_plans.load(Ordering::SeqCst) || (matches!(point, Point::Plan { execute: false }) && armed.swap(false, Ordering::SeqCst)) {
                                             dropped.fetch_add(1, Ordering::SeqCst);
+                                            if disconnect_controls.load(Ordering::SeqCst) {
+                                                return Ok(());
+                                            }
                                             let reply = if rpc_unknown_plans.load(Ordering::SeqCst) {
                                                 request.reply(Reply::Unknown)?
                                             } else {
