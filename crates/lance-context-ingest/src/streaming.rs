@@ -306,8 +306,37 @@ impl StreamingProducer {
             if rows.len() == batch.num_rows() {
                 return self.admit(bucket, batch).await;
             }
-            let part = arrow_select::take::take_record_batch(&batch, &rows)?;
-            self.admit(bucket, part).await?;
+            self.admit_routed(bucket, &batch, &rows).await?;
+        }
+        Ok(())
+    }
+
+    async fn admit_routed(
+        &self,
+        bucket: u32,
+        batch: &RecordBatch,
+        rows: &UInt32Array,
+    ) -> Result<()> {
+        use arrow_select::take::take_record_batch;
+
+        let shared = &self.shared;
+        if rows.len() <= shared.max_rows {
+            return self.admit(bucket, take_record_batch(batch, rows)?).await;
+        }
+
+        // Gather each row-limited record directly from the input. Gathering
+        // the whole bucket first would leave every split retaining that
+        // bucket's backing and copying its bodies again.
+        shared.metrics.oversize_turn();
+        for offset in (0..rows.len()).step_by(shared.max_rows) {
+            let count = (rows.len() - offset).min(shared.max_rows);
+            let part = take_record_batch(batch, &rows.slice(offset, count))?;
+            if part.get_array_memory_size() > shared.max_bytes {
+                self.admit_oversize(bucket, part).await?;
+            } else {
+                shared.metrics.oversize_slice();
+                shared.buffer.push(bucket, part).await?;
+            }
         }
         Ok(())
     }
@@ -351,7 +380,13 @@ impl StreamingProducer {
             return shared.buffer.push(bucket, part).await;
         }
         shared.metrics.oversize_turn();
-        // Proportional row estimate, then halve until each slice fits.
+        self.admit_oversize(bucket, part).await
+    }
+
+    async fn admit_oversize(&self, bucket: u32, part: RecordBatch) -> Result<()> {
+        let shared = &self.shared;
+        let rows = part.num_rows();
+        // Halve candidates until each slice fits.
         let mut offset = 0;
         while offset < rows {
             let mut count = (rows - offset).min(shared.max_rows);
