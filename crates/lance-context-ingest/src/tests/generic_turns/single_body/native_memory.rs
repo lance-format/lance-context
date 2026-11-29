@@ -223,6 +223,12 @@ async fn typed_native_lookup_pressure_drains_prefix_and_resumes_same_owner() -> 
     let c = network::Cluster::open_signed(root.path(), annotation_publication::one_shard()).await?;
     let admission = Arc::new(Admission::default());
     admission.typed.store(true, Ordering::SeqCst);
+    // The full-body publisher scopes its default spill directory by table
+    // incarnation. Parallel fixtures must use different incarnations.
+    let binding = TableBinding {
+        incarnation: Uuid::new_v4(),
+        ..binding()
+    };
     let storage = Storage::resolve(
         root.path().join("full-body.lance").to_str().unwrap().into(),
         Default::default(),
@@ -232,7 +238,7 @@ async fn typed_native_lookup_pressure_drains_prefix_and_resumes_same_owner() -> 
     crate::bootstrap::provision_body_shard(
         c.client.clone(),
         annotation_publication::one_shard(),
-        binding(),
+        binding.clone(),
         storage.clone(),
         Identity {
             owner: Uuid::new_v4(),
@@ -252,7 +258,14 @@ async fn typed_native_lookup_pressure_drains_prefix_and_resumes_same_owner() -> 
             &input[i],
         )?)
     };
-    let (service, runtime) = owner(&c, &storage, &spec).await?;
+    let (service, runtime) = owner_with_binding_and_wait(
+        &c,
+        &storage,
+        &spec,
+        binding.clone(),
+        Duration::from_millis(20),
+    )
+    .await?;
     let (stop, task) = run_owner(runtime);
     let lane = producer(&service, 1).await?;
     let first = request(&service, &lane, 1, encode(0)?).await?;
@@ -265,7 +278,14 @@ async fn typed_native_lookup_pressure_drains_prefix_and_resumes_same_owner() -> 
     // Keep an acknowledged prefix below the ordinary publication threshold.
     // Native admission pressure, rather than a timer or explicit flush, must
     // let that prefix drain while the next committed request remains pending.
-    let (service, runtime) = owner_with_wait(&c, &storage, &spec, Duration::from_secs(60)).await?;
+    let (service, runtime) = owner_with_binding_and_wait(
+        &c,
+        &storage,
+        &spec,
+        binding.clone(),
+        Duration::from_secs(60),
+    )
+    .await?;
     let (stop, task) = run_owner(runtime);
     let lane = producer(&service, 2).await?;
     let prefix = request(&service, &lane, 1, encode(3)?).await?;
@@ -344,8 +364,13 @@ async fn typed_native_lookup_pressure_drains_prefix_and_resumes_same_owner() -> 
         &input[0].slice(0, 1)
     );
     let selected = service.selected_full_body(DEADLINE).await?;
-    let durable =
-        annotation_publication::read(&c, &storage, Some(selected.manifest.version)).await?;
+    let durable = annotation_publication::read_incarnation(
+        &c,
+        &storage,
+        Some(selected.manifest.version),
+        binding.incarnation,
+    )
+    .await?;
     assert_eq!(durable.count_rows(None).await?, 6);
     assert_eq!(service.retained_body_frames(), (0, 0));
     stop.send(()).unwrap();

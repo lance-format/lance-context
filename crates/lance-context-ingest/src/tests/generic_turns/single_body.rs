@@ -29,11 +29,21 @@ pub(super) async fn owner_with_wait(
     spec: &TurnIngestionSpec,
     max_batch_wait: Duration,
 ) -> Result<(Service, Runtime)> {
+    owner_with_binding_and_wait(c, storage, spec, binding(), max_batch_wait).await
+}
+
+async fn owner_with_binding_and_wait(
+    c: &network::Cluster,
+    storage: &Storage,
+    spec: &TurnIngestionSpec,
+    binding: TableBinding,
+    max_batch_wait: Duration,
+) -> Result<(Service, Runtime)> {
     let view = annotation_publication::state(c).await?;
     Runtime::connect_body_shard(
         c.client.clone(),
         annotation_publication::one_shard(),
-        binding(),
+        binding,
         storage.clone(),
         Configuration {
             limits: fixture::limits(),
