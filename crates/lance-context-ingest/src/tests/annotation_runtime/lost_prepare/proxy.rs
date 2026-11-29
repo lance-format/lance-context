@@ -92,6 +92,7 @@ struct Frame {
 
 #[derive(Clone, Copy)]
 enum Point {
+    IdleReads,
     Pin {
         execute: bool,
         observe: bool,
@@ -212,6 +213,10 @@ impl Frame {
     }
     fn observation_query(&self, point: Point) -> Result<bool> {
         let (_, kind): (WireScope, u32) = codec().allow_trailing_bytes().deserialize(&self.meta)?;
+        // ReadSource follows Status in the fixed-int wire enum.
+        if matches!(point, Point::IdleReads) && kind == 5 {
+            return Ok(true);
+        }
         if kind != 2 {
             return Ok(false);
         }
@@ -300,6 +305,10 @@ impl Frame {
 }
 
 impl Proxy {
+    pub async fn open_idle_reads(c: &network::Cluster, root: &FsPath) -> Result<Self> {
+        Self::open_at_with_timeout(c, root, Point::IdleReads, Duration::from_secs(1)).await
+    }
+
     pub async fn open_pin(
         c: &network::Cluster,
         root: &FsPath,
@@ -672,6 +681,9 @@ impl Proxy {
                                 let mut upstream = connector.connect(name, TcpStream::connect(address).await?).await?;
                                 while let Some(mut request) = Frame::read(&mut downstream, matches!(point, Point::Append { .. })).await? {
                                     if matches!(point, Point::Append { .. }) { request.payload(&mut downstream, true).await?; }
+                                    if matches!(point, Point::IdleReads) && disconnect_controls.load(Ordering::SeqCst) && request.observation_query(point)? {
+                                        return Ok(());
+                                    }
                                     if (matches!(point, Point::Prepare { observe: false, .. } | Point::Pin { observe: false, .. } | Point::Confirm { observe: false, .. }) || (matches!(point, Point::Advance { .. }) && block_advance_observations.load(Ordering::SeqCst))) && dropped.load(Ordering::SeqCst) > 0 && request.observation_query(point)? && !observations_restored.load(Ordering::SeqCst) {
                                         // Keep every voter unavailable across reconnects and
                                         // rerouting until the original query deadline expires.

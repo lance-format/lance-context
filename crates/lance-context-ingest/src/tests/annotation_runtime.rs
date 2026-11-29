@@ -26,6 +26,8 @@ mod maintenance_ready;
 #[cfg(feature = "service")]
 mod metadata_upload;
 mod open;
+#[cfg(feature = "service")]
+mod read_outage;
 
 #[cfg(unix)]
 mod process;

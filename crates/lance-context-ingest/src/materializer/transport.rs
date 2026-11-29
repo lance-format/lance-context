@@ -3,7 +3,7 @@
 //! Call only on WAL client errors, not file or blob IO. This classification
 //! does not authorize replay: each control protocol must still reconcile its
 //! original identity under fresh authority. Business mutations are unchanged.
-pub(super) fn uncertain(error: &anyhow::Error) -> bool {
+pub(crate) fn uncertain(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind;
 
     // Certificate/identity failures, malformed frames, foreign scopes and
