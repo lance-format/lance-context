@@ -182,9 +182,12 @@ async fn exercise(selected: bool) -> Result<()> {
     assert_eq!(originals.len(), 1);
     assert!(originals[0].1.len() > 512);
     proxy.release.notify_one();
-    let error = preparing.await?.unwrap_err();
+    proxy.wait_for_blocked_observations().await?;
+    // Interrupt the publisher while it is waiting to reconcile the original Prepare.
+    preparing.abort();
+    assert!(preparing.await.unwrap_err().is_cancelled());
     proxy.restore_observations();
-    assert!(format!("{error:#}").contains("outcome unknown"));
+    assert_eq!(proxy.dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
     c.client = direct;
     if selected {
         let commit = p::lance::ManifestCommit {
