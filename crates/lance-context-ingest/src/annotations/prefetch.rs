@@ -68,7 +68,14 @@ async fn read_page(
                 },
             }),
         )
-        .await?;
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        // A lost metadata read supplies no cursor or closure proof. Leave
+        // the retained page in place and let the next poll read it again.
+        Err(error) if crate::materializer::transport::uncertain(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let Reply::Source(observed) = response.reply else {
         bail!("annotation source page unavailable");
     };

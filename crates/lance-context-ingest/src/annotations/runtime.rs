@@ -696,7 +696,13 @@ impl Publisher {
 
     async fn publish_next(&mut self) -> Result<()> {
         let phases = self.service.shared.phases.clone();
-        let mut view = self.catalog.state().await?;
+        let mut view = match self.catalog.state().await {
+            Ok(view) => view,
+            // This read precedes freezing, planning and writing files. Wait
+            // for a fresh authority view before attempting any publication.
+            Err(error) if materializer::transport::uncertain(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         if phases
             .measure(Phase::Compact, self.compact_next(&view))
             .await?
