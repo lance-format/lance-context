@@ -28,8 +28,9 @@ mod tests;
 
 /// Independent controls within an admitted, unordered membership scan, used
 /// by a standalone lookup or an explicit ingestion Runtime builder override.
-/// More task partitions also increase concurrent decode demand. Both controls
-/// still use the captured Dataset's existing shared native memory pool.
+/// More task partitions also increase concurrent decode demand. The fragment
+/// limit also applies when an indexed plan keeps a single task partition. Both
+/// controls use the captured Dataset's existing shared native memory pool.
 #[derive(Clone, Copy, Debug)]
 pub struct TurnLookupParallelism {
     pub task_partitions: usize,
@@ -346,7 +347,7 @@ impl TurnIngestionSpec {
         };
         scan.batch_size(SCAN_BATCH_ROWS)
             .batch_readahead(readahead)
-            .fragment_readahead(readahead);
+            .fragment_readahead(parallelism.map_or(readahead, |p| p.fragment_readahead));
         if readahead > 1 {
             scan.scan_in_order(false);
         }
@@ -360,11 +361,7 @@ impl TurnIngestionSpec {
         let plan = scan.create_plan().await?;
         observation.index_used = uses_index(plan.as_ref());
         let plan = if readahead > 1 {
-            parallel_membership_scan(
-                plan,
-                parallelism.map_or(readahead, |p| p.task_partitions),
-                parallelism.map(|p| p.fragment_readahead),
-            )?
+            parallel_membership_scan(plan, parallelism.map_or(readahead, |p| p.task_partitions))?
         } else {
             plan
         };
@@ -486,7 +483,6 @@ fn uses_index(plan: &dyn ExecutionPlan) -> bool {
 fn parallel_membership_scan(
     plan: Arc<dyn ExecutionPlan>,
     partitions: usize,
-    fragment_readahead: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(read) = plan.downcast_ref::<FilteredReadExec>() {
         if read.index_input().is_some()
@@ -496,13 +492,10 @@ fn parallel_membership_scan(
         {
             return Ok(plan);
         }
-        let mut options = read
+        let options = read
             .options()
             .clone()
             .with_threading_mode(FilteredReadThreadingMode::MultiplePartitions(partitions));
-        if let Some(fragments) = fragment_readahead {
-            options = options.with_fragment_readahead(fragments);
-        }
         return Ok(Arc::new(FilteredReadExec::try_new(
             read.dataset().clone(),
             options,
@@ -512,7 +505,7 @@ fn parallel_membership_scan(
     let children = plan
         .children()
         .iter()
-        .map(|child| parallel_membership_scan((*child).clone(), partitions, fragment_readahead))
+        .map(|child| parallel_membership_scan((*child).clone(), partitions))
         .collect::<Result<Vec<_>>>()?;
     if children.is_empty() {
         Ok(plan)

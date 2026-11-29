@@ -296,7 +296,7 @@ async fn explicit_lookup_parallelism_preserves_membership_and_admission() -> Res
         "file-object-store://{}",
         root.path().join("probe.lance").display()
     );
-    let dataset = Dataset::write(
+    let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(input)], schema),
         &uri,
         Some(WriteParams {
@@ -380,7 +380,7 @@ async fn explicit_lookup_parallelism_preserves_membership_and_admission() -> Res
     }
     // Explicit parallelism cannot bypass a missing native pool or key admission.
     assert!(spec
-        .lookup_existing_with_parallelism(Arc::new(dataset), &refs, &workspace, settings)
+        .lookup_existing_with_parallelism(Arc::new(dataset.clone()), &refs, &workspace, settings)
         .await
         .is_err());
     let held = workspace.reserve(workspace.limit()).await;
@@ -453,6 +453,64 @@ async fn explicit_lookup_parallelism_preserves_membership_and_admission() -> Res
         wait_released(&memory, Some(&reads)).await?;
         assert_eq!(workspace.reserved(), 0);
     }
+
+    // An indexed membership plan keeps its single output partition, but
+    // must still respect the explicit limit on simultaneous fragment reads.
+    use lance::index::DatasetIndexExt;
+    use lance_index::{
+        scalar::{BuiltinIndexType, ScalarIndexParams},
+        IndexType,
+    };
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BloomFilter,
+            Some("id_bloom".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter),
+            false,
+        )
+        .await?;
+    let reads = Arc::new(Reads {
+        slow_path: first_file,
+        delay: Duration::from_millis(50),
+        ..Default::default()
+    });
+    let memory = Arc::new(Accounting::default());
+    let base = Arc::new(
+        DatasetBuilder::from_uri(&uri)
+            .with_store_params(ObjectStoreParams {
+                object_store_wrapper: Some(Arc::new(Wrapper(reads.clone()))),
+                ..Default::default()
+            })
+            .with_session(Arc::new(
+                lance::session::Session::default().with_native_memory(memory.clone()),
+            ))
+            .load()
+            .await?,
+    );
+    let lookup = spec
+        .lookup_existing_with_parallelism(
+            base.clone(),
+            &refs,
+            &workspace,
+            TurnLookupParallelism {
+                task_partitions: 8,
+                fragment_readahead: 1,
+            },
+        )
+        .await?
+        .context("indexed lookup workspace not admitted")?;
+    assert!(lookup.observation().index_used);
+    assert_eq!(lookup.observation().scan_partitions, 1);
+    assert!(reads.slowed.load(Ordering::SeqCst));
+    assert_eq!(reads.peak_files.load(Ordering::SeqCst), 1);
+    for (key, expected) in refs.iter().zip(expected) {
+        assert_eq!(lookup.get(key), expected);
+    }
+    drop(lookup);
+    drop(base);
+    wait_released(&memory, Some(&reads)).await?;
+    assert_eq!(workspace.reserved(), 0);
     Ok(())
 }
 
