@@ -46,6 +46,14 @@ const FLUSH_LATENCY_BUCKETS: &[f64] = &[
     0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
 ];
 
+/// Resolve rare storage/WAL stalls across common request and retry deadlines.
+/// The generic 10s–60s bucket cannot distinguish a 30s attempt from a 60s wait.
+/// Apply only to these two metrics, without new labels on every write phase.
+const STORAGE_LATENCY_BUCKETS: &[f64] = &[
+    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0,
+    300.0, 600.0, 1800.0,
+];
+
 /// Coarser buckets (upper bounds, seconds) for long-running background jobs
 /// (compaction, WAL merge, index builds) whose latency can reach minutes.
 /// Without the extended tail every sample over 60s would fall into `+Inf`,
@@ -110,7 +118,6 @@ pub fn install_recorder() -> MetricsHandle {
         )
         .expect("request latency buckets are non-empty");
     for name in [
-        "rollout_wal_flush_duration_seconds",
         "rollout_memtable_flush_duration_seconds",
         "rollout_memtable_flush_phase_duration_seconds",
         "rollout_write_phase_duration_seconds",
@@ -118,6 +125,14 @@ pub fn install_recorder() -> MetricsHandle {
         builder = builder
             .set_buckets_for_metric(Matcher::Full(name.to_string()), FLUSH_LATENCY_BUCKETS)
             .expect("flush latency buckets are non-empty");
+    }
+    for name in [
+        "lance_object_store_request_duration_seconds",
+        "rollout_wal_flush_duration_seconds",
+    ] {
+        builder = builder
+            .set_buckets_for_metric(Matcher::Full(name.to_string()), STORAGE_LATENCY_BUCKETS)
+            .expect("storage latency buckets are non-empty");
     }
     for name in JOB_LATENCY_METRICS {
         builder = builder
@@ -450,6 +465,9 @@ mod tests {
         // sets render as true histograms rather than summaries.
         metrics::histogram!("http_request_duration_seconds").record(0.3);
         metrics::histogram!("master_task_duration_seconds").record(45.0);
+        for duration in [31.0, 76.0, 125.0] {
+            metrics::histogram!("lance_object_store_request_duration_seconds").record(duration);
+        }
 
         // Per-operation write-path metrics: add and flush must be separable, and
         // an add is separable by whether it flushed (they share one HTTP route,
@@ -624,6 +642,27 @@ mod tests {
                 );
             }
         }
+        for (bound, count) in [
+            ("30", 0),
+            ("45", 1),
+            ("60", 1),
+            ("90", 2),
+            ("120", 2),
+            ("180", 3),
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "lance_object_store_request_duration_seconds_bucket{{le=\"{bound}\"}} {count}"
+                )),
+                "storage timeout bands must remain distinct: {text}"
+            );
+            assert!(
+                text.lines().any(|line| line
+                    .starts_with("rollout_wal_flush_duration_seconds_bucket{")
+                    && line.contains(&format!("le=\"{bound}\""))),
+                "WAL flushes must use the same tail resolution: {text}"
+            );
+        }
         // Every application metric should carry HELP so a scrape is
         // interpretable without reading the source, and so Datadog's
         // OpenMetrics check can infer the right type.
@@ -664,13 +703,14 @@ mod tests {
         // discovered on an invoice. One observed write phase adds 16 series to
         // this fixture. Production has six fixed phase values (96 histogram
         // series); tokens, table names and cursor positions are never labels.
+        // Storage adds 22 series and WAL adds six finite buckets to this fixture.
         let series = text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
             .count();
         assert!(
-            series <= 189,
-            "metric cardinality regressed to {series} series (budget 189). Every series is a \
+            series <= 217,
+            "metric cardinality regressed to {series} series (budget 217). Every series is a \
              billed custom metric in Datadog — prefer a counter label over a histogram label."
         );
     }

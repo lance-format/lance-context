@@ -1302,6 +1302,7 @@ impl WalAppender {
         target: Option<&MemTableDataTarget>,
         generation: Option<u64>,
     ) -> Result<WalAppendResult> {
+        let append_started = Instant::now();
         validate_appender_batches(&batches)?;
         let wal_data = Bytes::from(serialize_appender_batches(
             &batches,
@@ -1312,11 +1313,16 @@ impl WalAppender {
         let wal_bytes = wal_data.len();
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
+        let serialization_duration = append_started.elapsed();
 
+        let lock_started = Instant::now();
         let mut next_pos = self.next_entry_position.lock().await;
+        let position_lock_duration = lock_started.elapsed();
+        let discovery_started = Instant::now();
         if next_pos.is_none() {
             *next_pos = Some(self.discover_next_position().await?);
         }
+        let position_discovery_duration = discovery_started.elapsed();
 
         // `conflicts` counts position races across the append; `io_attempts` is
         // the per-position retry budget for transient PUT failures. The latter
@@ -1324,6 +1330,7 @@ impl WalAppender {
         // `io_attempts == 0`, so it never carries across positions.
         let mut conflicts = 0;
         let mut io_attempts = 0;
+        let persistence_started = Instant::now();
         loop {
             let pos = next_pos.ok_or_else(|| {
                 Error::internal(format!(
@@ -1345,6 +1352,29 @@ impl WalAppender {
                     })?;
                     *next_pos = Some(next);
                     self.next_entry_position_hint.store(next, Ordering::SeqCst);
+                    let elapsed = append_started.elapsed();
+                    if elapsed >= Duration::from_secs(10) {
+                        // Correlate with writer-health logs by shard/epoch, without
+                        // putting table IDs, paths or payloads into metric labels.
+                        // Persistence includes retries, backoff and conflict/fence
+                        // checks; it is not the duration of a single storage PUT.
+                        tracing::warn!(
+                            shard = %self.shard_id,
+                            writer_epoch = self.writer_epoch,
+                            generation,
+                            entry_position = pos,
+                            num_batches,
+                            wal_bytes,
+                            conflicts,
+                            io_retries = io_attempts,
+                            elapsed_seconds = elapsed.as_secs_f64(),
+                            serialization_seconds = serialization_duration.as_secs_f64(),
+                            position_lock_seconds = position_lock_duration.as_secs_f64(),
+                            position_discovery_seconds = position_discovery_duration.as_secs_f64(),
+                            persistence_seconds = persistence_started.elapsed().as_secs_f64(),
+                            "slow WAL append completed"
+                        );
+                    }
                     return Ok(WalAppendResult {
                         shard_id: self.shard_id,
                         entry_position: pos,
