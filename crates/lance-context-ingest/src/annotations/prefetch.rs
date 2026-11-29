@@ -1,5 +1,6 @@
 //! Read a small admitted prefix without advancing any application position.
 use super::*;
+use futures::{stream, StreamExt};
 use lance_context_wal::replication::runtime::client::payload_memory;
 
 const MAX_REQUESTS: usize = 8;
@@ -275,14 +276,22 @@ pub(super) async fn fetch(
     index: u64,
     meta: BatchMeta,
 ) -> Result<Option<Pending>> {
-    let Some(FetchedPayload {
+    let Some(payload) = fetch_payload(service, index, &meta, true).await? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_payload(service, index, meta, payload).await?))
+}
+
+async fn decode_payload(
+    service: &Service,
+    index: u64,
+    meta: BatchMeta,
+    FetchedPayload {
         body,
         capacity,
         reservation,
-    }) = fetch_payload(service, index, &meta, true).await?
-    else {
-        return Ok(None);
-    };
+    }: FetchedPayload,
+) -> Result<Pending> {
     let input_allocation = capacity.map(|capacity| (body.as_ptr() as usize, capacity));
     let ingress = &service.ingress;
     let schema = ingress.schema.clone();
@@ -293,33 +302,31 @@ pub(super) async fn fetch(
     let layout = ingress.layout.clone();
     let scope = ingress.scope.clone();
     let spec = ingress.turn_spec.clone();
-    Ok(Some(
-        service
-            .shared
-            .phases
-            .measure(Phase::AnnotationDecode, async {
-                tokio::task::spawn_blocking(move || -> Result<Pending> {
-                    let decoded = if single_body::is_schema(&schema) {
-                        single_body::decode(body, schema, max_rows, value_bytes)?
-                    } else if mixed {
-                        mixed::wire::decode(body, schema, max_rows, value_bytes)?
-                    } else {
-                        mixed::Decoded::Patches(wire::decode(body, schema, max_rows, value_bytes)?)
-                    };
-                    decoded.validate_shard(shard, &layout, &scope.contract, spec.as_deref())?;
-                    Ok(Pending {
-                        index,
-                        meta,
-                        decoded,
-                        input_allocation,
-                        _reservation: reservation,
-                        keys_only: false,
-                    })
+    service
+        .shared
+        .phases
+        .measure(Phase::AnnotationDecode, async {
+            tokio::task::spawn_blocking(move || -> Result<Pending> {
+                let decoded = if single_body::is_schema(&schema) {
+                    single_body::decode(body, schema, max_rows, value_bytes)?
+                } else if mixed {
+                    mixed::wire::decode(body, schema, max_rows, value_bytes)?
+                } else {
+                    mixed::Decoded::Patches(wire::decode(body, schema, max_rows, value_bytes)?)
+                };
+                decoded.validate_shard(shard, &layout, &scope.contract, spec.as_deref())?;
+                Ok(Pending {
+                    index,
+                    meta,
+                    decoded,
+                    input_allocation,
+                    _reservation: reservation,
+                    keys_only: false,
                 })
-                .await?
             })
-            .await?,
-    ))
+            .await?
+        })
+        .await
 }
 
 /// Exact key count and conservative lookup-workspace charge of one record.
@@ -409,6 +416,15 @@ pub(super) async fn prepare(
         }
         let mut local_end = false;
         let mut keys_only = 0usize;
+        let mut parallelism = if service.owner_batch() { 2 } else { 1 };
+        let fetch_page = |entries: Vec<(u64, BatchMeta)>, parallelism| {
+            stream::iter(entries)
+                .map(
+                    |(index, meta)| async move { fetch_payload(service, index, &meta, true).await },
+                )
+                .buffered(parallelism)
+        };
+        let mut payloads = fetch_page(page.entries.clone(), parallelism);
         let stop = loop {
             if key_workspace >= key_limit {
                 // Includes an oversize head: it is applied as a head-only
@@ -433,6 +449,7 @@ pub(super) async fn prepare(
                 // Replace only after validation. On cancellation the old page
                 // and every admitted input remain available to this driver.
                 *page = next;
+                payloads = fetch_page(page.entries.clone(), parallelism);
                 local_end = at_end;
                 // One empty response ends this window, even if it advances
                 // past control/foreign records. Do not poll for future writes.
@@ -443,11 +460,21 @@ pub(super) async fn prepare(
             if meta.body_bytes > MAX_BODY_WINDOW_PAYLOAD_BYTES - bytes {
                 break PrefetchStop::ByteBound;
             }
-            // Decode workspace is transient and admitted by `fetch`, one
-            // record at a time; it is released below if the body is dropped.
-            let Some(mut next) = fetch(service, index, meta).await? else {
-                break PrefetchStop::Admission;
+            // Fetch in parallel but consume and decode only the first entry.
+            // A refused head can retry after releasing speculative tail memory.
+            let payload = payloads
+                .next()
+                .await
+                .context("missing prefetched payload")??;
+            let Some(payload) = payload else {
+                if parallelism == 1 {
+                    break PrefetchStop::Admission;
+                }
+                parallelism = 1;
+                payloads = fetch_page(page.entries.clone(), parallelism);
+                continue;
             };
+            let mut next = decode_payload(service, index, meta, payload).await?;
             let (n, w) = key_charge(service, &next)?;
             if key_workspace.saturating_add(w) > key_limit {
                 // The shared query would be refused by lookup admission.
@@ -477,6 +504,8 @@ pub(super) async fn prepare(
             queued.push_back(next);
             page.entries.remove(0);
         };
+        // At a window boundary, any unconsumed fetch still belongs to the page.
+        drop(payloads);
         {
             let mut observed = service.shared.body_lookups.lock().unwrap();
             observed
