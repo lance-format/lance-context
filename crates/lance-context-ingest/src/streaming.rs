@@ -243,12 +243,11 @@ impl StreamingProducer {
             transient: config.transient,
             stop: AtomicBool::new(false),
         });
-        let mut lanes = Vec::new();
-        let mut tasks = Vec::new();
+        let mut reserved = Vec::new();
+        let slot_bytes = max_bytes.saturating_mul(2);
         for (bucket, shard) in config.shards {
             for (index, lane) in shard.lanes.into_iter().enumerate() {
                 // One in-flight record: gathered rows plus their encoded body.
-                let slot_bytes = max_bytes.saturating_mul(2);
                 let mut reservation = config
                     .memory
                     .try_reserve(slot_bytes)?
@@ -262,14 +261,30 @@ impl StreamingProducer {
                     key: lane.key,
                     pending: Mutex::new(None),
                 });
-                tasks.push(tokio::spawn(lane::run(
-                    shared.clone(),
-                    slot.clone(),
-                    reservation,
-                )));
-                lanes.push(slot);
+                reserved.push((slot, reservation));
             }
         }
+        // Check shared capacity while all fixed slots are held. If spill
+        // cannot hold one maximum-sized record, the queue must fit it in RAM.
+        // Leave the queue's actual reservations to admission.
+        if config.spill_bytes < max_bytes as u64 {
+            let queue = config
+                .memory
+                .try_reserve(max_bytes)?
+                .context("queue record memory unavailable")?;
+            ensure!(
+                queue.bytes() >= max_bytes,
+                "undersized queue record reservation"
+            );
+        }
+        // No task owns a reservation until every startup check succeeds.
+        let (lanes, tasks) = reserved
+            .into_iter()
+            .map(|(slot, reservation)| {
+                let task = tokio::spawn(lane::run(shared.clone(), slot.clone(), reservation));
+                (slot, task)
+            })
+            .unzip();
         Ok(Self {
             shared,
             lanes,

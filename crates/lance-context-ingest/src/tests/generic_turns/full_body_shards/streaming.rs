@@ -53,15 +53,20 @@ impl Gate {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn terminal_applied_error_unblocks_fence_with_another_lane_pending() -> Result<()> {
-    tokio::time::timeout(DEADLINE, exercise_error(2)).await?
+    tokio::time::timeout(DEADLINE, exercise_lanes(2, false)).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_applied_retry_yields_the_only_request_permit() -> Result<()> {
-    tokio::time::timeout(DEADLINE, exercise_error(1)).await?
+    tokio::time::timeout(DEADLINE, exercise_lanes(1, false)).await?
 }
 
-async fn exercise_error(applied_parallelism: usize) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn producer_open_checks_queue_headroom_before_starting_lanes() -> Result<()> {
+    tokio::time::timeout(DEADLINE, exercise_lanes(2, true)).await?
+}
+
+async fn exercise_lanes(applied_parallelism: usize, check_headroom: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut definition = (*layout()).clone();
     definition.buckets = vec![10, 20];
@@ -180,6 +185,66 @@ async fn exercise_error(applied_parallelism: usize) -> Result<()> {
             },
         );
         owners.push((runtime, server));
+    }
+    if check_headroom {
+        let configured_record = lanes.values().next().unwrap().binding.max_record_bytes as usize;
+        let slot_bytes = 2 * configured_record;
+        for (pool_bytes, spill_bytes, expected_error) in [
+            (2 * slot_bytes, 0, Some("queue record memory unavailable")),
+            (slot_bytes, 0, Some("lane slot memory unavailable")),
+            (
+                2 * slot_bytes,
+                configured_record as u64 - 1,
+                Some("queue record memory unavailable"),
+            ),
+            (2 * slot_bytes + configured_record, 0, None),
+            (2 * slot_bytes, 2 * configured_record as u64, None),
+        ] {
+            let budget = MergeMemoryBudget::new(pool_bytes);
+            let shards = lanes
+                .iter()
+                .map(|(&bucket, shard)| {
+                    let lane = &shard.lanes[0];
+                    (
+                        bucket,
+                        ShardLanes {
+                            binding: shard.binding.clone(),
+                            lanes: vec![Lane {
+                                client: lane.client.clone(),
+                                key: lane.key,
+                            }],
+                        },
+                    )
+                })
+                .collect();
+            let opened = StreamingProducer::open(Config {
+                spec: spec.clone(),
+                limits: fixture::limits(),
+                layout: layout.clone(),
+                shards,
+                memory: Arc::new(Memory(budget.clone())),
+                buffer_ram_bytes: configured_record,
+                spill_dir: root.path().join("headroom-spill"),
+                spill_bytes,
+                applied_parallelism,
+                transient: Arc::new(|_| false),
+            });
+            match opened {
+                Ok(producer) => {
+                    producer.close().await?;
+                    assert!(expected_error.is_none(), "opened without queue headroom");
+                }
+                Err(error) => {
+                    assert_eq!(Some(error.to_string().as_str()), expected_error);
+                }
+            }
+            assert_eq!(budget.reserved(), 0, "producer leaked startup reservations");
+        }
+        for (runtime, server) in owners {
+            server.shutdown().await?;
+            drop(runtime);
+        }
+        return c.shutdown().await;
     }
     let clients: Vec<_> = lanes
         .iter()
