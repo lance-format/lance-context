@@ -80,7 +80,7 @@ impl Query {
                     self.service.shared.batch_metrics.lock().unwrap().lookup(
                         value.requested_keys,
                         value.elapsed_us,
-                        value.index_used || value.indexed_key_columns > 0,
+                        value.index_used,
                     );
                 }
                 let mut observed = self.service.shared.body_lookups.lock().unwrap();

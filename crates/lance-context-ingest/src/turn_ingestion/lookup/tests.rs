@@ -87,6 +87,11 @@ async fn composite_lookup_checks_exact_pairs_and_captured_snapshot() -> Result<(
         assert!(lookup.matches(&base));
         assert_eq!(lookup.observation().requested_keys, 3);
         assert_eq!(lookup.observation().scans_started, 1);
+        assert_eq!(
+            lookup.observation().native_scan_version,
+            Some(base.version_id())
+        );
+        assert_eq!(lookup.observation().index_used, indexed);
         // The per-column predicate also returns (s'1,c) and (other,a).
         // Neither can turn the missing composite pair (other,c) into a hit.
         assert_eq!(lookup.observation().projected_rows, 4);

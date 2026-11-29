@@ -68,6 +68,8 @@ pub struct TurnLookupObservation {
     /// Admission failures, errors and cancellation do not produce this count.
     pub history_misses: usize,
     pub scans_started: u64,
+    /// Captured Lance manifest version used by the native scan, if any.
+    pub native_scan_version: Option<u64>,
     pub projected_rows: u64,
     pub projected_array_bytes: u64,
     pub elapsed_us: u64,
@@ -352,6 +354,7 @@ impl TurnIngestionSpec {
             scan.scan_in_order(false);
         }
         observation.scans_started = 1;
+        observation.native_scan_version = Some(base.version_id());
         // The owner uses this lifetime only to observe overlap of two native
         // lookup futures. It carries no validity or publication authority.
         let _activity = NativeActivity::start(native_running);
