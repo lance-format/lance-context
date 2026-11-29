@@ -372,3 +372,104 @@ async fn exercise(case: Case) -> Result<()> {
     drop(proxy);
     c.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_refused_retry_recovers_only_exact_quorum_acceptance() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let root = tempfile::tempdir()?;
+        let mut cluster =
+            network::Cluster::open_signed(root.path(), annotation_publication::one_shard()).await?;
+        let storage = Storage::resolve(
+            root.path().join("turns.lance").to_str().unwrap().into(),
+            Default::default(),
+            Arc::new(lance::session::Session::default()),
+        )
+        .await?;
+        let limits = Limits::default();
+        annotation_publication::seed_contract(
+            &cluster,
+            &storage,
+            Service::contract(&binding(), &limits)?,
+        )
+        .await?;
+        let proxy = Proxy::open_append(&cluster, root.path(), false).await?;
+        proxy.disk_budget_appends.store(true, Ordering::SeqCst);
+        let direct = std::mem::replace(&mut cluster.client, proxy.client.clone());
+        let (service, driver) = connect(&cluster, &storage, &limits).await?;
+        let producer = producer(&service, 1).await?;
+        let input = Arc::new(
+            request(
+                &service,
+                &producer,
+                1,
+                wire(&limits, &["T"], 1, Some("reviewed"), 0, None)?,
+            )
+            .await?,
+        );
+        let reply = direct
+            .request_routed(Request::Append {
+                group: 10,
+                batch: input.batch.clone(),
+            })
+            .await?
+            .reply;
+        let Reply::Commit(Outcome::Committed(Applied::Accepted { index })) = reply else {
+            bail!("original append was not accepted: {reply:?}");
+        };
+
+        // Refusal by itself cannot acknowledge an unseen sequence or changes
+        // to the immutable request bytes.
+        for (sequence, status) in [(1, "changed"), (2, "reviewed")] {
+            let other = request(
+                &service,
+                &producer,
+                sequence,
+                wire(&limits, &["T"], 1, Some(status), 0, None)?,
+            )
+            .await?;
+            let result = service.commit(&other, Duration::from_secs(10)).await;
+            let Err(error) = result else {
+                bail!("disk-refused nonmatching request was acknowledged");
+            };
+            assert_eq!(
+                error.downcast_ref::<AppendFailure>(),
+                Some(&AppendFailure::DiskBudgetNotSubmitted)
+            );
+        }
+
+        let attempt = tokio::spawn({
+            let service = service.clone();
+            let input = input.clone();
+            async move { service.submit(&input, Duration::from_secs(30)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while proxy.dropped.load(Ordering::SeqCst) < 3 {
+                assert!(!attempt.is_finished());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !attempt.is_finished(),
+            "observed acceptance must still wait for apply"
+        );
+
+        let (stop, driver) = run(driver);
+        let completed = attempt.await??;
+        assert_eq!(completed.index, index);
+        assert_eq!(&completed.meta, input.meta());
+        assert_eq!(completed.result, MutationResult::Applied);
+        assert_eq!(proxy.dropped.load(Ordering::SeqCst), 3);
+        assert_eq!(proxy.appends.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy.append_requests.lock().unwrap().len(), 3);
+
+        stop.send(()).unwrap();
+        driver.await??;
+        drop(service);
+        cluster.client = direct;
+        drop(proxy);
+        cluster.shutdown().await
+    })
+    .await?
+}

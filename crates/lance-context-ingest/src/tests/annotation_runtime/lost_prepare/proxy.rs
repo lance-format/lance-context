@@ -59,6 +59,7 @@ pub(in crate::tests) struct Proxy {
     pub append_requests: RecordedAppends,
     pub unknown_appends: Arc<AtomicBool>,
     pub pending_capacity_appends: Arc<AtomicBool>,
+    pub disk_budget_appends: Arc<AtomicBool>,
     pub pause_append_retry: Arc<AtomicBool>,
     pub lose_append_retry_reply: Arc<AtomicBool>,
     pub closes: Arc<AtomicUsize>,
@@ -589,6 +590,7 @@ impl Proxy {
         let append_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let unknown_appends = Arc::new(AtomicBool::new(false));
         let pending_capacity_appends = Arc::new(AtomicBool::new(false));
+        let disk_budget_appends = Arc::new(AtomicBool::new(false));
         let pause_append_retry = Arc::new(AtomicBool::new(false));
         let lose_append_retry_reply = Arc::new(AtomicBool::new(false));
         let closes = Arc::new(AtomicUsize::new(0));
@@ -655,6 +657,7 @@ impl Proxy {
             let append_requests = append_requests.clone();
             let unknown_appends = unknown_appends.clone();
             let pending_capacity_appends = pending_capacity_appends.clone();
+            let disk_budget_appends = disk_budget_appends.clone();
             let pause_append_retry = pause_append_retry.clone();
             let lose_append_retry_reply = lose_append_retry_reply.clone();
             let closes = closes.clone();
@@ -698,6 +701,7 @@ impl Proxy {
             let append_requests = append_requests.clone();
             let unknown_appends = unknown_appends.clone();
             let pending_capacity_appends = pending_capacity_appends.clone();
+            let disk_budget_appends = disk_budget_appends.clone();
             let pause_append_retry = pause_append_retry.clone();
             let lose_append_retry_reply = lose_append_retry_reply.clone();
                             let closes = closes.clone();
@@ -735,6 +739,11 @@ impl Proxy {
                                     if hold && matches!(point, Point::Append { .. }) {
                                         let (_, _, _, meta): (WireScope, u32, u64, BatchMeta) = codec().reject_trailing_bytes().deserialize(&request.meta)?;
                                         append_requests.lock().unwrap().push((meta, request.body.clone()));
+                                        if disk_budget_appends.load(Ordering::SeqCst) {
+                                            dropped.fetch_add(1, Ordering::SeqCst);
+                                            request.reply(Reply::AppendNotSubmittedDiskBudget)?.write(&mut downstream).await?;
+                                            continue;
+                                        }
                                         if dropped.load(Ordering::SeqCst) > 0 {
                                             if pause_append_retry.swap(false, Ordering::SeqCst) {
                                                 committed.notify_one();
@@ -1003,6 +1012,7 @@ impl Proxy {
             append_requests,
             unknown_appends,
             pending_capacity_appends,
+            disk_budget_appends,
             pause_append_retry,
             lose_append_retry_reply,
             closes,
