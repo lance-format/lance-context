@@ -370,7 +370,7 @@ impl Runtime {
         spec: &crate::turn_ingestion::TurnIngestionSpec,
     ) -> Result<(Service, Self)> {
         let mut configuration = configuration;
-        Self::turn_defaults(&mut configuration, spec, &binding);
+        Self::turn_defaults(&mut configuration, spec, &binding, client.max_plan_source_bytes());
         // Address-domain BTree remaps and status indexes stay with the
         // consumer. Managed skipping indexes (ZoneMap, Bloom filter) are
         // withdrawn by a rewrite and rebuilt here.
@@ -408,8 +408,30 @@ impl Runtime {
         configuration: &mut Configuration,
         spec: &crate::turn_ingestion::TurnIngestionSpec,
         binding: &TableBinding,
+        max_plan_source_bytes: u64,
     ) {
         let publication = &mut configuration.publication;
+        // Large write fragments: accumulate committed source (keys only in
+        // RAM, survivor lists spilled to the PVC by the owner batch) up to
+        // ~384 MiB or 60 s, then publish ONE (session_id, id)-sorted
+        // fragment. Bounded by the WAL plan cap and the publication budget
+        // (3 x source); explicit larger settings are kept.
+        let budget = configuration.publication_budget.limit();
+        let plan_cap = usize::try_from(max_plan_source_bytes).unwrap_or(usize::MAX);
+        for target in [384usize << 20, 256 << 20, 128 << 20] {
+            let target = target.min(plan_cap);
+            if target <= publication.max_source_bytes {
+                break;
+            }
+            if target >= binding.max_record_bytes as usize && target.saturating_mul(3) <= budget {
+                publication.max_source_bytes = target;
+                publication.min_source_bytes = target;
+                if publication.max_batch_wait < Duration::from_secs(60) {
+                    publication.max_batch_wait = Duration::from_secs(60);
+                }
+                break;
+            }
+        }
         // Batch Turns publications by default. With min_source_bytes = 0 every
         // driver turn froze a tiny generation (~56 records, ~90 KB fragments),
         // so fragments, maintenance and RPC round trips scaled with records.

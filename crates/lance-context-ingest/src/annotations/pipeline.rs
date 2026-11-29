@@ -26,12 +26,21 @@ impl Query {
         speculative: bool,
     ) -> Result<Option<Self>> {
         let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut bytes = 0u64;
         for record in std::iter::once(head).chain(tail) {
             let mixed::Decoded::Creates { rows, .. } = &record.decoded else {
                 bail!("immutable body cannot contain patches")
             };
-            keys.extend(rows.iter().map(|row| row.turn.as_str()));
+            // A replay repeats the same turn across records of one window;
+            // dedupe here so duplicates neither inflate the lookup workspace
+            // (forcing the head-only fallback and a SECOND lookup) nor the
+            // IN-list of the indexed scan.
+            for row in rows {
+                if seen.insert(row.turn.as_str()) {
+                    keys.push(row.turn.as_str());
+                }
+            }
             bytes = bytes.saturating_add(record.meta.body_bytes);
         }
         let Some(mut prepared) = service.prepare_body_lookup(&keys)? else {
