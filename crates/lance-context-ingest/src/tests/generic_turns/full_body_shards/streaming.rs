@@ -53,10 +53,15 @@ impl Gate {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn terminal_applied_error_unblocks_fence_with_another_lane_pending() -> Result<()> {
-    tokio::time::timeout(DEADLINE, exercise_error()).await?
+    tokio::time::timeout(DEADLINE, exercise_error(2)).await?
 }
 
-async fn exercise_error() -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_applied_retry_yields_the_only_request_permit() -> Result<()> {
+    tokio::time::timeout(DEADLINE, exercise_error(1)).await?
+}
+
+async fn exercise_error(applied_parallelism: usize) -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut definition = (*layout()).clone();
     definition.buckets = vec![10, 20];
@@ -189,7 +194,7 @@ async fn exercise_error() -> Result<()> {
         buffer_ram_bytes: 8 << 20,
         spill_dir: root.path().join("stream-spill"),
         spill_bytes: 0,
-        applied_parallelism: 2,
+        applied_parallelism,
         transient: Arc::new(|err| {
             err.downcast_ref::<AppendResponseError>()
                 .is_some_and(|err| err.code == "applied_pending")
@@ -237,6 +242,15 @@ async fn exercise_error() -> Result<()> {
             });
         }
         assert_eq!(applied.awaiting, expected);
+        if applied_parallelism == 1 {
+            // The first lane's backoff has elapsed, but the second lane still
+            // holds the only permit while its response is paused.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), pending_entered.notified())
+                    .await
+                    .is_err()
+            );
+        }
         applied_gate.resume.notify_one();
         Ok::<(), anyhow::Error>(())
     };
