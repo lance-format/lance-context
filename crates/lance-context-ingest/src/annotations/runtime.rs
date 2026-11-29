@@ -370,7 +370,7 @@ impl Runtime {
         spec: &crate::turn_ingestion::TurnIngestionSpec,
     ) -> Result<(Service, Self)> {
         let mut configuration = configuration;
-        Self::turn_defaults(&mut configuration, spec, &binding, client.max_plan_source_bytes());
+        Self::turn_defaults(&mut configuration, spec, &binding);
         // Address-domain BTree remaps and status indexes stay with the
         // consumer. Managed skipping indexes (ZoneMap, Bloom filter) are
         // withdrawn by a rewrite and rebuilt here.
@@ -402,72 +402,27 @@ impl Runtime {
     /// every newly published fragment (`min_rows = 1`), and to compaction
     /// sorted by (routing column, key). Targets fresh tables; there is no
     /// migration path for tables written under another layout.
-    /// Applied only to options the caller left unset, and only when the
-    /// publication budget covers the shared index workspace.
+    /// Indexing requires enough publication budget. Publication batch limits
+    /// and wait times are owned by the caller and remain unchanged.
     fn turn_defaults(
         configuration: &mut Configuration,
         spec: &crate::turn_ingestion::TurnIngestionSpec,
         binding: &TableBinding,
-        max_plan_source_bytes: u64,
     ) {
         let publication = &mut configuration.publication;
-        // Large write fragments: accumulate committed source (keys only in
-        // RAM, survivor lists spilled to the PVC by the owner batch) up to
-        // ~384 MiB or 60 s, then publish ONE (session_id, id)-sorted
-        // fragment. Bounded by the WAL plan cap and the publication budget
-        // (3 x source); explicit larger settings are kept.
-        let budget = configuration.publication_budget.limit();
-        let plan_cap = usize::try_from(max_plan_source_bytes).unwrap_or(usize::MAX);
-        for target in [384usize << 20, 256 << 20, 128 << 20] {
-            let target = target.min(plan_cap);
-            if target <= publication.max_source_bytes {
-                break;
-            }
-            if target >= binding.max_record_bytes as usize && target.saturating_mul(3) <= budget {
-                publication.max_source_bytes = target;
-                publication.min_source_bytes = target;
-                if publication.max_batch_wait < Duration::from_secs(60) {
-                    publication.max_batch_wait = Duration::from_secs(60);
-                }
-                break;
-            }
-        }
-        // Batch Turns publications by default. With min_source_bytes = 0 every
-        // driver turn froze a tiny generation (~56 records, ~90 KB fragments),
-        // so fragments, maintenance and RPC round trips scaled with records.
-        // Accumulate up to the WAL plan cap (max_source_bytes) or 5 s, and
-        // raise the record cap to the protocol limit when the publication
-        // budget covers the larger workspace. Explicit settings are kept.
-        if publication.min_source_bytes == 0 {
-            publication.min_source_bytes = publication.max_source_bytes;
-        }
-        if publication.max_batch_wait <= Duration::from_secs(1) {
-            publication.max_batch_wait = Duration::from_secs(5);
-        }
-        let budget = configuration.publication_budget.limit();
-        for records in [p::MAX_INPUTS, 1024, 512, 256] {
-            if records <= publication.max_records {
-                break;
-            }
-            // Workspace for `records` max-row records within the byte cap.
-            let rows = records
-                .saturating_mul(binding.max_rows as usize)
-                .saturating_mul(64);
-            if publication.max_source_bytes.saturating_mul(3).saturating_add(rows) <= budget {
-                publication.max_records = records;
-                break;
-            }
-        }
         // Compact small publications into large fragments (target 256-512 MiB)
         // when the publication budget can hold the compaction workspace
         // (6 x target + 12 x record). Never shrink an explicit larger target.
         if let Some(compaction) = publication.compaction.as_mut() {
+            let budget = configuration.publication_budget.limit();
             let record = binding.max_record_bytes as usize;
             for target in [512usize << 20, 384 << 20, 256 << 20, 128 << 20] {
                 if target <= compaction.target_file_bytes {
                     break;
                 }
-                let workspace = target.saturating_mul(6).saturating_add(record.saturating_mul(12));
+                let workspace = target
+                    .saturating_mul(6)
+                    .saturating_add(record.saturating_mul(12));
                 if workspace <= budget {
                     compaction.target_file_bytes = target;
                     break;

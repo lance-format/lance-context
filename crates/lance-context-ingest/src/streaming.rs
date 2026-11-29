@@ -54,6 +54,8 @@ mod buffer;
 pub mod key_cache;
 mod lane;
 mod metrics;
+#[cfg(test)]
+mod pending_tests;
 
 use buffer::Buffer;
 pub use key_cache::AppliedKeyCache;
@@ -92,7 +94,8 @@ pub struct Config {
     /// Concurrent `/applied` waits at a fence.
     pub applied_parallelism: usize,
     pub transient: Transient,
-    /// Optional applied-key cache consulted while splitting turns.
+    /// Optional applied-key cache consulted while splitting turns. One live
+    /// producer owns its pending keys; warmup and proof can share the cache.
     pub key_cache: Option<Arc<AppliedKeyCache>>,
     /// Bound of the in-flight (pending) key layer in keys; 0 disables it.
     /// Its RAM is charged to `memory`.
@@ -201,6 +204,7 @@ pub struct StreamingProducer {
     // Serializes send/fence so per-shard buffer order is the caller's order.
     sender: tokio::sync::Mutex<()>,
     applied_parallelism: usize,
+    _pending_writer: Option<key_cache::PendingWriter>,
 }
 
 impl StreamingProducer {
@@ -235,6 +239,16 @@ impl StreamingProducer {
             config.buffer_ram_bytes >= max_bytes,
             "buffer RAM budget below one record"
         );
+        // Claim the cache before opening the spill directory, which can
+        // discard leftovers from an earlier producer.
+        let pending_writer = if let Some(cache) = &config.key_cache {
+            for (bucket, shard) in &config.shards {
+                cache.check_binding(*bucket, &shard.binding, &config.spec)?;
+            }
+            Some(cache.attach_pending_writer(config.memory.clone(), config.pending_keys)?)
+        } else {
+            None
+        };
         let metrics = Arc::new(Metrics::default());
         let buffer = Buffer::new(
             config.memory.clone(),
@@ -245,14 +259,6 @@ impl StreamingProducer {
         )?;
         for bucket in config.shards.keys() {
             buffer.register(*bucket);
-        }
-        if let Some(cache) = &config.key_cache {
-            for (bucket, shard) in &config.shards {
-                cache.check_binding(*bucket, &shard.binding, &config.spec)?;
-            }
-            if config.pending_keys > 0 {
-                cache.attach_pending_pool(config.memory.clone(), config.pending_keys);
-            }
         }
         let key_columns = config.spec.primary_key().to_vec();
         let shared = Arc::new(Shared {
@@ -304,6 +310,7 @@ impl StreamingProducer {
             tasks,
             sender: tokio::sync::Mutex::new(()),
             applied_parallelism: config.applied_parallelism,
+            _pending_writer: pending_writer,
         })
     }
 
@@ -381,7 +388,9 @@ impl StreamingProducer {
         for (&i, hit) in lookup.iter().zip(found) {
             drop[i] |= hit;
         }
-        self.shared.metrics.key_hits(pending_hits, applied_hits, dups);
+        self.shared
+            .metrics
+            .key_hits(pending_hits, applied_hits, dups);
         let dropped = pending_hits + applied_hits + dups;
         if dropped == 0 {
             return Ok((batch, Some(keys)));
@@ -394,7 +403,10 @@ impl StreamingProducer {
             .filter(|(_, d)| !**d)
             .map(|(k, _)| k)
             .collect();
-        Ok((arrow_select::filter::filter_record_batch(&batch, &keep)?, Some(kept)))
+        Ok((
+            arrow_select::filter::filter_record_batch(&batch, &keep)?,
+            Some(kept),
+        ))
     }
 
     fn route(&self, batch: &RecordBatch) -> Result<BTreeMap<u32, UInt32Array>> {
