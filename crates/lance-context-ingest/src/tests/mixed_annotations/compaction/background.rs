@@ -60,6 +60,67 @@ async fn background_compaction_keeps_draining_and_rebases_over_new_turns() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_compaction_write_failure_keeps_data_publication_alive() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let root = tempfile::tempdir()?;
+        let c =
+            network::Cluster::open_signed(root.path(), annotation_publication::one_shard()).await?;
+        let faults = Arc::new(fault_store::Faults::default());
+        let narrow =
+            fault_store::storage(&root.path().join("annotations.lance"), faults.clone()).await?;
+        let body = storage(root.path(), "body.lance").await?;
+        fragmented(&c, &narrow, &body).await?;
+        let (a, mut runtime) = compact_owner(&c, &narrow, &body).await?;
+
+        let (entered, resume) = faults.pause_data_write();
+        while runtime.compaction_preparation_finished_for_test().is_none() {
+            runtime.publish_once_for_test().await?;
+        }
+        entered.await?;
+        let producer = producer(&a, 2).await?;
+        let mut result = None;
+        for sequence in 1..=4 {
+            let id = format!("after-write-failure-{sequence}");
+            let input = request(
+                &a,
+                &producer,
+                sequence,
+                encoded(create(&[&id], &["s"], &[9])?)?,
+            )
+            .await?;
+            result = Some(submit(&mut runtime, &a, input).await?);
+        }
+        let result = result.unwrap();
+        assert_eq!(a.source_observation().records, 4);
+        assert!(a.observation().await.0.materialized < result.index);
+
+        // Closing the fault gate fails this one native write after its file
+        // has been created. The rewrite never claimed a catalog plan.
+        drop(resume);
+        while runtime.compaction_preparation_finished_for_test() == Some(false) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            runtime.compaction_preparation_finished_for_test(),
+            Some(true)
+        );
+        runtime.publish_once_for_test().await?;
+        assert_eq!(a.observation().await.0.materialized, result.index);
+        assert!(annotation_publication::state(&c)
+            .await?
+            .progress
+            .pending
+            .is_none());
+        let (stop, task) = annotation_runtime::run_owner(runtime);
+        check(&a, "after-write-failure-4", "s", 9, "pending", None).await?;
+        stop.send(()).unwrap();
+        task.await??;
+        c.shutdown().await
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_compaction_discards_changed_fragments_and_collects_unused_output() -> Result<()>
 {
     tokio::time::timeout(Duration::from_secs(90), exercise(true, false)).await?

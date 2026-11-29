@@ -47,18 +47,24 @@ impl Publisher {
             )
             .await?;
             let version = current.version_id();
-            let Some(ready) = self
+            let ready = match self
                 .compaction_preparation
                 .take()
                 .unwrap()
                 .finish(current)
-                .await?
-            else {
-                // A field update changed a source fragment. Do not publish the
-                // stale rewrite. The next eligible rewrite uses the existing
-                // serial path so continuous updates cannot starve compaction.
-                self.compaction_retry_serial = true;
-                return Ok(false);
+                .await
+            {
+                Ok(Some(ready)) => ready,
+                outcome => {
+                    if outcome.is_err() {
+                        eprintln!("background annotation compaction failed before planning");
+                    }
+                    // This rewrite has no catalog plan. Leave its output
+                    // unselected and let the next eligible turn use the
+                    // existing serial compaction path.
+                    self.compaction_retry_serial = true;
+                    return Ok(false);
+                }
             };
             self.catalog
                 .record_plan(p::Plan {
