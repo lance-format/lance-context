@@ -370,7 +370,12 @@ impl Runtime {
         spec: &crate::turn_ingestion::TurnIngestionSpec,
     ) -> Result<(Service, Self)> {
         let mut configuration = configuration;
-        Self::turn_defaults(&mut configuration, spec, &binding, client.max_plan_source_bytes());
+        Self::turn_defaults(
+            &mut configuration,
+            spec,
+            &binding,
+            client.max_plan_source_bytes(),
+        );
         // Address-domain BTree remaps and status indexes stay with the
         // consumer. Managed skipping indexes (ZoneMap, Bloom filter) are
         // withdrawn by a rewrite and rebuilt here.
@@ -453,7 +458,12 @@ impl Runtime {
             let rows = records
                 .saturating_mul(binding.max_rows as usize)
                 .saturating_mul(64);
-            if publication.max_source_bytes.saturating_mul(3).saturating_add(rows) <= budget {
+            if publication
+                .max_source_bytes
+                .saturating_mul(3)
+                .saturating_add(rows)
+                <= budget
+            {
                 publication.max_records = records;
                 break;
             }
@@ -467,7 +477,9 @@ impl Runtime {
                 if target <= compaction.target_file_bytes {
                     break;
                 }
-                let workspace = target.saturating_mul(6).saturating_add(record.saturating_mul(12));
+                let workspace = target
+                    .saturating_mul(6)
+                    .saturating_add(record.saturating_mul(12));
                 if workspace <= budget {
                     compaction.target_file_bytes = target;
                     break;
