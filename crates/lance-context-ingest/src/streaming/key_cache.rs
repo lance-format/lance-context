@@ -91,8 +91,13 @@ pub fn key(scope: &[u8; 16], values: &[&str]) -> Key {
     hasher.digest128()
 }
 
-/// Keys of every row, from the named UTF8 key columns in order.
-fn batch_keys(scope: &[u8; 16], batch: &RecordBatch, columns: &[String]) -> Result<Vec<Key>> {
+/// Keys in the requested row order, from the named UTF8 key columns.
+fn batch_keys(
+    scope: &[u8; 16],
+    batch: &RecordBatch,
+    columns: &[String],
+    rows: impl Iterator<Item = usize>,
+) -> Result<Vec<Key>> {
     let arrays = columns
         .iter()
         .map(|name| {
@@ -105,7 +110,7 @@ fn batch_keys(scope: &[u8; 16], batch: &RecordBatch, columns: &[String]) -> Resu
         })
         .collect::<Result<Vec<_>>>()?;
     let mut values = Vec::with_capacity(arrays.len());
-    Ok((0..batch.num_rows())
+    Ok(rows
         .map(|row| {
             values.clear();
             values.extend(arrays.iter().map(|array| array.value(row)));
@@ -329,7 +334,23 @@ impl AppliedKeyCache {
         batch: &RecordBatch,
         columns: &[String],
     ) -> Result<Vec<Key>> {
-        batch_keys(&self.scope(bucket)?.1, batch, columns)
+        batch_keys(&self.scope(bucket)?.1, batch, columns, 0..batch.num_rows())
+    }
+
+    /// Scoped keys at validated routing indices in the original Arrow batch.
+    pub(super) fn routed_keys(
+        &self,
+        bucket: u32,
+        batch: &RecordBatch,
+        columns: &[String],
+        rows: &[u32],
+    ) -> Result<Vec<Key>> {
+        batch_keys(
+            &self.scope(bucket)?.1,
+            batch,
+            columns,
+            rows.iter().map(|&row| row as usize),
+        )
     }
 
     /// Refuse a producer shard whose binding or spec is not this cache's scope.
@@ -837,7 +858,7 @@ impl AppliedKeyCache {
                     return Ok(());
                 }
                 let bytes = batch.get_array_memory_size() as u64;
-                let keys = batch_keys(&digest, &batch, key_columns)?;
+                let keys = batch_keys(&digest, &batch, key_columns, 0..batch.num_rows())?;
                 self.insert(&keys, Reason::Warm)?;
                 rows += keys.len() as u64;
                 read_bytes += bytes;
