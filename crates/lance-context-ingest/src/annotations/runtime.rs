@@ -796,7 +796,9 @@ impl Publisher {
             let source = self.service.source_observation();
             if source.records == 0 {
                 self.batch_started = None;
-                self.idle = true;
+                // An empty window with a latched pressure marker must keep the
+                // short poll: waiting on that already-true marker returns at once.
+                self.idle = self.service.apply_backpressure().is_none();
                 return Ok(());
             }
             let started = self
