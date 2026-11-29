@@ -116,17 +116,18 @@ impl Owner {
                 outcome: "not_submitted",
             });
         }
-        if operation.is_write() {
-            self.service
-                .check_owner(&self.authority)
-                .await
-                .map_err(|_| {
-                    Failure::unavailable("annotation_owner_unavailable", "not_submitted")
-                })?;
-        }
-        let options = &self.gate.0.options;
-        let mut reservation = None;
-        let response = if matches!(operation, Operation::Update) {
+        let check_apply_capacity = |commit_ack: bool| -> HttpResult<()> {
+            // Commit-ack requests are bounded by WAL capacity rather than the
+            // owner's Applied window.
+            if !commit_ack && self.service.apply_backpressure().is_some() {
+                return Err(Failure::unavailable(
+                    "annotation_apply_capacity",
+                    "not_submitted",
+                ));
+            }
+            Ok(())
+        };
+        let update = if matches!(operation, Operation::Update) {
             let (producer, sequence) = producer(ingress, &self.gate.0.keys, &request)?;
             let commit_ack = match request.headers().get_all(ACK_MODE).iter().count() {
                 0 => false,
@@ -138,17 +139,26 @@ impl Owner {
                 ingress.scope.contract.max_record_bytes as usize,
                 ARROW_FILE,
             )?;
-            // A stalled applier cannot make another proposal immediately
-            // visible. Refuse this attempt before receiving or appending it,
-            // while keeping reads and control requests available.
-            // Commit-ack requests do not wait for apply, so their backlog is
-            // bounded by the WAL's disk and pending-capacity refusals below.
-            if !commit_ack && self.service.apply_backpressure().is_some() {
-                return Err(Failure::unavailable(
-                    "annotation_apply_capacity",
-                    "not_submitted",
-                ));
-            }
+            // A local refusal does not consume the body or propose to the
+            // WAL, so it needs no owner quorum read.
+            check_apply_capacity(commit_ack)?;
+            Some((producer, sequence, commit_ack, length))
+        } else {
+            None
+        };
+        if operation.is_write() {
+            self.service
+                .check_owner(&self.authority)
+                .await
+                .map_err(|_| {
+                    Failure::unavailable("annotation_owner_unavailable", "not_submitted")
+                })?;
+        }
+        let options = &self.gate.0.options;
+        let mut reservation = None;
+        let response = if let Some((producer, sequence, commit_ack, length)) = update {
+            // Apply may have blocked while the owner check was in flight.
+            check_apply_capacity(commit_ack)?;
             let upload = if request.version() == axum::http::Version::HTTP_2 {
                 // A waiting stream can consume the connection receive window
                 // and prevent admitted uploads from finishing and freeing memory.
