@@ -38,7 +38,10 @@ use super::util::{
 
 use super::index::IndexStore;
 use super::memtable::batch_store::{BatchStore, StoredBatch};
-use super::observer::{WalObserver, WritePhase, WritePhaseGuard, WriteVisibilityProgress};
+use super::observer::{
+    FlushPhaseOutcome, WalAppendPhase, WalAppendPhaseGuard, WalObserver, WritePhase,
+    WritePhaseGuard, WriteVisibilityProgress, observe_wal_append_phase,
+};
 
 /// Key for storing writer epoch in Arrow IPC file schema metadata.
 pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
@@ -1193,6 +1196,7 @@ pub struct WalAppender {
     next_entry_position_hint: AtomicU64,
     /// Retry budget for transient persistence failures before self-fencing.
     retry: WalRetryConfig,
+    observer: Option<Arc<dyn WalObserver>>,
 }
 
 impl WalAppender {
@@ -1262,7 +1266,14 @@ impl WalAppender {
             next_entry_position: Mutex::new(None),
             next_entry_position_hint: AtomicU64::new(next_entry_position_hint_seed),
             retry,
+            observer: None,
         }
+    }
+
+    /// Attach an optional consumer observer without changing append semantics.
+    pub fn with_observer(mut self, observer: Option<Arc<dyn WalObserver>>) -> Self {
+        self.observer = observer;
+        self
     }
 
     /// Shard id.
@@ -1313,24 +1324,34 @@ impl WalAppender {
         generation: Option<u64>,
     ) -> Result<WalAppendResult> {
         let append_started = tokio::time::Instant::now();
-        validate_appender_batches(&batches)?;
-        let wal_data = Bytes::from(serialize_appender_batches(
-            &batches,
-            self.writer_epoch,
-            target,
-            generation,
-        )?);
+        let wal_data =
+            observe_wal_append_phase(self.observer.as_deref(), WalAppendPhase::Serialize, async {
+                validate_appender_batches(&batches)?;
+                serialize_appender_batches(&batches, self.writer_epoch, target, generation)
+                    .map(Bytes::from)
+            })
+            .await?;
         let wal_bytes = wal_data.len();
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
         let serialization_duration = append_started.elapsed();
 
         let lock_started = tokio::time::Instant::now();
+        let position_observation =
+            WalAppendPhaseGuard::new(self.observer.as_deref(), WalAppendPhase::PositionLock);
         let mut next_pos = self.next_entry_position.lock().await;
+        position_observation.finish(FlushPhaseOutcome::Ok);
         let position_lock_duration = lock_started.elapsed();
         let discovery_started = tokio::time::Instant::now();
         if next_pos.is_none() {
-            *next_pos = Some(self.discover_next_position().await?);
+            *next_pos = Some(
+                observe_wal_append_phase(
+                    self.observer.as_deref(),
+                    WalAppendPhase::PositionDiscovery,
+                    self.discover_next_position(),
+                )
+                .await?,
+            );
         }
         let position_discovery_duration = discovery_started.elapsed();
 
@@ -1341,106 +1362,113 @@ impl WalAppender {
         let mut conflicts = 0;
         let mut io_attempts = 0;
         let persistence_started = tokio::time::Instant::now();
-        loop {
-            let pos = next_pos.ok_or_else(|| {
-                Error::internal(format!(
-                    "missing cached WAL position for shard {}",
-                    self.shard_id
-                ))
-            })?;
-            match atomic_put(
-                self.object_store.as_ref(),
-                &self.wal_dir,
-                &wal_entry_filename(pos),
-                wal_data.clone(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    let next = pos.checked_add(1).ok_or_else(|| {
-                        Error::io(format!("WAL position overflow for shard {}", self.shard_id))
+        observe_wal_append_phase(
+            self.observer.as_deref(),
+            WalAppendPhase::Persist,
+            async {
+                loop {
+                    let pos = next_pos.ok_or_else(|| {
+                        Error::internal(format!(
+                            "missing cached WAL position for shard {}",
+                            self.shard_id
+                        ))
                     })?;
-                    *next_pos = Some(next);
-                    self.next_entry_position_hint.store(next, Ordering::SeqCst);
-                    let elapsed = append_started.elapsed();
-                    if elapsed >= Duration::from_secs(10) {
-                        // A shard/epoch can be shared by multiple datasets. The
-                        // fingerprint distinguishes them without logging raw paths
-                        // or putting dataset identities into metric labels.
-                        // Persistence includes retries, backoff and conflict/fence
-                        // checks; it is not the duration of a single storage PUT.
-                        tracing::warn!(
-                            dataset_fingerprint = %self.dataset_fingerprint,
-                            shard = %self.shard_id,
-                            writer_epoch = self.writer_epoch,
-                            generation,
-                            entry_position = pos,
-                            num_batches,
-                            wal_bytes,
-                            conflicts,
-                            io_retries = io_attempts,
-                            elapsed_seconds = elapsed.as_secs_f64(),
-                            serialization_seconds = serialization_duration.as_secs_f64(),
-                            position_lock_seconds = position_lock_duration.as_secs_f64(),
-                            position_discovery_seconds = position_discovery_duration.as_secs_f64(),
-                            persistence_seconds = persistence_started.elapsed().as_secs_f64(),
-                            "slow WAL append completed"
-                        );
+                    match atomic_put(
+                        self.object_store.as_ref(),
+                        &self.wal_dir,
+                        &wal_entry_filename(pos),
+                        wal_data.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let next = pos.checked_add(1).ok_or_else(|| {
+                                Error::io(format!("WAL position overflow for shard {}", self.shard_id))
+                            })?;
+                            *next_pos = Some(next);
+                            self.next_entry_position_hint.store(next, Ordering::SeqCst);
+                            let elapsed = append_started.elapsed();
+                            if elapsed >= Duration::from_secs(10) {
+                                // A shard/epoch can be shared by multiple datasets. The
+                                // fingerprint distinguishes them without logging raw paths
+                                // or putting dataset identities into metric labels.
+                                // Persistence includes retries, backoff and conflict/fence
+                                // checks; it is not the duration of a single storage PUT.
+                                tracing::warn!(
+                                    dataset_fingerprint = %self.dataset_fingerprint,
+                                    shard = %self.shard_id,
+                                    writer_epoch = self.writer_epoch,
+                                    generation,
+                                    entry_position = pos,
+                                    num_batches,
+                                    wal_bytes,
+                                    conflicts,
+                                    io_retries = io_attempts,
+                                    elapsed_seconds = elapsed.as_secs_f64(),
+                                    serialization_seconds = serialization_duration.as_secs_f64(),
+                                    position_lock_seconds = position_lock_duration.as_secs_f64(),
+                                    position_discovery_seconds = position_discovery_duration.as_secs_f64(),
+                                    persistence_seconds = persistence_started.elapsed().as_secs_f64(),
+                                    "slow WAL append completed"
+                                );
+                            }
+                            return Ok(WalAppendResult {
+                                shard_id: self.shard_id,
+                                entry_position: pos,
+                                num_batches,
+                                num_rows,
+                                wal_bytes,
+                            });
+                        }
+                        Err(AtomicPutError::AlreadyExists) => {
+                            self.check_fenced().await?; // surfaces a peer takeover as a typed fence
+                            // A slot we already failed to PUT is now occupied — ambiguous
+                            // (our lost-ack, or a peer). We can't advance-and-rewrite (would
+                            // duplicate) nor blindly accept it, so poison and let replay
+                            // reconcile on reopen.
+                            if io_attempts > 0 {
+                                return Err(Error::writer_poisoned(format!(
+                                    "WAL position {} for shard {} was taken after a failed PUT; \
+                                     in-memory state may diverge from the durable WAL, reopen to replay",
+                                    pos, self.shard_id
+                                )));
+                            }
+                            // First touch of this slot: an ordinary position conflict
+                            // (stale cursor, our own earlier entries, or contention).
+                            conflicts += 1;
+                            if conflicts >= MAX_APPEND_CREATE_CONFLICTS {
+                                return Err(Error::io(format!(
+                                    "WAL append for shard {} failed after {} conflicts",
+                                    self.shard_id, conflicts
+                                )));
+                            }
+                            if conflicts % APPEND_CONFLICT_REFRESH_INTERVAL == 0 {
+                                *next_pos = Some(self.discover_next_position().await?);
+                            } else {
+                                *next_pos = Some(pos.checked_add(1).ok_or_else(|| {
+                                    Error::io(format!("WAL position overflow for shard {}", self.shard_id))
+                                })?);
+                            }
+                        }
+                        Err(AtomicPutError::Other(error)) => {
+                            // A successor fence is terminal — don't waste the retry budget.
+                            self.check_fenced().await?;
+                            if io_attempts >= self.retry.max_retries {
+                                return Err(Error::writer_poisoned(format!(
+                                    "WAL persistence failed for shard {} at position {} after {} retries; \
+                                     in-memory state may diverge from the durable WAL, reopen to replay: {}",
+                                    self.shard_id, pos, self.retry.max_retries, error
+                                )));
+                            }
+                            io_attempts += 1;
+                            tokio::time::sleep(self.retry.backoff(io_attempts)).await;
+                            // Retry the same position (next_pos unchanged).
+                        }
                     }
-                    return Ok(WalAppendResult {
-                        shard_id: self.shard_id,
-                        entry_position: pos,
-                        num_batches,
-                        num_rows,
-                        wal_bytes,
-                    });
                 }
-                Err(AtomicPutError::AlreadyExists) => {
-                    self.check_fenced().await?; // surfaces a peer takeover as a typed fence
-                    // A slot we already failed to PUT is now occupied — ambiguous
-                    // (our lost-ack, or a peer). We can't advance-and-rewrite (would
-                    // duplicate) nor blindly accept it, so poison and let replay
-                    // reconcile on reopen.
-                    if io_attempts > 0 {
-                        return Err(Error::writer_poisoned(format!(
-                            "WAL position {} for shard {} was taken after a failed PUT; \
-                             in-memory state may diverge from the durable WAL, reopen to replay",
-                            pos, self.shard_id
-                        )));
-                    }
-                    // First touch of this slot: an ordinary position conflict
-                    // (stale cursor, our own earlier entries, or contention).
-                    conflicts += 1;
-                    if conflicts >= MAX_APPEND_CREATE_CONFLICTS {
-                        return Err(Error::io(format!(
-                            "WAL append for shard {} failed after {} conflicts",
-                            self.shard_id, conflicts
-                        )));
-                    }
-                    if conflicts % APPEND_CONFLICT_REFRESH_INTERVAL == 0 {
-                        *next_pos = Some(self.discover_next_position().await?);
-                    } else {
-                        *next_pos = Some(pos.checked_add(1).ok_or_else(|| {
-                            Error::io(format!("WAL position overflow for shard {}", self.shard_id))
-                        })?);
-                    }
-                }
-                Err(AtomicPutError::Other(error)) => {
-                    // A successor fence is terminal — don't waste the retry budget.
-                    self.check_fenced().await?;
-                    if io_attempts >= self.retry.max_retries {
-                        return Err(Error::writer_poisoned(format!(
-                            "WAL persistence failed for shard {} at position {} after {} retries; \
-                             in-memory state may diverge from the durable WAL, reopen to replay: {}",
-                            self.shard_id, pos, self.retry.max_retries, error
-                        )));
-                    }
-                    io_attempts += 1;
-                    tokio::time::sleep(self.retry.backoff(io_attempts)).await;
-                    // Retry the same position (next_pos unchanged).
-                }
-            }
-        }
+            },
+        )
+        .await
     }
 
     /// Check that this writer's epoch has not been fenced.
