@@ -64,7 +64,7 @@ uuid = { version = "1.20.0", features = ["v4", "v5", "v7"] }
 # emitted, without installing a process-global Prometheus exporter.
 metrics-util = { version = "0.19", default-features = false, features = ["debugging"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "test-util"] }
 
 [[example]]
 name = "annotation_column_update"
