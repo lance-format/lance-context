@@ -1180,6 +1180,8 @@ pub struct WalReadEntry {
 pub struct WalAppender {
     object_store: Arc<ObjectStore>,
     wal_dir: Path,
+    /// Stable log correlation across tables without emitting storage paths.
+    dataset_fingerprint: blake3::Hash,
     manifest_store: Arc<ShardManifestStore>,
     shard_id: Uuid,
     writer_epoch: u64,
@@ -1243,9 +1245,17 @@ impl WalAppender {
         next_entry_position_hint_seed: u64,
         retry: WalRetryConfig,
     ) -> Self {
+        // Frame the store prefix so different prefix/path splits cannot alias.
+        // Compute once per appender; never use this identity as a metric label.
+        let mut dataset_fingerprint = blake3::Hasher::new();
+        let store_prefix = object_store.store_prefix.as_bytes();
+        dataset_fingerprint.update(&(store_prefix.len() as u64).to_le_bytes());
+        dataset_fingerprint.update(store_prefix);
+        dataset_fingerprint.update(base_path.as_ref().as_bytes());
         Self {
             object_store,
             wal_dir: shard_wal_path(&base_path, &shard_id),
+            dataset_fingerprint: dataset_fingerprint.finalize(),
             manifest_store,
             shard_id,
             writer_epoch,
@@ -1354,11 +1364,13 @@ impl WalAppender {
                     self.next_entry_position_hint.store(next, Ordering::SeqCst);
                     let elapsed = append_started.elapsed();
                     if elapsed >= Duration::from_secs(10) {
-                        // Correlate with writer-health logs by shard/epoch, without
-                        // putting table IDs, paths or payloads into metric labels.
+                        // A shard/epoch can be shared by multiple datasets. The
+                        // fingerprint distinguishes them without logging raw paths
+                        // or putting dataset identities into metric labels.
                         // Persistence includes retries, backoff and conflict/fence
                         // checks; it is not the duration of a single storage PUT.
                         tracing::warn!(
+                            dataset_fingerprint = %self.dataset_fingerprint,
                             shard = %self.shard_id,
                             writer_epoch = self.writer_epoch,
                             generation,
