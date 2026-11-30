@@ -32,10 +32,12 @@ Existing correctness patches are retained as well:
   semantics change. Concurrent puts have independent observation tokens, and
   dropped futures are reported as abandoned rather than successful. This is
   diagnostic instrumentation, not a write-timeout fix.
-- mem_wal/wal.rs logs completed appends taking at least ten seconds, splitting
+- mem_wal/wal.rs logs successful appends taking at least ten seconds, splitting
   serialization, position-lock/discovery and the persistence loop. The latter
   includes retries/backoff and is not one Blob PUT. These logs add no storage
   requests or changes to WAL ordering, retry budgets, fencing or durable ACKs.
+  A cached BLAKE3 fingerprint of the length-framed store prefix and base path
+  distinguishes datasets sharing a shard without exposing raw storage paths.
 
 The 14.0.2 index plugin/schema API is retained: each queued generation carries
 its own index specifications. The close cancellation token remains effective
