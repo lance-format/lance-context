@@ -14,6 +14,7 @@ pub mod eligibility;
 pub mod error;
 pub mod executors;
 mod index_coverage;
+mod index_metrics;
 mod index_snapshot;
 mod index_sweep;
 pub mod legacy_retirement;

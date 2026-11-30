@@ -63,6 +63,7 @@ const JOB_LATENCY_BUCKETS: &[f64] = &[0.5, 2.0, 10.0, 30.0, 120.0, 600.0, 1800.0
 /// and so match no suffix rule, meaning without an explicit entry here they
 /// would fall back to the exporter's default summary rather than a histogram.
 const JOB_LATENCY_METRICS: &[&str] = &[
+    "master_index_phase_duration_seconds",
     "master_task_duration_seconds",
     "master_task_phase_duration_seconds",
     "master_merge_wal_worker_duration_seconds",
@@ -173,6 +174,31 @@ impl MetricsHandle {
 /// bucket per value.
 fn describe_metrics() {
     use metrics::{describe_counter, describe_gauge, describe_histogram, Unit};
+
+    describe_histogram!("master_index_phase_duration_seconds", Unit::Seconds,
+        "Elapsed index phase time, including success, error and cancelled local futures. Phases: prepare, commit_wait, commit, inline, snapshot.");
+    describe_counter!("master_index_phase_outcomes_total",
+        "Local index phase outcomes by fixed phase and outcome (success, error, cancelled). Cancellation does not establish a remote commit outcome.");
+    describe_gauge!(
+        "master_index_in_flight",
+        "Executing index phases on this Master, sampled every five seconds."
+    );
+    describe_gauge!("master_index_oldest_inflight_seconds", Unit::Seconds,
+        "Age of the oldest currently executing index phase; zero when idle. Age is not evidence that progress has stopped.");
+    describe_gauge!(
+        "master_index_metrics_timestamp_seconds",
+        Unit::Seconds,
+        "Unix timestamp of the last local index execution sample."
+    );
+    describe_gauge!("master_index_queue_depth", "Index tasks in the controller's observed shared queue, including blocked dependency chains. Use only with a fresh available queue snapshot; max across Masters, not sum.");
+    describe_gauge!("master_index_queue_oldest_age_seconds", Unit::Seconds,
+        "Age since enqueue of the oldest index task still in the observed queue, including dependencies and admission waits.");
+    describe_gauge!("master_index_queue_snapshot_available",
+        "One while the controller has a readable queue observation; zero on followers, reconnect, or malformed queue records.");
+    describe_gauge!("master_index_queue_observed_timestamp_seconds", Unit::Seconds,
+        "Unix timestamp of the last local informer queue sample; not an etcd linearizable-read timestamp.");
+    describe_counter!("master_index_sweep_skips_total",
+        "Coverage discovery skips by reason: cooldown, active_task, empty_base, covered. Not a current inventory or coverage percentage.");
 
     describe_histogram!(
         "http_request_duration_seconds",
@@ -450,6 +476,8 @@ mod tests {
         // sets render as true histograms rather than summaries.
         metrics::histogram!("http_request_duration_seconds").record(0.3);
         metrics::histogram!("master_task_duration_seconds").record(45.0);
+        metrics::histogram!("master_index_phase_duration_seconds", "phase" => "prepare")
+            .record(88.0);
 
         // Per-operation write-path metrics: add and flush must be separable, and
         // an add is separable by whether it flushed (they share one HTTP route,
@@ -520,6 +548,12 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains("test_counter_total 7"), "body: {text}");
+        assert!(
+            text.contains(
+                "master_index_phase_duration_seconds_bucket{phase=\"prepare\",le=\"120\"} 1"
+            ),
+            "minute-long index phases must not fall straight into the infinite bucket: {text}"
+        );
         assert!(text.contains("# TYPE test_expiring_gauge gauge\ntest_expiring_gauge 3913\n"));
         // Expiration is evaluated on every HTTP scrape: an earlier value must
         // not be retained by the recorder after the callback removes it.
