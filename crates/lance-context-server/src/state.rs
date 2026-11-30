@@ -1024,10 +1024,10 @@ impl AppState {
     ///
     /// This replaces the former one-timer-per-store model, which does not scale
     /// to hundreds of thousands of per-experiment datasets. On each tick the
-    /// sweeper snapshots the resident stores of every kind (the context map
-    /// and the LRUs) and folds each one's flushed MemWAL generations into its
-    /// base table, guarding every pass with a timeout so a wedged store cannot
-    /// stall the sweeper.
+    /// sweeper snapshots the *resident* stores of **every kind** (the context map
+    /// and LRUs) and folds each one's flushed MemWAL generations into its base
+    /// table, guarding every pass with a timeout so a wedged store cannot stall
+    /// the sweeper.
     ///
     /// Covering all kinds is not cosmetic: it previously visited only rollout
     /// stores, so a datagen store's generations accumulated forever and every
@@ -1103,9 +1103,9 @@ impl AppState {
     /// flushes each resident store on a fixed interval, bounding
     /// read-after-write latency while keeping the append path concurrent.
     ///
-    /// Rollout and generic stores default to a deferred seal and depend on this;
-    /// datagen seals on each append, so its pass is a no-op in steady state.
-    /// Context stores seal on each append and only join the cleanup sweeper.
+    /// Excludes context stores. Rollout and generic stores default to a
+    /// deferred seal and genuinely depend on this; datagen seals on each append,
+    /// so its pass is a no-op in steady state and is kept only for symmetry.
     ///
     /// For rollout and generic it also runs the count-triggered merge
     /// ([`sweeper::Sweepable::merge_if_due`]): the read-amplification bound

@@ -84,8 +84,8 @@ pub(crate) trait Sweepable: Clone + Send + Sync + 'static {
         Box::pin(async { Some(Ok(None)) })
     }
 
-    /// Merge a bounded prefix of pending generations into the base table;
-    /// returns how many were merged.
+    /// Fold **every** pending flushed generation into the base table; returns
+    /// how many were reclaimed.
     fn merge_wal(&self) -> impl std::future::Future<Output = Result<usize, String>> + Send;
 }
 

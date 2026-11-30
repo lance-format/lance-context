@@ -2207,8 +2207,9 @@ impl ContextStore {
         self.base.maybe_merge_own_shard().await
     }
 
-    /// Seal, then merge a bounded prefix of this instance's pending generations.
-    /// Runs independently of the count threshold. Returns how many were merged.
+    /// Seal, then fold **every** pending flushed generation into the base table.
+    /// The time half of the "time OR count" trigger, so deliberately not gated
+    /// by the count threshold. Returns the number of generations reclaimed.
     pub async fn cleanup_wal(&mut self) -> LanceResult<usize> {
         self.base.cleanup_own_shard().await
     }

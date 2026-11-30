@@ -173,10 +173,10 @@ pub struct ServerConfig {
     ///
     /// # Applies to every store kind, despite the name
     ///
-    /// The sweeper visits context, rollout, datagen and generic stores alike.
-    /// Every MemWAL-backed store accumulates generations, and only a merge
-    /// reclaims them. The `ROLLOUT_` prefix is historical: these variables predate
-    /// the other store kinds, and renaming them would silently break existing
+    /// The sweeper visits context, rollout, datagen and generic stores alike — every
+    /// MemWAL-backed store accumulates generations, and only a merge reclaims
+    /// them. The `ROLLOUT_` prefix is historical: these variables predate the
+    /// other store kinds, and renaming them would silently break existing
     /// deployment manifests for no functional gain.
     #[arg(long, env = "ROLLOUT_CLEANUP_INTERVAL_SECS", default_value = "0")]
     pub rollout_cleanup_interval_secs: u64,
@@ -189,9 +189,10 @@ pub struct ServerConfig {
     /// append path is what lets concurrent appends run without serializing
     /// behind a per-append seal. Default `30`.
     ///
-    /// Rollout and generic stores default to a deferred seal and depend on this;
-    /// datagen seals on each append, so its pass is a no-op in steady state.
-    /// Context stores seal on each append and only join the cleanup sweeper.
+    /// Applies to rollout, datagen and generic stores despite the `ROLLOUT_`
+    /// prefix. Rollout and generic stores default to a deferred
+    /// seal and depend on it; datagen seals on each append, so its pass is a
+    /// no-op in steady state.
     ///
     /// `0` disables periodic flush, leaving the cleanup sweeper
     /// (`ROLLOUT_CLEANUP_INTERVAL_SECS`) as the only thing that seals memtables
