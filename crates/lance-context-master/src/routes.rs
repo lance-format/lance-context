@@ -1031,6 +1031,10 @@ pub fn api_router() -> Router<Arc<MasterState>> {
             "/experiments/{name}/key-index-coverage",
             get(crate::index_coverage::handler),
         )
+        .route(
+            "/experiments/{name}/index-status",
+            get(crate::index_status::handler),
+        )
         .route("/experiments/{name}/records", get(list_experiment_records))
         .route("/experiments/{name}/query", post(query_experiment_sql))
         .route(
