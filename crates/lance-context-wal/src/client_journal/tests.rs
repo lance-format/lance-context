@@ -26,6 +26,63 @@ fn disk_admission_keeps_room_for_live_state_and_rewrite() {
     assert!(config.validate().is_ok());
 }
 
+#[tokio::test]
+async fn maximum_intent_survives_reopen_and_maintenance_at_minimum_workspace() -> Result<()> {
+    const BODY: usize = 8 << 20;
+    const PREFIX: usize = (32 << 10) + 4;
+    const INTENT: usize = BODY + PREFIX;
+    const BATCH: usize = INTENT + 128;
+    const SEGMENT: usize = 8 << 20;
+
+    let dir = tempfile::tempdir()?;
+    let settings = Settings {
+        linger_ms: 1,
+        batch_bytes: BATCH as u32,
+        queue_bytes: BATCH as u32,
+        state_bytes: INTENT as u32,
+        file_bytes: SEGMENT as u32,
+        log_bytes: (3 * INTENT + 4 * SEGMENT + 2 * BATCH) as u64,
+    };
+    // Keep each write close to its full on-disk size during maintenance.
+    let mut random = 0x1234_5678_u32;
+    let body = Bytes::from(
+        (0..BODY)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect::<Vec<_>>(),
+    );
+    let prefix = Bytes::from(vec![0x93; PREFIX]);
+    let (journal, empty) = Journal::open(dir.path(), b"maximum-intent", 1, settings.clone())?;
+    assert_eq!(empty, vec![None]);
+    journal.put(0, prefix.clone(), body.clone()).await?;
+    drop(journal);
+
+    let (journal, intents) = Journal::open(dir.path(), b"maximum-intent", 1, settings.clone())?;
+    let stored = intents[0].as_ref().expect("exact durable record");
+    assert_eq!(stored.len(), INTENT);
+    assert_eq!(&stored[..PREFIX], &prefix[..]);
+    assert_eq!(&stored[PREFIX..], &body[..]);
+    for generation in 0..12u8 {
+        journal
+            .put(0, Bytes::from(vec![generation; 16]), Bytes::new())
+            .await?;
+        journal.put(0, prefix.clone(), body.clone()).await?;
+    }
+    assert!(journal.statistics().maintenance_calls > 0);
+    journal
+        .put(0, Bytes::from_static(b"commit-receipt"), Bytes::new())
+        .await?;
+    drop(journal);
+
+    let (_, values) = Journal::open(dir.path(), b"maximum-intent", 1, settings)?;
+    assert_eq!(values[0].as_deref(), Some(b"commit-receipt".as_slice()));
+    Ok(())
+}
+
 #[test]
 fn relative_directory_reopens_and_missing_parent_does_not_create_ancestors() -> Result<()> {
     // Avoid changing the process-wide current directory while tests run.

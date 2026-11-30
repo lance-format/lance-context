@@ -183,14 +183,28 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
                             TaskKind::Compact => run_compaction(state, &task).await,
                             TaskKind::IndexId => {
                                 if let Some(tag) = &task.snapshot_tag {
-                                    let version =
-                                        crate::index_snapshot::prepare(state, &task.target, tag)
-                                            .await
-                                            .map_err(|error| error.to_string())?;
+                                    let version = state
+                                        .index_metrics
+                                        .observe(
+                                            crate::index_metrics::Phase::Snapshot,
+                                            crate::index_snapshot::prepare(
+                                                state,
+                                                &task.target,
+                                                tag,
+                                            ),
+                                        )
+                                        .await
+                                        .map_err(|error| error.to_string())?;
                                     snapshot_version = Some(version);
                                     Ok(format!("retained indexed version {version} as {tag}"))
                                 } else {
-                                    run_index_id(state, &task.target).await
+                                    state
+                                        .index_metrics
+                                        .observe(
+                                            crate::index_metrics::Phase::Inline,
+                                            run_index_id(state, &task.target),
+                                        )
+                                        .await
                                 }
                             }
                             TaskKind::Repair => run_repair(state, &claim).await,
@@ -863,6 +877,7 @@ async fn run_prepared_index(
     state: &Arc<MasterState>,
     claim: &mut TaskClaim,
 ) -> Result<String, String> {
+    use crate::index_metrics::Phase;
     crate::merge_capacity::phase("preparing_index");
     let uri = maintenance_uri(state, &claim.task.target).await?;
     let scope = lance_context_core::merge_write_scope::MergeWriteScope::with_preparation_authorizer(
@@ -871,48 +886,50 @@ async fn run_prepared_index(
     let began = std::time::Instant::now();
     tracing::info!(task = %claim.task.id, target = %claim.task.target,
         "index file preparation started without table ownership");
-    let prepared = {
-        let work = scope.run(async {
-            let store = crate::registered_store::open(state, &uri)
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::registered_store::prepare_indexes(&store, state.config.key_index_type)
-                .await
-                .map_err(|e| e.to_string())
-        });
-        tokio::select! {
-            result = work => result?,
-            error = watch_maintenance_preparation(state, claim, &scope) => return Err(error),
-        }
-    };
-    metrics::histogram!("master_index_phase_duration_seconds", "phase" => "prepare")
-        .record(began.elapsed().as_secs_f64());
+    let prepared = state
+        .index_metrics
+        .observe(Phase::Prepare, async {
+            let work = scope.run(async {
+                let store = crate::registered_store::open(state, &uri)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                crate::registered_store::prepare_indexes(&store, state.config.key_index_type)
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+            tokio::select! {
+                result = work => result,
+                error = watch_maintenance_preparation(state, claim, &scope) => Err(error),
+            }
+        })
+        .await?;
     tracing::info!(task = %claim.task.id, target = %claim.task.target,
         seconds = began.elapsed().as_secs_f64(), "index files ready; waiting for commit ownership");
-    let waiting = std::time::Instant::now();
     crate::merge_capacity::phase("waiting_maintenance_commit");
-    wait_for_maintenance_commit(state, claim).await?;
-    metrics::histogram!("master_index_phase_duration_seconds", "phase" => "commit_wait")
-        .record(waiting.elapsed().as_secs_f64());
-    crate::maintenance_execution::reconcile_previous(state, claim).await?;
-    let started = std::time::Instant::now();
-    let result = crate::maintenance_execution::run(state, claim, async {
-        let mut store = crate::registered_store::open(state, &uri)
+    state
+        .index_metrics
+        .observe(Phase::CommitWait, wait_for_maintenance_commit(state, claim))
+        .await?;
+    state
+        .index_metrics
+        .observe(Phase::Commit, async {
+            crate::maintenance_execution::reconcile_previous(state, claim).await?;
+            crate::maintenance_execution::run(state, claim, async {
+                let mut store = crate::registered_store::open(state, &uri)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                crate::registered_store::commit_prepared_indexes(&mut store, prepared)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "maintained {} key index on {} and existing BTree indexes (prepared outside write lock)",
+                    state.config.key_index_type.as_str(),
+                    store.key_column(),
+                ))
+            })
             .await
-            .map_err(|e| e.to_string())?;
-        crate::registered_store::commit_prepared_indexes(&mut store, prepared)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(format!(
-            "maintained {} key index on {} and existing BTree indexes (prepared outside write lock)",
-            state.config.key_index_type.as_str(),
-            store.key_column(),
-        ))
-    })
-    .await;
-    metrics::histogram!("master_index_phase_duration_seconds", "phase" => "commit")
-        .record(started.elapsed().as_secs_f64());
-    result
+        })
+        .await
 }
 
 /// Resolve registration independently of the table's schema or maintenance API.
@@ -1506,6 +1523,7 @@ async fn enqueue_buffered_merge_request(
 /// If no general-pool kinds are enabled, the returned handle is already done;
 /// the independent WAL and resident pools still run when enabled.
 pub fn spawn_scheduler(state: &Arc<MasterState>) -> JoinHandle<()> {
+    crate::index_metrics::spawn(state);
     crate::wal_tail::spawn(state);
     crate::planner::spawn(state);
     crate::executors::spawn(state);
