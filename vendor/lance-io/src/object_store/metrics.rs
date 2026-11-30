@@ -88,6 +88,10 @@ pub const METRIC_THROTTLE: &str = "lance_object_store_throttle_total";
 /// retries. This is a superset of [`METRIC_THROTTLE`]; 409 (conflict) is
 /// deliberately excluded so commit conflicts are not counted as retries.
 pub const METRIC_RETRYABLE: &str = "lance_object_store_retryable_responses_total";
+/// HTTP-service errors before a response is returned, labelled by bounded `kind`
+/// and `base`. Counts failed attempts, including those recovered by a retry; it
+/// does not assert that an error was retried or include later response-body errors.
+pub const METRIC_HTTP_ERRORS: &str = "lance_object_store_http_errors_total";
 /// Number of object store requests currently in flight, labelled by `operation`
 /// and `base`.
 pub const METRIC_IN_FLIGHT: &str = "lance_object_store_in_flight_requests";
@@ -225,6 +229,11 @@ pub fn describe_metrics() {
         METRIC_RETRYABLE,
         metrics::Unit::Count,
         "Total number of retryable responses (HTTP 5xx / 429 / 408) seen at the HTTP layer, by status and scheme."
+    );
+    metrics::describe_counter!(
+        METRIC_HTTP_ERRORS,
+        metrics::Unit::Count,
+        "HTTP-service errors before a response, including attempts recovered by retries, by kind and scheme. Excludes later response-body errors."
     );
     metrics::describe_gauge!(
         METRIC_IN_FLIGHT,
@@ -633,8 +642,8 @@ impl ObjectStoreMetricsExt for Arc<dyn object_store::ObjectStore> {
 mod http {
     use super::*;
     use object_store::client::{
-        ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse,
-        HttpService, ReqwestConnector,
+        ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
+        HttpResponse, HttpService, ReqwestConnector,
     };
 
     /// An [`HttpConnector`] that records throttle and retryable responses
@@ -655,6 +664,16 @@ mod http {
             }
             for status in [408, 429].into_iter().chain(500..600) {
                 metrics::counter!(METRIC_RETRYABLE, status_labels(&base, status)).increment(0);
+            }
+            for kind in [
+                "connect",
+                "request",
+                "timeout",
+                "interrupted",
+                "decode",
+                "unknown",
+            ] {
+                metrics::counter!(METRIC_HTTP_ERRORS, error_labels(&base, kind)).increment(0);
             }
             Self {
                 base,
@@ -682,7 +701,17 @@ mod http {
     #[async_trait::async_trait]
     impl HttpService for MeteringHttpService {
         async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-            let response = self.inner.execute(req).await?;
+            let response = self.inner.execute(req).await.inspect_err(|error| {
+                let kind = match error.kind() {
+                    HttpErrorKind::Connect => "connect",
+                    HttpErrorKind::Request => "request",
+                    HttpErrorKind::Timeout => "timeout",
+                    HttpErrorKind::Interrupted => "interrupted",
+                    HttpErrorKind::Decode => "decode",
+                    _ => "unknown",
+                };
+                metrics::counter!(METRIC_HTTP_ERRORS, error_labels(&self.base, kind)).increment(1);
+            })?;
             let status = response.status().as_u16();
             // Each attempt that object_store may retry is recorded with its
             // numeric status. Throttles (429 / 503) are a distinct, narrower
@@ -709,6 +738,12 @@ mod http {
         labels
     }
 
+    fn error_labels(base: &str, kind: &'static str) -> Vec<metrics::Label> {
+        let mut labels = vec![metrics::Label::new("kind", kind)];
+        labels.extend(base_labels(base_label_mode(), base));
+        labels
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -728,6 +763,98 @@ mod http {
                     .status(self.status)
                     .body(HttpResponseBody::from(Bytes::new()))
                     .unwrap())
+            }
+        }
+
+        #[derive(Debug)]
+        struct ErrorService(HttpErrorKind);
+
+        #[async_trait::async_trait]
+        impl HttpService for ErrorService {
+            async fn call(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+                Err(HttpError::new(
+                    self.0,
+                    std::io::Error::other("original transport error"),
+                ))
+            }
+        }
+
+        #[test]
+        fn transport_errors_survive_successful_recovery_without_changing_errors() {
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let counter = |kind: &str| {
+                snapshotter
+                    .snapshot()
+                    .into_vec()
+                    .into_iter()
+                    .find_map(|(key, _, _, value)| {
+                        let labels: std::collections::HashMap<_, _> = key
+                            .key()
+                            .labels()
+                            .map(|label| (label.key(), label.value()))
+                            .collect();
+                        if key.key().name() == METRIC_HTTP_ERRORS
+                            && labels.get("base") == Some(&"az")
+                            && labels.get("kind") == Some(&kind)
+                        {
+                            assert_eq!(labels.len(), 2, "no URL or error text labels");
+                            if let DebugValue::Counter(count) = value {
+                                return Some(count);
+                            }
+                        }
+                        None
+                    })
+            };
+            metrics::with_local_recorder(&recorder, || {
+                let _connector = MeteringHttpConnector::new("az".into());
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    for (kind, label) in [
+                        (HttpErrorKind::Connect, "connect"),
+                        (HttpErrorKind::Request, "request"),
+                        (HttpErrorKind::Timeout, "timeout"),
+                        (HttpErrorKind::Interrupted, "interrupted"),
+                        (HttpErrorKind::Decode, "decode"),
+                        (HttpErrorKind::Unknown, "unknown"),
+                    ] {
+                        assert_eq!(counter(label), Some(0));
+                        let service = MeteringHttpService {
+                            base: "az".into(),
+                            inner: HttpClient::new(ErrorService(kind)),
+                        };
+                        for expected in [1, 2] {
+                            let error = service.call(request()).await.unwrap_err();
+                            assert_eq!(error.kind(), kind);
+                            assert_eq!(
+                                std::error::Error::source(&error).unwrap().to_string(),
+                                "original transport error"
+                            );
+                            assert_eq!(counter(label), Some(expected));
+                        }
+                        // A later successful attempt and connector recreation must
+                        // neither erase nor increment the recovered-error count.
+                        MeteringHttpService {
+                            base: "az".into(),
+                            inner: HttpClient::new(StaticStatusService { status: 200 }),
+                        }
+                        .call(request())
+                        .await
+                        .unwrap();
+                        let _connector = MeteringHttpConnector::new("az".into());
+                        assert_eq!(counter(label), Some(2));
+                    }
+                });
+            });
+            for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+                if matches!(key.key().name(), METRIC_THROTTLE | METRIC_RETRYABLE) {
+                    assert!(
+                        matches!(value, DebugValue::Counter(0)),
+                        "a transport failure is not an HTTP status response"
+                    );
+                }
             }
         }
 

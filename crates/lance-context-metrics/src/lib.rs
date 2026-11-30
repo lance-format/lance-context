@@ -46,6 +46,14 @@ const FLUSH_LATENCY_BUCKETS: &[f64] = &[
     0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
 ];
 
+/// Resolve rare storage/WAL stalls across common request and retry deadlines.
+/// The generic 10s–60s bucket cannot distinguish a 30s attempt from a 60s wait.
+/// Apply only to these two metrics, without new labels on every write phase.
+const STORAGE_LATENCY_BUCKETS: &[f64] = &[
+    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0,
+    300.0, 600.0, 1800.0,
+];
+
 /// Coarser buckets (upper bounds, seconds) for long-running background jobs
 /// (compaction, WAL merge, index builds) whose latency can reach minutes.
 /// Without the extended tail every sample over 60s would fall into `+Inf`,
@@ -111,7 +119,6 @@ pub fn install_recorder() -> MetricsHandle {
         )
         .expect("request latency buckets are non-empty");
     for name in [
-        "rollout_wal_flush_duration_seconds",
         "rollout_memtable_flush_duration_seconds",
         "rollout_memtable_flush_phase_duration_seconds",
         "rollout_write_phase_duration_seconds",
@@ -119,6 +126,15 @@ pub fn install_recorder() -> MetricsHandle {
         builder = builder
             .set_buckets_for_metric(Matcher::Full(name.to_string()), FLUSH_LATENCY_BUCKETS)
             .expect("flush latency buckets are non-empty");
+    }
+    for name in [
+        "lance_object_store_request_duration_seconds",
+        "rollout_wal_flush_duration_seconds",
+        "rollout_wal_append_phase_duration_seconds",
+    ] {
+        builder = builder
+            .set_buckets_for_metric(Matcher::Full(name.to_string()), STORAGE_LATENCY_BUCKETS)
+            .expect("storage latency buckets are non-empty");
     }
     for name in JOB_LATENCY_METRICS {
         builder = builder
@@ -269,6 +285,16 @@ fn describe_metrics() {
         "Successful non-empty WAL flush work, including encoding and persistence; excludes time queued before the flush handler."
     );
     describe_counter!("rollout_wal_flushes_total", "Successful non-empty WAL flushes; divide persisted bytes by this count for mean WAL flush size.");
+    describe_histogram!("rollout_wal_append_phase_duration_seconds", Unit::Seconds,
+        "Successful WAL appender phases: serialize, position_lock (wait only), position_discovery (uncached only), persist (including retries, backoff and fence checks). Excludes flush-handler queueing and Blob pack finalization.");
+    describe_gauge!(
+        "rollout_wal_append_phase_in_flight",
+        "Active WAL appender phases, including phases still waiting. Label: phase."
+    );
+    describe_counter!("rollout_wal_append_phase_errors_total",
+        "Failed WAL appender phases. One persist phase can include multiple attempts. Label: phase.");
+    describe_counter!("rollout_wal_append_phase_abandoned_total",
+        "Locally abandoned WAL appender phases; remote persistence outcome may be unknown. Label: phase.");
     describe_histogram!(
         "rollout_memtable_flush_phase_duration_seconds", Unit::Seconds,
         "Successful memtable flush phases: wal_wait, index_wait, prepare (fence refresh, data/index files), publish (shard manifest). Excludes attempt queueing and retry backoff; skipped retry work emits no sample."
@@ -476,6 +502,9 @@ mod tests {
         // sets render as true histograms rather than summaries.
         metrics::histogram!("http_request_duration_seconds").record(0.3);
         metrics::histogram!("master_task_duration_seconds").record(45.0);
+        for duration in [31.0, 76.0, 125.0] {
+            metrics::histogram!("lance_object_store_request_duration_seconds").record(duration);
+        }
         metrics::histogram!("master_index_phase_duration_seconds", "phase" => "prepare")
             .record(88.0);
 
@@ -514,6 +543,23 @@ mod tests {
             };
             histogram.record(0.02);
             histogram.record(180.0);
+        }
+        // Exercise every bounded WAL append phase, including its quiet baseline.
+        for phase in [
+            "serialize",
+            "position_lock",
+            "position_discovery",
+            "persist",
+        ] {
+            let histogram =
+                metrics::histogram!("rollout_wal_append_phase_duration_seconds", "phase" => phase);
+            histogram.record(0.02);
+            histogram.record(180.0);
+            metrics::gauge!("rollout_wal_append_phase_in_flight", "phase" => phase).set(0.0);
+            metrics::counter!("rollout_wal_append_phase_errors_total", "phase" => phase)
+                .increment(0);
+            metrics::counter!("rollout_wal_append_phase_abandoned_total", "phase" => phase)
+                .increment(0);
         }
         metrics::counter!("master_merge_wal_workers_total", "result" => "http_error").increment(1);
         metrics::gauge!("master_experiments").set(3.0);
@@ -643,6 +689,7 @@ mod tests {
 
         for name in [
             "rollout_wal_flush_duration_seconds",
+            "rollout_wal_append_phase_duration_seconds",
             "rollout_memtable_flush_duration_seconds",
             "rollout_memtable_flush_phase_duration_seconds",
             "rollout_write_phase_duration_seconds",
@@ -657,6 +704,27 @@ mod tests {
                     "{name} must resolve both fast and slow flushes: {text}"
                 );
             }
+        }
+        for (bound, count) in [
+            ("30", 0),
+            ("45", 1),
+            ("60", 1),
+            ("90", 2),
+            ("120", 2),
+            ("180", 3),
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "lance_object_store_request_duration_seconds_bucket{{le=\"{bound}\"}} {count}"
+                )),
+                "storage timeout bands must remain distinct: {text}"
+            );
+            assert!(
+                text.lines().any(|line| line
+                    .starts_with("rollout_wal_flush_duration_seconds_bucket{")
+                    && line.contains(&format!("le=\"{bound}\""))),
+                "WAL flushes must use the same tail resolution: {text}"
+            );
         }
         // Every application metric should carry HELP so a scrape is
         // interpretable without reading the source, and so Datadog's
@@ -687,24 +755,18 @@ mod tests {
             "gauge should be exported without a _total suffix; body: {text}"
         );
 
-        // Cardinality budget. Every series is a billed custom metric in Datadog,
-        // so a label added without thought is a cost regression. The bound is
-        // deliberately close to the actual count (about 160). The three flush
-        // series exercised above add 48 exported series to the old fixture:
-        // 13 finite buckets, +Inf, sum and count each. In production, the four
-        // added tail buckets cost 24 series across two flushes and four phases.
-        // adding one two-valued label to a job-scale histogram costs ~9 series
-        // and trips this, forcing the tradeoff to be made explicitly rather than
-        // discovered on an invoice. One observed write phase adds 16 series to
-        // this fixture. Production has six fixed phase values (96 histogram
-        // series); tokens, table names and cursor positions are never labels.
+        // Preserve the previous fixture budget of 217. The four bounded WAL
+        // append phases add exactly 100 series: each has 19 finite buckets,
+        // +Inf/sum/count, one in-flight gauge and two flat outcome counters.
+        // No dataset/shard IDs or result labels are added to histograms.
+        // Keep this bound explicit so another label/bucket requires review.
         let series = text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
             .count();
         assert!(
-            series <= 189,
-            "metric cardinality regressed to {series} series (budget 189). Every series is a \
+            series <= 317,
+            "metric cardinality regressed to {series} series (budget 317). Every series is a \
              billed custom metric in Datadog — prefer a counter label over a histogram label."
         );
     }

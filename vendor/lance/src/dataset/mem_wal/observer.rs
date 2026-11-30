@@ -57,6 +57,19 @@ pub trait WalObserver: Send + Sync + Debug {
     ) {
     }
 
+    /// One actual WAL append phase started. Cached discovery emits no event.
+    fn on_wal_append_phase_start(&self, _phase: WalAppendPhase) {}
+
+    /// A WAL append phase completed or its local future was abandoned.
+    /// Abandonment does not establish whether the entry persisted remotely.
+    fn on_wal_append_phase_finish(
+        &self,
+        _phase: WalAppendPhase,
+        _duration: Duration,
+        _outcome: FlushPhaseOutcome,
+    ) {
+    }
+
     /// A non-empty WAL buffer flush landed in object storage. Includes flush
     /// work but excludes its preceding queue; a durable put may also wait for
     /// admission and index visibility.
@@ -175,6 +188,81 @@ pub async fn observe_write_phase<T, E>(
     let mut observation = WritePhaseGuard::new(observer, phase);
     let result = work.await;
     observation.finish(&result);
+    result
+}
+
+/// Non-overlapping work inside one WAL appender call, excluding its preceding
+/// flush-handler queue and any Blob v2 pack finalization. Persistence includes
+/// retries, backoff and conflict/fence checks; it is not one storage PUT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalAppendPhase {
+    /// Validate and encode the entry as Arrow IPC.
+    Serialize,
+    /// Wait to assign the next position; excludes holding the position lock.
+    PositionLock,
+    /// Discover an uncached initial position. Cached positions emit no sample.
+    PositionDiscovery,
+    /// Conditionally create the entry, including retries and fence checks.
+    Persist,
+}
+
+impl WalAppendPhase {
+    /// Bounded metric label; never a dataset, shard, position or generation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Serialize => "serialize",
+            Self::PositionLock => "position_lock",
+            Self::PositionDiscovery => "position_discovery",
+            Self::Persist => "persist",
+        }
+    }
+}
+
+pub(crate) struct WalAppendPhaseGuard<'a> {
+    observer: Option<&'a dyn WalObserver>,
+    phase: WalAppendPhase,
+    start: Option<tokio::time::Instant>,
+    outcome: FlushPhaseOutcome,
+}
+
+impl<'a> WalAppendPhaseGuard<'a> {
+    pub(crate) fn new(observer: Option<&'a dyn WalObserver>, phase: WalAppendPhase) -> Self {
+        if let Some(observer) = observer {
+            observer.on_wal_append_phase_start(phase);
+        }
+        Self {
+            observer,
+            phase,
+            start: observer.map(|_| tokio::time::Instant::now()),
+            outcome: FlushPhaseOutcome::Abandoned,
+        }
+    }
+
+    pub(crate) fn finish(mut self, outcome: FlushPhaseOutcome) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for WalAppendPhaseGuard<'_> {
+    fn drop(&mut self) {
+        if let (Some(observer), Some(start)) = (self.observer, self.start) {
+            observer.on_wal_append_phase_finish(self.phase, start.elapsed(), self.outcome);
+        }
+    }
+}
+
+pub(crate) async fn observe_wal_append_phase<T, E>(
+    observer: Option<&dyn WalObserver>,
+    phase: WalAppendPhase,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let observation = WalAppendPhaseGuard::new(observer, phase);
+    let result = work.await;
+    observation.finish(if result.is_ok() {
+        FlushPhaseOutcome::Ok
+    } else {
+        FlushPhaseOutcome::Error
+    });
     result
 }
 

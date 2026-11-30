@@ -209,7 +209,7 @@ pub(crate) struct MemtableFlushMetrics {
 #[cfg(feature = "metrics")]
 impl Default for MemtableFlushMetrics {
     fn default() -> Self {
-        use lance::dataset::mem_wal::observer::{MemtableFlushPhase, WritePhase};
+        use lance::dataset::mem_wal::observer::{MemtableFlushPhase, WalAppendPhase, WritePhase};
         for phase in [
             WritePhase::WriterOpen,
             WritePhase::Admission,
@@ -234,6 +234,19 @@ impl Default for MemtableFlushMetrics {
             ::metrics::counter!("rollout_memtable_flush_phase_errors_total", "phase" => phase.as_str())
                 .increment(0);
             ::metrics::counter!("rollout_memtable_flush_phase_abandoned_total", "phase" => phase.as_str())
+                .increment(0);
+        }
+        for phase in [
+            WalAppendPhase::Serialize,
+            WalAppendPhase::PositionLock,
+            WalAppendPhase::PositionDiscovery,
+            WalAppendPhase::Persist,
+        ] {
+            ::metrics::gauge!("rollout_wal_append_phase_in_flight", "phase" => phase.as_str())
+                .increment(0.0);
+            ::metrics::counter!("rollout_wal_append_phase_errors_total", "phase" => phase.as_str())
+                .increment(0);
+            ::metrics::counter!("rollout_wal_append_phase_abandoned_total", "phase" => phase.as_str())
                 .increment(0);
         }
         for result in ["ok", "error"] {
@@ -298,6 +311,36 @@ impl lance::dataset::mem_wal::observer::WalObserver for MemtableFlushMetrics {
             }
             FlushPhaseOutcome::Abandoned => {
                 ::metrics::counter!("rollout_write_phase_abandoned_total", "phase" => phase.as_str()).increment(1);
+            }
+        }
+    }
+
+    fn on_wal_append_phase_start(&self, phase: lance::dataset::mem_wal::observer::WalAppendPhase) {
+        ::metrics::gauge!("rollout_wal_append_phase_in_flight", "phase" => phase.as_str())
+            .increment(1.0);
+    }
+
+    fn on_wal_append_phase_finish(
+        &self,
+        phase: lance::dataset::mem_wal::observer::WalAppendPhase,
+        duration: std::time::Duration,
+        outcome: lance::dataset::mem_wal::observer::FlushPhaseOutcome,
+    ) {
+        use lance::dataset::mem_wal::observer::FlushPhaseOutcome;
+        ::metrics::gauge!("rollout_wal_append_phase_in_flight", "phase" => phase.as_str())
+            .decrement(1.0);
+        match outcome {
+            FlushPhaseOutcome::Ok => {
+                ::metrics::histogram!("rollout_wal_append_phase_duration_seconds", "phase" => phase.as_str())
+                    .record(duration.as_secs_f64());
+            }
+            FlushPhaseOutcome::Error => {
+                ::metrics::counter!("rollout_wal_append_phase_errors_total", "phase" => phase.as_str())
+                    .increment(1);
+            }
+            FlushPhaseOutcome::Abandoned => {
+                ::metrics::counter!("rollout_wal_append_phase_abandoned_total", "phase" => phase.as_str())
+                    .increment(1);
             }
         }
     }
@@ -448,5 +491,80 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[tokio::test]
+    async fn real_wal_appends_emit_bounded_success_and_error_metrics() {
+        use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+        use lance::dataset::mem_wal::WalAppender;
+        use lance_io::object_store::ObjectStore;
+        use object_store::path::Path;
+        use std::sync::Arc;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _scope = ::metrics::set_default_local_recorder(&recorder);
+        let observer = Arc::new(MemtableFlushMetrics::default());
+        let (store, _) = ObjectStore::from_uri("memory:///").await.unwrap();
+        let appender = WalAppender::open(
+            store,
+            Path::from("wal-phase-metrics"),
+            uuid::Uuid::new_v4(),
+            0,
+        )
+        .await
+        .unwrap()
+        .with_observer(Some(observer));
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef)])
+                .unwrap();
+        appender.append(vec![batch]).await.unwrap();
+        appender.append(vec![]).await.unwrap_err();
+        let _another_writer = MemtableFlushMetrics::default();
+
+        let values = snapshotter.snapshot().into_vec();
+        let value = |name: &str, phase: &str| {
+            values
+                .iter()
+                .find(|(key, _, _, _)| {
+                    key.key().name() == name
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "phase" && label.value() == phase)
+                })
+                .map(|(_, _, _, value)| value)
+        };
+        for phase in [
+            "serialize",
+            "position_lock",
+            "position_discovery",
+            "persist",
+        ] {
+            assert!(matches!(
+                value("rollout_wal_append_phase_duration_seconds", phase),
+                Some(DebugValue::Histogram(samples)) if samples.len() == 1
+            ));
+            assert_eq!(
+                value("rollout_wal_append_phase_in_flight", phase),
+                Some(&DebugValue::Gauge(0.0.into()))
+            );
+            assert_eq!(
+                value("rollout_wal_append_phase_errors_total", phase),
+                Some(&DebugValue::Counter(u64::from(phase == "serialize")))
+            );
+            assert_eq!(
+                value("rollout_wal_append_phase_abandoned_total", phase),
+                Some(&DebugValue::Counter(0))
+            );
+        }
+        for (key, _, _, _) in values
+            .iter()
+            .filter(|(key, _, _, _)| key.key().name().starts_with("rollout_wal_append_phase_"))
+        {
+            let labels: Vec<_> = key.key().labels().collect();
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].key(), "phase");
+        }
     }
 }

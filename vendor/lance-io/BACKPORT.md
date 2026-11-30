@@ -40,6 +40,10 @@ it actually completes or its state is destroyed.
 HTTP metric connectors initialize throttle and retryable-response counters at
 zero for all counted status codes before use. This gives collectors a baseline
 for the first response without resetting counters when a connector is recreated.
+They also count HTTP-service failures by bounded error kind before a response
+is returned. A recovered connection or timeout failure remains observable even
+when no 429/503 response occurs. Original errors and retry decisions are preserved;
+the counter does not cover failures while consuming a response body.
 
 Remove local compatibility patches only after equivalent upstream behavior
 passes the context cancellation, multipart, and storage-error regressions.

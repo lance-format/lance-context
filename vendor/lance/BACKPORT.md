@@ -34,6 +34,20 @@ Existing correctness patches are retained as well:
   semantics change. Concurrent puts have independent observation tokens, and
   dropped futures are reported as abandoned rather than successful. This is
   diagnostic instrumentation, not a write-timeout fix.
+- mem_wal/wal.rs logs successful appends taking at least ten seconds, splitting
+  serialization, position-lock/discovery and the persistence loop. The latter
+  includes retries/backoff and is not one Blob PUT. These logs add no storage
+  requests or changes to WAL ordering, retry budgets, fencing or durable ACKs.
+  A cached BLAKE3 fingerprint of the length-framed store prefix and base path
+  distinguishes datasets sharing a shard without exposing raw storage paths.
+- The same optional observer now reports ordinary WAL appends below the slow-log
+  threshold: IPC serialization, waiting for the position lock, uncached initial
+  position discovery, and the persistence loop. Started/finished callbacks also
+  expose in-flight, failed and locally abandoned phases. Persistence includes
+  retry backoff and fence/conflict checks; handler queueing and Blob pack
+  finalization are outside these appender phases. ShardWriter forwards its
+  existing observer to the appender; no recorder is installed in Lance and no
+  persistence, cancellation, retry or fencing behavior is changed.
 
 The 14.0.2 index plugin/schema API is retained: each queued generation carries
 its own index specifications. The close cancellation token remains effective
