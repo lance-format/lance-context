@@ -1312,7 +1312,7 @@ impl WalAppender {
         target: Option<&MemTableDataTarget>,
         generation: Option<u64>,
     ) -> Result<WalAppendResult> {
-        let append_started = Instant::now();
+        let append_started = tokio::time::Instant::now();
         validate_appender_batches(&batches)?;
         let wal_data = Bytes::from(serialize_appender_batches(
             &batches,
@@ -1325,10 +1325,10 @@ impl WalAppender {
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
         let serialization_duration = append_started.elapsed();
 
-        let lock_started = Instant::now();
+        let lock_started = tokio::time::Instant::now();
         let mut next_pos = self.next_entry_position.lock().await;
         let position_lock_duration = lock_started.elapsed();
-        let discovery_started = Instant::now();
+        let discovery_started = tokio::time::Instant::now();
         if next_pos.is_none() {
             *next_pos = Some(self.discover_next_position().await?);
         }
@@ -1340,7 +1340,7 @@ impl WalAppender {
         // `io_attempts == 0`, so it never carries across positions.
         let mut conflicts = 0;
         let mut io_attempts = 0;
-        let persistence_started = Instant::now();
+        let persistence_started = tokio::time::Instant::now();
         loop {
             let pos = next_pos.ok_or_else(|| {
                 Error::internal(format!(
