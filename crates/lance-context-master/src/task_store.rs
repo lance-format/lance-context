@@ -30,6 +30,9 @@ use crate::eligibility;
 mod diagnostic;
 pub(crate) use diagnostic::AdmissionExplanation;
 
+#[path = "task_index_status.rs"]
+mod index_status;
+
 #[path = "maintenance_watch.rs"]
 mod maintenance_watch;
 pub(crate) use maintenance_watch::MaintenanceChange;
