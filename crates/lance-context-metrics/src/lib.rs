@@ -70,8 +70,9 @@ const JOB_LATENCY_BUCKETS: &[f64] = &[0.5, 2.0, 10.0, 30.0, 120.0, 600.0, 1800.0
 /// Note the `_lock_wait_seconds` entries: they do not end in `_duration_seconds`
 /// and so match no suffix rule, meaning without an explicit entry here they
 /// would fall back to the exporter's default summary rather than a histogram.
+/// Keep `master_index_phase_duration_seconds` on its original request buckets
+/// so rolling upgrades do not mix incompatible schemas under one metric name.
 const JOB_LATENCY_METRICS: &[&str] = &[
-    "master_index_phase_duration_seconds",
     "master_task_duration_seconds",
     "master_task_phase_duration_seconds",
     "master_merge_wal_worker_duration_seconds",
@@ -596,9 +597,15 @@ mod tests {
         assert!(text.contains("test_counter_total 7"), "body: {text}");
         assert!(
             text.contains(
-                "master_index_phase_duration_seconds_bucket{phase=\"prepare\",le=\"120\"} 1"
+                "master_index_phase_duration_seconds_bucket{phase=\"prepare\",le=\"60\"} 0"
             ),
-            "minute-long index phases must not fall straight into the infinite bucket: {text}"
+            "existing index-phase bucket queries must retain their series during rollout: {text}"
+        );
+        assert!(
+            text.contains(
+                "master_index_phase_duration_seconds_bucket{phase=\"prepare\",le=\"+Inf\"} 1"
+            ),
+            "long index phases must still contribute to the legacy histogram: {text}"
         );
         assert!(text.contains("# TYPE test_expiring_gauge gauge\ntest_expiring_gauge 3913\n"));
         // Expiration is evaluated on every HTTP scrape: an earlier value must
