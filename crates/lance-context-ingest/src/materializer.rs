@@ -93,6 +93,14 @@ pub struct Options {
     /// the selected materialized snapshot; point reads retain staging visibility.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_index: Option<StatusIndex>,
+    /// Publication workspace of a streaming owner (set by the annotation
+    /// runtime for the single-body owner batch). Bodies are refetched from
+    /// the WAL in bounded windows charged to the apply budget and survivor
+    /// keys are external-sorted with spill to the PVC, so the publication
+    /// budget only holds the in-RAM sort runs, not 3 x source bytes. `None`
+    /// keeps the resident-source workspace.
+    #[serde(skip)]
+    pub streamed_workspace: Option<usize>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -111,6 +119,7 @@ impl Default for Options {
             session_index: None,
             turn_id_index: None,
             status_index: None,
+            streamed_workspace: None,
         }
     }
 }
@@ -121,6 +130,14 @@ impl Options {
         bytes: usize,
         records: usize,
     ) -> Result<usize> {
+        if let Some(streamed) = self.streamed_workspace {
+            // Per-record row bookkeeping is still resident.
+            return records
+                .checked_mul(contract.max_rows as usize)
+                .and_then(|n| n.checked_mul(64))
+                .and_then(|n| n.checked_add(streamed))
+                .context("materializer workspace overflow");
+        }
         bytes
             .checked_mul(3)
             .and_then(|v| {
