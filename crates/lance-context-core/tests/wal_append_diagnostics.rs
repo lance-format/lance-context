@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use futures::stream::BoxStream;
+use lance::dataset::mem_wal::observer::{FlushPhaseOutcome, WalAppendPhase, WalObserver};
 use lance::dataset::mem_wal::WalAppender;
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -254,4 +255,223 @@ async fn same_shard_datasets_have_stable_distinct_fingerprints() {
         fingerprints[0], fingerprints[2],
         "reopening changed dataset identity"
     );
+}
+
+#[derive(Debug, Default)]
+struct PhaseCapture {
+    active: Mutex<BTreeMap<&'static str, usize>>,
+    finished: Mutex<Vec<(WalAppendPhase, FlushPhaseOutcome, Duration)>>,
+}
+
+impl WalObserver for PhaseCapture {
+    fn on_wal_append_phase_start(&self, phase: WalAppendPhase) {
+        *self
+            .active
+            .lock()
+            .unwrap()
+            .entry(phase.as_str())
+            .or_default() += 1;
+    }
+
+    fn on_wal_append_phase_finish(
+        &self,
+        phase: WalAppendPhase,
+        duration: Duration,
+        outcome: FlushPhaseOutcome,
+    ) {
+        let mut active = self.active.lock().unwrap();
+        let count = active.get_mut(phase.as_str()).expect("phase was started");
+        assert!(*count > 0);
+        *count -= 1;
+        self.finished
+            .lock()
+            .unwrap()
+            .push((phase, outcome, duration));
+    }
+}
+
+impl PhaseCapture {
+    fn active(&self, phase: WalAppendPhase) -> usize {
+        self.active
+            .lock()
+            .unwrap()
+            .get(phase.as_str())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn finished(&self, phase: WalAppendPhase) -> Vec<(FlushPhaseOutcome, Duration)> {
+        self.finished
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, _)| *p == phase)
+            .map(|(_, outcome, duration)| (*outcome, *duration))
+            .collect()
+    }
+
+    fn assert_idle(&self) {
+        assert!(self
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .all(|count| *count == 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_wal_appends_report_persistence_and_skip_cached_discovery() {
+    let observer = Arc::new(PhaseCapture::default());
+    let delay = Duration::from_millis(750);
+    let appender = WalAppender::open(
+        controlled_store(delay, false).await,
+        Path::from("phase-metrics/success"),
+        Uuid::new_v4(),
+        0,
+    )
+    .await
+    .unwrap()
+    .with_observer(Some(observer.clone()));
+    let first = appender.append(batch()).await.unwrap();
+    let second = appender.append(batch()).await.unwrap();
+    assert_eq!(second.entry_position, first.entry_position + 1);
+    assert_eq!(second.num_rows, 1);
+    for phase in [
+        WalAppendPhase::Serialize,
+        WalAppendPhase::PositionLock,
+        WalAppendPhase::Persist,
+    ] {
+        let completed = observer.finished(phase);
+        assert_eq!(completed.len(), 2);
+        for (outcome, duration) in completed {
+            assert!(matches!(outcome, FlushPhaseOutcome::Ok));
+            assert_eq!(
+                duration,
+                if phase == WalAppendPhase::Persist {
+                    delay
+                } else {
+                    Duration::ZERO
+                }
+            );
+        }
+    }
+    assert_eq!(
+        observer.finished(WalAppendPhase::PositionDiscovery).len(),
+        1
+    );
+    observer.assert_idle();
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_input_and_exhausted_wal_retries_report_errors_not_success() {
+    let observer = Arc::new(PhaseCapture::default());
+    let appender = WalAppender::open(
+        controlled_store(Duration::from_millis(750), true).await,
+        Path::from("phase-metrics/failure"),
+        Uuid::new_v4(),
+        0,
+    )
+    .await
+    .unwrap()
+    .with_observer(Some(observer.clone()));
+    appender.append(vec![]).await.unwrap_err();
+    assert!(matches!(
+        observer.finished(WalAppendPhase::Serialize).as_slice(),
+        [(FlushPhaseOutcome::Error, _)]
+    ));
+    assert!(observer.finished(WalAppendPhase::Persist).is_empty());
+    let error = appender.append(batch()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("WAL persistence failed"),
+        "{error}"
+    );
+    let failed = observer.finished(WalAppendPhase::Persist);
+    assert!(matches!(failed.as_slice(), [(FlushPhaseOutcome::Error, _)]));
+    // Four 750-ms attempts plus the original 50/100/200-ms retry backoffs.
+    assert_eq!(failed[0].1, Duration::from_millis(3350));
+    observer.assert_idle();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_persistence_and_position_waits_balance_observer_state() {
+    let observer = Arc::new(PhaseCapture::default());
+    let appender = WalAppender::open(
+        controlled_store(Duration::from_secs(60), false).await,
+        Path::from("phase-metrics/cancel"),
+        Uuid::new_v4(),
+        0,
+    )
+    .await
+    .unwrap()
+    .with_observer(Some(observer.clone()));
+    let mut first = Box::pin(appender.append(batch()));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_eq!(observer.active(WalAppendPhase::Persist), 1);
+    let mut second = Box::pin(appender.append(batch()));
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(observer.active(WalAppendPhase::PositionLock), 1);
+    drop(second);
+    drop(first);
+    assert!(matches!(
+        observer.finished(WalAppendPhase::Persist).as_slice(),
+        [(FlushPhaseOutcome::Abandoned, _)]
+    ));
+    assert!(matches!(
+        observer.finished(WalAppendPhase::PositionLock).last(),
+        Some((FlushPhaseOutcome::Abandoned, _))
+    ));
+    observer.assert_idle();
+    // The test cancels before its storage wrapper writes. No cursor was consumed.
+    let resumed = appender.append(batch()).await.unwrap();
+    assert_eq!(resumed.entry_position, 1);
+    observer.assert_idle();
+}
+
+#[tokio::test]
+async fn shard_writer_forwards_its_observer_to_background_wal_appends() {
+    use arrow_array::RecordBatchIterator;
+    use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+    use lance::Dataset;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("wal-phase-observer");
+    let records = batch();
+    let schema = records[0].schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(records.into_iter().map(Ok), schema),
+        uri.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .execute()
+        .await
+        .unwrap();
+    let observer = Arc::new(PhaseCapture::default());
+    let writer = dataset
+        .mem_wal_writer(
+            Uuid::new_v4(),
+            ShardWriterConfig {
+                observer: Some(observer.clone()),
+                max_wal_buffer_size: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    writer.put(batch()).await.unwrap();
+    writer.close().await.unwrap();
+    let persisted = observer.finished(WalAppendPhase::Persist);
+    assert!(
+        !persisted.is_empty(),
+        "ShardWriter dropped its observer before WAL persistence"
+    );
+    assert!(persisted
+        .iter()
+        .all(|(outcome, _)| matches!(outcome, FlushPhaseOutcome::Ok)));
+    observer.assert_idle();
 }
