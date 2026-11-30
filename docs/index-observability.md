@@ -14,7 +14,7 @@ index publication.
 | `master_index_in_flight{phase}` | Number of currently executing local index phases. |
 | `master_index_oldest_inflight_seconds{phase}` | Age of the oldest executing phase; zero when idle. A long-running phase can still be making progress. |
 | `master_index_metrics_timestamp_seconds` | Unix time of the local execution sample. |
-| `master_index_phase_duration_seconds{phase}` | Elapsed time of completed or abandoned phases, including failures. Uses the background-job histogram buckets through 30 minutes. |
+| `master_index_phase_duration_seconds{phase}` | Elapsed time of completed or abandoned phases, including failures. Preserves the existing request-scale buckets through 60 seconds for rolling-upgrade compatibility. Longer samples still contribute to `+Inf`, `_sum`, and `_count`. |
 | `master_index_phase_outcomes_total{phase,outcome}` | `success`, `error` or `cancelled` local phase outcomes. Cancellation does not establish whether a remote commit succeeded. |
 | `master_index_sweep_skips_total{reason}` | Skip events: `cooldown`, `active_task`, `empty_base` or `covered`. This is not a current table inventory or a coverage percentage. |
 
