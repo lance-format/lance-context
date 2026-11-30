@@ -473,7 +473,7 @@ impl Runtime {
         shard: Option<Shard>,
         spec: Option<&crate::turn_ingestion::TurnIngestionSpec>,
     ) -> Result<(Service, Self)> {
-        let c = configuration;
+        let mut c = configuration;
         ensure!(
             c.publication.session_index.is_none() && !c.publication.pipeline_preparation,
             "annotation runtime does not support session indexing or remote preparation"
@@ -507,6 +507,16 @@ impl Runtime {
             spec,
         )
         .await?;
+        if super::single_body::is_schema(&ingress.schema) {
+            // Single-body owners run the streaming owner batch by default:
+            // bodies are refetched from the WAL in bounded windows (apply
+            // budget) and survivor keys external-sort with PVC spill, so the
+            // publication budget holds only the in-RAM sort runs rather than
+            // 3 x max_source_bytes. The immutable writer still reserves half
+            // the budget for its page buffers at prepare time.
+            let batch = super::owner_batch::Options::default();
+            c.publication.streamed_workspace = Some(batch.spill_bytes);
+        }
         let connect = || {
             Service::open_mode(
                 ingress.clone(),
