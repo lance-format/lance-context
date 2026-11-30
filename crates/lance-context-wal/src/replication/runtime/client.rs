@@ -779,6 +779,25 @@ fn disconnected(error: &anyhow::Error) -> bool {
     })
 }
 
+/// A voter that cannot be reached at all (refused, DNS has no record because
+/// its Pod is not scheduled, unroutable, or connect timed out). Routed reads
+/// try the next voter instead of failing while a quorum remains reachable.
+fn unreachable(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::TimedOut
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::AddrNotAvailable
+            ) || e.to_string().contains("failed to lookup address information")
+        })
+    })
+}
+
 pub struct Client {
     nodes: BTreeMap<u64, NodePools>,
     connector: TlsConnector,
@@ -986,10 +1005,7 @@ impl Client {
                             Request::Query { .. }
                                 | Request::ReadSource { .. }
                                 | Request::Fetch { .. }
-                        ) && (disconnected(&error)
-                            || error
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused))
+                        ) && (disconnected(&error) || unreachable(&error))
                         {
                             // Only retry the same read. Exchange has released its
                             // connection and byte credits; the outer deadline still
