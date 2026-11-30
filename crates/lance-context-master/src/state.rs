@@ -106,6 +106,7 @@ pub struct MasterState {
     pub task_store: TaskStore,
     /// Local claim/scan admission, including in-flight ownership RPCs.
     pub admission: Arc<crate::admission::Admission>,
+    pub(crate) index_metrics: crate::index_metrics::IndexMetrics,
     /// Latest deduplicated catalog from the existing registry scan. The
     /// retirement consumer keeps one traversal and at most one newer catalog.
     pub(crate) retirement_catalog:
@@ -300,6 +301,7 @@ impl MasterState {
             config,
             task_store,
             admission: Arc::new(crate::admission::Admission::default()),
+            index_metrics: crate::index_metrics::IndexMetrics::default(),
             retirement_catalog: tokio::sync::watch::channel(None).0,
             http: worker_http_client().map_err(|error| lance::Error::io(error.to_string()))?,
             managed_workers,
