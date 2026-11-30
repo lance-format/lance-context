@@ -198,6 +198,7 @@ struct Entry {
     active: Option<(TaskKind, String)>,
     policy: Option<Result<Policy, String>>,
     offered_target: Option<String>,
+    index_queued_since: Option<i64>,
 }
 
 struct Cache {
@@ -210,6 +211,10 @@ struct Cache {
     active: BTreeMap<(TaskKind, String), BTreeSet<Vec<u8>>>,
     placement: dispatch::Placement,
     offered_targets: BTreeMap<String, usize>,
+    // Incremental queue observations: sampling never scans or re-decodes the
+    // entire informer, and never performs another etcd request.
+    index_queue: BTreeSet<(i64, Vec<u8>)>,
+    unreadable_queue: BTreeSet<Vec<u8>>,
 }
 
 impl Cache {
@@ -235,6 +240,8 @@ impl Cache {
             active: BTreeMap::new(),
             placement: dispatch::Placement::default(),
             offered_targets: BTreeMap::new(),
+            index_queue: BTreeSet::new(),
+            unreadable_queue: BTreeSet::new(),
         }
     }
 
@@ -263,7 +270,11 @@ impl Cache {
         self.placement
             .observe_ticket(key, old.map(|entry| entry.value.as_slice()), value);
         self.placement.forget_queue_entry(key, value.is_none());
+        self.unreadable_queue.remove(key);
         if let Some(old) = self.entries.remove(key) {
+            if let Some(since) = old.index_queued_since {
+                self.index_queue.remove(&(since, key.to_vec()));
+            }
             self.ready.remove(&(old.due, key.to_vec()));
             if let Some(target) = old.offered_target {
                 if let Some(count) = self.offered_targets.get_mut(&target) {
@@ -299,15 +310,31 @@ impl Cache {
             let policy = location
                 .filter(|(parent, _)| parent.ends_with("/demand-controller/members"))
                 .map(|_| serde_json::from_slice::<Policy>(value).map_err(|e| e.to_string()));
-            let active = task_state.and_then(|expected| {
+            let parsed_task = task_state.and_then(|expected| {
                 let task: TaskRecord = serde_json::from_slice(value).ok()?;
+                (task.state == expected && location.is_some_and(|(_, id)| id == task.id))
+                    .then_some(task)
+            });
+            let index_queued_since = if task_state == Some(TaskState::Queued) {
+                if parsed_task.is_none() {
+                    self.unreadable_queue.insert(key.to_vec());
+                }
+                parsed_task
+                    .as_ref()
+                    .filter(|task| task.kind == TaskKind::IndexId)
+                    .map(|task| task.enqueued_at)
+            } else {
+                None
+            };
+            if let Some(since) = index_queued_since {
+                self.index_queue.insert((since, key.to_vec()));
+            }
+            let active = parsed_task.and_then(|task| {
                 // A queued dependency chain must not absorb independent work.
                 // Once running, its live claim must suppress recovery of the
                 // same kind/target just like a task without dependencies.
-                (task.state == expected
-                    && (task.depends_on.is_empty() || expected == TaskState::Running)
-                    && location.is_some_and(|(_, id)| id == task.id))
-                .then_some((task.kind, task.target))
+                (task.depends_on.is_empty() || task.state == TaskState::Running)
+                    .then_some((task.kind, task.target))
             });
             if let Some(active) = &active {
                 self.active
@@ -331,6 +358,7 @@ impl Cache {
                     active,
                     policy,
                     offered_target,
+                    index_queued_since,
                 },
             );
             if !auxiliary {
@@ -338,6 +366,19 @@ impl Cache {
             }
         }
         Ok(())
+    }
+
+    fn publish_index_queue(&self) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let oldest = self.index_queue.first().map_or(0.0, |(since, _)| {
+            now_ms.saturating_sub(*since).max(0) as f64 / 1000.0
+        });
+        metrics::gauge!("master_index_queue_depth").set(self.index_queue.len() as f64);
+        metrics::gauge!("master_index_queue_oldest_age_seconds").set(oldest);
+        metrics::gauge!("master_index_queue_snapshot_available")
+            .set(f64::from(self.unreadable_queue.is_empty()));
+        metrics::gauge!("master_index_queue_observed_timestamp_seconds")
+            .set(now_ms as f64 / 1000.0);
     }
 
     fn next_due(&self) -> Instant {
@@ -802,6 +843,7 @@ async fn lead(state: &Arc<MasterState>, session: &CoordinationGuard) -> Result<(
                 }
                 _ = tokio::time::sleep_until(recovery_due) => {
                     recovery_due = Instant::now() + Duration::from_secs(1);
+                    cache.publish_index_queue();
                     let Some(operation) = state.admission.try_admit_named("task_recovery") else { return Ok(()); };
                     operation.phase("recover_observed_orphan");
                     // No RPC unless the cache contains a running task with no
@@ -835,6 +877,7 @@ async fn lead(state: &Arc<MasterState>, session: &CoordinationGuard) -> Result<(
             metrics::gauge!("master_demand_controller_cache_bytes").set(cache.bytes as f64);
         };
         metrics::counter!("master_demand_controller_watch_reconnects_total").increment(1);
+        invalidate_index_queue_metrics();
         tracing::warn!(%failure, "demand watch reconnecting");
         tokio::time::sleep(RECONNECT).await;
         if failure == "compacted" || failure.contains("message length") {
@@ -958,6 +1001,7 @@ pub(crate) fn spawn(state: &Arc<MasterState>) -> tokio::task::JoinHandle<()> {
         let store = &state.task_store;
         metrics::gauge!("master_demand_controller_leader").set(0.0);
         metrics::gauge!("master_task_queue_depth").set(0.0);
+        invalidate_index_queue_metrics();
         loop {
             if !state.admission.is_accepting() {
                 return;
@@ -997,6 +1041,7 @@ pub(crate) fn spawn(state: &Arc<MasterState>) -> tokio::task::JoinHandle<()> {
             }
             metrics::gauge!("master_demand_controller_leader").set(0.0);
             metrics::gauge!("master_task_queue_depth").set(0.0);
+            invalidate_index_queue_metrics();
             metrics::gauge!("master_demand_controller_cache_keys").set(0.0);
             metrics::gauge!("master_demand_controller_cache_bytes").set(0.0);
             if let Err(error) = store.release_coordination_lock(session).await {
@@ -1007,6 +1052,12 @@ pub(crate) fn spawn(state: &Arc<MasterState>) -> tokio::task::JoinHandle<()> {
     })
 }
 
+fn invalidate_index_queue_metrics() {
+    // Followers and disconnected informers are unknown, not empty queues.
+    metrics::gauge!("master_index_queue_snapshot_available").set(0.0);
+    metrics::gauge!("master_index_queue_observed_timestamp_seconds").set(0.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,6 +1066,77 @@ mod tests {
 
     fn config() -> MasterConfig {
         MasterConfig::parse_from(["test"])
+    }
+
+    fn index_queue_record(id: &str, since: i64, dependencies: Vec<&str>) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "id": id, "kind": "index_id", "target": "private-table",
+            "state": "queued", "enqueued_at": since, "depends_on": dependencies,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn index_queue_observation_includes_dependencies_and_tracks_updates_and_claims() {
+        let mut cache = Cache::new();
+        let dependent = index_queue_record("dependent", 1000, vec!["compact"]);
+        cache
+            .apply(b"/test/queue/dependent", Some(&dependent), 1)
+            .unwrap();
+        assert_eq!(cache.index_queue.len(), 1);
+        assert!(
+            cache.active.is_empty(),
+            "telemetry must not change dependency deduplication"
+        );
+        let newer = index_queue_record("newer", 2000, vec![]);
+        cache.apply(b"/test/queue/newer", Some(&newer), 2).unwrap();
+        assert_eq!(cache.index_queue.first().unwrap().0, 1000);
+        cache.apply(b"/test/queue/dependent", None, 3).unwrap();
+        assert_eq!(cache.index_queue.first().unwrap().0, 2000);
+        let replaced = index_queue_record("newer", 3000, vec![]);
+        cache
+            .apply(b"/test/queue/newer", Some(&replaced), 4)
+            .unwrap();
+        cache.apply(b"/test/queue/newer", Some(&newer), 2).unwrap();
+        assert_eq!(cache.index_queue.len(), 1);
+        assert_eq!(cache.index_queue.first().unwrap().0, 3000);
+        cache.apply(b"/test/queue/newer", None, 5).unwrap();
+        let mut running: TaskRecord = serde_json::from_slice(&replaced).unwrap();
+        running.state = TaskState::Running;
+        cache
+            .apply(
+                b"/test/running/newer",
+                Some(&serde_json::to_vec(&running).unwrap()),
+                5,
+            )
+            .unwrap();
+        assert!(cache.index_queue.is_empty());
+        assert_eq!(cache.active.len(), 1);
+    }
+
+    #[test]
+    fn unreadable_queue_is_unknown_until_repaired_and_relist_rebuilds_index_observations() {
+        let mut cache = Cache::new();
+        cache
+            .apply(b"/test/queue/unknown", Some(b"not-json"), 1)
+            .unwrap();
+        assert_eq!(cache.unreadable_queue.len(), 1);
+        let fixed = index_queue_record("unknown", 1000, vec![]);
+        cache
+            .apply(b"/test/queue/unknown", Some(&fixed), 2)
+            .unwrap();
+        assert!(cache.unreadable_queue.is_empty());
+        assert_eq!(cache.index_queue.len(), 1);
+        let mut fresh = Cache::new();
+        let current = index_queue_record("current", 2000, vec![]);
+        fresh
+            .apply(b"/test/queue/current", Some(&current), 3)
+            .unwrap();
+        cache.replace_after_relist(fresh, "/test");
+        assert_eq!(
+            cache.index_queue.into_iter().collect::<Vec<_>>(),
+            vec![(2000, b"/test/queue/current".to_vec())]
+        );
     }
 
     #[test]

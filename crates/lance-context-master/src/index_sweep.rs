@@ -32,12 +32,17 @@ async fn needs_index(state: &MasterState, row: &StatRow) -> lance::Result<bool> 
         .task_store
         .is_cooling_down(TaskKind::IndexId, &row.name)
         .await?
-        || state
-            .task_store
-            .get_active_id(TaskKind::IndexId, &row.name)
-            .await?
-            .is_some()
     {
+        metrics::counter!("master_index_sweep_skips_total", "reason" => "cooldown").increment(1);
+        return Ok(false);
+    }
+    if state
+        .task_store
+        .get_active_id(TaskKind::IndexId, &row.name)
+        .await?
+        .is_some()
+    {
+        metrics::counter!("master_index_sweep_skips_total", "reason" => "active_task").increment(1);
         return Ok(false);
     }
     let uri = scheduler::maintenance_uri(state, &row.name)
@@ -46,13 +51,16 @@ async fn needs_index(state: &MasterState, row: &StatRow) -> lance::Result<bool> 
     let store = registered_store::open(state, &uri).await?;
     // Stale stats can still list an empty base. WAL-only data is left to merge.
     if store.dataset().get_fragments().is_empty() {
+        metrics::counter!("master_index_sweep_skips_total", "reason" => "empty_base").increment(1);
         return Ok(false);
     }
-    Ok(
-        registered_store::index_work(&store, state.config.key_index_type)
-            .await?
-            .needed(),
-    )
+    let needed = registered_store::index_work(&store, state.config.key_index_type)
+        .await?
+        .needed();
+    if !needed {
+        metrics::counter!("master_index_sweep_skips_total", "reason" => "covered").increment(1);
+    }
+    Ok(needed)
 }
 
 async fn sweep_inner(
