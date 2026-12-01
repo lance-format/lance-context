@@ -85,14 +85,13 @@ pub enum ApplyBackpressure {
     Staging,
 }
 
-/// Reuse a successful owner fence this long. A stale owner can still not
-/// commit: WAL append/commit validates its epoch and term independently.
+/// Reuse the advisory owner check for commit acknowledgements. The WAL
+/// separately validates the producer generation and sequence for every append.
 const OWNER_FENCE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Shared {
     /// Last successful owner fence (quorum PublisherBinding check) and the
-    /// single in-flight check. Writes are still fenced by WAL epoch/term on
-    /// commit; this only bounds how often the extra quorum read is repeated.
+    /// single in-flight check for the commit-acknowledged append path.
     owner_fence: tokio::sync::Mutex<Option<std::time::Instant>>,
     narrow: Storage,
     body: Option<Storage>,
@@ -316,7 +315,7 @@ impl Service {
     }
 
     #[cfg(feature = "http")]
-    pub(crate) async fn check_owner_before_write(
+    pub(crate) async fn check_owner_before_commit_ack(
         &self,
         authority: &lance_context_wal::replication::publication::Authority,
     ) -> Result<()> {
