@@ -147,12 +147,17 @@ impl Owner {
             None
         };
         if operation.is_write() {
-            self.service
-                .check_owner(&self.authority)
-                .await
-                .map_err(|_| {
-                    Failure::unavailable("annotation_owner_unavailable", "not_submitted")
-                })?;
+            let checked = match &update {
+                Some((_, _, true, _)) => {
+                    self.service
+                        .check_owner_before_commit_ack(&self.authority)
+                        .await
+                }
+                _ => self.service.check_owner(&self.authority).await,
+            };
+            checked.map_err(|_| {
+                Failure::unavailable("annotation_owner_unavailable", "not_submitted")
+            })?;
         }
         let options = &self.gate.0.options;
         let mut reservation = None;
@@ -245,13 +250,9 @@ impl Owner {
                     index: accepted.position().index,
                     meta: accepted.meta().clone(),
                 };
-                return self
-                    .fenced(
-                        operation,
-                        (StatusCode::ACCEPTED, Json(reply)).into_response(),
-                    )
-                    .await
-                    .map(|response| (response, None));
+                // This reply describes only the exact durable WAL append.
+                // It carries no claim about the current owner's local view.
+                return Ok(((StatusCode::ACCEPTED, Json(reply)).into_response(), None));
             }
             let completion = self
                 .service
@@ -517,7 +518,7 @@ impl Owner {
         // successor cannot restore this owner's epoch, so this rejects both
         // an already stale owner and a takeover during storage IO. Checking
         // before a read as well would add a redundant network round trip.
-        // Writes retain the earlier check before any mutation is submitted.
+        // The pre-write cache must not substitute for this post-read fence.
         self.service
             .check_owner(&self.authority)
             .await

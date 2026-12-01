@@ -1,6 +1,6 @@
 //! Maintenance of registered tables using their persisted schema and indexes.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use arrow_schema::Schema;
 use chrono::Utc;
@@ -70,8 +70,13 @@ pub(crate) async fn index_work(store: &StorageBase, key_type: KeyIndexType) -> R
         create_key: true,
         ..Default::default()
     };
-    let mut names = BTreeSet::new();
+    let mut names = BTreeMap::new();
     for index in dataset.load_indices().await?.iter() {
+        let (segments, optimizable) = names.entry(index.name.clone()).or_insert((0_usize, true));
+        // A named optimization rejects the whole group if any segment carries
+        // covering fields. Still recognize a covering primary below: replacing
+        // it would silently discard its carried columns.
+        *optimizable &= index.covering_fields.is_empty();
         let Some(details) = &index.index_details else {
             continue;
         };
@@ -84,36 +89,43 @@ pub(crate) async fn index_work(store: &StorageBase, key_type: KeyIndexType) -> R
             && details.type_url.ends_with(key_details);
         work.create_key &= !is_key;
         if is_key || details.type_url.ends_with("BTreeIndexDetails") {
-            names.insert(index.name.clone());
+            *segments += 1;
         }
     }
-    for name in names {
-        if !dataset.unindexed_fragments(&name).await?.is_empty() {
+    for (name, (segments, optimizable)) in names {
+        if !optimizable || segments == 0 {
+            continue;
+        }
+        // Reuse existing segments, including fully covered deltas. Only a
+        // covered single segment can skip Lance's incremental merge entirely.
+        if segments > 1 || !dataset.unindexed_fragments(&name).await?.is_empty() {
             work.extend.push(name);
         }
     }
     Ok(work)
 }
 
-/// Create a missing configured key index and extend only incomplete indexes.
+/// Create a missing configured key index; reuse and merge existing indexes
+/// when coverage is incomplete or they have multiple segments.
 /// Callers hold the existing maintenance fence; a queued task rechecks current
 /// coverage so another index task completing first cannot force a rebuild.
 pub(crate) async fn maintain_indexes(
     store: &mut StorageBase,
     key_type: KeyIndexType,
 ) -> Result<()> {
-    let mut work = index_work(store, key_type).await?;
-    if work.create_key {
-        store.create_configured_key_index().await?;
-        work = index_work(store, key_type).await?;
-    }
-    if !work.extend.is_empty() {
-        let mut dataset = store.dataset().clone();
-        // Merge existing deltas too: leaving a delta per update prevents data
-        // compaction from coalescing fragments with different index coverage.
-        dataset
-            .optimize_indices(&OptimizeOptions::merge(usize::MAX).index_names(work.extend))
-            .await?;
+    // Use the same reusable segment builder in both execution modes. Inline
+    // callers retain table ownership while preparing and publishing the files.
+    let prepared = prepare_indexes(store, key_type).await?;
+    commit_prepared_indexes(store, prepared).await
+}
+
+/// Called under the same maintenance fence as index publication. Lance keeps
+/// mappings still needed by any index and only trims consumed reuse history;
+/// retained snapshots continue to reference their original manifests.
+async fn cleanup_index_remapping(store: &mut StorageBase) -> Result<()> {
+    let mut dataset = store.dataset().clone();
+    lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset).await?;
+    if dataset.version().version != store.version() {
         store.reload().await?;
     }
     Ok(())
@@ -125,7 +137,8 @@ pub(crate) struct PreparedIndexes {
 }
 
 /// Use the same coverage plan as ordinary execution, but build files before
-/// acquiring the table writer. Existing indexes use Lance's incremental optimize.
+/// acquiring the table writer. Reuse existing segments and build uncovered rows;
+/// only an index Lance cannot safely reuse is replaced.
 pub(crate) async fn prepare_indexes(
     store: &StorageBase,
     key_type: KeyIndexType,
@@ -158,7 +171,7 @@ pub(crate) async fn commit_prepared_indexes(
     if let Some(updates) = prepared.updates {
         store.commit_prepared_index_optimization(updates).await?;
     }
-    Ok(())
+    cleanup_index_remapping(store).await
 }
 
 /// Return the exact post-index handle; callers can retain it without opening latest.
@@ -358,9 +371,30 @@ mod tests {
             3,
             "primary and both secondary indexes need new coverage"
         );
+        let before_extension = store.version();
         maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
             .await
             .unwrap();
+        // With no remapping, a segment merge retains its source version. A
+        // full rebuild would stamp before_extension, despite returning the same rows.
+        for index in store
+            .dataset()
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|index| {
+                index
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
+            })
+        {
+            assert!(
+                index.dataset_version < before_extension,
+                "reuse existing sorted BTree segments"
+            );
+        }
         assert!(!index_work(&store, KeyIndexType::Btree)
             .await
             .unwrap()
@@ -374,7 +408,7 @@ mod tests {
         assert_eq!(store.dataset().get_fragments()[0].id(), fragments[0]);
 
         // Coverage is a union across deltas, not a requirement that each delta
-        // cover the entire table. A fully covered multi-delta index is a no-op.
+        // cover the entire table. Reuse and merge fully covered deltas too.
         let mut dataset = Dataset::write(
             rows(3),
             uri,
@@ -392,14 +426,269 @@ mod tests {
         assert!(btree_count(&dataset.load_indices().await.unwrap()) > 3);
         store.reload().await.unwrap();
         let version = store.version();
-        assert!(!index_work(&store, KeyIndexType::Btree)
+        assert!(index_work(&store, KeyIndexType::Btree)
             .await
             .unwrap()
             .needed());
         maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
             .await
             .unwrap();
-        assert_eq!(store.version(), version);
+        assert!(store.version() > version);
+        assert_eq!(
+            btree_count(&store.dataset().load_indices().await.unwrap()),
+            3
+        );
+        assert!(!index_work(&store, KeyIndexType::Btree)
+            .await
+            .unwrap()
+            .needed());
+
+        // Compaction alone does not invalidate a reusable index. Lance accounts
+        // for its fragment-reuse mapping when reporting logical coverage.
+        let config = lance_context_core::CompactionConfig {
+            target_rows_per_fragment: 1024,
+            ..Default::default()
+        };
+        let compacted = if prepared {
+            let files = store.prepare_compaction(config).await.unwrap();
+            store.commit_prepared_compaction(files).await.unwrap()
+        } else {
+            store.compact(Some(config)).await.unwrap()
+        };
+        assert!(compacted.fragments_removed > 0);
+        let version = store.version();
+        let indexes = store.dataset().load_indices().await.unwrap();
+        maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.version(),
+            version,
+            "compaction must not force a rebuild"
+        );
+        assert_eq!(store.dataset().load_indices().await.unwrap(), indexes);
+        for filter in [
+            "event_id IN (0, 1, 2, 3)",
+            "item_id IN (0, 1)",
+            "parent_item_id = 0",
+        ] {
+            assert_eq!(
+                store
+                    .dataset()
+                    .count_rows(Some(filter.into()))
+                    .await
+                    .unwrap(),
+                4
+            );
+        }
+
+        // A covered index still needs its deferred remapping. After a later
+        // incremental update consumes that mapping, maintenance should trim it
+        // without changing reads through the retained pre-update snapshot.
+        for value in 4..7 {
+            let retained = store.dataset().clone();
+            assert!(!retained
+                .frag_reuse_index()
+                .await
+                .unwrap()
+                .unwrap()
+                .details
+                .versions
+                .is_empty());
+            Dataset::write(
+                rows(value),
+                uri,
+                Some(WriteParams {
+                    mode: WriteMode::Append,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            store.reload().await.unwrap();
+            maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .dataset()
+                    .frag_reuse_index()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .details
+                    .versions
+                    .is_empty(),
+                "consumed remapping must not accumulate across compactions"
+            );
+            assert!(
+                !index_work(&store, KeyIndexType::Btree)
+                    .await
+                    .unwrap()
+                    .needed(),
+                "reuse must preserve full index coverage"
+            );
+            for column in ["event_id", "item_id", "parent_item_id"] {
+                let filter = format!("{column} >= 0");
+                assert_eq!(
+                    store
+                        .dataset()
+                        .count_rows(Some(filter.clone()))
+                        .await
+                        .unwrap(),
+                    value as usize + 1
+                );
+                assert_eq!(
+                    retained.count_rows(Some(filter.clone())).await.unwrap(),
+                    value as usize
+                );
+                for (dataset, expected) in [
+                    (store.dataset(), value as usize + 1),
+                    (&retained, value as usize),
+                ] {
+                    let mut scan = dataset.scan();
+                    scan.filter(&filter).unwrap().fast_search();
+                    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
+                }
+            }
+            let config = lance_context_core::CompactionConfig {
+                target_rows_per_fragment: 1024,
+                ..Default::default()
+            };
+            let compacted = if prepared {
+                let files = store.prepare_compaction(config).await.unwrap();
+                store.commit_prepared_compaction(files).await.unwrap()
+            } else {
+                store.compact(Some(config)).await.unwrap()
+            };
+            assert!(compacted.fragments_removed > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn index_maintenance_preserves_covering_groups() {
+        check_covering_groups(false).await;
+    }
+
+    #[tokio::test]
+    async fn prepared_index_maintenance_preserves_covering_groups() {
+        check_covering_groups(true).await;
+    }
+
+    async fn check_covering_groups(prepared: bool) {
+        use lance::dataset::{
+            transaction::{Operation, Transaction},
+            write::CommitBuilder,
+            WriteMode,
+        };
+        use lance_index::{scalar::ScalarIndexParams, IndexType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_id", DataType::Int32, false),
+            Field::new("item_id", DataType::Int32, false),
+        ]));
+        let rows = |value| {
+            let values = Arc::new(Int32Array::from(vec![value]));
+            RecordBatchIterator::new(
+                vec![Ok(
+                    RecordBatch::try_new(schema.clone(), vec![values; 2]).unwrap()
+                )],
+                schema.clone(),
+            )
+        };
+        let mut dataset = Dataset::write(rows(0), uri, None).await.unwrap();
+        for column in ["event_id", "item_id"] {
+            dataset
+                .create_index_builder(&[column], IndexType::BTree, &ScalarIndexParams::default())
+                .await
+                .unwrap();
+        }
+        dataset = Dataset::write(
+            rows(1),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let current = dataset.load_indices_by_name("event_id_idx").await.unwrap();
+        assert_eq!(current.len(), 2);
+        let carried = dataset.schema().field("item_id").unwrap().id;
+        // Like Lance's covering-index tests, declare carried fields directly:
+        // this version has no builder that writes or preserves their values.
+        let covering: Vec<_> = current
+            .iter()
+            .cloned()
+            .map(|mut index| {
+                index.fields.push(carried);
+                index.covering_fields = vec![carried];
+                index
+            })
+            .collect();
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::CreateIndex {
+                new_indices: covering.clone(),
+                removed_indices: current.to_vec(),
+            },
+            None,
+        );
+        CommitBuilder::new(Arc::new(dataset))
+            .execute(transaction)
+            .await
+            .unwrap();
+        let dataset = Dataset::open(uri).await.unwrap();
+        let covering = dataset.load_indices_by_name("event_id_idx").await.unwrap();
+        let mut store = StorageBase::from_dataset_for_read(
+            dataset,
+            StorageBaseOptions::new(schema, "event_id"),
+        )
+        .unwrap();
+        maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .dataset()
+                .load_indices_by_name("event_id_idx")
+                .await
+                .unwrap(),
+            covering
+        );
+        assert_eq!(
+            store
+                .dataset()
+                .load_indices_by_name("item_id_idx")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .dataset()
+                .count_rows(Some("item_id IN (0, 1)".into()))
+                .await
+                .unwrap(),
+            2
+        );
+        let version = store.version();
+        maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.version(),
+            version,
+            "unsupported groups must not trigger replacement"
+        );
     }
 
     #[tokio::test]

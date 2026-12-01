@@ -29,6 +29,7 @@ async fn exercise(filter: bool) -> Result<()> {
     )
     .await?;
     let (old_service, runtime) = annotation_runtime::owner(&c, &storage, &limits).await?;
+    let (_, old_authority, _) = runtime.http_binding();
     let old_owner = Owner::new(&runtime, keys()?, options())?;
     let old_server = Server::start(old_owner.router(), None).await?;
     let (old_gateway, old_ingress) = frontend(&c, &limits, &old_server.uri()).await?;
@@ -57,6 +58,14 @@ async fn exercise(filter: bool) -> Result<()> {
         entered = cold.entered() => entered?,
     }
     assert!(!pending.is_finished());
+    // A cached commit-ack check must not authorize reads after takeover.
+    old_service
+        .check_owner_before_commit_ack(&old_authority)
+        .await?;
+    let fence_phase = crate::materializer::observation::Phase::AnnotationOwnerFence as usize;
+    let fences_before = old_service.phase_observation()[fence_phase].started;
+    old_service.check_owner(&old_authority).await?;
+    let fences_after = old_service.phase_observation()[fence_phase].started;
     // Keep the old runtime alive but unpolled from here. It cannot detect the
     // takeover and stop its applier on our behalf: the HTTP result must fence.
     // Independent owner processes have independent native metadata caches.
@@ -125,6 +134,7 @@ async fn exercise(filter: bool) -> Result<()> {
     new_server.shutdown().await?;
     c.shutdown().await?;
 
+    assert_eq!(fences_after, fences_before + 1);
     for (status, body) in [
         (in_flight_status, in_flight_body),
         (stale_status, stale_body),
