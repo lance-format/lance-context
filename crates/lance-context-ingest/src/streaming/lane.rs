@@ -145,6 +145,12 @@ where
     loop {
         match attempt().await {
             Ok(value) => return Ok(value),
+            // A draining owner closed admission for good: its incarnation will
+            // never answer again, so a 503 `draining` is terminal, not network
+            // ambiguity. Retrying it forever wedges `fence()` (and so the
+            // host's shutdown) after the owner host began stopping. The staged
+            // intent stays in the journal; a successor resumes it.
+            Err(error) if owner_draining(&error) => return Err(error),
             Err(error) if (shared.transient)(&error) && !shared.stop.load(Ordering::Acquire) => {
                 shared.metrics.retry();
                 tokio::time::sleep(delay).await;
@@ -153,4 +159,15 @@ where
             Err(error) => return Err(error),
         }
     }
+}
+
+/// The owner answered 503 `draining`: its HTTP gate is closed permanently.
+fn owner_draining(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::http::journal::AppendResponseError>()
+            .is_some_and(|e| e.status == 503 && e.code == "draining")
+    }) || error
+        .downcast_ref::<crate::http::journal::AppendResponseError>()
+        .is_some_and(|e| e.status == 503 && e.code == "draining")
 }
