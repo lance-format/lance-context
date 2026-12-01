@@ -217,6 +217,34 @@ fn describe_metrics() {
     describe_counter!("master_index_sweep_skips_total",
         "Coverage discovery skips by reason: cooldown, active_task, empty_base, covered. Not a current inventory or coverage percentage.");
 
+    describe_histogram!("master_compaction_phase_duration_seconds", Unit::Seconds,
+        "Elapsed compaction phase time, including success, error and cancelled local futures. Phases: prepare, commit_wait, commit, inline, stats_refresh.");
+    describe_counter!("master_compaction_phase_outcomes_total",
+        "Local compaction phase outcomes by fixed phase and outcome. Cancellation does not establish a remote commit outcome.");
+    describe_counter!("master_compaction_completed_total",
+        "Acknowledged compactions by outcome: rewritten or noop. A no-op is not a fragment rewrite; crash recovery may omit a process-local observation.");
+    describe_counter!("master_compaction_fragments_total",
+        "Fragments in acknowledged compaction results by action: removed or added. Does not count append-only WAL merges or no-op tasks.");
+    describe_gauge!(
+        "master_compaction_in_flight",
+        "Executing compaction phases on this Master, sampled every five seconds."
+    );
+    describe_gauge!("master_compaction_oldest_inflight_seconds", Unit::Seconds,
+        "Age of the oldest executing compaction phase; zero when idle. Age alone does not establish that progress has stopped.");
+    describe_gauge!(
+        "master_compaction_metrics_timestamp_seconds",
+        Unit::Seconds,
+        "Unix timestamp of the last local compaction execution sample."
+    );
+    describe_gauge!("master_compaction_queue_depth",
+        "Compact tasks in the controller's observed shared queue, including dependencies. Use only a fresh available snapshot; max across Masters, not sum.");
+    describe_gauge!("master_compaction_queue_oldest_age_seconds", Unit::Seconds,
+        "Age since enqueue of the oldest Compact task still in the observed queue, including dependencies and admission waits.");
+    describe_gauge!("master_compaction_queue_snapshot_available",
+        "One while the controller has a readable queue observation; zero on followers, reconnect, or malformed queue records.");
+    describe_gauge!("master_compaction_queue_observed_timestamp_seconds", Unit::Seconds,
+        "Unix timestamp of the last local informer queue sample; not an etcd linearizable-read timestamp.");
+
     describe_histogram!(
         "http_request_duration_seconds",
         Unit::Seconds,

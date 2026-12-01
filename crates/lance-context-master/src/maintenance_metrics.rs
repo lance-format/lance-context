@@ -1,4 +1,4 @@
-//! Index observations only: no timers here cancel work or change ownership.
+//! Maintenance observations only: no timers here cancel work or change ownership.
 //! Phase labels are fixed; task IDs and table names remain in task logs.
 use std::{
     collections::BTreeMap,
@@ -10,7 +10,52 @@ use std::{
     time::Duration,
 };
 
+use lance_context_api::TaskKind;
 use tokio::time::Instant;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Kind {
+    Index,
+    Compaction,
+}
+
+impl Kind {
+    pub(crate) const ALL: [Self; 2] = [Self::Index, Self::Compaction];
+
+    pub(crate) fn from_task(kind: TaskKind) -> Option<Self> {
+        match kind {
+            TaskKind::IndexId => Some(Self::Index),
+            TaskKind::Compact => Some(Self::Compaction),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Index => "index",
+            Self::Compaction => "compaction",
+        }
+    }
+
+    fn phases(self) -> &'static [Phase] {
+        match self {
+            Self::Index => &[
+                Phase::Prepare,
+                Phase::CommitWait,
+                Phase::Commit,
+                Phase::Inline,
+                Phase::Snapshot,
+            ],
+            Self::Compaction => &[
+                Phase::Prepare,
+                Phase::CommitWait,
+                Phase::Commit,
+                Phase::Inline,
+                Phase::StatsRefresh,
+            ],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Phase {
@@ -19,17 +64,10 @@ pub(crate) enum Phase {
     Commit,
     Inline,
     Snapshot,
+    StatsRefresh,
 }
 
 impl Phase {
-    const ALL: [Self; 5] = [
-        Self::Prepare,
-        Self::CommitWait,
-        Self::Commit,
-        Self::Inline,
-        Self::Snapshot,
-    ];
-
     fn label(self) -> &'static str {
         match self {
             Self::Prepare => "prepare",
@@ -37,18 +75,31 @@ impl Phase {
             Self::Commit => "commit",
             Self::Inline => "inline",
             Self::Snapshot => "snapshot",
+            Self::StatsRefresh => "stats_refresh",
         }
     }
 }
 
-#[derive(Default)]
-pub(crate) struct IndexMetrics {
+pub(crate) struct MaintenanceMetrics {
+    kind: Kind,
     next: AtomicU64,
-    // At most one entry per executing index task, bounded by scheduler slots.
+    // At most one entry per executing maintenance task, bounded by scheduler slots.
     active: Mutex<BTreeMap<u64, (Phase, Instant)>>,
 }
 
-impl IndexMetrics {
+impl MaintenanceMetrics {
+    pub(crate) fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            next: AtomicU64::new(0),
+            active: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn name(&self, suffix: &str) -> String {
+        format!("master_{}_{}", self.kind.label(), suffix)
+    }
+
     fn begin(&self, phase: Phase) -> Observation<'_> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let began = Instant::now();
@@ -78,8 +129,12 @@ impl IndexMetrics {
 
     fn snapshot(&self, now: Instant) -> BTreeMap<Phase, (usize, f64)> {
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let mut phases: BTreeMap<_, _> =
-            Phase::ALL.into_iter().map(|p| (p, (0, 0.0_f64))).collect();
+        let mut phases: BTreeMap<_, _> = self
+            .kind
+            .phases()
+            .iter()
+            .map(|p| (*p, (0, 0.0_f64)))
+            .collect();
         for (phase, began) in active.values() {
             let (count, oldest) = phases.get_mut(phase).unwrap();
             *count += 1;
@@ -90,17 +145,17 @@ impl IndexMetrics {
 
     fn publish(&self) {
         for (phase, (count, oldest)) in self.snapshot(Instant::now()) {
-            metrics::gauge!("master_index_in_flight", "phase" => phase.label()).set(count as f64);
-            metrics::gauge!("master_index_oldest_inflight_seconds", "phase" => phase.label())
+            metrics::gauge!(self.name("in_flight"), "phase" => phase.label()).set(count as f64);
+            metrics::gauge!(self.name("oldest_inflight_seconds"), "phase" => phase.label())
                 .set(oldest);
         }
-        metrics::gauge!("master_index_metrics_timestamp_seconds")
+        metrics::gauge!(self.name("metrics_timestamp_seconds"))
             .set(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
     }
 }
 
 struct Observation<'a> {
-    metrics: &'a IndexMetrics,
+    metrics: &'a MaintenanceMetrics,
     id: u64,
     phase: Phase,
     began: Instant,
@@ -117,9 +172,9 @@ impl Drop for Observation<'_> {
         // All completed/abandoned phases contribute, including errors returned
         // by the preparation watchdog. Keep outcomes on the cheap counter,
         // rather than multiplying every histogram bucket by result.
-        metrics::histogram!("master_index_phase_duration_seconds", "phase" => self.phase.label())
+        metrics::histogram!(self.metrics.name("phase_duration_seconds"), "phase" => self.phase.label())
             .record(self.began.elapsed().as_secs_f64());
-        metrics::counter!("master_index_phase_outcomes_total", "phase" => self.phase.label(),
+        metrics::counter!(self.metrics.name("phase_outcomes_total"), "phase" => self.phase.label(),
             "outcome" => self.outcome)
         .increment(1);
     }
@@ -134,6 +189,7 @@ pub(crate) fn spawn(state: &Arc<crate::state::MasterState>) {
             ticker.tick().await;
             let Some(state) = weak.upgrade() else { return };
             state.index_metrics.publish();
+            state.compaction_metrics.publish();
             if state.admission.status().drained() {
                 return;
             }
@@ -199,8 +255,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failures_and_cancellations_are_timed_once_without_outcome_histogram_labels() {
+        for kind in Kind::ALL {
+            check_outcomes(kind).await;
+        }
+    }
+
+    async fn check_outcomes(kind: Kind) {
         let capture = Capture::default();
-        let metrics = IndexMetrics::default();
+        let metrics = MaintenanceMetrics::new(kind);
         metrics::with_local_recorder(&capture, || {
             let waker = futures::task::noop_waker();
             let mut context = std::task::Context::from_waker(&waker);
@@ -218,7 +280,7 @@ mod tests {
         let samples = capture.0.lock().unwrap();
         let histogram = samples
             .iter()
-            .find(|(k, _)| k.name() == "master_index_phase_duration_seconds")
+            .find(|(k, _)| k.name() == metrics.name("phase_duration_seconds"))
             .unwrap();
         assert_eq!(histogram.1 .0.lock().unwrap().len(), 3);
         assert_eq!(
@@ -233,7 +295,7 @@ mod tests {
             let count = samples
                 .iter()
                 .find(|(k, _)| {
-                    k.name() == "master_index_phase_outcomes_total"
+                    k.name() == metrics.name("phase_outcomes_total")
                         && k.labels()
                             .any(|l| l.key() == "outcome" && l.value() == outcome)
                 })
@@ -244,7 +306,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn concurrent_phases_keep_the_oldest_age_and_clear_on_drop() {
-        let metrics = IndexMetrics::default();
+        for kind in Kind::ALL {
+            check_active_phases(kind).await;
+        }
+    }
+
+    async fn check_active_phases(kind: Kind) {
+        let metrics = MaintenanceMetrics::new(kind);
         let first = metrics.begin(Phase::Prepare);
         tokio::time::advance(Duration::from_secs(10)).await;
         let second = metrics.begin(Phase::Prepare);
@@ -263,7 +331,13 @@ mod tests {
 
     #[tokio::test]
     async fn success_error_and_cancelled_futures_release_the_observation() {
-        let metrics = IndexMetrics::default();
+        for kind in Kind::ALL {
+            check_observation_release(kind).await;
+        }
+    }
+
+    async fn check_observation_release(kind: Kind) {
+        let metrics = MaintenanceMetrics::new(kind);
         assert_eq!(
             metrics
                 .observe(Phase::Prepare, async { Ok::<_, &str>(7) })

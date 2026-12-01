@@ -51,6 +51,10 @@ merge-demand publication.
 `compact` opens the registry URI as a `StorageBase` using the table's persisted
 schema and declared primary key. Rollout tables use this same path; compaction
 does not need a rollout-specific store interface or evolve business columns.
+Set `COMPACTION_PREPARE_TARGETS=*` (or exact `<kind>:<name>` targets) to use the
+same two-phase executor as rollout tables: immutable file preparation can overlap
+append-only WAL merges, then the existing fenced writer validates and commits
+those files. Compaction and indexing share the same preparation slot per table.
 Legacy rollout tasks still accept the conventional URI until discovery registers
 the table. After rewriting fragments, the shared scheduler queues a dependent
 `index_id` task when `INDEX_AFTER_COMPACTION` is enabled. Statistics refresh and
