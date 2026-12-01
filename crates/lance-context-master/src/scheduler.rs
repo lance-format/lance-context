@@ -155,21 +155,10 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
     .record(timing.permit_wait.as_secs_f64());
 
     let started = std::time::Instant::now();
-    let rebuild_request = match state.task_store.begin_index_rebuild(&claim).await {
-        Ok(request) => request,
-        Err(error) => {
-            // Do not terminally fail the only task carrying rebuild intent if
-            // its durable request could not be recorded. Dropping the claim
-            // leaves it recoverable through the normal lease/orphan protocol.
-            tracing::error!(task = %task.id, target = %task.target, %error,
-                "could not capture index rebuild request; leaving task recoverable");
-            return;
-        }
-    };
     let mut refresh_compaction_stats = false;
     let mut snapshot_version = None;
-    let mut outcome = if claim.preparing_maintenance() && task.kind == TaskKind::IndexId {
-        run_prepared_index(state, &mut claim, rebuild_request.is_some()).await
+    let outcome = if claim.preparing_maintenance() && task.kind == TaskKind::IndexId {
+        run_prepared_index(state, &mut claim).await
     } else if claim.preparing_maintenance() {
         run_prepared_compaction(state, &mut claim)
             .await
@@ -213,11 +202,7 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
                                         .index_metrics
                                         .observe(
                                             crate::index_metrics::Phase::Inline,
-                                            run_index_id(
-                                                state,
-                                                &task.target,
-                                                rebuild_request.is_some(),
-                                            ),
+                                            run_index_id(state, &task.target),
                                         )
                                         .await
                                 }
@@ -231,17 +216,6 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
             },
         }
     };
-    if outcome.is_ok() {
-        if let Some(revision) = rebuild_request {
-            if let Err(error) = state
-                .task_store
-                .complete_index_rebuild(&claim, revision)
-                .await
-            {
-                outcome = Err(error.to_string());
-            }
-        }
-    }
     let work_elapsed = started.elapsed();
     let result = if outcome.is_ok() { "success" } else { "failed" };
 
@@ -858,11 +832,7 @@ async fn finish_compaction(
 /// per-name base-table write gate with [`run_compaction`] so an `IndexId` and a
 /// `Compact` for the same experiment never commit concurrently (`CreateIndex`
 /// vs `Rewrite` can conflict). Distinct experiments index concurrently.
-async fn run_index_id(
-    state: &Arc<MasterState>,
-    target: &str,
-    rebuild: bool,
-) -> Result<String, String> {
+async fn run_index_id(state: &Arc<MasterState>, target: &str) -> Result<String, String> {
     if state.registered_target(target).is_some() {
         let uri = state
             .target_uri(target)
@@ -872,12 +842,9 @@ async fn run_index_id(
         let mut store = crate::registered_store::open(state, &uri)
             .await
             .map_err(|e| e.to_string())?;
-        if rebuild {
-            crate::registered_store::rebuild_indexes(&mut store, state.config.key_index_type).await
-        } else {
-            crate::registered_store::maintain_indexes(&mut store, state.config.key_index_type).await
-        }
-        .map_err(|e| e.to_string())?;
+        crate::registered_store::maintain_indexes(&mut store, state.config.key_index_type)
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok(format!(
             "built {} index on {}",
             state.config.key_index_type.as_str(),
@@ -888,24 +855,17 @@ async fn run_index_id(
     if kind != StoreKind::Rollout {
         return Err(format!("id indexing is not scheduled for {kind:?} stores"));
     }
-    index_id_inner(state, name, rebuild).await
+    index_id_inner(state, name).await
 }
 
-async fn index_id_inner(
-    state: &Arc<MasterState>,
-    name: &str,
-    rebuild: bool,
-) -> Result<String, String> {
+async fn index_id_inner(state: &Arc<MasterState>, name: &str) -> Result<String, String> {
     let uri = maintenance_uri(state, name).await?;
     let mut store = crate::registered_store::open(state, &uri)
         .await
         .map_err(|e| e.to_string())?;
-    if rebuild {
-        crate::registered_store::rebuild_indexes(&mut store, state.config.key_index_type).await
-    } else {
-        crate::registered_store::maintain_indexes(&mut store, state.config.key_index_type).await
-    }
-    .map_err(|e| e.to_string())?;
+    crate::registered_store::maintain_indexes(&mut store, state.config.key_index_type)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(format!(
         "built {} index on {}",
         state.config.key_index_type.as_str(),
@@ -916,7 +876,6 @@ async fn index_id_inner(
 async fn run_prepared_index(
     state: &Arc<MasterState>,
     claim: &mut TaskClaim,
-    rebuild: bool,
 ) -> Result<String, String> {
     use crate::index_metrics::Phase;
     crate::merge_capacity::phase("preparing_index");
@@ -925,7 +884,7 @@ async fn run_prepared_index(
         Arc::new(PreparationOnly),
     );
     let began = std::time::Instant::now();
-    tracing::info!(task = %claim.task.id, target = %claim.task.target, rebuild,
+    tracing::info!(task = %claim.task.id, target = %claim.task.target,
         "index file preparation started without table ownership");
     let prepared = state
         .index_metrics
@@ -934,17 +893,9 @@ async fn run_prepared_index(
                 let store = crate::registered_store::open(state, &uri)
                     .await
                     .map_err(|e| e.to_string())?;
-                if rebuild {
-                    crate::registered_store::prepare_index_rebuilds(
-                        &store,
-                        state.config.key_index_type,
-                    )
+                crate::registered_store::prepare_indexes(&store, state.config.key_index_type)
                     .await
-                } else {
-                    crate::registered_store::prepare_indexes(&store, state.config.key_index_type)
-                        .await
-                }
-                .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())
             });
             tokio::select! {
                 result = work => result,
@@ -2881,7 +2832,7 @@ mod tests {
         state.registry.upsert("table", &uri).await.unwrap();
         let metrics = compact_inner(&state, "table").await.unwrap();
         assert!(metrics.fragments_removed > 0);
-        let detail = index_id_inner(&state, "table", false).await.unwrap();
+        let detail = index_id_inner(&state, "table").await.unwrap();
         assert_eq!(detail, "built btree index on sequence");
         let dataset = Dataset::open(&uri).await.unwrap();
         assert_eq!(Schema::from(dataset.schema()), *schema);
@@ -2929,7 +2880,7 @@ mod tests {
             let metrics = compact_inner(&state, "exp").await.unwrap();
             assert_eq!(metrics.fragments_added, 0);
             assert_eq!(
-                index_id_inner(&state, "exp", false).await.unwrap(),
+                index_id_inner(&state, "exp").await.unwrap(),
                 format!("built {} index on id", key_index.as_str())
             );
             let reader =
@@ -6145,7 +6096,7 @@ mod tests {
         assert!(dataset.tags().list().await.unwrap().is_empty());
         let version = dataset.version().version;
         // A task already queued when another builder finishes must also no-op.
-        run_index_id(&state, "events:table", false).await.unwrap();
+        run_index_id(&state, "events:table").await.unwrap();
         assert_eq!(
             Dataset::open(&uri).await.unwrap().version().version,
             version
@@ -6508,22 +6459,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ETCD_TEST_ENDPOINTS"]
     async fn registered_store_maintenance_preserves_custom_key_queries() {
-        check_registered_compaction_rebuild(false, false).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires ETCD_TEST_ENDPOINTS"]
-    async fn prepared_index_rebuild_after_registered_compaction() {
-        check_registered_compaction_rebuild(true, false).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires ETCD_TEST_ENDPOINTS"]
-    async fn prepared_index_rebuild_survives_preparation_failure() {
-        check_registered_compaction_rebuild(true, true).await;
-    }
-
-    async fn check_registered_compaction_rebuild(prepared: bool, fail_preparation: bool) {
         use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
         use arrow_schema::{DataType, Field, Schema};
         use lance::dataset::{Dataset, WriteMode, WriteParams};
@@ -6532,12 +6467,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut cfg = config(&dir);
         cfg.managed_store_kind = Some("events".into());
-        if prepared {
-            cfg.maintenance.index_prepare_targets = vec!["*".into()];
-        }
         cfg.index_after_compaction = true;
         cfg.key_index_type = lance_context_core::KeyIndexType::Btree;
-        let mut state = MasterState::new(cfg).await.unwrap();
+        let state = MasterState::new(cfg).await.unwrap();
         let uri = format!("{}/application-chosen-location.lance", dir.path().display());
         let schema = Arc::new(Schema::new(vec![Field::new(
             "sequence",
@@ -6625,15 +6557,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Make logical coverage complete before compaction. A coverage-only
-        // follow-up would now skip rebuilding the old row-address index.
-        run_index_id(&state, "events:table", false).await.unwrap();
-        let before_compact = Dataset::open(&uri).await.unwrap();
-        let before_indexes = before_compact.load_indices().await.unwrap();
-        let before_index = before_indexes
-            .iter()
-            .find(|index| index.name == indexes[0].name)
-            .unwrap();
         let compact = enqueue(&state, TaskKind::Compact, "events:table")
             .await
             .unwrap();
@@ -6668,7 +6591,7 @@ mod tests {
             );
         }
         // Compaction commits independently; index maintenance is a queued task.
-        let mut followup = state
+        let followup = state
             .task_store
             .list()
             .await
@@ -6684,30 +6607,11 @@ mod tests {
             .find(|candidate| candidate.name == indexes[0].name)
             .unwrap();
         assert_eq!(
-            unchanged.uuid, before_index.uuid,
+            unchanged.uuid, indexes[0].uuid,
             "compaction must not rebuild the index inline"
         );
-        let mut claim = state.task_store.claim_next().await.unwrap().unwrap();
+        let claim = state.task_store.claim_next().await.unwrap().unwrap();
         assert_eq!(claim.task.id, followup.id);
-        if fail_preparation {
-            // Make the preparation's fresh open fail before a fenced execution
-            // exists, then restore storage and let ordinary discovery recover.
-            let unavailable = dir.path().join("temporarily-unavailable.lance");
-            std::fs::rename(&uri, &unavailable).unwrap();
-            run_task(&state, claim, TaskClaimTiming::default()).await;
-            std::fs::rename(&unavailable, &uri).unwrap();
-            let failed = state.task_store.get(&followup.id).await.unwrap().unwrap();
-            assert_eq!(failed.state, TaskState::Failed, "{failed:?}");
-            state = MasterState::new(state.config.clone()).await.unwrap();
-            assert_eq!(
-                crate::index_sweep::sweep(&state, None).await.unwrap(),
-                1,
-                "logically covered indexes must not hide an unfinished rebuild"
-            );
-            claim = state.task_store.claim_next().await.unwrap().unwrap();
-            assert!(claim.task.depends_on.is_empty());
-            followup = claim.task.clone();
-        }
         run_task(&state, claim, TaskClaimTiming::default()).await;
         let indexed = state.task_store.get(&followup.id).await.unwrap().unwrap();
         assert_eq!(indexed.state, TaskState::Done, "{indexed:?}");
@@ -6723,37 +6627,11 @@ mod tests {
             })
             .collect();
         assert_eq!(indexes.len(), 1);
-        assert_ne!(
-            indexes[0].uuid, before_index.uuid,
-            "compaction follow-up must rebuild even a covered index"
-        );
         let covered = indexes[0].fragment_bitmap.as_ref().unwrap();
         assert!(after
             .get_fragments()
             .iter()
             .all(|fragment| covered.contains(fragment.id() as u32)));
-        let version = after.version_id();
-        let periodic = enqueue(&state, TaskKind::IndexId, "events:table")
-            .await
-            .unwrap();
-        let claim = state.task_store.claim_next().await.unwrap().unwrap();
-        assert_eq!(claim.task.id, periodic.id);
-        run_task(&state, claim, TaskClaimTiming::default()).await;
-        assert_eq!(
-            state
-                .task_store
-                .get(&periodic.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
-            TaskState::Done
-        );
-        assert_eq!(
-            Dataset::open(&uri).await.unwrap().version_id(),
-            version,
-            "a covered periodic index task must not rebuild"
-        );
     }
 
     /// A `Compact` runs even while every `MergeWal` slot is occupied by slow

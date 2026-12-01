@@ -1,6 +1,6 @@
 //! Maintenance of registered tables using their persisted schema and indexes.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use arrow_schema::Schema;
 use chrono::Utc;
@@ -70,7 +70,7 @@ pub(crate) async fn index_work(store: &StorageBase, key_type: KeyIndexType) -> R
         create_key: true,
         ..Default::default()
     };
-    let mut names = BTreeSet::new();
+    let mut names = BTreeMap::new();
     for index in dataset.load_indices().await?.iter() {
         let Some(details) = &index.index_details else {
             continue;
@@ -84,18 +84,21 @@ pub(crate) async fn index_work(store: &StorageBase, key_type: KeyIndexType) -> R
             && details.type_url.ends_with(key_details);
         work.create_key &= !is_key;
         if is_key || details.type_url.ends_with("BTreeIndexDetails") {
-            names.insert(index.name.clone());
+            *names.entry(index.name.clone()).or_insert(0_usize) += 1;
         }
     }
-    for name in names {
-        if !dataset.unindexed_fragments(&name).await?.is_empty() {
+    for (name, segments) in names {
+        // Reuse existing segments, including fully covered deltas. Only a
+        // covered single segment can skip Lance's incremental merge entirely.
+        if segments > 1 || !dataset.unindexed_fragments(&name).await?.is_empty() {
             work.extend.push(name);
         }
     }
     Ok(work)
 }
 
-/// Create a missing configured key index and extend only incomplete indexes.
+/// Create a missing configured key index; reuse and merge existing indexes
+/// when coverage is incomplete or they have multiple segments.
 /// Callers hold the existing maintenance fence; a queued task rechecks current
 /// coverage so another index task completing first cannot force a rebuild.
 pub(crate) async fn maintain_indexes(
@@ -122,7 +125,6 @@ pub(crate) async fn maintain_indexes(
 pub(crate) struct PreparedIndexes {
     key: Option<PreparedKeyIndex>,
     updates: Option<PreparedIndexOptimization>,
-    rebuilds: Vec<PreparedKeyIndex>,
 }
 
 /// Use the same coverage plan as ordinary execution, but build files before
@@ -146,85 +148,18 @@ pub(crate) async fn prepare_indexes(
     } else {
         Some(store.prepare_index_optimization(work.extend).await?)
     };
-    Ok(PreparedIndexes {
-        key,
-        updates,
-        rebuilds: Vec::new(),
-    })
-}
-
-/// A compaction follow-up rebuilds the configured primary and existing BTree
-/// indexes from the new base layout, even when logical coverage is complete.
-/// Periodic maintenance continues to use the incremental plan above.
-pub(crate) async fn prepare_index_rebuilds(
-    store: &StorageBase,
-    key_type: KeyIndexType,
-) -> Result<PreparedIndexes> {
-    let dataset = store.dataset();
-    let key_id = dataset
-        .schema()
-        .field(store.key_column())
-        .ok_or_else(|| lance::Error::invalid_input("missing declared key column"))?
-        .id;
-    let mut create_key = true;
-    let mut names = BTreeSet::new();
-    for index in dataset.load_indices().await?.iter() {
-        let Some(details) = &index.index_details else {
-            continue;
-        };
-        let configured_key = index.fields == [key_id]
-            && match key_type {
-                KeyIndexType::Btree => details.type_url.ends_with("BTreeIndexDetails"),
-                KeyIndexType::Zonemap => details.type_url.ends_with("ZoneMapIndexDetails"),
-            };
-        create_key &= !configured_key;
-        if configured_key || details.type_url.ends_with("BTreeIndexDetails") {
-            names.insert(index.name.clone());
-        }
-    }
-    let key = if create_key {
-        let key = store.prepare_key_index().await?;
-        names.remove(key.name());
-        Some(key)
-    } else {
-        None
-    };
-    let mut rebuilds = Vec::with_capacity(names.len());
-    for name in names {
-        rebuilds.push(store.prepare_index_rebuild(&name).await?);
-    }
-    Ok(PreparedIndexes {
-        key,
-        updates: None,
-        rebuilds,
-    })
-}
-
-pub(crate) async fn rebuild_indexes(store: &mut StorageBase, key_type: KeyIndexType) -> Result<()> {
-    let prepared = prepare_index_rebuilds(store, key_type).await?;
-    commit_prepared_indexes(store, prepared).await
+    Ok(PreparedIndexes { key, updates })
 }
 
 pub(crate) async fn commit_prepared_indexes(
     store: &mut StorageBase,
     prepared: PreparedIndexes,
 ) -> Result<()> {
-    let rebuilt = !prepared.rebuilds.is_empty();
     if let Some(key) = prepared.key {
         store.commit_prepared_key_index(key).await?;
     }
-    for index in prepared.rebuilds {
-        store.commit_prepared_key_index(index).await?;
-    }
     if let Some(updates) = prepared.updates {
         store.commit_prepared_index_optimization(updates).await?;
-    }
-    if rebuilt {
-        // The new indexes point at current fragments. Preserve any history
-        // still needed by other indexes; retained snapshots keep their own.
-        let mut dataset = store.dataset().clone();
-        lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset).await?;
-        store.reload().await?;
     }
     Ok(())
 }
@@ -442,7 +377,7 @@ mod tests {
         assert_eq!(store.dataset().get_fragments()[0].id(), fragments[0]);
 
         // Coverage is a union across deltas, not a requirement that each delta
-        // cover the entire table. A fully covered multi-delta index is a no-op.
+        // cover the entire table. Reuse and merge fully covered deltas too.
         let mut dataset = Dataset::write(
             rows(3),
             uri,
@@ -460,14 +395,61 @@ mod tests {
         assert!(btree_count(&dataset.load_indices().await.unwrap()) > 3);
         store.reload().await.unwrap();
         let version = store.version();
-        assert!(!index_work(&store, KeyIndexType::Btree)
+        assert!(index_work(&store, KeyIndexType::Btree)
             .await
             .unwrap()
             .needed());
         maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
             .await
             .unwrap();
-        assert_eq!(store.version(), version);
+        assert!(store.version() > version);
+        assert_eq!(
+            btree_count(&store.dataset().load_indices().await.unwrap()),
+            3
+        );
+        assert!(!index_work(&store, KeyIndexType::Btree)
+            .await
+            .unwrap()
+            .needed());
+
+        // Compaction alone does not invalidate a reusable index. Lance accounts
+        // for its fragment-reuse mapping when reporting logical coverage.
+        let config = lance_context_core::CompactionConfig {
+            target_rows_per_fragment: 1024,
+            ..Default::default()
+        };
+        let compacted = if prepared {
+            let files = store.prepare_compaction(config).await.unwrap();
+            store.commit_prepared_compaction(files).await.unwrap()
+        } else {
+            store.compact(Some(config)).await.unwrap()
+        };
+        assert!(compacted.fragments_removed > 0);
+        let version = store.version();
+        let indexes = store.dataset().load_indices().await.unwrap();
+        maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.version(),
+            version,
+            "compaction must not force a rebuild"
+        );
+        assert_eq!(store.dataset().load_indices().await.unwrap(), indexes);
+        for filter in [
+            "event_id IN (0, 1, 2, 3)",
+            "item_id IN (0, 1)",
+            "parent_item_id = 0",
+        ] {
+            assert_eq!(
+                store
+                    .dataset()
+                    .count_rows(Some(filter.into()))
+                    .await
+                    .unwrap(),
+                4
+            );
+        }
     }
 
     #[tokio::test]
@@ -679,7 +661,3 @@ mod tests {
         assert!(reused);
     }
 }
-
-#[cfg(test)]
-#[path = "registered_store_rebuild_tests.rs"]
-mod rebuild_tests;

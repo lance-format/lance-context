@@ -45,11 +45,6 @@ async fn needs_index(state: &MasterState, row: &StatRow) -> lance::Result<bool> 
         metrics::counter!("master_index_sweep_skips_total", "reason" => "active_task").increment(1);
         return Ok(false);
     }
-    // A failed post-compaction rebuild can still have complete logical
-    // coverage. Its durable request, rather than a new fragment, drives retry.
-    if state.task_store.pending_index_rebuild(&row.name).await? {
-        return Ok(true);
-    }
     let uri = scheduler::maintenance_uri(state, &row.name)
         .await
         .map_err(lance::Error::io)?;
