@@ -294,8 +294,9 @@ impl StreamingProducer {
         let mut tasks = Vec::new();
         for (bucket, shard) in config.shards {
             for (index, lane) in shard.lanes.into_iter().enumerate() {
-                // One in-flight record: gathered rows plus their encoded body.
-                let slot_bytes = max_bytes.saturating_mul(2);
+                // One committing record (encoded body) plus one prepared
+                // next record (gathered rows plus its encoded body).
+                let slot_bytes = max_bytes.saturating_mul(4);
                 let mut reservation = config
                     .memory
                     .try_reserve(slot_bytes)?
