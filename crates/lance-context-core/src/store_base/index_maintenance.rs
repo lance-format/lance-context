@@ -1,6 +1,7 @@
 //! Prepare incremental index updates with Lance's public optimize stages.
 
 use super::*;
+use chrono::SubsecRound;
 use lance::index::optimize::{commit_optimize_indices, plan_optimize_indices, IndexSegmentResult};
 use lance_index::optimize::OptimizeOptions;
 use lance_table::format::{Fragment, IndexMetadata};
@@ -17,6 +18,14 @@ pub(super) struct PreparedIndexSource {
     pub(super) indices: Vec<IndexMetadata>,
 }
 
+fn persisted_index_metadata(index: &IndexMetadata) -> IndexMetadata {
+    let mut index = index.clone();
+    // Lance persists created_at in milliseconds. A resident builder can retain
+    // finer precision; reopening the same manifest must not make it stale.
+    index.created_at = index.created_at.map(|at| at.trunc_subsecs(3));
+    index
+}
+
 impl PreparedIndexSource {
     pub(super) async fn capture(dataset: &Dataset, names: &[String]) -> LanceResult<Self> {
         Ok(Self {
@@ -29,7 +38,7 @@ impl PreparedIndexSource {
                 .await?
                 .iter()
                 .filter(|index| names.contains(&index.name))
-                .cloned()
+                .map(persisted_index_metadata)
                 .collect(),
         })
     }
@@ -67,7 +76,7 @@ impl PreparedIndexSource {
             .await?
             .iter()
             .filter(|index| self.names.contains(&index.name))
-            .cloned()
+            .map(persisted_index_metadata)
             .collect();
         if indices != self.indices {
             return Err(LanceError::invalid_input(
@@ -209,6 +218,55 @@ mod tests {
         );
         assert_eq!(Dataset::open(uri).await.unwrap().version().version, before);
         prepared
+    }
+
+    #[tokio::test]
+    async fn prepared_rebuild_accepts_manifest_timestamp_precision() {
+        use lance::dataset::transaction::{Operation, Transaction};
+        use lance::dataset::write::CommitBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        append(uri, vec![1, 2], WriteMode::Create).await;
+        let mut dataset = Dataset::open(uri).await.unwrap();
+        let mut index = dataset
+            .create_index_builder(
+                &["event_id"],
+                IndexType::BTree,
+                &ScalarIndexParams::default(),
+            )
+            .name(ID_INDEX_NAME.into())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let original_uuid = index.uuid;
+        index.created_at = chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789);
+        let transaction = Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![index],
+                removed_indices: Vec::new(),
+            },
+            None,
+        );
+        let resident = CommitBuilder::new(Arc::new(dataset))
+            .execute(transaction)
+            .await
+            .unwrap();
+        let fresh = Dataset::open(uri).await.unwrap();
+        assert_ne!(
+            resident.load_indices().await.unwrap()[0].created_at,
+            fresh.load_indices().await.unwrap()[0].created_at,
+            "exercise the resident-to-manifest precision change"
+        );
+        let options = StorageBaseOptions::new(schema(), "event_id");
+        let store = StorageBase::from_dataset_for_read(resident, options.clone()).unwrap();
+        let prepared = store.prepare_key_index().await.unwrap();
+        let mut publisher = StorageBase::from_dataset_for_read(fresh, options).unwrap();
+        publisher.commit_prepared_key_index(prepared).await.unwrap();
+        let indexes = publisher.dataset().load_indices().await.unwrap();
+        assert_ne!(indexes[0].uuid, original_uuid);
+        assert_eq!(publisher.dataset().count_rows(None).await.unwrap(), 2);
     }
 
     #[tokio::test]
