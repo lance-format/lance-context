@@ -590,12 +590,11 @@ mod tests {
             Field::new("item_id", DataType::Int32, false),
         ]));
         let rows = |value| {
+            let values = Arc::new(Int32Array::from(vec![value]));
             RecordBatchIterator::new(
-                vec![Ok(RecordBatch::try_new(
-                    schema.clone(),
-                    vec![Arc::new(Int32Array::from(vec![value])); 2],
-                )
-                .unwrap())],
+                vec![Ok(
+                    RecordBatch::try_new(schema.clone(), vec![values; 2]).unwrap()
+                )],
                 schema.clone(),
             )
         };
