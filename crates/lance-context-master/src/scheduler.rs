@@ -155,10 +155,21 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
     .record(timing.permit_wait.as_secs_f64());
 
     let started = std::time::Instant::now();
+    let rebuild_request = match state.task_store.begin_index_rebuild(&claim).await {
+        Ok(request) => request,
+        Err(error) => {
+            // Do not terminally fail the only task carrying rebuild intent if
+            // its durable request could not be recorded. Dropping the claim
+            // leaves it recoverable through the normal lease/orphan protocol.
+            tracing::error!(task = %task.id, target = %task.target, %error,
+                "could not capture index rebuild request; leaving task recoverable");
+            return;
+        }
+    };
     let mut refresh_compaction_stats = false;
     let mut snapshot_version = None;
-    let outcome = if claim.preparing_maintenance() && task.kind == TaskKind::IndexId {
-        run_prepared_index(state, &mut claim).await
+    let mut outcome = if claim.preparing_maintenance() && task.kind == TaskKind::IndexId {
+        run_prepared_index(state, &mut claim, rebuild_request.is_some()).await
     } else if claim.preparing_maintenance() {
         run_prepared_compaction(state, &mut claim)
             .await
@@ -205,7 +216,7 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
                                             run_index_id(
                                                 state,
                                                 &task.target,
-                                                !task.depends_on.is_empty(),
+                                                rebuild_request.is_some(),
                                             ),
                                         )
                                         .await
@@ -220,6 +231,17 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
             },
         }
     };
+    if outcome.is_ok() {
+        if let Some(revision) = rebuild_request {
+            if let Err(error) = state
+                .task_store
+                .complete_index_rebuild(&claim, revision)
+                .await
+            {
+                outcome = Err(error.to_string());
+            }
+        }
+    }
     let work_elapsed = started.elapsed();
     let result = if outcome.is_ok() { "success" } else { "failed" };
 
@@ -894,18 +916,16 @@ async fn index_id_inner(
 async fn run_prepared_index(
     state: &Arc<MasterState>,
     claim: &mut TaskClaim,
+    rebuild: bool,
 ) -> Result<String, String> {
     use crate::index_metrics::Phase;
-    // Compaction/repair follow-ups are dependent tasks and rebuild indexes.
-    // The dependency-free periodic sweep only extends incomplete coverage.
-    let rebuild = !claim.task.depends_on.is_empty();
     crate::merge_capacity::phase("preparing_index");
     let uri = maintenance_uri(state, &claim.task.target).await?;
     let scope = lance_context_core::merge_write_scope::MergeWriteScope::with_preparation_authorizer(
         Arc::new(PreparationOnly),
     );
     let began = std::time::Instant::now();
-    tracing::info!(task = %claim.task.id, target = %claim.task.target,
+    tracing::info!(task = %claim.task.id, target = %claim.task.target, rebuild,
         "index file preparation started without table ownership");
     let prepared = state
         .index_metrics
@@ -6488,16 +6508,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ETCD_TEST_ENDPOINTS"]
     async fn registered_store_maintenance_preserves_custom_key_queries() {
-        check_registered_compaction_rebuild(false).await;
+        check_registered_compaction_rebuild(false, false).await;
     }
 
     #[tokio::test]
     #[ignore = "requires ETCD_TEST_ENDPOINTS"]
     async fn prepared_index_rebuild_after_registered_compaction() {
-        check_registered_compaction_rebuild(true).await;
+        check_registered_compaction_rebuild(true, false).await;
     }
 
-    async fn check_registered_compaction_rebuild(prepared: bool) {
+    #[tokio::test]
+    #[ignore = "requires ETCD_TEST_ENDPOINTS"]
+    async fn prepared_index_rebuild_survives_preparation_failure() {
+        check_registered_compaction_rebuild(true, true).await;
+    }
+
+    async fn check_registered_compaction_rebuild(prepared: bool, fail_preparation: bool) {
         use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
         use arrow_schema::{DataType, Field, Schema};
         use lance::dataset::{Dataset, WriteMode, WriteParams};
@@ -6511,7 +6537,7 @@ mod tests {
         }
         cfg.index_after_compaction = true;
         cfg.key_index_type = lance_context_core::KeyIndexType::Btree;
-        let state = MasterState::new(cfg).await.unwrap();
+        let mut state = MasterState::new(cfg).await.unwrap();
         let uri = format!("{}/application-chosen-location.lance", dir.path().display());
         let schema = Arc::new(Schema::new(vec![Field::new(
             "sequence",
@@ -6642,7 +6668,7 @@ mod tests {
             );
         }
         // Compaction commits independently; index maintenance is a queued task.
-        let followup = state
+        let mut followup = state
             .task_store
             .list()
             .await
@@ -6661,8 +6687,27 @@ mod tests {
             unchanged.uuid, before_index.uuid,
             "compaction must not rebuild the index inline"
         );
-        let claim = state.task_store.claim_next().await.unwrap().unwrap();
+        let mut claim = state.task_store.claim_next().await.unwrap().unwrap();
         assert_eq!(claim.task.id, followup.id);
+        if fail_preparation {
+            // Make the preparation's fresh open fail before a fenced execution
+            // exists, then restore storage and let ordinary discovery recover.
+            let unavailable = dir.path().join("temporarily-unavailable.lance");
+            std::fs::rename(&uri, &unavailable).unwrap();
+            run_task(&state, claim, TaskClaimTiming::default()).await;
+            std::fs::rename(&unavailable, &uri).unwrap();
+            let failed = state.task_store.get(&followup.id).await.unwrap().unwrap();
+            assert_eq!(failed.state, TaskState::Failed, "{failed:?}");
+            state = MasterState::new(state.config.clone()).await.unwrap();
+            assert_eq!(
+                crate::index_sweep::sweep(&state, None).await.unwrap(),
+                1,
+                "logically covered indexes must not hide an unfinished rebuild"
+            );
+            claim = state.task_store.claim_next().await.unwrap().unwrap();
+            assert!(claim.task.depends_on.is_empty());
+            followup = claim.task.clone();
+        }
         run_task(&state, claim, TaskClaimTiming::default()).await;
         let indexed = state.task_store.get(&followup.id).await.unwrap().unwrap();
         assert_eq!(indexed.state, TaskState::Done, "{indexed:?}");
