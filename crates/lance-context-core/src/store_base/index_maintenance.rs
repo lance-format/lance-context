@@ -1,8 +1,10 @@
-//! Prepare incremental index updates with Lance's public optimize stages.
+//! Prepare reusable index updates with Lance's public build/merge/commit APIs.
 
 use super::*;
 use chrono::SubsecRound;
-use lance::index::optimize::{commit_optimize_indices, plan_optimize_indices, IndexSegmentResult};
+use lance::index::optimize::{
+    commit_optimize_indices, plan_optimize_indices, IndexSegmentResult, OptimizeIndexTask,
+};
 use lance_index::optimize::OptimizeOptions;
 use lance_table::format::{Fragment, IndexMetadata};
 
@@ -95,9 +97,87 @@ pub struct PreparedIndexOptimization {
     results: Vec<IndexSegmentResult>,
 }
 
+async fn prepare_index_task(
+    dataset: &Dataset,
+    task: &OptimizeIndexTask,
+) -> LanceResult<Option<IndexSegmentResult>> {
+    let reusable_btree = !task.old_segments.is_empty()
+        && task.old_segments.iter().all(|index| {
+            index.fields.len() == 1
+                && index.fields == task.reference.fields
+                && index.covering_fields.is_empty()
+                && index
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
+                && (!dataset.manifest().uses_stable_row_ids() || index.results_are_row_addrs())
+        });
+    if !reusable_btree {
+        return task.execute(dataset).await;
+    }
+
+    // Reuse RocketKeep's prepared BTree path: build only uncovered fragments,
+    // then merge the sorted index segments and apply deferred row-address maps.
+    // A generic optimize keeps the oldest source version even after merging,
+    // which can keep already-consumed fragment-reuse history alive.
+    let mut snapshot = dataset.clone();
+    let column = snapshot.schema().field_path(task.reference.fields[0])?;
+    let name = &task.reference.name;
+    let mut segments = task.old_segments.clone();
+    if !task.fragments.is_empty() {
+        segments.push(
+            snapshot
+                .create_index_builder(
+                    &[column.as_str()],
+                    IndexType::BTree,
+                    &ScalarIndexParams::default(),
+                )
+                .name(name.clone())
+                .replace(true)
+                .fragments(task.fragments.clone())
+                .execute_uncommitted()
+                .await?,
+        );
+    }
+    let mut index = snapshot.merge_existing_index_segments(segments).await?;
+    // Lance may withdraw coverage when it cannot prove the old indexed values
+    // survived a rewrite. Do not publish that partial result: index-only readers
+    // would omit those rows. Use the existing replacement builder for this index.
+    let covered = snapshot.manifest().fragments.iter().all(|fragment| {
+        u32::try_from(fragment.id).ok().is_some_and(|id| {
+            index
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bitmap| bitmap.contains(id))
+        })
+    });
+    if !covered {
+        warn!(index = %name, version = snapshot.version().version,
+            "BTree segment reuse cannot cover the snapshot; rebuilding this index");
+        index = snapshot
+            .create_index_builder(
+                &[column.as_str()],
+                IndexType::BTree,
+                &ScalarIndexParams::default(),
+            )
+            .name(name.clone())
+            .replace(true)
+            .execute_uncommitted()
+            .await?;
+    }
+    Ok(Some(IndexSegmentResult {
+        plan_id: task.plan_id,
+        read_version: task.read_version,
+        group: task.group,
+        segment: index,
+        replaces: task.old_segments.iter().map(|index| index.uuid).collect(),
+    }))
+}
+
 impl StorageBase {
-    /// Run the same plan/build/merge stages as `Dataset::optimize_indices`,
-    /// leaving manifest publication to the caller's existing commit protocol.
+    /// Use Lance's optimization plan and RocketKeep's reusable BTree segment
+    /// builder. Other index types retain Lance's ordinary optimization path.
+    /// Leave manifest publication to the caller's existing commit protocol.
     /// Open this handle inside a preparation-only write scope.
     pub async fn prepare_index_optimization(
         &self,
@@ -109,7 +189,7 @@ impl StorageBase {
         let plan = plan_optimize_indices(&self.dataset, &options).await?;
         let mut built = Vec::with_capacity(plan.tasks.len());
         for task in &plan.tasks {
-            built.extend(task.execute(&self.dataset).await?);
+            built.extend(prepare_index_task(&self.dataset, task).await?);
         }
         let mut results = Vec::with_capacity(plan.merges.len());
         for merge in &plan.merges {
