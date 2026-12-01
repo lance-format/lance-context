@@ -65,7 +65,9 @@ async fn read_page(
                     table: ingress.scope.table,
                     bucket: service.bucket(),
                     after,
-                    limit: 32,
+                    // One routed round trip per page: use the WAL page cap
+                    // (128) instead of 32; replies stay reply-metadata bounded.
+                    limit: 128,
                 },
             }),
         )
