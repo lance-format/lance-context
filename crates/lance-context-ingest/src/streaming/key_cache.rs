@@ -166,10 +166,11 @@ pub struct AppliedKeyCache {
 ///
 /// Why dropping a pending hit is safe: the original was admitted to the same
 /// producer's shared buffer BEFORE the duplicate was dropped (sends are
-/// serialized). Every fence drains that whole buffer across all lanes and
-/// waits Applied on every touched lane, so any fence that could advance the
+/// serialized), so it has a smaller admission sequence. Every fence (or
+/// `applied_through(cut)`) drains the buffer through its cut across all lanes
+/// and waits Applied on every touched lane, so any join that could advance the
 /// caller's checkpoint past the duplicate also covers the original (same or an
-/// earlier fence). If any fence fails or any lane reports Rejected, pending is
+/// earlier join). If any fence fails or any lane reports Rejected, pending is
 /// cleared and the producer is failed, so no checkpoint advances over a
 /// dropped duplicate whose original was not written. The writer guard
 /// clears pending when a producer closes or is dropped. A replacement must

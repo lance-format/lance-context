@@ -30,12 +30,13 @@ pub(super) async fn run(
             Err(_) => return, // buffer already failed; fence/send surface it
         };
         shared.metrics.lane_idle(idle.elapsed());
+        let min_seq = pulled.min_seq;
         let result = commit_rows(&shared, &slot, pulled.batches, pulled.rows).await;
         match result {
-            Ok(()) => shared.buffer.done(),
+            Ok(()) => shared.buffer.done(min_seq),
             Err(error) => {
                 shared.buffer.fail(&error);
-                shared.buffer.done();
+                shared.buffer.done(min_seq);
                 return;
             }
         }
