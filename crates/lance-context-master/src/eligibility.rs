@@ -79,6 +79,16 @@ pub(crate) fn requires_target_lock(kind: TaskKind) -> bool {
     )
 }
 
+/// All maintenance that may rewrite fragments or indexes shares the existing
+/// preparation slot. Inline maintenance also takes the table write lock, while
+/// prepared maintenance leaves append-only merges free to advance the table.
+pub(crate) fn requires_maintenance_slot(kind: TaskKind) -> bool {
+    matches!(
+        kind,
+        TaskKind::Compact | TaskKind::IndexId | TaskKind::Repair
+    )
+}
+
 /// Filter applied before any etcd read beyond the queue page itself.
 pub fn pre_dependency_filter(
     kind: TaskKind,
@@ -193,9 +203,8 @@ pub fn admission_filter(
         None
     });
     if snapshot.task_claim.is_some()
-        || (shape.preparing
-            && (snapshot.compact_preparation.is_some()
-                || (snapshot.catchup_active.is_some() && !shape.shared_owner)))
+        || (requires_maintenance_slot(kind) && snapshot.compact_preparation.is_some())
+        || (shape.preparing && snapshot.catchup_active.is_some() && !shape.shared_owner)
         || (shape.write_claim
             && (snapshot.catchup_active != expected_job
                 || snapshot.merge_claim.is_some()
@@ -234,6 +243,37 @@ mod tests {
         compact_preparation: None,
         compact_commit_ready: None,
     };
+
+    #[test]
+    fn maintenance_slot_blocks_inline_and_prepared_writers_but_not_append() {
+        let occupied = Snapshot {
+            compact_preparation: Some(b"maintenance-owner"),
+            ..EMPTY
+        };
+        for kind in [TaskKind::Compact, TaskKind::IndexId, TaskKind::Repair] {
+            for preparing in [false, true] {
+                let shape = ClaimShape {
+                    preparing,
+                    write_claim: !preparing,
+                    shared_owner: false,
+                };
+                assert_eq!(
+                    admission_filter(kind, shape, &occupied, None, false, None),
+                    Err(Skip::OwnershipBlocked),
+                    "{kind:?}, preparing={preparing}"
+                );
+            }
+        }
+        let append = ClaimShape {
+            preparing: false,
+            write_claim: true,
+            shared_owner: false,
+        };
+        assert_eq!(
+            admission_filter(TaskKind::MergeWal, append, &occupied, None, false, None),
+            Ok(())
+        );
+    }
 
     #[test]
     fn orphaned_catchup_admission_requires_exact_unstarted_owned_execution() {

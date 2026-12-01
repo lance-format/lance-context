@@ -2671,8 +2671,9 @@ impl EtcdTaskStore {
                 }
 
                 // Keep the existing wire keys so older masters also yield to
-                // prepared index commits. Compact/IndexId share one preparation
-                // slot per table; append merges need neither preparation slot.
+                // prepared index commits. Prepared and inline maintenance share
+                // one slot per table so a legacy rewrite cannot invalidate an
+                // in-flight index preparation. Append merges do not take it.
                 let preparation_key = format!(
                     "{}/compact-preparations/{}",
                     self.prefix,
@@ -2718,7 +2719,8 @@ impl EtcdTaskStore {
                 }
                 let preparing = shape.preparing;
                 let write_claim = shape.write_claim;
-                let preparation_key = preparing.then_some(preparation_key);
+                let preparation_key =
+                    eligibility::requires_maintenance_slot(task.kind).then_some(preparation_key);
                 // Avoid lease grant/revoke for a clearly blocked candidate.
                 // The final transaction still checks every ownership predicate.
                 let expected_owner = merge_execution
@@ -2855,6 +2857,8 @@ impl EtcdTaskStore {
                 }
                 if let Some(key) = &preparation_key {
                     compares.push(Compare::version(key.as_str(), CompareOp::Equal, 0));
+                }
+                if preparing {
                     let active_key = crate::catchup::store::active_key(&self.prefix, &task.target);
                     compares.push(match &snapshot[2] {
                         Some(owner) => Compare::value(active_key, CompareOp::Equal, owner.clone()),
@@ -7828,6 +7832,123 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         store.finish(compact, Ok("continued".into())).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ETCD_TEST_ENDPOINTS"]
+    async fn inline_compaction_and_prepared_index_exclude_each_other_in_both_orders() {
+        for index_first in [true, false] {
+            let (_dir, mut cfg, _) = preparation_test_store().await;
+            cfg.maintenance.compaction_prepare_targets.clear();
+            cfg.maintenance.index_prepare_targets = vec!["*".into()];
+            let index_store = TaskStore::open(&cfg).await.unwrap();
+            let compact_store = TaskStore::open(&cfg).await.unwrap();
+            index_store
+                .enqueue(TaskKind::IndexId, "hot", vec![])
+                .await
+                .unwrap();
+            compact_store
+                .enqueue(TaskKind::Compact, "hot", vec![])
+                .await
+                .unwrap();
+            let index_kinds = TaskKinds::GENERAL.without_compact();
+            let (first_store, first_kinds, next_store, next_kinds) = if index_first {
+                (
+                    &index_store,
+                    index_kinds,
+                    &compact_store,
+                    TaskKinds::COMPACT,
+                )
+            } else {
+                (
+                    &compact_store,
+                    TaskKinds::COMPACT,
+                    &index_store,
+                    index_kinds,
+                )
+            };
+            let first = first_store
+                .claim_next_of_kinds(first_kinds)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.preparing_maintenance(), index_first);
+            assert!(next_store
+                .claim_next_of_kinds(next_kinds)
+                .await
+                .unwrap()
+                .is_none());
+            // An unrelated table does not wait behind this table's maintenance.
+            next_store
+                .enqueue(TaskKind::Compact, "other", vec![])
+                .await
+                .unwrap();
+            let other = next_store
+                .claim_next_of_kinds(TaskKinds::COMPACT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(other.task.target, "other");
+            next_store.finish(other, Ok("done".into())).await.unwrap();
+            if index_first {
+                index_store
+                    .enqueue(TaskKind::MergeWal, "hot", vec![])
+                    .await
+                    .unwrap();
+                let append = index_store
+                    .claim_next_of_kinds(TaskKinds::MERGE_WAL)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                index_store.finish(append, Ok("done".into())).await.unwrap();
+            }
+            first_store.finish(first, Ok("done".into())).await.unwrap();
+            let next = next_store
+                .claim_next_of_kinds(next_kinds)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.preparing_maintenance(), !index_first);
+            next_store.finish(next, Ok("done".into())).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ETCD_TEST_ENDPOINTS"]
+    async fn concurrent_inline_compaction_and_prepared_index_claims_have_one_winner() {
+        let (_dir, mut cfg, _) = preparation_test_store().await;
+        cfg.maintenance.compaction_prepare_targets.clear();
+        cfg.maintenance.index_prepare_targets = vec!["*".into()];
+        let index_store = TaskStore::open(&cfg).await.unwrap();
+        let compact_store = TaskStore::open(&cfg).await.unwrap();
+        for iteration in 0..16 {
+            let target = format!("race-{iteration}");
+            index_store
+                .enqueue(TaskKind::IndexId, &target, vec![])
+                .await
+                .unwrap();
+            compact_store
+                .enqueue(TaskKind::Compact, &target, vec![])
+                .await
+                .unwrap();
+            let index_kinds = TaskKinds::GENERAL.without_compact();
+            let (index, compact) = tokio::join!(
+                index_store.claim_next_of_kinds(index_kinds),
+                compact_store.claim_next_of_kinds(TaskKinds::COMPACT),
+            );
+            let index = index.unwrap();
+            let compact = compact.unwrap();
+            assert_ne!(index.is_some(), compact.is_some());
+            let (owner, claim, waiting, kinds) = match (index, compact) {
+                (Some(claim), None) => (&index_store, claim, &compact_store, TaskKinds::COMPACT),
+                (None, Some(claim)) => (&compact_store, claim, &index_store, index_kinds),
+                _ => unreachable!(),
+            };
+            owner.finish(claim, Ok("done".into())).await.unwrap();
+            let next = waiting.claim_next_of_kinds(kinds).await.unwrap().unwrap();
+            assert_eq!(next.task.target, target);
+            waiting.finish(next, Ok("done".into())).await.unwrap();
+        }
     }
 
     #[tokio::test]
