@@ -202,7 +202,11 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
                                         .index_metrics
                                         .observe(
                                             crate::index_metrics::Phase::Inline,
-                                            run_index_id(state, &task.target),
+                                            run_index_id(
+                                                state,
+                                                &task.target,
+                                                !task.depends_on.is_empty(),
+                                            ),
                                         )
                                         .await
                                 }
@@ -832,7 +836,11 @@ async fn finish_compaction(
 /// per-name base-table write gate with [`run_compaction`] so an `IndexId` and a
 /// `Compact` for the same experiment never commit concurrently (`CreateIndex`
 /// vs `Rewrite` can conflict). Distinct experiments index concurrently.
-async fn run_index_id(state: &Arc<MasterState>, target: &str) -> Result<String, String> {
+async fn run_index_id(
+    state: &Arc<MasterState>,
+    target: &str,
+    rebuild: bool,
+) -> Result<String, String> {
     if state.registered_target(target).is_some() {
         let uri = state
             .target_uri(target)
@@ -842,9 +850,12 @@ async fn run_index_id(state: &Arc<MasterState>, target: &str) -> Result<String, 
         let mut store = crate::registered_store::open(state, &uri)
             .await
             .map_err(|e| e.to_string())?;
-        crate::registered_store::maintain_indexes(&mut store, state.config.key_index_type)
-            .await
-            .map_err(|e| e.to_string())?;
+        if rebuild {
+            crate::registered_store::rebuild_indexes(&mut store, state.config.key_index_type).await
+        } else {
+            crate::registered_store::maintain_indexes(&mut store, state.config.key_index_type).await
+        }
+        .map_err(|e| e.to_string())?;
         return Ok(format!(
             "built {} index on {}",
             state.config.key_index_type.as_str(),
@@ -855,17 +866,24 @@ async fn run_index_id(state: &Arc<MasterState>, target: &str) -> Result<String, 
     if kind != StoreKind::Rollout {
         return Err(format!("id indexing is not scheduled for {kind:?} stores"));
     }
-    index_id_inner(state, name).await
+    index_id_inner(state, name, rebuild).await
 }
 
-async fn index_id_inner(state: &Arc<MasterState>, name: &str) -> Result<String, String> {
+async fn index_id_inner(
+    state: &Arc<MasterState>,
+    name: &str,
+    rebuild: bool,
+) -> Result<String, String> {
     let uri = maintenance_uri(state, name).await?;
     let mut store = crate::registered_store::open(state, &uri)
         .await
         .map_err(|e| e.to_string())?;
-    crate::registered_store::maintain_indexes(&mut store, state.config.key_index_type)
-        .await
-        .map_err(|e| e.to_string())?;
+    if rebuild {
+        crate::registered_store::rebuild_indexes(&mut store, state.config.key_index_type).await
+    } else {
+        crate::registered_store::maintain_indexes(&mut store, state.config.key_index_type).await
+    }
+    .map_err(|e| e.to_string())?;
     Ok(format!(
         "built {} index on {}",
         state.config.key_index_type.as_str(),
@@ -878,6 +896,9 @@ async fn run_prepared_index(
     claim: &mut TaskClaim,
 ) -> Result<String, String> {
     use crate::index_metrics::Phase;
+    // Compaction/repair follow-ups are dependent tasks and rebuild indexes.
+    // The dependency-free periodic sweep only extends incomplete coverage.
+    let rebuild = !claim.task.depends_on.is_empty();
     crate::merge_capacity::phase("preparing_index");
     let uri = maintenance_uri(state, &claim.task.target).await?;
     let scope = lance_context_core::merge_write_scope::MergeWriteScope::with_preparation_authorizer(
@@ -893,9 +914,17 @@ async fn run_prepared_index(
                 let store = crate::registered_store::open(state, &uri)
                     .await
                     .map_err(|e| e.to_string())?;
-                crate::registered_store::prepare_indexes(&store, state.config.key_index_type)
+                if rebuild {
+                    crate::registered_store::prepare_index_rebuilds(
+                        &store,
+                        state.config.key_index_type,
+                    )
                     .await
-                    .map_err(|e| e.to_string())
+                } else {
+                    crate::registered_store::prepare_indexes(&store, state.config.key_index_type)
+                        .await
+                }
+                .map_err(|e| e.to_string())
             });
             tokio::select! {
                 result = work => result,
@@ -2832,7 +2861,7 @@ mod tests {
         state.registry.upsert("table", &uri).await.unwrap();
         let metrics = compact_inner(&state, "table").await.unwrap();
         assert!(metrics.fragments_removed > 0);
-        let detail = index_id_inner(&state, "table").await.unwrap();
+        let detail = index_id_inner(&state, "table", false).await.unwrap();
         assert_eq!(detail, "built btree index on sequence");
         let dataset = Dataset::open(&uri).await.unwrap();
         assert_eq!(Schema::from(dataset.schema()), *schema);
@@ -2880,7 +2909,7 @@ mod tests {
             let metrics = compact_inner(&state, "exp").await.unwrap();
             assert_eq!(metrics.fragments_added, 0);
             assert_eq!(
-                index_id_inner(&state, "exp").await.unwrap(),
+                index_id_inner(&state, "exp", false).await.unwrap(),
                 format!("built {} index on id", key_index.as_str())
             );
             let reader =
@@ -6096,7 +6125,7 @@ mod tests {
         assert!(dataset.tags().list().await.unwrap().is_empty());
         let version = dataset.version().version;
         // A task already queued when another builder finishes must also no-op.
-        run_index_id(&state, "events:table").await.unwrap();
+        run_index_id(&state, "events:table", false).await.unwrap();
         assert_eq!(
             Dataset::open(&uri).await.unwrap().version().version,
             version
@@ -6459,6 +6488,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ETCD_TEST_ENDPOINTS"]
     async fn registered_store_maintenance_preserves_custom_key_queries() {
+        check_registered_compaction_rebuild(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ETCD_TEST_ENDPOINTS"]
+    async fn prepared_index_rebuild_after_registered_compaction() {
+        check_registered_compaction_rebuild(true).await;
+    }
+
+    async fn check_registered_compaction_rebuild(prepared: bool) {
         use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
         use arrow_schema::{DataType, Field, Schema};
         use lance::dataset::{Dataset, WriteMode, WriteParams};
@@ -6467,6 +6506,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut cfg = config(&dir);
         cfg.managed_store_kind = Some("events".into());
+        if prepared {
+            cfg.maintenance.index_prepare_targets = vec!["*".into()];
+        }
         cfg.index_after_compaction = true;
         cfg.key_index_type = lance_context_core::KeyIndexType::Btree;
         let state = MasterState::new(cfg).await.unwrap();
@@ -6557,6 +6599,15 @@ mod tests {
         )
         .await
         .unwrap();
+        // Make logical coverage complete before compaction. A coverage-only
+        // follow-up would now skip rebuilding the old row-address index.
+        run_index_id(&state, "events:table", false).await.unwrap();
+        let before_compact = Dataset::open(&uri).await.unwrap();
+        let before_indexes = before_compact.load_indices().await.unwrap();
+        let before_index = before_indexes
+            .iter()
+            .find(|index| index.name == indexes[0].name)
+            .unwrap();
         let compact = enqueue(&state, TaskKind::Compact, "events:table")
             .await
             .unwrap();
@@ -6607,7 +6658,7 @@ mod tests {
             .find(|candidate| candidate.name == indexes[0].name)
             .unwrap();
         assert_eq!(
-            unchanged.uuid, indexes[0].uuid,
+            unchanged.uuid, before_index.uuid,
             "compaction must not rebuild the index inline"
         );
         let claim = state.task_store.claim_next().await.unwrap().unwrap();
@@ -6627,11 +6678,37 @@ mod tests {
             })
             .collect();
         assert_eq!(indexes.len(), 1);
+        assert_ne!(
+            indexes[0].uuid, before_index.uuid,
+            "compaction follow-up must rebuild even a covered index"
+        );
         let covered = indexes[0].fragment_bitmap.as_ref().unwrap();
         assert!(after
             .get_fragments()
             .iter()
             .all(|fragment| covered.contains(fragment.id() as u32)));
+        let version = after.version_id();
+        let periodic = enqueue(&state, TaskKind::IndexId, "events:table")
+            .await
+            .unwrap();
+        let claim = state.task_store.claim_next().await.unwrap().unwrap();
+        assert_eq!(claim.task.id, periodic.id);
+        run_task(&state, claim, TaskClaimTiming::default()).await;
+        assert_eq!(
+            state
+                .task_store
+                .get(&periodic.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TaskState::Done
+        );
+        assert_eq!(
+            Dataset::open(&uri).await.unwrap().version_id(),
+            version,
+            "a covered periodic index task must not rebuild"
+        );
     }
 
     /// A `Compact` runs even while every `MergeWal` slot is occupied by slow

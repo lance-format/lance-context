@@ -1982,20 +1982,62 @@ impl StorageBase {
     /// Build files only. Callers must open this handle in a preparation-only
     /// write scope so even an unexpected metadata write is rejected.
     pub async fn prepare_key_index(&self) -> LanceResult<PreparedKeyIndex> {
+        self.prepare_scalar_index(&self.key_column, ID_INDEX_NAME, self.key_index_type)
+            .await
+    }
+
+    /// Rebuild an existing scalar index over the current base snapshot. Reuse
+    /// key-index preparation and publication for secondary BTree indexes too.
+    pub async fn prepare_index_rebuild(&self, name: &str) -> LanceResult<PreparedKeyIndex> {
+        let indices = self.dataset.load_indices().await?;
+        let index = indices
+            .iter()
+            .find(|index| index.name == name)
+            .ok_or_else(|| LanceError::invalid_input(format!("index '{name}' does not exist")))?;
+        let kind = match index
+            .index_details
+            .as_ref()
+            .map(|details| details.type_url.as_str())
+        {
+            Some(url) if url.ends_with("BTreeIndexDetails") => crate::KeyIndexType::Btree,
+            Some(url) if url.ends_with("ZoneMapIndexDetails") => crate::KeyIndexType::Zonemap,
+            _ => {
+                return Err(LanceError::invalid_input(format!(
+                    "index '{name}' is not a supported scalar index"
+                )))
+            }
+        };
+        if index.fields.len() != 1 || !index.covering_fields.is_empty() {
+            return Err(LanceError::invalid_input(format!(
+                "full rebuild of '{name}' requires one indexed column and no covering columns"
+            )));
+        }
+        let column = self
+            .dataset
+            .schema()
+            .field_by_id(index.fields[0])
+            .ok_or_else(|| {
+                LanceError::invalid_input(format!("index '{name}' refers to a missing column"))
+            })?;
+        self.prepare_scalar_index(&column.name, name, kind).await
+    }
+
+    async fn prepare_scalar_index(
+        &self,
+        column: &str,
+        name: &str,
+        key_type: crate::KeyIndexType,
+    ) -> LanceResult<PreparedKeyIndex> {
         self.ensure_writable()?;
         let mut snapshot = self.dataset.clone();
-        let source = PreparedIndexSource::capture(&snapshot, &[ID_INDEX_NAME.into()]).await?;
-        let kind = match self.key_index_type {
+        let source = PreparedIndexSource::capture(&snapshot, &[name.into()]).await?;
+        let kind = match key_type {
             crate::KeyIndexType::Btree => IndexType::BTree,
             crate::KeyIndexType::Zonemap => IndexType::ZoneMap,
         };
         let index = snapshot
-            .create_index_builder(
-                &[self.key_column.as_str()],
-                kind,
-                &ScalarIndexParams::default(),
-            )
-            .name(ID_INDEX_NAME.to_string())
+            .create_index_builder(&[column], kind, &ScalarIndexParams::default())
+            .name(name.to_owned())
             .replace(true)
             .execute_uncommitted()
             .await?;

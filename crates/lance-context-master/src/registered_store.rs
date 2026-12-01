@@ -122,6 +122,7 @@ pub(crate) async fn maintain_indexes(
 pub(crate) struct PreparedIndexes {
     key: Option<PreparedKeyIndex>,
     updates: Option<PreparedIndexOptimization>,
+    rebuilds: Vec<PreparedKeyIndex>,
 }
 
 /// Use the same coverage plan as ordinary execution, but build files before
@@ -145,18 +146,85 @@ pub(crate) async fn prepare_indexes(
     } else {
         Some(store.prepare_index_optimization(work.extend).await?)
     };
-    Ok(PreparedIndexes { key, updates })
+    Ok(PreparedIndexes {
+        key,
+        updates,
+        rebuilds: Vec::new(),
+    })
+}
+
+/// A compaction follow-up rebuilds the configured primary and existing BTree
+/// indexes from the new base layout, even when logical coverage is complete.
+/// Periodic maintenance continues to use the incremental plan above.
+pub(crate) async fn prepare_index_rebuilds(
+    store: &StorageBase,
+    key_type: KeyIndexType,
+) -> Result<PreparedIndexes> {
+    let dataset = store.dataset();
+    let key_id = dataset
+        .schema()
+        .field(store.key_column())
+        .ok_or_else(|| lance::Error::invalid_input("missing declared key column"))?
+        .id;
+    let mut create_key = true;
+    let mut names = BTreeSet::new();
+    for index in dataset.load_indices().await?.iter() {
+        let Some(details) = &index.index_details else {
+            continue;
+        };
+        let configured_key = index.fields == [key_id]
+            && match key_type {
+                KeyIndexType::Btree => details.type_url.ends_with("BTreeIndexDetails"),
+                KeyIndexType::Zonemap => details.type_url.ends_with("ZoneMapIndexDetails"),
+            };
+        create_key &= !configured_key;
+        if configured_key || details.type_url.ends_with("BTreeIndexDetails") {
+            names.insert(index.name.clone());
+        }
+    }
+    let key = if create_key {
+        let key = store.prepare_key_index().await?;
+        names.remove(key.name());
+        Some(key)
+    } else {
+        None
+    };
+    let mut rebuilds = Vec::with_capacity(names.len());
+    for name in names {
+        rebuilds.push(store.prepare_index_rebuild(&name).await?);
+    }
+    Ok(PreparedIndexes {
+        key,
+        updates: None,
+        rebuilds,
+    })
+}
+
+pub(crate) async fn rebuild_indexes(store: &mut StorageBase, key_type: KeyIndexType) -> Result<()> {
+    let prepared = prepare_index_rebuilds(store, key_type).await?;
+    commit_prepared_indexes(store, prepared).await
 }
 
 pub(crate) async fn commit_prepared_indexes(
     store: &mut StorageBase,
     prepared: PreparedIndexes,
 ) -> Result<()> {
+    let rebuilt = !prepared.rebuilds.is_empty();
     if let Some(key) = prepared.key {
         store.commit_prepared_key_index(key).await?;
     }
+    for index in prepared.rebuilds {
+        store.commit_prepared_key_index(index).await?;
+    }
     if let Some(updates) = prepared.updates {
         store.commit_prepared_index_optimization(updates).await?;
+    }
+    if rebuilt {
+        // The new indexes point at current fragments. Preserve any history
+        // still needed by other indexes; retained snapshots keep their own.
+        let mut dataset = store.dataset().clone();
+        lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset).await?;
+        store.reload().await?;
     }
     Ok(())
 }
@@ -611,3 +679,7 @@ mod tests {
         assert!(reused);
     }
 }
+
+#[cfg(test)]
+#[path = "registered_store_rebuild_tests.rs"]
+mod rebuild_tests;
