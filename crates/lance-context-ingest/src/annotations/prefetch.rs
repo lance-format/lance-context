@@ -2,6 +2,7 @@
 use super::*;
 use lance_context_wal::replication::runtime::client::payload_memory;
 
+const SOURCE_PAGE_LIMIT: usize = 128;
 const MAX_REQUESTS: usize = 8;
 // Match one core cold-lookup window. Bodies stay in their original requests;
 // only IDs participate in the shared query. Bound cumulative wire bytes as
@@ -66,7 +67,7 @@ async fn read_page(
                     after,
                     // One routed round trip per page: use the WAL page cap
                     // (128) instead of 32; replies stay reply-metadata bounded.
-                    limit: 128,
+                    limit: SOURCE_PAGE_LIMIT,
                 },
             }),
         )
@@ -96,6 +97,10 @@ async fn read_page(
     // Page and closure share one durable applied state, which may be old.
     // Validate before fetching any payload or changing the retained cursor.
     service.check_source_closure(closure.as_deref())?;
+    ensure!(
+        page.entries.len() <= SOURCE_PAGE_LIMIT,
+        "oversized annotation source page"
+    );
     if let Some(cut) = replay_cut {
         page.through = page.through.min(cut);
         page.entries.retain(|(index, _)| *index <= cut);
@@ -104,7 +109,6 @@ async fn read_page(
         page.through >= after && page.through <= observed.applied,
         "invalid annotation source cursor"
     );
-    ensure!(page.entries.len() <= 32, "oversized annotation source page");
     let mut previous = after;
     for (index, _) in &page.entries {
         ensure!(
