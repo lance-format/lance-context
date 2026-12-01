@@ -149,6 +149,9 @@ impl std::fmt::Display for PayloadRetired {
 }
 impl std::error::Error for PayloadRetired {}
 
+/// Concurrent WAL body fetches per prefetch window step (owner hot path).
+const FETCH_AHEAD: usize = 4;
+
 pub(super) async fn fetch(
     service: &Service,
     index: u64,
@@ -346,6 +349,11 @@ pub(super) async fn prepare(
         }
         let mut local_end = false;
         let mut keys_only = 0usize;
+        // Bounded fetch lookahead: overlap up to FETCH_AHEAD WAL round trips.
+        // Each result keeps its own admission reservation and is consumed in
+        // page order; unconsumed results are dropped (released) on any stop.
+        let mut fetched: std::collections::VecDeque<(u64, Result<Option<Pending>>)> =
+            std::collections::VecDeque::new();
         let stop = loop {
             if key_workspace >= key_limit {
                 // Includes an oversize head: it is applied as a head-only
@@ -382,7 +390,28 @@ pub(super) async fn prepare(
             }
             // Decode workspace is transient and admitted by `fetch`, one
             // record at a time; it is released below if the body is dropped.
-            let Some(mut next) = fetch(service, index, meta).await? else {
+            if fetched.front().is_none_or(|(at, _)| *at != index) {
+                fetched.clear();
+                let mut budget = MAX_BODY_WINDOW_PAYLOAD_BYTES - bytes;
+                let batch: Vec<(u64, BatchMeta)> = page
+                    .entries
+                    .iter()
+                    .take(FETCH_AHEAD)
+                    .take_while(|(_, m)| {
+                        let fits = m.body_bytes <= budget;
+                        budget = budget.saturating_sub(m.body_bytes);
+                        fits
+                    })
+                    .cloned()
+                    .collect();
+                let results = futures::future::join_all(
+                    batch.iter().map(|(i, m)| fetch(service, *i, m.clone())),
+                )
+                .await;
+                fetched.extend(batch.iter().map(|(i, _)| *i).zip(results));
+            }
+            let (_, result) = fetched.pop_front().context("missing fetched payload")?;
+            let Some(mut next) = result? else {
                 break PrefetchStop::Admission;
             };
             let (n, w) = key_charge(service, &next)?;
