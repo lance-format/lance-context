@@ -566,8 +566,13 @@ impl StreamingProducer {
             })
             .collect();
         use futures::StreamExt;
+        // Bound active /applied RPCs, not whole retry loops (as #1048): a lane
+        // backing off between retries releases its permit, so lanes of other
+        // buckets are polled instead of queueing behind one bucket's waits.
+        let permits = tokio::sync::Semaphore::new(self.applied_parallelism.max(1));
+        let permits = &permits;
         let results: Vec<Result<(Arc<LaneSlot>, Vec<key_cache::Key>, LaneApplied)>> =
-            futures::stream::iter(touched.into_iter().map(|(slot, pending)| {
+            touched.into_iter().map(|(slot, pending)| {
                 let shared = self.shared.clone();
                 async move {
                     let Pending {
@@ -577,8 +582,11 @@ impl StreamingProducer {
                         keys,
                     } = pending;
                     let started = std::time::Instant::now();
-                    let reply =
-                        lane::retry(&shared, || slot.client.wait_applied(slot.key, &latest)).await;
+                    let reply = lane::retry(&shared, || async {
+                        let _permit = permits.acquire().await?;
+                        slot.client.wait_applied(slot.key, &latest).await
+                    })
+                    .await;
                     shared
                         .metrics
                         .applied_wait(started.elapsed(), reply.is_ok());
@@ -594,8 +602,8 @@ impl StreamingProducer {
                         },
                     ))
                 }
-            }))
-            .buffer_unordered(self.applied_parallelism)
+            })
+            .collect::<futures::stream::FuturesUnordered<_>>()
             .collect()
             .await;
         let mut fence = Fence::default();
