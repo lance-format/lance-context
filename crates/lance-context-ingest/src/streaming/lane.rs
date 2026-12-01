@@ -1,5 +1,6 @@
 //! One task per lane: pull up to the record cap from the shared buffer,
-//! encode, commit, record the pending Applied wait, pull again.
+//! encode, commit, record the pending Applied wait. The next record is pulled
+//! and encoded while the current commit ACK is outstanding.
 use std::{
     future::Future,
     sync::{atomic::Ordering, Arc},
@@ -17,7 +18,14 @@ pub(super) async fn run(
     slot: Arc<LaneSlot>,
     _slot_memory: Box<dyn Reservation>,
 ) {
+    // The canonical journal admits exactly one unresolved intent per producer
+    // lane and the owner validates `sequence == last + 1`, so commits on one
+    // lane stay strictly serial. What can overlap is everything else: while
+    // record N waits for its commit ACK, pull, concatenate, encode and hash
+    // the keys of record N+1, so the lane starts the next append the moment
+    // the ACK lands. The slot reservation covers both records.
     let bucket = slot.shard.bucket;
+    let mut inflight: Option<tokio::task::JoinHandle<bool>> = None;
     loop {
         let idle = Instant::now();
         let pulled = match shared
@@ -26,29 +34,69 @@ pub(super) async fn run(
             .await
         {
             Ok(Some(pulled)) => pulled,
-            Ok(None) => return,
-            Err(_) => return, // buffer already failed; fence/send surface it
+            Ok(None) | Err(_) => {
+                // Closed or failed (fence/send surface failures).
+                if let Some(task) = inflight.take() {
+                    let _ = task.await;
+                }
+                return;
+            }
         };
         shared.metrics.lane_idle(idle.elapsed());
         let min_seq = pulled.min_seq;
-        let result = commit_rows(&shared, &slot, pulled.batches, pulled.rows).await;
-        match result {
-            Ok(()) => shared.buffer.done(min_seq),
+        let prepared = prepare(&shared, &slot, pulled.batches, pulled.rows);
+        // Previous commit must be ACKed before this one is staged.
+        if let Some(task) = inflight.take() {
+            if !task.await.unwrap_or(false) {
+                shared.buffer.done(min_seq);
+                return;
+            }
+        }
+        let parts = match prepared {
+            Ok(parts) => parts,
             Err(error) => {
                 shared.buffer.fail(&error);
                 shared.buffer.done(min_seq);
                 return;
             }
-        }
+        };
+        let (shared2, slot2) = (shared.clone(), slot.clone());
+        inflight = Some(tokio::spawn(async move {
+            let mut result = Ok(());
+            for (encoded, rows, keys) in parts {
+                result = commit(&shared2, &slot2, encoded, rows, keys).await;
+                if result.is_err() {
+                    break;
+                }
+            }
+            // `done` runs here, not in the loop, so a lane blocked in `pull`
+            // never delays the fence's view of this record.
+            match result {
+                Ok(()) => {
+                    shared2.buffer.done(min_seq);
+                    true
+                }
+                Err(error) => {
+                    shared2.buffer.fail(&error);
+                    shared2.buffer.done(min_seq);
+                    false
+                }
+            }
+        }));
     }
 }
 
-async fn commit_rows(
+type Part = (bytes::Bytes, usize, Vec<super::key_cache::Key>);
+
+/// Concatenate, encode and key one pulled record, halving any part whose
+/// encoded size exceeds the record cap (encoded-size oversize split).
+/// Parts are returned in commit order.
+fn prepare(
     shared: &Shared,
     slot: &LaneSlot,
     batches: Vec<RecordBatch>,
     rows: usize,
-) -> Result<()> {
+) -> Result<Vec<Part>> {
     let schema = shared.spec.body_schema().clone();
     let body = if batches.len() == 1 {
         batches.into_iter().next().unwrap()
@@ -56,8 +104,7 @@ async fn commit_rows(
         arrow_select::concat::concat_batches(&schema, &batches)?
     };
     debug_assert_eq!(body.num_rows(), rows);
-    // Encoded size can exceed the in-memory estimate; halve until each part
-    // fits one record (encoded-size oversize split).
+    let mut out = Vec::new();
     let mut parts = vec![body];
     while let Some(part) = parts.pop() {
         let encoded = encode(shared, slot.shard, &part)?;
@@ -82,9 +129,9 @@ async fn commit_rows(
             Some(cache) => cache.batch_keys(slot.shard.bucket, &part, &shared.key_columns)?,
             None => Vec::new(),
         };
-        commit(shared, slot, encoded, part.num_rows(), keys).await?;
+        out.push((encoded, part.num_rows(), keys));
     }
-    Ok(())
+    Ok(out)
 }
 
 async fn commit(
