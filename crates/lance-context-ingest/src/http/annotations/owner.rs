@@ -126,11 +126,8 @@ impl Owner {
             false
         };
         if operation.is_write() {
-            let checked = if commit_ack {
-                self.service.check_owner_before_commit_ack(&self.authority).await
-            } else {
-                self.service.check_owner(&self.authority).await
-            };
+            let _ = commit_ack;
+            let checked = self.service.check_owner_before_commit_ack(&self.authority).await;
             checked.map_err(|_| {
                 Failure::unavailable("annotation_owner_unavailable", "not_submitted")
             })?;
@@ -511,7 +508,7 @@ impl Owner {
         // before a read as well would add a redundant network round trip.
         // The pre-write cache must not substitute for this post-read fence.
         self.service
-            .check_owner(&self.authority)
+            .check_owner_after_read(&self.authority)
             .await
             .map_err(|_| {
                 Failure::unavailable(

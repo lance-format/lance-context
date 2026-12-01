@@ -329,8 +329,31 @@ impl Service {
             );
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let result = self.check_owner(authority).await;
-        *last = result.is_ok().then(std::time::Instant::now);
+        *last = result.is_ok().then_some(started);
+        result
+    }
+
+    /// Post-read fence. Concurrent readers share one quorum read: a check
+    /// that *started* after this read finished proves ownership past it.
+    #[cfg(feature = "http")]
+    pub(crate) async fn check_owner_after_read(
+        &self,
+        authority: &lance_context_wal::replication::publication::Authority,
+    ) -> Result<()> {
+        let read_done = std::time::Instant::now();
+        let mut last = self.shared.owner_fence.lock().await;
+        if last.is_some_and(|at| at >= read_done) {
+            ensure!(
+                !self.shared.progress.borrow().stopped,
+                "annotation runtime stopped"
+            );
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let result = self.check_owner(authority).await;
+        *last = result.is_ok().then_some(started);
         result
     }
 
