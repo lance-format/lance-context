@@ -503,6 +503,11 @@ impl Owner {
     }
 
     async fn fenced(&self, operation: Operation, response: Response) -> HttpResult<Response> {
+        // Writes were fenced before submission and their WAL commit validates
+        // the owner epoch; a second quorum read per write only adds latency.
+        if operation.is_write() {
+            return Ok(response);
+        }
         // Reads need one quorum fence after resolving their captured view. A
         // successor cannot restore this owner's epoch, so this rejects both
         // an already stale owner and a takeover during storage IO. Checking
