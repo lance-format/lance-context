@@ -98,26 +98,38 @@ impl TurnIdIndex {
         None
     }
 
-    /// The next bounded index action: turn IDs first, then the routing ZoneMap.
+    /// The next bounded index action. Only one action runs per maintenance
+    /// pass, so a fixed "turn IDs first" order starved the routing ZoneMap
+    /// whenever new publications kept the turn-ID index busy (and routing
+    /// merges consumed the remaining passes). Coverage builds now go before
+    /// any merge, and between the two keys the one with more uncovered
+    /// fragments builds first, so both stay within one build of the head.
     pub(super) async fn action(&self, dataset: &Dataset) -> Result<Option<(Action, Key)>> {
         Self::validate_base(dataset, self.index_type)?;
         // A full-body table may name its turn key differently; it then gets
         // only the routing ZoneMap.
         let has_id = dataset.schema().field(Key::Turn.column()).is_some();
+        let mut candidates = Vec::new();
         if has_id || !self.routing_zonemap {
-            if let Some(action) = self.action_for(dataset, Key::Turn).await? {
-                return Ok(Some((action, Key::Turn)));
+            if let Some((action, uncovered)) = self.action_for(dataset, Key::Turn).await? {
+                candidates.push((action, Key::Turn, uncovered));
             }
         }
         if self.routing_zonemap && session_index::routing_column(dataset)?.is_some() {
-            if let Some(action) = self.action_for(dataset, Key::Routing).await? {
-                return Ok(Some((action, Key::Routing)));
+            if let Some((action, uncovered)) = self.action_for(dataset, Key::Routing).await? {
+                candidates.push((action, Key::Routing, uncovered));
             }
         }
-        Ok(None)
+        let is_build = |a: &Action| !matches!(a, Action::Merge(_) | Action::MergeZoneMap(_));
+        // Stable: ties keep the turn-ID key first.
+        candidates.sort_by_key(|(action, _, uncovered)| {
+            (!is_build(action), std::cmp::Reverse(*uncovered))
+        });
+        Ok(candidates.into_iter().next().map(|(a, k, _)| (a, k)))
     }
 
-    async fn action_for(&self, dataset: &Dataset, key: Key) -> Result<Option<Action>> {
+    /// The next action for `key`, with its count of uncovered nonempty fragments.
+    async fn action_for(&self, dataset: &Dataset, key: Key) -> Result<Option<(Action, usize)>> {
         let fragments: BTreeMap<_, _> = dataset
             .fragments()
             .iter()
@@ -169,17 +181,12 @@ impl TurnIdIndex {
             }
             segments.push((index.clone(), rows));
         }
-        if zonemap {
-            if let Some(tier) = Self::merge_tier(segments) {
-                return Ok(Some(Action::MergeZoneMap(tier)));
-            }
-        } else if bloom {
-            // Bloom segments are rebuilt, not merged: one per bounded build.
-        } else if let Some(action) = Self::merge(segments) {
-            return Ok(Some(action));
-        }
         let mut selected = Vec::new();
         let mut rows = 0;
+        let uncovered = fragments
+            .iter()
+            .filter(|(id, count)| !covered.contains(*id) && **count > 0)
+            .count();
         // Skipping indexes can leave larger historical fragments uncovered.
         // The native scan still visits them and applies the exact predicate.
         for (id, count) in fragments {
@@ -194,23 +201,35 @@ impl TurnIdIndex {
         }
         if skipping {
             // Rebuild only uncovered fragments, including any a rewrite just
-            // withdrew. Bounded by the same row/fragment limits as BTree.
+            // withdrew, before spending a pass on a ZoneMap merge: coverage
+            // gaps force full fragment scans on every lookup.
             let ready = !selected.is_empty()
                 && (rows >= self.min_rows || selected.len() == 128 || !empty_sources.is_empty());
-            let action = if bloom {
-                Action::BuildBloomFilter {
-                    fragments: selected,
-                    empty_sources,
-                }
-            } else {
-                Action::BuildZoneMap {
-                    fragments: selected,
-                    empty_sources,
-                }
-            };
-            return Ok(ready.then_some(action));
+            if ready {
+                let action = if bloom {
+                    Action::BuildBloomFilter {
+                        fragments: selected,
+                        empty_sources,
+                    }
+                } else {
+                    Action::BuildZoneMap {
+                        fragments: selected,
+                        empty_sources,
+                    }
+                };
+                return Ok(Some((action, uncovered)));
+            }
+            // Bloom segments are rebuilt, not merged.
+            return Ok(zonemap
+                .then(|| Self::merge_tier(segments))
+                .flatten()
+                .map(|tier| (Action::MergeZoneMap(tier), uncovered)));
         }
-        Ok((rows >= self.min_rows || selected.len() == 128).then_some(Action::Build(selected)))
+        if let Some(action) = Self::merge(segments) {
+            return Ok(Some((action, uncovered)));
+        }
+        Ok((rows >= self.min_rows || selected.len() == 128)
+            .then_some((Action::Build(selected), uncovered)))
     }
 }
 
