@@ -93,6 +93,8 @@ struct Shared {
     /// Last successful owner fence (quorum PublisherBinding check) and the
     /// single in-flight check for the commit-acknowledged append path.
     owner_fence: tokio::sync::Mutex<Option<std::time::Instant>>,
+    /// Background owner heartbeat started (refreshes `owner_fence`).
+    owner_heartbeat: std::sync::atomic::AtomicBool,
     narrow: Storage,
     body: Option<Storage>,
     local_payloads: local_payload::Registry,
@@ -314,13 +316,15 @@ impl Service {
         &self.ingress
     }
 
+    /// Request-path owner fence. Never queries the quorum inline while the
+    /// background heartbeat keeps the fence fresh; only a cold or stale
+    /// fence (heartbeat failing) falls back to one shared quorum read.
     #[cfg(feature = "http")]
     pub(crate) async fn check_owner_before_commit_ack(
         &self,
         authority: &lance_context_wal::replication::publication::Authority,
     ) -> Result<()> {
-        // Holding the lock makes concurrent callers share one quorum read
-        // (single flight); a fresh success is reused for OWNER_FENCE_TTL.
+        self.ensure_owner_heartbeat(authority);
         let mut last = self.shared.owner_fence.lock().await;
         if last.is_some_and(|at| at.elapsed() < OWNER_FENCE_TTL) {
             ensure!(
@@ -335,26 +339,48 @@ impl Service {
         result
     }
 
-    /// Post-read fence. Concurrent readers share one quorum read: a check
-    /// that *started* after this read finished proves ownership past it.
     #[cfg(feature = "http")]
     pub(crate) async fn check_owner_after_read(
         &self,
         authority: &lance_context_wal::replication::publication::Authority,
     ) -> Result<()> {
-        let read_done = std::time::Instant::now();
-        let mut last = self.shared.owner_fence.lock().await;
-        if last.is_some_and(|at| at >= read_done) {
-            ensure!(
-                !self.shared.progress.borrow().stopped,
-                "annotation runtime stopped"
-            );
-            return Ok(());
+        self.check_owner_before_commit_ack(authority).await
+    }
+
+    /// Async owner heartbeat: one quorum PublisherBinding read per second in
+    /// the background, so request paths only read the cached result.
+    #[cfg(feature = "http")]
+    fn ensure_owner_heartbeat(
+        &self,
+        authority: &lance_context_wal::replication::publication::Authority,
+    ) {
+        use std::sync::atomic::Ordering;
+        if self.shared.owner_heartbeat.swap(true, Ordering::AcqRel) {
+            return;
         }
-        let started = std::time::Instant::now();
-        let result = self.check_owner(authority).await;
-        *last = result.is_ok().then_some(started);
-        result
+        let service = self.clone();
+        let authority = authority.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if service.shared.progress.borrow().stopped {
+                    break;
+                }
+                let started = std::time::Instant::now();
+                let result = service.check_owner(&authority).await;
+                let mut last = service.shared.owner_fence.lock().await;
+                match result {
+                    Ok(()) => {
+                        if last.is_none_or(|at| at < started) {
+                            *last = Some(started);
+                        }
+                    }
+                    Err(_) => *last = None,
+                }
+            }
+        });
     }
 
     pub(crate) async fn check_owner(
@@ -605,6 +631,7 @@ impl Service {
             body_lookup_parallelism: None,
             shared: Arc::new(Shared {
                 owner_fence: tokio::sync::Mutex::new(None),
+                owner_heartbeat: std::sync::atomic::AtomicBool::new(false),
                 narrow: storage.clone(),
                 body,
                 local_payloads: local_payload::Registry::default(),
