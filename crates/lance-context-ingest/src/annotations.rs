@@ -85,7 +85,15 @@ pub enum ApplyBackpressure {
     Staging,
 }
 
+/// Reuse a successful owner fence this long. A stale owner can still not
+/// commit: WAL append/commit validates its epoch and term independently.
+const OWNER_FENCE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct Shared {
+    /// Last successful owner fence (quorum PublisherBinding check) and the
+    /// single in-flight check. Writes are still fenced by WAL epoch/term on
+    /// commit; this only bounds how often the extra quorum read is repeated.
+    owner_fence: tokio::sync::Mutex<Option<std::time::Instant>>,
     narrow: Storage,
     body: Option<Storage>,
     local_payloads: local_payload::Registry,
@@ -308,6 +316,25 @@ impl Service {
     }
 
     pub(crate) async fn check_owner(
+        &self,
+        authority: &lance_context_wal::replication::publication::Authority,
+    ) -> Result<()> {
+        // Holding the lock makes concurrent callers share one quorum read
+        // (single flight); a fresh success is reused for OWNER_FENCE_TTL.
+        let mut last = self.shared.owner_fence.lock().await;
+        if last.is_some_and(|at| at.elapsed() < OWNER_FENCE_TTL) {
+            ensure!(
+                !self.shared.progress.borrow().stopped,
+                "annotation runtime stopped"
+            );
+            return Ok(());
+        }
+        let result = self.check_owner_uncached(authority).await;
+        *last = result.is_ok().then(std::time::Instant::now);
+        result
+    }
+
+    async fn check_owner_uncached(
         &self,
         authority: &lance_context_wal::replication::publication::Authority,
     ) -> Result<()> {
@@ -554,6 +581,7 @@ impl Service {
             lookup_budget,
             body_lookup_parallelism: None,
             shared: Arc::new(Shared {
+                owner_fence: tokio::sync::Mutex::new(None),
                 narrow: storage.clone(),
                 body,
                 local_payloads: local_payload::Registry::default(),
