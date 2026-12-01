@@ -516,6 +516,7 @@ impl Runtime {
             // the budget for its page buffers at prepare time.
             let batch = super::owner_batch::Options::default();
             c.publication.streamed_workspace = Some(batch.spill_bytes);
+            widen_streamed_source_window(&mut c, &ingress)?;
         }
         let connect = || {
             Service::open_mode(
@@ -1055,4 +1056,36 @@ impl Publisher {
             .await?;
         Ok(selected)
     }
+}
+
+/// Floor for one streamed owner generation's source bytes. Bodies are not
+/// resident at publication (they are refetched from the WAL), so this only
+/// bounds WAL retention per plan, not RAM.
+const STREAMED_SOURCE_BYTES: u64 = 1 << 30;
+
+/// The applier's source window equals one publication generation: once it is
+/// full, `Driver::step` stops (`SourceWindow` pressure) until the publisher
+/// freezes it, and the publisher freezes the next generation only after the
+/// previous prepare/commit finished. Applied therefore advances at most one
+/// window per publication cycle (128 records / 64 MiB by default, while a
+/// cycle's prepare can take minutes). In streamed owner-batch mode the
+/// publication workspace does not scale with source bytes, so widen the
+/// window to the protocol bounds that still fit the publication budget.
+/// Explicit larger settings are kept; replayed plans only need `<=`.
+fn widen_streamed_source_window(c: &mut Configuration, ingress: &Ingress) -> Result<()> {
+    let contract = &ingress.scope.contract;
+    let limit = c.publication_budget.limit();
+    let mut records = p::MAX_INPUTS;
+    while records > c.publication.max_records
+        && c.publication
+            .workspace(contract, c.publication.max_source_bytes, records)?
+            > limit
+    {
+        records /= 2;
+    }
+    c.publication.max_records = c.publication.max_records.max(records);
+    let bytes = STREAMED_SOURCE_BYTES.min(ingress.client.max_plan_source_bytes());
+    let bytes = usize::try_from(bytes)?;
+    c.publication.max_source_bytes = c.publication.max_source_bytes.max(bytes);
+    Ok(())
 }
