@@ -1062,8 +1062,6 @@ impl Publisher {
 /// resident at publication (they are refetched from the WAL), so this only
 /// bounds WAL retention per plan, not RAM.
 const STREAMED_SOURCE_BYTES: u64 = 1 << 30;
-/// Cap on records per streamed owner generation (see widen_streamed_source_window).
-const STREAMED_MAX_RECORDS: usize = 512;
 
 /// The applier's source window equals one publication generation: once it is
 /// full, `Driver::step` stops (`SourceWindow` pressure) until the publisher
@@ -1077,10 +1075,7 @@ const STREAMED_MAX_RECORDS: usize = 512;
 fn widen_streamed_source_window(c: &mut Configuration, ingress: &Ingress) -> Result<()> {
     let contract = &ingress.scope.contract;
     let limit = c.publication_budget.limit();
-    // 2048 let one frozen generation reach ~50k rows on large-record sources
-    // (CLI), and its prepare never finished in production (0 completions in
-    // 25 min). 512 still lifts Applied 4x over the 128 default.
-    let mut records = p::MAX_INPUTS.min(STREAMED_MAX_RECORDS);
+    let mut records = p::MAX_INPUTS;
     while records > c.publication.max_records
         && c.publication
             .workspace(contract, c.publication.max_source_bytes, records)?
