@@ -793,7 +793,9 @@ fn unreachable(error: &anyhow::Error) -> bool {
                     | ErrorKind::HostUnreachable
                     | ErrorKind::NetworkUnreachable
                     | ErrorKind::AddrNotAvailable
-            ) || e.to_string().contains("failed to lookup address information")
+            ) || e
+                .to_string()
+                .contains("failed to lookup address information")
         })
     })
 }
