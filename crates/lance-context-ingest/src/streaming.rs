@@ -11,7 +11,9 @@
 //! cap is reached, commits them (`x-lance-context-ack: commit`), and pulls again
 //! as soon as the commit ACK arrives. Applied outcomes are joined only at
 //! `fence()`, which waits `/applied` on every lane touched since the previous
-//! fence and returns per-shard Applied cuts.
+//! fence and returns per-shard Applied cuts. For a pipelined fence, `cut()`
+//! records the admission position without waiting and `applied_through(cut)`
+//! joins it on another task while `send` keeps feeding lanes.
 //!
 //! A turn batch larger than the cap goes through the oversize split path: it is
 //! cut into cap-sized slices before admission, so it is never rejected for its
@@ -143,6 +145,14 @@ impl Fence {
     }
 }
 
+/// A position in the shared buffer's admission order, taken by
+/// [`StreamingProducer::cut`]. Every turn sent before the cut has an admission
+/// sequence at or below `seq`; every later turn has a larger one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cut {
+    pub seq: u64,
+}
+
 /// A single row whose encoded record exceeds `max_record_bytes`.
 #[derive(Debug)]
 pub struct RowExceedsRecord {
@@ -203,6 +213,9 @@ pub struct StreamingProducer {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     // Serializes send/fence so per-shard buffer order is the caller's order.
     sender: tokio::sync::Mutex<()>,
+    // Serializes Applied joins (`fence`, `applied_through`): at most one
+    // in flight, so lane pending state is taken by one join at a time.
+    joining: tokio::sync::Mutex<()>,
     applied_parallelism: usize,
     _pending_writer: Option<key_cache::PendingWriter>,
 }
@@ -309,6 +322,7 @@ impl StreamingProducer {
             lanes,
             tasks,
             sender: tokio::sync::Mutex::new(()),
+            joining: tokio::sync::Mutex::new(()),
             applied_parallelism: config.applied_parallelism,
             _pending_writer: pending_writer,
         })
@@ -473,9 +487,39 @@ impl StreamingProducer {
     /// decides. Pending state is cleared only for lanes that resolved.
     pub async fn fence(&self) -> Result<Fence> {
         let _order = self.sender.lock().await;
+        let cut = Cut {
+            seq: self.shared.buffer.last_seq(),
+        };
+        self.join(cut).await
+    }
+
+    /// Record a cut after every turn sent so far, without waiting. Sending
+    /// continues immediately; pass the cut to [`Self::applied_through`]
+    /// (typically on another task) to join its Applied outcomes.
+    pub async fn cut(&self) -> Cut {
+        // A send in progress finishes admission before the cut is taken.
+        let _order = self.sender.lock().await;
+        Cut {
+            seq: self.shared.buffer.last_seq(),
+        }
+    }
+
+    /// Pipelined fence: wait until every turn admitted at or before `cut` is
+    /// committed, then join `/applied` on every lane that committed since the
+    /// previous join. Does not hold the send path: turns sent after the cut
+    /// keep flowing to lanes meanwhile. The result covers at least the cut;
+    /// lanes may report a later Applied index (records committed after the
+    /// cut on the same lane), which still covers every earlier record of that
+    /// lane. Joins are serialized; failures poison the producer as `fence`.
+    pub async fn applied_through(&self, cut: Cut) -> Result<Fence> {
+        self.join(cut).await
+    }
+
+    async fn join(&self, cut: Cut) -> Result<Fence> {
+        let _join = self.joining.lock().await;
         // Fails if any lane failed a commit (the failure is sticky), so an
         // empty fence never hides failed or uncommitted records.
-        let result = self.fence_inner().await;
+        let result = self.fence_inner(cut).await;
         let failed = match &result {
             Err(_) => true,
             Ok(fence) => fence.rejected().is_some(),
@@ -502,28 +546,36 @@ impl StreamingProducer {
         result
     }
 
-    async fn fence_inner(&self) -> Result<Fence> {
-        self.shared.buffer.drained().await?;
+    async fn fence_inner(&self, cut: Cut) -> Result<Fence> {
+        self.shared.buffer.drained_through(cut.seq).await?;
         anyhow::ensure!(
             self.tasks.iter().all(|task| !task.is_finished()),
             "streaming fence: a lane stopped with records possibly uncommitted"
         );
+        // Take each lane's pending commits now: lanes keep committing turns
+        // after the cut, and those start a fresh pending for the next join.
+        // The taken receipt is the latest commit of that lane, so its Applied
+        // outcome covers every taken key. On failure the producer is poisoned
+        // below, so the taken receipts are never needed again.
         let touched: Vec<_> = self
             .lanes
             .iter()
             .filter_map(|slot| {
-                let pending = slot.pending.lock().unwrap();
-                pending
-                    .as_ref()
-                    .map(|p| (slot.clone(), p.latest.clone(), p.records, p.rows))
-                // keys stay in the slot until the outcome is known
+                let taken = slot.pending.lock().unwrap().take();
+                taken.map(|p| (slot.clone(), p))
             })
             .collect();
         use futures::StreamExt;
-        let results: Vec<Result<(Arc<LaneSlot>, LaneApplied)>> =
-            futures::stream::iter(touched.into_iter().map(|(slot, latest, records, rows)| {
+        let results: Vec<Result<(Arc<LaneSlot>, Vec<key_cache::Key>, LaneApplied)>> =
+            futures::stream::iter(touched.into_iter().map(|(slot, pending)| {
                 let shared = self.shared.clone();
                 async move {
+                    let Pending {
+                        latest,
+                        records,
+                        rows,
+                        keys,
+                    } = pending;
                     let started = std::time::Instant::now();
                     let reply =
                         lane::retry(&shared, || slot.client.wait_applied(slot.key, &latest)).await;
@@ -533,6 +585,7 @@ impl StreamingProducer {
                     let reply = reply?;
                     Ok((
                         slot.clone(),
+                        keys,
                         LaneApplied {
                             lane: slot.index,
                             records,
@@ -558,8 +611,8 @@ impl StreamingProducer {
         }
         if let Some(error) = first_error {
             // A 409 prior_request_rejected or any wait failure: no key from
-            // this fence's lanes may become a skip. Drop every pending key
-            // (keys are never inserted at commit) but keep the receipts, and
+            // this fence's lanes may become a skip. The taken keys are
+            // dropped with `resolved`; drop keys committed since too, and
             // poison the producer so no later fence, empty or not, reports
             // success over the unresolved prefix.
             for slot in &self.lanes {
@@ -571,15 +624,7 @@ impl StreamingProducer {
             return Err(error.context("streaming fence: applied wait failed"));
         }
         let mut cache_updates = Vec::new();
-        for (slot, applied) in resolved {
-            // Nothing committed after the snapshot: sender lock held.
-            let keys = slot
-                .pending
-                .lock()
-                .unwrap()
-                .take()
-                .map(|p| p.keys)
-                .unwrap_or_default();
+        for (slot, keys, applied) in resolved {
             let applied_ok = applied.reply.completion.result == MutationResult::Applied;
             cache_updates.push((
                 slot.shard.bucket,

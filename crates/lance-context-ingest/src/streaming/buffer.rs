@@ -17,11 +17,13 @@ use super::metrics::Metrics;
 
 enum Entry {
     Ram {
+        seq: u64,
         batch: RecordBatch,
         bytes: usize,
         _charge: Box<dyn Reservation>,
     },
     Spilled {
+        seq: u64,
         path: PathBuf,
         rows: usize,
         bytes: usize,
@@ -34,6 +36,11 @@ impl Entry {
         match self {
             Entry::Ram { batch, .. } => batch.num_rows(),
             Entry::Spilled { rows, .. } => *rows,
+        }
+    }
+    fn seq(&self) -> u64 {
+        match self {
+            Entry::Ram { seq, .. } | Entry::Spilled { seq, .. } => *seq,
         }
     }
     fn bytes(&self) -> usize {
@@ -49,8 +56,11 @@ struct State {
     ram_bytes: usize,
     spill_bytes: u64,
     turns: usize,
-    // Records pulled by a lane and not yet committed (or failed).
-    in_flight: usize,
+    // Records pulled by a lane and not yet committed (or failed), keyed by
+    // the lowest admission sequence they carry.
+    in_flight: BTreeMap<u64, usize>,
+    // Admission sequence of the latest pushed entry (0 = none yet).
+    last_seq: u64,
     next_file: u64,
     failed: Option<String>,
     closed: bool,
@@ -72,6 +82,8 @@ pub(super) struct Buffer {
 pub(super) struct Pulled {
     pub batches: Vec<RecordBatch>,
     pub rows: usize,
+    /// Lowest admission sequence in this record; pass it to `done`.
+    pub min_seq: u64,
 }
 
 impl Buffer {
@@ -126,6 +138,8 @@ impl Buffer {
                 if state.ram_bytes + bytes <= self.ram_budget {
                     if let Some(mut charge) = self.memory.try_reserve(bytes)? {
                         charge.set_backed_bytes(bytes);
+                        state.last_seq += 1;
+                        let seq = state.last_seq;
                         state.ram_bytes += bytes;
                         state.turns += rows;
                         state
@@ -133,6 +147,7 @@ impl Buffer {
                             .get_mut(&bucket)
                             .context("unregistered shard")?
                             .push_back(Entry::Ram {
+                                seq,
                                 batch,
                                 bytes,
                                 _charge: charge,
@@ -167,11 +182,14 @@ impl Buffer {
                 // Settle the reservation to the actual file size.
                 state.spill_bytes = state.spill_bytes - bytes as u64 + file_bytes;
                 state.turns += rows;
+                state.last_seq += 1;
+                let seq = state.last_seq;
                 state
                     .queues
                     .get_mut(&bucket)
                     .context("unregistered shard")?
                     .push_back(Entry::Spilled {
+                        seq,
                         path,
                         rows,
                         bytes,
@@ -202,7 +220,7 @@ impl Buffer {
             let pushed = self.pushed.notified();
             tokio::pin!(pushed);
             pushed.as_mut().enable();
-            let taken = {
+            let (taken, min_seq) = {
                 let mut state = self.state.lock().unwrap();
                 check(&state)?;
                 if state.closed {
@@ -224,11 +242,12 @@ impl Buffer {
                     bytes += next.bytes();
                     taken.push(queue.pop_front().unwrap());
                 }
+                let min_seq = taken.first().map_or(0, Entry::seq);
                 if !taken.is_empty() {
-                    state.in_flight += 1;
+                    *state.in_flight.entry(min_seq).or_default() += 1;
                     state.turns -= rows;
                 }
-                taken
+                (taken, min_seq)
             };
             if taken.is_empty() {
                 pushed.await;
@@ -244,6 +263,7 @@ impl Buffer {
                         batch,
                         bytes,
                         _charge,
+                        ..
                     } => {
                         // The lane slot now covers these bytes.
                         self.state.lock().unwrap().ram_bytes -= bytes;
@@ -278,14 +298,31 @@ impl Buffer {
                 self.fail(&error);
                 return Err(error);
             }
-            return Ok(Some(Pulled { batches, rows }));
+            return Ok(Some(Pulled {
+                batches,
+                rows,
+                min_seq,
+            }));
         }
     }
 
     /// The pulled record is committed (or the lane failed via `fail`).
-    pub fn done(&self) {
-        self.state.lock().unwrap().in_flight -= 1;
+    pub fn done(&self, min_seq: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(count) = state.in_flight.get_mut(&min_seq) {
+            *count -= 1;
+            if *count == 0 {
+                state.in_flight.remove(&min_seq);
+            }
+        }
+        drop(state);
         self.freed.notify_waiters();
+    }
+
+    /// Admission sequence of the latest admitted entry: a cut. Entries
+    /// admitted later get a larger sequence.
+    pub fn last_seq(&self) -> u64 {
+        self.state.lock().unwrap().last_seq
     }
 
     pub fn fail(&self, error: &anyhow::Error) {
@@ -298,6 +335,13 @@ impl Buffer {
 
     /// Resolves when no turn is buffered and no pulled record is uncommitted.
     pub async fn drained(&self) -> Result<()> {
+        self.drained_through(u64::MAX).await
+    }
+
+    /// Resolves when every entry admitted at or before `seq` is committed.
+    /// Later entries may still be buffered or in flight: senders and lanes
+    /// keep running while a cut drains.
+    pub async fn drained_through(&self, seq: u64) -> Result<()> {
         loop {
             let freed = self.freed.notified();
             tokio::pin!(freed);
@@ -306,7 +350,13 @@ impl Buffer {
                 let state = self.state.lock().unwrap();
                 check(&state)?;
                 ensure!(!state.closed, "streaming producer closed");
-                if state.in_flight == 0 && state.queues.values().all(VecDeque::is_empty) {
+                let lanes_past = state.in_flight.keys().next().map_or(true, |&min| min > seq);
+                // Per-shard queues are FIFO by admission sequence.
+                let queues_past = state
+                    .queues
+                    .values()
+                    .all(|queue| queue.front().map_or(true, |entry| entry.seq() > seq));
+                if lanes_past && queues_past {
                     return Ok(());
                 }
             }
