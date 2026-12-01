@@ -154,7 +154,7 @@ impl std::fmt::Display for PayloadRetired {
 impl std::error::Error for PayloadRetired {}
 
 /// Concurrent WAL body fetches per prefetch window step (owner hot path).
-const FETCH_AHEAD: usize = 4;
+const FETCH_AHEAD: usize = 16;
 
 pub(super) async fn fetch(
     service: &Service,
