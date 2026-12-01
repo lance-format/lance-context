@@ -164,8 +164,18 @@ impl TaskStore {
                 commit_marker_present: commit.is_some(),
                 ready_to_commit: preparation.is_some() && preparation == commit,
             },
-            queued_index_tasks: task_sample(&pages[6], target, TaskState::Queued),
-            running_index_tasks: task_sample(&pages[7], target, TaskState::Running),
+            queued_index_tasks: task_sample(
+                &pages[6],
+                target,
+                TaskState::Queued,
+                &inner.queue_prefix(),
+            ),
+            running_index_tasks: task_sample(
+                &pages[7],
+                target,
+                TaskState::Running,
+                &inner.running_prefix(),
+            ),
         })
     }
 }
@@ -178,7 +188,12 @@ fn decode<T: DeserializeOwned>(page: &etcd_client::GetResponse) -> lance::Result
         .map_err(|_| lance::Error::io("invalid index diagnostic metadata"))
 }
 
-fn task_sample(page: &etcd_client::GetResponse, target: &str, state: TaskState) -> TaskSample {
+fn task_sample(
+    page: &etcd_client::GetResponse,
+    target: &str,
+    state: TaskState,
+    prefix: &str,
+) -> TaskSample {
     let mut sample = TaskSample {
         scan_limit: SCAN_LIMIT,
         scanned_records: page.kvs().len(),
@@ -192,7 +207,15 @@ fn task_sample(page: &etcd_client::GetResponse, target: &str, state: TaskState) 
     };
     for kv in page.kvs() {
         let task = match serde_json::from_slice::<TaskRecord>(kv.value()) {
-            Ok(task) if task.state == state => task,
+            Ok(task)
+                if task.state == state
+                    && kv
+                        .key()
+                        .strip_prefix(prefix.as_bytes())
+                        .is_some_and(|id| id == task.id.as_bytes() && !id.contains(&b'/')) =>
+            {
+                task
+            }
             _ => {
                 sample.invalid_records += 1;
                 continue;
@@ -400,6 +423,61 @@ mod tests {
         assert!(!empty.sweep_cooldown.active);
         assert_eq!(empty.queued_index_tasks.exact_count, Some(0));
         assert!(!empty.preparation.present);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ETCD_TEST_ENDPOINTS"]
+    async fn index_status_rejects_mismatched_task_ids() {
+        let store = fixture().await;
+        let target = "datagen:events";
+        let queued = store
+            .enqueue(TaskKind::IndexId, target, Vec::new())
+            .await
+            .unwrap();
+        let running = TaskRecord {
+            id: generate_id(),
+            state: TaskState::Running,
+            ..queued.clone()
+        };
+        store
+            .inner
+            .client
+            .clone()
+            .put(
+                store.inner.running_key(&running.id),
+                serde_json::to_vec(&running).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        for (prefix, task) in [
+            (store.inner.queue_prefix(), &queued),
+            (store.inner.running_prefix(), &running),
+        ] {
+            store
+                .inner
+                .client
+                .clone()
+                .put(
+                    format!("{prefix}different-id"),
+                    serde_json::to_vec(task).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let report = read_only(&store, target).await;
+        for (sample, valid_id) in [
+            (report.queued_index_tasks, queued.id),
+            (report.running_index_tasks, running.id),
+        ] {
+            assert_eq!(sample.invalid_records, 1);
+            assert!(!sample.complete);
+            assert_eq!(sample.exact_count, None);
+            assert_eq!(sample.matching_count_lower_bound, 1);
+            assert_eq!(sample.tasks.len(), 1);
+            assert_eq!(sample.tasks[0].id, valid_id);
+        }
     }
 
     #[tokio::test]
