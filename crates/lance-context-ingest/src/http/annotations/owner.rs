@@ -118,7 +118,7 @@ impl Owner {
         }
         if operation.is_write() {
             self.service
-                .check_owner(&self.authority)
+                .check_owner_before_write(&self.authority)
                 .await
                 .map_err(|_| {
                     Failure::unavailable("annotation_owner_unavailable", "not_submitted")
@@ -512,20 +512,11 @@ impl Owner {
         // successor cannot restore this owner's epoch, so this rejects both
         // an already stale owner and a takeover during storage IO. Checking
         // before a read as well would add a redundant network round trip.
-        // Writes retain the earlier check before any mutation is submitted.
+        // The pre-write cache must not substitute for this post-read fence.
         self.service
             .check_owner(&self.authority)
             .await
-            .map_err(|_| {
-                Failure::unavailable(
-                    "annotation_owner_changed",
-                    if operation.is_write() {
-                        "unknown"
-                    } else {
-                        "not_submitted"
-                    },
-                )
-            })?;
+            .map_err(|_| Failure::unavailable("annotation_owner_changed", "not_submitted"))?;
         Ok(response)
     }
 }

@@ -315,7 +315,8 @@ impl Service {
         &self.ingress
     }
 
-    pub(crate) async fn check_owner(
+    #[cfg(feature = "http")]
+    pub(crate) async fn check_owner_before_write(
         &self,
         authority: &lance_context_wal::replication::publication::Authority,
     ) -> Result<()> {
@@ -329,12 +330,12 @@ impl Service {
             );
             return Ok(());
         }
-        let result = self.check_owner_uncached(authority).await;
+        let result = self.check_owner(authority).await;
         *last = result.is_ok().then(std::time::Instant::now);
         result
     }
 
-    async fn check_owner_uncached(
+    pub(crate) async fn check_owner(
         &self,
         authority: &lance_context_wal::replication::publication::Authority,
     ) -> Result<()> {
