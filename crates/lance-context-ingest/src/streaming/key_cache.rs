@@ -371,6 +371,26 @@ impl AppliedKeyCache {
         Ok(())
     }
 
+    /// Warm insert: disk tier only when present (RAM keeps recent keys).
+    fn insert_warm(&self, keys: &[Key]) -> Result<()> {
+        #[cfg(feature = "applied-key-cache")]
+        if let Some(db) = &self.disk {
+            if keys.is_empty() {
+                return Ok(());
+            }
+            self.metrics.insert_warm.fetch_add(keys.len() as u64, Relaxed);
+            let mut batch = rocksdb::WriteBatch::default();
+            for key in keys {
+                batch.put(key.to_be_bytes(), []);
+            }
+            let mut options = rocksdb::WriteOptions::default();
+            options.disable_wal(true);
+            db.write_opt(batch, &options)?;
+            return Ok(());
+        }
+        self.insert(keys, Reason::Warm)
+    }
+
     pub fn insert(&self, keys: &[Key], reason: Reason) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
@@ -805,7 +825,7 @@ impl AppliedKeyCache {
     /// `dataset` must be opened at exactly its manifest version; both must
     /// match this cache's scope for the shard, or nothing is warmed.
     pub async fn warm(
-        &self,
+        self: &std::sync::Arc<Self>,
         shard: u32,
         selected: &crate::annotations::single_body::SelectedBody,
         dataset: &lance::Dataset,
@@ -876,7 +896,14 @@ impl AppliedKeyCache {
                 return Ok(());
             }
             let (id, keys, bytes) = next?;
-            self.insert(&keys, Reason::Warm)?;
+            // Warm writes only the disk tier, off the async workers: inserting
+            // tens of millions of history keys into the bounded RAM LRU held its
+            // mutex (plus eviction/compaction) and synchronous RocksDB writes on
+            // tokio workers, stalling every send's cache lookup by seconds.
+            let cache = std::sync::Arc::clone(self);
+            tokio::task::spawn_blocking(move || cache.insert_warm(&keys))
+                .await
+                .map_err(|e| anyhow::anyhow!("applied-key warm insert task: {e}"))??;
             let rows = keys.len() as u64;
             read_bytes += bytes;
             self.metrics.warm_rows.fetch_add(rows, Relaxed);
