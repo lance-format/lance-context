@@ -799,6 +799,14 @@ fn open_db(dir: &std::path::Path, config: &Config) -> Result<rocksdb::DB> {
     // Keys are random hashes: point lookups only.
     options.optimize_for_point_lookup(config.block_cache_bytes as u64 >> 20);
     options.set_max_open_files(256);
+    // Live (mapi, ex26): warm keeps flushing 64 MiB memtables into L0 faster
+    // than 2 background jobs compact them (L0 at 19 files against the 20-file
+    // slowdown trigger, ~2.2 GB pending compaction, 174 write-stall waits).
+    // Every point lookup then probes every L0 file's filter/index, so send
+    // lookups took ~27-140 ms per key. Give compaction real parallelism.
+    options.set_max_background_jobs(8);
+    options.set_max_subcompactions(4);
+    options.set_level_zero_file_num_compaction_trigger(4);
     Ok(rocksdb::DB::open(&options, dir)?)
 }
 
