@@ -813,7 +813,7 @@ impl AppliedKeyCache {
         limits: WarmLimits,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
-        use futures::TryStreamExt;
+        use futures::{StreamExt, TryStreamExt};
         let (scope, digest) = self.scope(shard)?.clone();
         anyhow::ensure!(
             selected.table == scope.table
@@ -859,7 +859,7 @@ impl AppliedKeyCache {
             scanner.io_buffer_size(limits.io_buffer_bytes);
             scanner.use_scalar_index(false);
             let mut stream = scanner.try_into_stream().await?;
-            let mut keys = Vec::new();
+            let mut keys: Vec<Key> = Vec::new();
             let mut bytes = 0u64;
             while let Some(batch) = stream.try_next().await? {
                 if stop.load(Relaxed) {
@@ -871,7 +871,7 @@ impl AppliedKeyCache {
             anyhow::Ok((id, keys, bytes))
         }))
         .buffered(WARM_FRAGMENT_PARALLELISM);
-        while let Some(next) = futures::StreamExt::next(&mut scans).await {
+        while let Some(next) = scans.next().await {
             if stop.load(Relaxed) {
                 return Ok(());
             }
