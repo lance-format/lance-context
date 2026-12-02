@@ -795,9 +795,13 @@ fn open_db(dir: &std::path::Path, config: &Config) -> Result<rocksdb::DB> {
     table.set_pin_l0_filter_and_index_blocks_in_cache(true);
     let mut options = rocksdb::Options::default();
     options.create_if_missing(true);
-    options.set_block_based_table_factory(&table);
-    // Keys are random hashes: point lookups only.
+    // Keys are random hashes: point lookups only. OptimizeForPointLookup
+    // installs its OWN BlockBasedTableOptions (own cache, no cached/pinned
+    // index+filter), so it must run BEFORE ours or it silently replaces the
+    // configured block cache, bloom and L0 pinning (live OPTIONS showed
+    // cache_index_and_filter_blocks=false, pin_l0...=false).
     options.optimize_for_point_lookup(config.block_cache_bytes as u64 >> 20);
+    options.set_block_based_table_factory(&table);
     options.set_max_open_files(256);
     // Live (mapi, ex26): warm keeps flushing 64 MiB memtables into L0 faster
     // than 2 background jobs compact them (L0 at 19 files against the 20-file
