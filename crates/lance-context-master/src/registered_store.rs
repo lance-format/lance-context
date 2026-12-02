@@ -119,18 +119,6 @@ pub(crate) async fn maintain_indexes(
     commit_prepared_indexes(store, prepared).await
 }
 
-/// Called under the same maintenance fence as index publication. Lance keeps
-/// mappings still needed by any index and only trims consumed reuse history;
-/// retained snapshots continue to reference their original manifests.
-async fn cleanup_index_remapping(store: &mut StorageBase) -> Result<()> {
-    let mut dataset = store.dataset().clone();
-    lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset).await?;
-    if dataset.version().version != store.version() {
-        store.reload().await?;
-    }
-    Ok(())
-}
-
 pub(crate) struct PreparedIndexes {
     key: Option<PreparedKeyIndex>,
     updates: Option<PreparedIndexOptimization>,
@@ -171,7 +159,9 @@ pub(crate) async fn commit_prepared_indexes(
     if let Some(updates) = prepared.updates {
         store.commit_prepared_index_optimization(updates).await?;
     }
-    cleanup_index_remapping(store).await
+    // Index publication defines success. Reclaiming unused remap history is
+    // separate maintenance and must not turn a committed index into a failure.
+    Ok(())
 }
 
 /// Return the exact post-index handle; callers can retain it without opening latest.
@@ -482,9 +472,9 @@ mod tests {
             );
         }
 
-        // A covered index still needs its deferred remapping. After a later
-        // incremental update consumes that mapping, maintenance should trim it
-        // without changing reads through the retained pre-update snapshot.
+        // A covered index still needs its deferred remapping. Incremental
+        // updates must preserve complete indexed reads while leaving historical
+        // mapping reclamation separate from index publication.
         for value in 4..7 {
             let retained = store.dataset().clone();
             assert!(!retained
@@ -509,18 +499,6 @@ mod tests {
             maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
                 .await
                 .unwrap();
-            assert!(
-                store
-                    .dataset()
-                    .frag_reuse_index()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .details
-                    .versions
-                    .is_empty(),
-                "consumed remapping must not accumulate across compactions"
-            );
             assert!(
                 !index_work(&store, KeyIndexType::Btree)
                     .await
