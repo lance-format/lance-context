@@ -755,10 +755,17 @@ async fn fetch_window_prefix(
     let meta = records.get(&first).context("sorted source record missing")?;
     fetched_bytes += meta.body_bytes;
     held.insert(first, refetch_waiting(service, first, meta).await?);
-    let mut rest = futures::stream::iter(order[1..].iter().map(|&index| async move {
-        let meta = records.get(&index).context("sorted source record missing")?;
-        let fetched = service.try_refetch_bodies(index, meta.clone()).await?;
-        Ok::<_, anyhow::Error>((index, meta.body_bytes, fetched))
+    // Owned inputs only: the future must not borrow from the iterator, or the
+    // enclosing try_stream fails the higher-ranked Send/FnOnce bound.
+    let mut tail = Vec::with_capacity(order.len().saturating_sub(1));
+    for &index in &order[1..] {
+        let meta = records.get(&index).context("sorted source record missing")?.clone();
+        tail.push((index, meta, service.clone()));
+    }
+    let mut rest = futures::stream::iter(tail.into_iter().map(|(index, meta, service)| async move {
+        let bytes = meta.body_bytes;
+        let fetched = service.try_refetch_bodies(index, meta).await?;
+        Ok::<_, anyhow::Error>((index, bytes, fetched))
     }))
     .buffered(WINDOW_FETCH_PARALLELISM);
     let mut refused = false;
