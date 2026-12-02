@@ -308,6 +308,9 @@ pub struct OwnerBatchObservation {
     pub lookup_us: u64,
     pub decide_us: u64,
     pub write_us: u64,
+    /// Apply-side positions, backlog, rates, lookup and publish totals for
+    /// this bucket owner. Filled at snapshot time; see `apply_progress`.
+    pub apply_progress: super::ApplyProgressObservation,
 }
 
 #[derive(Default)]
@@ -415,7 +418,10 @@ impl Service {
         if let Some(batch) = self.shared.write_batch.lock().unwrap().as_ref() {
             metrics.write_batch(batch.rows(), batch.bytes());
         }
-        metrics.snapshot()
+        let mut observed = metrics.snapshot();
+        drop(metrics);
+        observed.apply_progress = self.apply_progress_observation();
+        observed
     }
 
     pub(super) fn record_stage(&self, stage: Stage, started: Instant) {

@@ -443,6 +443,7 @@ pub async fn serve_owner(
                     "http": owner.observation(),
                     "phases": service.phase_observation().as_slice(),
                     "body_lookup": service.body_lookup_observation(),
+                    "owner_batch": service.owner_batch_observation(),
                     "append_rpc": ingress.client.append_timings(),
                     "publisher_binding_rpc": ingress.client.publisher_binding_timings(),
                 }}));

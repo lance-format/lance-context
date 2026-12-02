@@ -792,6 +792,11 @@ impl Service {
             }
         }
         self.shared.results.lock().unwrap().base = prepared.results.clone();
+        self.shared
+            .apply_progress
+            .lock()
+            .unwrap()
+            .published(prepared.annotations.through());
         Ok(())
     }
 }
