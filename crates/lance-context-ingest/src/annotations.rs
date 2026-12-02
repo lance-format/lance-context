@@ -20,6 +20,7 @@ use std::{collections::VecDeque, future::Future, sync::Mutex};
 use tokio::sync::watch;
 
 mod accepted;
+mod apply_progress;
 pub(crate) mod checkpoint;
 mod local_payload;
 pub mod lookup_capture;
@@ -39,6 +40,9 @@ pub mod single_body;
 mod status_filter;
 mod window;
 pub mod wire;
+pub use apply_progress::{
+    ApplyLookupObservation, ApplyProgressObservation, ApplyPublishObservation, PhaseTotal,
+};
 pub use checkpoint::{FrozenCheckpoint, PreparedCheckpoint, PriorRejected, ReceiptSuperseded};
 pub use lookup_observation::{
     BodyLookupObservation, BodyPrefetchObservation, LookupMetricObservation, PrefetchStop,
@@ -128,6 +132,7 @@ struct Shared {
     /// Opt-in owner batch pipeline: keys-only survivors deferred to the WAL.
     write_batch: Mutex<Option<owner_batch::WriteBatch>>,
     batch_metrics: Mutex<owner_batch::Metrics>,
+    apply_progress: Mutex<apply_progress::Tracker>,
 }
 
 /// Multiple independently connected ingresses may keep their own bounded view.
@@ -664,6 +669,7 @@ impl Service {
                 phases: Arc::default(),
                 write_batch: Mutex::new(None),
                 batch_metrics: Mutex::new(Default::default()),
+                apply_progress: Mutex::new(apply_progress::Tracker::recovered(through)),
             }),
         };
         service.barrier().await?;
@@ -1360,6 +1366,10 @@ impl Driver {
                 let Some(page) = prefetch::source_page(service, after, replay_cut).await? else {
                     return Ok(());
                 };
+                service.shared.apply_progress.lock().unwrap().committed(
+                    page.through
+                        .max(page.entries.last().map_or(0, |(index, _)| *index)),
+                );
                 // Retain bounded committed metadata. Payload read-ahead has
                 // separate admission; a page is not application progress.
                 self.source_page = Some(page);
@@ -1417,6 +1427,12 @@ impl Driver {
                         .shared
                         .progress
                         .send_modify(|p| p.through = page.through);
+                    service
+                        .shared
+                        .apply_progress
+                        .lock()
+                        .unwrap()
+                        .advanced(page.through);
                 }
                 self.source_page = None;
                 return Ok(());
@@ -1576,12 +1592,24 @@ impl Driver {
                     applied
                 }
                 None => {
+                    service
+                        .shared
+                        .apply_progress
+                        .lock()
+                        .unwrap()
+                        .invalidated_lookup();
                     if self.prefetched_lookup {
                         let mut observed = service.shared.body_lookups.lock().unwrap();
                         observed.prefetched_lookups_stale =
                             observed.prefetched_lookups_stale.saturating_add(1);
                     }
                     self.prefetched_lookup = false;
+                    service
+                        .shared
+                        .apply_progress
+                        .lock()
+                        .unwrap()
+                        .invalidated_lookup();
                     self.ahead = None;
                     self.lookup.bodies = None;
                     return Ok(());
@@ -1707,6 +1735,15 @@ impl Driver {
                         observed.prefetched_lookups_reused.saturating_add(1);
                 }
                 let pending = self.pending.take().unwrap();
+                service.shared.apply_progress.lock().unwrap().applied(
+                    pending.index,
+                    pending.meta.body_bytes,
+                    pending.decoded.rows() as u64,
+                    full_body_inserted_rows
+                        .as_ref()
+                        .map(|rows| rows.len() as u64),
+                    result == MutationResult::Applied,
+                );
                 if let mixed::Decoded::Creates { bodies, rows } = pending.decoded {
                     let input_rows = rows.len() as u64;
                     // Release decoded narrow rows before returning transient decode

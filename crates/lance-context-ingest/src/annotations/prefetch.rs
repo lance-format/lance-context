@@ -109,6 +109,13 @@ async fn read_page(
         page.through >= after && page.through <= observed.applied,
         "invalid annotation source cursor"
     );
+    // The replica's applied WAL index is the committed source tail.
+    service
+        .shared
+        .apply_progress
+        .lock()
+        .unwrap()
+        .committed(observed.applied);
     let mut previous = after;
     for (index, _) in &page.entries {
         ensure!(
