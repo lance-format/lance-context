@@ -19,6 +19,10 @@ use std::{
 };
 
 const ADMITTED_SCAN_READAHEAD: usize = 8;
+/// Default fragments read concurrently by a membership scan. Each fragment's
+/// key columns are small (~200 KB per request on production tables), so the
+/// scan is bound by object-store round trips, not bandwidth.
+const LOOKUP_FRAGMENT_READAHEAD: usize = 128;
 const MAX_KEY_BYTES: usize = 64 << 10;
 const SCAN_BATCH_ROWS: usize = 2048;
 #[cfg(test)]
@@ -352,7 +356,10 @@ impl TurnIngestionSpec {
         };
         scan.batch_size(SCAN_BATCH_ROWS)
             .batch_readahead(readahead)
-            .fragment_readahead(parallelism.map_or(readahead, |p| p.fragment_readahead));
+            .fragment_readahead(parallelism.map_or(
+                if readahead > 1 { LOOKUP_FRAGMENT_READAHEAD } else { 1 },
+                |p| p.fragment_readahead,
+            ));
         if readahead > 1 {
             scan.scan_in_order(false);
         }
@@ -366,7 +373,7 @@ impl TurnIngestionSpec {
         let plan = scan.create_plan().await?;
         observation.index_used = uses_index(plan.as_ref());
         let plan = if readahead > 1 {
-            parallel_membership_scan(plan, parallelism.map_or(readahead, |p| p.task_partitions))?
+            parallel_membership_scan(plan, parallelism.map_or(LOOKUP_FRAGMENT_READAHEAD, |p| p.task_partitions))?
         } else {
             plan
         };
