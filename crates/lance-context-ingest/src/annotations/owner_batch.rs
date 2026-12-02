@@ -565,16 +565,25 @@ impl Service {
                 if window.is_empty() {
                     break;
                 }
+                // Bodies already fetched for this window stay held across its
+                // admission-bounded prefixes: a record spans many sorted
+                // prefixes, and dropping it after each prefix re-read the same
+                // WAL body for every prefix (live CLI: ~45k rows refetched
+                // 9,768 records / 2.06 GB in one Prepare).
+                let mut held = BTreeMap::<u64, (Vec<RecordBatch>, MergeReservation)>::new();
                 let mut start = 0;
                 while start < window.len() {
-                    let (fetched, admitted) = fetch_window_prefix(&service, &records, &window[start..])
+                    let admitted = fetch_window_prefix(&service, &records, &window[start..], &mut held)
                         .await
                         .map_err(external)?;
                     let end = start + admitted;
-                    let batch = gather(&schema, &fetched, &window[start..end]).map_err(external)?;
+                    let batch = gather(&schema, &held, &window[start..end]).map_err(external)?;
                     service.shared.batch_metrics.lock().unwrap().observed.clustered_chunks += 1;
-                    drop(fetched);
                     start = end;
+                    // Release bodies no later row of this window needs.
+                    let still: std::collections::BTreeSet<u64> =
+                        window[start..].iter().map(|(index, _)| *index).collect();
+                    held.retain(|index, _| still.contains(index));
                     yield batch;
                 }
             }
@@ -735,30 +744,46 @@ async fn fetch_window_prefix(
     service: &Service,
     records: &BTreeMap<u64, BatchMeta>,
     sorted: &[(u64, u32)],
-) -> Result<(BTreeMap<u64, (Vec<RecordBatch>, MergeReservation)>, usize)> {
+    held: &mut BTreeMap<u64, (Vec<RecordBatch>, MergeReservation)>,
+) -> Result<usize> {
     use futures::StreamExt;
-    // Distinct records in first-use order.
+    // Distinct records not yet held, in first-use order.
     let mut order = Vec::<u64>::new();
     let mut set = std::collections::BTreeSet::new();
     for &(index, _) in sorted {
-        if set.insert(index) {
+        if !held.contains_key(&index) && set.insert(index) {
             order.push(index);
         }
     }
-    let mut held = BTreeMap::new();
-    let mut fetched_bytes = 0;
-    // The first record may wait for admission (holding nothing); the rest
-    // are fetched concurrently and stop at the first admission refusal.
-    let Some(&first) = order.first() else {
-        return Ok((held, 0));
-    };
-    let meta = records.get(&first).context("sorted source record missing")?;
-    fetched_bytes += meta.body_bytes;
-    held.insert(first, refetch_waiting(service, first, meta).await?);
-    // Owned inputs only: the future must not borrow from the iterator, or the
-    // enclosing try_stream fails the higher-ranked Send/FnOnce bound.
-    let mut tail = Vec::with_capacity(order.len().saturating_sub(1));
-    for &index in &order[1..] {
+    let mut fetched_records = 0u64;
+    let mut fetched_bytes = 0u64;
+    // With nothing held for the first row, it may wait for admission
+    // (holding nothing else); the rest stop at the first admission refusal.
+    let mut rest_from = 0;
+    if let Some(&(first, _)) = sorted.first() {
+        if !held.contains_key(&first) {
+            let meta = records.get(&first).context("sorted source record missing")?;
+            // Never wait for admission while holding bodies: they may be the
+            // very budget the wait needs. Try first; on refusal release the
+            // held bodies (refetched later if needed) and then wait.
+            let fetched = match service.try_refetch_bodies(first, meta.clone()).await? {
+                Some(fetched) => fetched,
+                None => {
+                    held.clear();
+                    refetch_waiting(service, first, meta).await?
+                }
+            };
+            fetched_bytes += meta.body_bytes;
+            fetched_records += 1;
+            held.insert(first, fetched);
+            rest_from = 1;
+        }
+    }
+    let mut tail = Vec::with_capacity(order.len().saturating_sub(rest_from));
+    for &index in order.iter().skip(rest_from) {
+        if held.contains_key(&index) {
+            continue;
+        }
         let meta = records.get(&index).context("sorted source record missing")?.clone();
         tail.push((index, meta, service.clone()));
     }
@@ -774,21 +799,21 @@ async fn fetch_window_prefix(
         match fetched {
             Some(fetched) if !refused => {
                 fetched_bytes += bytes;
+                fetched_records += 1;
                 held.insert(index, fetched);
             }
             _ => refused = true,
         }
     }
-    // Admit the longest sorted prefix whose records were all fetched.
+    // Admit the longest sorted prefix whose records are all held.
     let admitted = sorted
         .iter()
         .take_while(|(index, _)| held.contains_key(index))
         .count();
-    held.retain(|index, _| sorted[..admitted].iter().any(|(i, _)| i == index));
     let mut metrics = service.shared.batch_metrics.lock().unwrap();
-    metrics.observed.refetched_records += held.len() as u64;
+    metrics.observed.refetched_records += fetched_records;
     metrics.observed.refetched_bytes += fetched_bytes;
-    Ok((held, admitted))
+    Ok(admitted)
 }
 
 /// Concurrent WAL body fetches per publication window.
