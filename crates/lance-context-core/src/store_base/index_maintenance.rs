@@ -5,6 +5,7 @@ use chrono::SubsecRound;
 use lance::index::optimize::{
     commit_optimize_indices, plan_optimize_indices, IndexSegmentResult, OptimizeIndexTask,
 };
+use lance::index::DatasetIndexInternalExt;
 use lance_index::optimize::OptimizeOptions;
 use lance_table::format::{Fragment, IndexMetadata};
 
