@@ -354,8 +354,20 @@ impl StreamingProducer {
         let t = std::time::Instant::now();
         let routed = self.route(&batch)?;
         m.send_stage(SendStage::Route, t.elapsed());
-        for (bucket, rows) in routed {
-            let (rows, keys) = self.drop_known(bucket, &batch, rows).await?;
+        // Each key routes to exactly one bucket (scoped digest per bucket), so
+        // the per-bucket duplicate lookups are independent: run them
+        // concurrently, then admit in bucket order as before.
+        let batch_ref = &batch;
+        let known = futures::future::try_join_all(
+            routed
+                .into_iter()
+                .map(|(bucket, rows)| async move {
+                    let (rows, keys) = self.drop_known(bucket, batch_ref, rows).await?;
+                    anyhow::Ok((bucket, rows, keys))
+                }),
+        )
+        .await?;
+        for (bucket, rows, keys) in known {
             if rows.is_empty() {
                 continue;
             }
