@@ -134,6 +134,64 @@ impl TurnLookup {
     pub fn observation(&self) -> &TurnLookupObservation {
         &self.observation
     }
+
+    /// The exact dataset snapshot these answers were computed against.
+    pub(crate) fn base(&self) -> &Arc<Dataset> {
+        &self.base
+    }
+
+    /// Reuse the answers and workspace reservation for a follow-up lookup.
+    /// Positive answers are kept; only absent keys are probed again.
+    pub(crate) fn into_prepared(self) -> PreparedTurnLookup {
+        PreparedTurnLookup {
+            keys: self.keys,
+            cached_keys: 0,
+            native_running: None,
+            workspace: self._workspace,
+            started: Instant::now(),
+        }
+    }
+}
+
+/// Fragments of `current` that a full lookup on `previous` did not scan with
+/// identical content. `None` means the delta cannot be reasoned about safely
+/// (different table, version did not advance, legacy fragments without a
+/// stable physical row count, a new or changed deletion file, which could
+/// remove a previously found key); callers must then run a full lookup.
+/// Compaction-rewritten fragments get new ids and are rescanned: correct, but
+/// more work. Any same-id fragment whose files/deletions differ is rescanned.
+pub(crate) fn delta_fragments(
+    previous: &Dataset,
+    current: &Dataset,
+) -> Option<Vec<lance_table::format::Fragment>> {
+    if previous.uri() != current.uri()
+        || current.manifest().version <= previous.manifest().version
+        || previous.schema() != current.schema()
+    {
+        return None;
+    }
+    let scanned = previous
+        .fragments()
+        .iter()
+        .map(|fragment| (fragment.id, fragment))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut delta = Vec::new();
+    for fragment in current.fragments().iter() {
+        if fragment.physical_rows.is_none() {
+            return None;
+        }
+        let old = scanned.get(&fragment.id);
+        if old.is_some_and(|old| *old == fragment) {
+            continue;
+        }
+        if fragment.deletion_file.is_some()
+            && old.is_none_or(|old| old.deletion_file != fragment.deletion_file)
+        {
+            return None;
+        }
+        delta.push(fragment.clone());
+    }
+    Some(delta)
 }
 
 impl TurnIngestionSpec {
@@ -262,6 +320,32 @@ impl TurnIngestionSpec {
         prepared: PreparedTurnLookup,
         parallelism: Option<TurnLookupParallelism>,
     ) -> Result<TurnLookup> {
+        self.lookup_prepared_in(base, prepared, parallelism, None)
+            .await
+    }
+
+    /// The same exact membership lookup restricted to `fragments` of `base`.
+    /// Only keys still marked absent are probed; positives are preserved.
+    /// Exact for `base` only when every other fragment was already scanned
+    /// for these keys (see [`delta_fragments`]).
+    pub(crate) async fn lookup_prepared_fragments(
+        &self,
+        base: Arc<Dataset>,
+        prepared: PreparedTurnLookup,
+        parallelism: Option<TurnLookupParallelism>,
+        fragments: Vec<lance_table::format::Fragment>,
+    ) -> Result<TurnLookup> {
+        self.lookup_prepared_in(base, prepared, parallelism, Some(fragments))
+            .await
+    }
+
+    async fn lookup_prepared_in(
+        &self,
+        base: Arc<Dataset>,
+        prepared: PreparedTurnLookup,
+        parallelism: Option<TurnLookupParallelism>,
+        fragments: Option<Vec<lance_table::format::Fragment>>,
+    ) -> Result<TurnLookup> {
         if let Some(parallelism) = parallelism {
             parallelism.validate(&base.session())?;
         }
@@ -287,7 +371,8 @@ impl TurnIngestionSpec {
             cached_keys,
             ..Default::default()
         };
-        if remaining == 0 {
+        if remaining == 0 || fragments.as_ref().is_some_and(Vec::is_empty) {
+            observation.history_misses = remaining;
             observation.elapsed_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
             return Ok(TurnLookup {
                 base,
@@ -329,6 +414,11 @@ impl TurnIngestionSpec {
             .collect::<Vec<_>>()
             .join(" AND ");
         let mut scan = base.scan();
+        let restricted = fragments.is_some();
+        if let Some(fragments) = fragments {
+            observation.base_fragments = fragments.len();
+            scan.with_fragments(fragments);
+        }
         scan.project(
             &self
                 .primary_key
@@ -342,7 +432,9 @@ impl TurnIngestionSpec {
         // reading. Enable scalar index use explicitly and record coverage.
         let indexed = indexed_key_columns(&base, &self.primary_key).await?;
         observation.indexed_key_columns = indexed;
-        observation.base_fragments = base.get_fragments().len();
+        if !restricted {
+            observation.base_fragments = base.get_fragments().len();
+        }
         if indexed > 0 {
             scan.use_scalar_index(true);
         }

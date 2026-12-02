@@ -139,6 +139,14 @@ pub struct BodyLookupObservation {
     pub prefetched_lookups_reused: u64,
     /// Speculative results rejected by the existing captured-base check.
     pub prefetched_lookups_stale: u64,
+    /// Stale lookups repaired by probing only absent keys in fragments new
+    /// to the current base, instead of a full re-lookup.
+    pub delta_lookups: u64,
+    /// Fragments handed to those restricted delta scans.
+    pub delta_lookup_fragments: u64,
+    /// Stale lookups whose delta could not be computed safely; these fall
+    /// back to the full re-lookup.
+    pub delta_lookup_fallbacks: u64,
     /// Prepared speculative queries dropped before completion, including
     /// admission pressure and owner cancellation. Their WAL positions remain.
     pub prefetched_lookups_cancelled: u64,

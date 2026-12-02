@@ -1582,9 +1582,39 @@ impl Driver {
                             observed.prefetched_lookups_stale.saturating_add(1);
                     }
                     self.prefetched_lookup = false;
-                    self.ahead = None;
-                    self.lookup.bodies = None;
-                    return Ok(());
+                    // The base changed under the lookup. Keep its answers and
+                    // probe only absent keys in fragments new to the current
+                    // base; fall back to a full re-lookup when unsafe.
+                    let stale = self.lookup.bodies.take().unwrap();
+                    let repaired = pipeline::drive(
+                        service.delta_lookup_bodies(stale),
+                        &mut self.ahead,
+                    )
+                    .await?;
+                    let Some(repaired) = repaired else {
+                        self.ahead = None;
+                        return Ok(());
+                    };
+                    self.lookup.bodies = Some(repaired);
+                    match pipeline::drive(
+                        service.apply_bodies(after, pending, self.lookup.bodies.as_mut().unwrap()),
+                        &mut self.ahead,
+                    )
+                    .await?
+                    {
+                        Some((applied, inserted)) => {
+                            if owner_batch {
+                                service.record_stage(owner_batch::Stage::Decide, decide);
+                            }
+                            full_body_inserted_rows = Some(inserted);
+                            applied
+                        }
+                        None => {
+                            // Raced another install; next step repairs again.
+                            self.ahead = None;
+                            return Ok(());
+                        }
+                    }
                 }
             }
         } else {
