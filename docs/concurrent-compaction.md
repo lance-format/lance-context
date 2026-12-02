@@ -3,9 +3,11 @@
 A large compaction can spend many minutes reading and encoding old fragments.
 Holding the table writer lock during that work prevents WAL publication even
 when the merge only appends new fragments. `COMPACTION_PREPARE_TARGETS` selects
-rollout targets (comma-separated names, or `*`) for two-phase compaction. The
-default empty list preserves the previous path; generic stores and draining
-targets do not use preparation.
+rollout or registered application targets (comma-separated names, or `*`) for
+two-phase compaction. The default empty list uses inline execution; built-in
+generic stores and draining targets do not use preparation. Registered targets
+use their registry URI, persisted schema and declared primary key through the
+same `StorageBase` implementation as rollout compaction.
 
 1. Claim the durable Compact task and a leased `compact-preparations/<target>`
    key. Do not acquire the shared table lock, merge claim, or execution record.
@@ -43,8 +45,29 @@ the latest manifest and must survive either commit order.
 Compaction capacity is reserved before claiming, together with the existing
 general task budget. Index/repair and WAL polling remain independent. The
 `master_compaction_phase_duration_seconds` histogram separates `prepare`,
-`commit_wait`, `commit`, and `stats_refresh`; task/target identities appear only
-in logs. Task completion does not wait for the best-effort statistics refresh.
+`commit_wait`, `commit`, `inline`, and `stats_refresh`, including failed and
+cancelled phases. `master_compaction_phase_outcomes_total` records those outcomes;
+cancellation does not prove that a remote commit was cancelled. The existing
+index phase observer and controller queue watcher also supply compaction metrics:
+
+- `master_compaction_in_flight` and `master_compaction_oldest_inflight_seconds`
+  show current work per phase. Check `master_compaction_metrics_timestamp_seconds`
+  for freshness; long-running work may still be making progress.
+- `master_compaction_queue_depth` and `master_compaction_queue_oldest_age_seconds`
+  report the shared queue. Use max across Masters, gated by
+  `master_compaction_queue_snapshot_available` and a fresh
+  `master_compaction_queue_observed_timestamp_seconds`. A disconnected controller
+  is unknown, not an empty queue. These observations issue no extra etcd reads.
+- `master_compaction_completed_total{outcome="rewritten|noop"}` separates actual
+  rewrites from successful no-ops; `master_compaction_fragments_total{action="removed|added"}`
+  counts the acknowledged fragment work. These are process observations, not a
+  durable audit ledger: a crash can lose a completion sample.
+- Existing `master_tasks_total{kind="compact",result="failed"}` and
+  `master_task_cooldowns_total{kind="compact"}` support failure/cooldown alerts.
+
+Task/target identities and exact removed/added counts appear in `compaction result`
+logs, never in metric labels. Task completion does not wait for the best-effort
+statistics refresh.
 
 Prepared output is deliberately not a new durable publication protocol. A
 process lost before commit may leave unreferenced immutable files and its task
@@ -57,8 +80,8 @@ attempt, releases its preparation claim, and leaves the progressing writer
 untouched. A later compact replans; no prepared output is treated as committed.
 This admission budget is separate from the progress-based execution watchdog.
 
-Deployment can mix old and new masters: queue/task records retain their schema,
-and an expired preparation claim can be safely retried through either path.
-Disabling the option affects newly claimed tasks; a live preparation can finish
+Complete the Master rollout before relying on mutual exclusion between inline
+maintenance and preparation: older inline executors do not acquire the shared
+preparation slot. Disabling the option affects newly claimed tasks; a live preparation can finish
 through the same fenced publication path. Do not manually delete ownership or
 restart a progressing compaction to toggle this option.
