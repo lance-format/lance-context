@@ -19,6 +19,12 @@ use std::{
 };
 
 const ADMITTED_SCAN_READAHEAD: usize = 8;
+/// Indexed membership scans stay on Lance's single-partition path
+/// (OnePartitionMultipleThreads(batch_readahead)): only this many fragment
+/// read tasks run concurrently, and each waits on object-store round trips
+/// (~200 KB key requests). 8 left lookups in task_wait; executors run
+/// LANCE_IO_THREADS=256, so allow 64 concurrent decode/read tasks per scan.
+const INDEXED_LOOKUP_TASKS: usize = 64;
 /// Read-scheduler buffer for one history lookup scan. With 8 MiB only a few
 /// ~200 KB key-column requests were in flight and the scan spent ~86% of its
 /// time in task_wait (waiting on the read scheduler). Production executors
@@ -362,8 +368,9 @@ impl TurnIngestionSpec {
         } else {
             1
         };
+        let indexed_tasks = if readahead > 1 && indexed > 0 { INDEXED_LOOKUP_TASKS } else { readahead };
         scan.batch_size(SCAN_BATCH_ROWS)
-            .batch_readahead(readahead)
+            .batch_readahead(indexed_tasks)
             .fragment_readahead(parallelism.map_or(
                 if readahead > 1 { LOOKUP_FRAGMENT_READAHEAD } else { 1 },
                 |p| p.fragment_readahead,
