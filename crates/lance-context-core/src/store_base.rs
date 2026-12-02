@@ -145,12 +145,12 @@ impl PreparedCompaction {
 #[derive(Debug)]
 pub struct PreparedKeyIndex {
     source: PreparedIndexSource,
-    index: lance_table::format::IndexMetadata,
+    index: Option<lance_table::format::IndexMetadata>,
 }
 
 impl PreparedKeyIndex {
     pub fn name(&self) -> &str {
-        &self.index.name
+        ID_INDEX_NAME
     }
 }
 
@@ -1983,22 +1983,20 @@ impl StorageBase {
     /// write scope so even an unexpected metadata write is rejected.
     pub async fn prepare_key_index(&self) -> LanceResult<PreparedKeyIndex> {
         self.ensure_writable()?;
-        let mut snapshot = self.dataset.clone();
-        let source = PreparedIndexSource::capture(&snapshot, &[ID_INDEX_NAME.into()]).await?;
+        let source = PreparedIndexSource::capture(&self.dataset, &[ID_INDEX_NAME.into()]).await?;
         let kind = match self.key_index_type {
             crate::KeyIndexType::Btree => IndexType::BTree,
             crate::KeyIndexType::Zonemap => IndexType::ZoneMap,
         };
-        let index = snapshot
-            .create_index_builder(
-                &[self.key_column.as_str()],
-                kind,
-                &ScalarIndexParams::default(),
-            )
-            .name(ID_INDEX_NAME.to_string())
-            .replace(true)
-            .execute_uncommitted()
-            .await?;
+        let index = index_maintenance::prepare_scalar_index(
+            &self.dataset,
+            &self.key_column,
+            ID_INDEX_NAME,
+            kind,
+            &source.indices,
+            None,
+        )
+        .await?;
         Ok(PreparedKeyIndex { source, index })
     }
 
@@ -2017,10 +2015,15 @@ impl StorageBase {
         self.ensure_writable()?;
         self.dataset.checkout_latest().await?;
         prepared.source.validate(&self.dataset).await?;
+        let Some(index) = prepared.index else {
+            return Ok(());
+        };
         let transaction = Transaction::new(
-            prepared.index.dataset_version,
+            // A reused segment may retain an older source version. The commit
+            // must still validate changes since this preparation's snapshot.
+            prepared.source.read_version,
             Operation::CreateIndex {
-                new_indices: vec![prepared.index],
+                new_indices: vec![index],
                 removed_indices: prepared.source.indices,
             },
             None,
