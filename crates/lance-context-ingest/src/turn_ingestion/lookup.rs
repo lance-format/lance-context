@@ -368,7 +368,14 @@ impl TurnIngestionSpec {
         } else {
             1
         };
-        let indexed_tasks = if readahead > 1 && indexed > 0 { INDEXED_LOOKUP_TASKS } else { readahead };
+        // Indexed scans run single-partition; their concurrency is the
+        // configured task_partitions (TRACE_BODY_LOOKUP_PARALLELISM), else
+        // INDEXED_LOOKUP_TASKS. No rebuild needed to tune it.
+        let indexed_tasks = if readahead > 1 && indexed > 0 {
+            parallelism.map_or(INDEXED_LOOKUP_TASKS, |p| p.task_partitions)
+        } else {
+            readahead
+        };
         scan.batch_size(SCAN_BATCH_ROWS)
             .batch_readahead(indexed_tasks)
             .fragment_readahead(parallelism.map_or(
