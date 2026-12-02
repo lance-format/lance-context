@@ -560,7 +560,7 @@ impl StreamingProducer {
     /// be acknowledged on WAL commit while dedup/apply runs behind it. The
     /// pending commits stay queued for a later [`Self::applied_through`],
     /// which still stages applied keys and surfaces rejections.
-    pub async fn committed_through(&self, cut: Cut) -> Result<BTreeMap<u32, u64>> {
+    pub async fn committed_through(&self, cut: Cut) -> Result<BTreeMap<u32, CommitReply>> {
         self.shared.buffer.drained_through(cut.seq).await?;
         anyhow::ensure!(
             self.tasks.iter().all(|task| !task.is_finished()),
@@ -570,8 +570,12 @@ impl StreamingProducer {
         for slot in &self.lanes {
             let queue = slot.pending.lock().unwrap();
             if let Some(last) = queue.iter().take_while(|c| c.seq <= cut.seq).last() {
-                let entry = through.entry(slot.shard.bucket).or_insert(0u64);
-                *entry = (*entry).max(last.reply.index);
+                let entry = through
+                    .entry(slot.shard.bucket)
+                    .or_insert_with(|| last.reply.clone());
+                if last.reply.index > entry.index {
+                    *entry = last.reply.clone();
+                }
             }
         }
         Ok(through)
@@ -582,36 +586,33 @@ impl StreamingProducer {
         // Fails if any lane failed a commit (the failure is sticky), so an
         // empty fence never hides failed or uncommitted records.
         let result = self.fence_inner(cut).await;
-        let failed = match &result {
-            Err(_) => true,
-            Ok(fence) => fence.rejected().is_some(),
-        };
+        // A Rejected record is counted and logged, never poisons the
+        // producer: source progress may already be acknowledged on commit,
+        // and failing the writer would only stall every later record.
+        if let Ok(fence) = &result {
+            for applied in fence.shards.values() {
+                for lane in applied.lanes.iter().filter(|l| l.reply.completion.result != MutationResult::Applied) {
+                    self.shared.metrics.rejected_fence();
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "operation": "streaming_record_rejected",
+                            "bucket": applied.shard.bucket,
+                            "lane": lane.lane,
+                            "wal_index": lane.reply.completion.index,
+                            "result": format!("{:?}", lane.reply.completion.result),
+                        })
+                    );
+                }
+            }
+        }
+        let failed = result.is_err();
         if let Some(cache) = &self.shared.key_cache {
             if failed {
                 // A dropped duplicate's original may be unwritten: forget every
                 // in-flight key and poison the producer so no checkpoint can
                 // advance past it. Replay after restart re-sends.
                 cache.clear_pending();
-                if let Ok(fence) = &result {
-                    if let Some((cut, lane)) = fence.rejected() {
-                        self.shared.metrics.rejected_fence();
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({
-                                "operation": "streaming_record_rejected",
-                                "bucket": cut.shard.bucket,
-                                "lane": lane.lane,
-                                "wal_index": lane.reply.completion.index,
-                                "result": format!("{:?}", lane.reply.completion.result),
-                            })
-                        );
-                        self.shared.buffer.fail(&anyhow::anyhow!(
-                            "streaming fence: shard {} lane {} rejected",
-                            cut.shard.bucket,
-                            lane.lane
-                        ));
-                    }
-                }
             } else {
                 self.shared.epoch.fetch_add(1, Ordering::AcqRel);
             }

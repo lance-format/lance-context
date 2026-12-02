@@ -189,6 +189,34 @@ pub struct BodyLookupObservation {
     /// Nanoseconds waiting on native task streams, not CPU time. Concurrent
     /// native tasks can overlap; do not subtract this from wall-clock elapsed.
     pub task_wait_time_ns: LookupMetricObservation,
+    /// Committed WAL records this owner Rejected, by reason.
+    pub rejected: RejectedObservation,
+}
+
+use lance_context_core::annotation_staging::RejectionReason;
+
+/// Rejected WAL records by reason. Each one is also logged as a warning.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RejectedObservation {
+    pub invalid_patch: u64,
+    pub invalid_turn: u64,
+    pub missing_turn: u64,
+    pub value_too_large: u64,
+    pub batch_too_large: u64,
+}
+
+impl RejectedObservation {
+    pub(super) fn record(&mut self, reason: &RejectionReason) {
+        use RejectionReason as R;
+        let counter = match reason {
+            R::InvalidPatch => &mut self.invalid_patch,
+            R::InvalidTurn => &mut self.invalid_turn,
+            R::MissingTurn => &mut self.missing_turn,
+            R::ValueTooLarge => &mut self.value_too_large,
+            R::BatchTooLarge => &mut self.batch_too_large,
+        };
+        *counter = counter.saturating_add(1);
+    }
 }
 
 impl BodyLookupObservation {
