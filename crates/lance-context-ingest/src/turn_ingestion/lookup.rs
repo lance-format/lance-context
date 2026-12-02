@@ -23,8 +23,8 @@ const ADMITTED_SCAN_READAHEAD: usize = 8;
 /// (OnePartitionMultipleThreads(batch_readahead)): only this many fragment
 /// read tasks run concurrently, and each waits on object-store round trips
 /// (~200 KB key requests). 8 left lookups in task_wait; executors run
-/// LANCE_IO_THREADS=256, so allow 64 concurrent decode/read tasks per scan.
-const INDEXED_LOOKUP_TASKS: usize = 64;
+/// LANCE_IO_THREADS=256, so allow 256 concurrent decode/read tasks per scan.
+const INDEXED_LOOKUP_TASKS: usize = 256;
 /// Read-scheduler buffer for one history lookup scan. With 8 MiB only a few
 /// ~200 KB key-column requests were in flight and the scan spent ~86% of its
 /// time in task_wait (waiting on the read scheduler). Production executors
