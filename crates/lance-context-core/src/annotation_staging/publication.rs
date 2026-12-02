@@ -176,6 +176,16 @@ impl AnnotationStaging {
         state.base = state.views.install(selected);
         state.materialized = generation.through;
         state.frozen = None;
+        if self.immutable_body {
+            state.recent_published.push_back(super::RecentPublished {
+                base_cut: generation.base_cut,
+                through: generation.through,
+                keys: generation.values.keys().cloned().collect(),
+            });
+            while state.recent_published.len() > super::RECENT_PUBLISHED {
+                state.recent_published.pop_front();
+            }
+        }
         // Never remove active entries by turn ID. They belong to the suffix.
         Ok(())
     }

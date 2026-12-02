@@ -173,6 +173,7 @@ impl AnnotationStaging {
         // conservative. Recovery also always creates a fresh lineage.
         if maintenance == Maintenance::BodyCompaction {
             state.immutable_publications = Arc::new(());
+            state.recent_published.clear();
         }
         Ok(())
     }

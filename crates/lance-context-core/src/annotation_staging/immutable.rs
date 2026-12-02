@@ -237,11 +237,44 @@ impl AnnotationStaging {
             Arc::ptr_eq(lineage, &state.immutable_publications) && state.materialized <= *through
         });
         let changed_base = !Arc::ptr_eq(&state.base, &lookup.base);
-        if changed_base && !covered_publication {
-            state.immutable_lookup_invalidated =
-                state.immutable_lookup_invalidated.saturating_add(1);
-            return Ok(None);
-        }
+        let repaired;
+        let rows = if changed_base && !covered_publication {
+            // Owner-published generations since the lookup's captured cut are
+            // retained in memory: recheck only those keys (second dedup path)
+            // instead of discarding a ~minutes-long history scan.
+            let captured = lookup
+                .covered
+                .as_ref()
+                .filter(|(lineage, _)| Arc::ptr_eq(lineage, &state.immutable_publications))
+                .map(|(_, cut)| *cut);
+            let recent = &state.recent_published;
+            let contiguous = recent
+                .iter()
+                .zip(recent.iter().skip(1))
+                .all(|(a, b)| a.through == b.base_cut);
+            let covers = captured.is_some_and(|cut| {
+                recent.front().is_some_and(|g| g.base_cut <= cut)
+                    && recent.back().is_some_and(|g| g.through == state.materialized)
+                    && contiguous
+            });
+            if !covers {
+                state.immutable_lookup_invalidated =
+                    state.immutable_lookup_invalidated.saturating_add(1);
+                return Ok(None);
+            }
+            repaired = rows
+                .iter()
+                .map(|row| ImmutableRegistration {
+                    key: row.key,
+                    exists_in_base: row.exists_in_base
+                        || recent.iter().any(|g| g.keys.contains(row.key)),
+                })
+                .collect::<Vec<_>>();
+            state.immutable_lookup_repaired = state.immutable_lookup_repaired.saturating_add(1);
+            &repaired[..]
+        } else {
+            rows
+        };
         let pending = self.immutable_pending(&state, through, rows)?;
         if matches!(&pending, PendingBatch::Values(_)) {
             let lineage = state.immutable_publications.clone();

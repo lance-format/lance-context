@@ -147,13 +147,28 @@ struct State {
     immutable_publications: Arc<()>,
     immutable_lookup_reused: u64,
     immutable_lookup_invalidated: u64,
+    immutable_lookup_repaired: u64,
     immutable_apply: ImmutableApplyObservation,
     views: views::Registry,
     applied: u64,
     materialized: u64,
     active: Values,
     frozen: Option<Arc<publication::Generation>>,
+    /// Keys of the last few installed immutable generations, oldest first.
+    /// A history lookup captured before such an install missed exactly these
+    /// keys (they left staging and entered a base it did not read); apply
+    /// rechecks them here instead of discarding the whole lookup.
+    recent_published: std::collections::VecDeque<RecentPublished>,
 }
+
+pub(crate) struct RecentPublished {
+    pub base_cut: u64,
+    pub through: u64,
+    pub keys: std::collections::HashSet<String>,
+}
+
+/// Retained installed generations for lookup repair.
+pub(crate) const RECENT_PUBLISHED: usize = 8;
 
 /// One active generation and at most one frozen generation. Published narrow
 /// values may share the existing, bounded Lance session cache for later apply.
@@ -329,6 +344,7 @@ impl AnnotationStaging {
                 immutable_publications: Arc::new(()),
                 immutable_lookup_reused: 0,
                 immutable_lookup_invalidated: 0,
+                immutable_lookup_repaired: 0,
                 immutable_apply: ImmutableApplyObservation::default(),
                 base,
                 views,
@@ -336,6 +352,7 @@ impl AnnotationStaging {
                 materialized,
                 active: Values::new(),
                 frozen: None,
+                recent_published: std::collections::VecDeque::new(),
             }),
         })
     }
