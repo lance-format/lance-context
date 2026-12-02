@@ -532,8 +532,76 @@ impl Service {
                     "owner write batch differs from frozen first-create rows"
                 )))?;
             }
-            // Pass 2: merge runs, refetch bodies in key order.
+            // Read-once fast path: when the whole generation's WAL bodies fit
+            // half the apply budget, fetch each record exactly once, keep only
+            // its survivor rows (compact), then emit them in key order. The
+            // windowed path below re-read every record for every admission-
+            // bounded prefix (live CLI: ~330 records, 6.7 GB refetched).
+            let total_body: u64 = frozen.segment.metas.values().map(|m| m.body_bytes).sum();
+            let upfront = if total_body > 0
+                && total_body <= options.refetch_bytes
+                && total_body.saturating_mul(2) <= service.apply_budget.limit() as u64
+            {
+                service.apply_budget.try_reserve(total_body as usize)
+            } else {
+                None
+            };
+            let read_once = upfront.is_some();
             let mut merge = runs.finish().map_err(external)?;
+            if let Some(_compact_charge) = upfront {
+                use futures::StreamExt;
+                let mut order = Vec::<(u64, u32)>::new();
+                let mut needed = BTreeMap::<u64, Vec<u32>>::new();
+                while let Some(key) = merge.next().map_err(external)? {
+                    order.push((key.index, key.row));
+                    needed.entry(key.index).or_default().push(key.row);
+                }
+                let mut fetches = futures::stream::iter(needed.into_iter().map(|(index, rows)| {
+                    let service = service.clone();
+                    let meta = frozen.segment.metas.get(&index).cloned();
+                    let schema = schema.clone();
+                    async move {
+                        let meta = meta.context("survivor metadata missing")?;
+                        let fetched = refetch_waiting(&service, index, &meta).await?;
+                        let bytes = meta.body_bytes;
+                        let single = BTreeMap::from([(index, fetched)]);
+                        let pairs: Vec<(u64, u32)> = rows.iter().map(|row| (index, *row)).collect();
+                        let compact = gather(&schema, &single, &pairs)?;
+                        drop(single);
+                        anyhow::Ok((index, rows, compact, bytes))
+                    }
+                }))
+                .buffer_unordered(WINDOW_FETCH_PARALLELISM);
+                let mut batches = Vec::<RecordBatch>::new();
+                let mut position = BTreeMap::<(u64, u32), (usize, usize)>::new();
+                while let Some(next) = fetches.next().await {
+                    let (index, rows, compact, bytes) = next.map_err(external)?;
+                    {
+                        let mut metrics = service.shared.batch_metrics.lock().unwrap();
+                        metrics.observed.refetched_records += 1;
+                        metrics.observed.refetched_bytes += bytes;
+                    }
+                    let slot = batches.len();
+                    for (pos, row) in rows.into_iter().enumerate() {
+                        position.insert((index, row), (slot, pos));
+                    }
+                    batches.push(compact);
+                }
+                let refs = batches.iter().collect::<Vec<_>>();
+                let chunk_rows = options.cluster_rows.max(1);
+                for chunk in order.chunks(chunk_rows) {
+                    let indices = chunk
+                        .iter()
+                        .map(|key| position.get(key).copied().context("survivor row missing"))
+                        .collect::<Result<Vec<_>>>()
+                        .map_err(external)?;
+                    let batch = interleave_record_batch(&refs, &indices).map_err(|e| external(e.into()))?;
+                    service.shared.batch_metrics.lock().unwrap().observed.clustered_chunks += 1;
+                    yield batch;
+                }
+            }
+            if !read_once {
+            // Pass 2: merge runs, refetch bodies in key order.
             let mut pending: Option<SortKey> = None;
             loop {
                 let mut window = Vec::<(u64, u32)>::new();
@@ -577,6 +645,7 @@ impl Service {
                     start = end;
                     yield batch;
                 }
+            }
             }
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
