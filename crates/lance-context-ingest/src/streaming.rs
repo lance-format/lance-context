@@ -230,6 +230,19 @@ pub struct StreamingProducer {
     _pending_writer: Option<key_cache::PendingWriter>,
 }
 
+/// A batch routed, filtered against known keys and split per bucket by
+/// [`StreamingProducer::prepare`], awaiting [`StreamingProducer::admit_prepared`].
+pub struct PreparedSend {
+    parts: Vec<(u32, RecordBatch, Option<Vec<key_cache::Key>>)>,
+}
+
+impl PreparedSend {
+    /// Rows that survived filtering and will be admitted.
+    pub fn num_rows(&self) -> usize {
+        self.parts.iter().map(|(_, p, _)| p.num_rows()).sum()
+    }
+}
+
 impl StreamingProducer {
     /// Reserve every lane's fixed slot, then start one task per lane. Resume
     /// recovered journal intents on the clients before opening.
@@ -353,7 +366,19 @@ impl StreamingProducer {
     /// Route one turn batch into the shared buffer. With a key cache, filter
     /// duplicates before gathering bodies. Wait while both budgets are full.
     pub async fn send(&self, batch: RecordBatch) -> Result<()> {
-        let _order = self.sender.lock().await;
+        let prepared = self.prepare(batch).await?;
+        self.admit_prepared(prepared).await
+    }
+
+    /// First half of [`send`](Self::send): schema check, routing, per-bucket
+    /// known-key filtering and row take. Takes no ordering lock, so many
+    /// prepares may run concurrently; the stream order is fixed by the order
+    /// of [`admit_prepared`](Self::admit_prepared) calls.
+    ///
+    /// Two batches prepared concurrently do not see each other's keys as
+    /// pending, so a key duplicated across them may be admitted twice. The
+    /// owner's dedup stays authoritative and drops it.
+    pub async fn prepare(&self, batch: RecordBatch) -> Result<PreparedSend> {
         ensure!(
             batch.schema() == *self.shared.spec.body_schema(),
             "foreign turn body schema"
@@ -366,7 +391,7 @@ impl StreamingProducer {
         m.send_stage(SendStage::Route, t.elapsed());
         // Each key routes to exactly one bucket (scoped digest per bucket), so
         // the per-bucket duplicate lookups are independent: run them
-        // concurrently, then admit in bucket order as before.
+        // concurrently, then admit in bucket order.
         let batch_ref = &batch;
         let known = futures::future::try_join_all(
             routed
@@ -377,6 +402,7 @@ impl StreamingProducer {
                 }),
         )
         .await?;
+        let mut parts = Vec::with_capacity(known.len());
         for (bucket, rows, keys) in known {
             if rows.is_empty() {
                 continue;
@@ -384,6 +410,19 @@ impl StreamingProducer {
             let t = std::time::Instant::now();
             let part = arrow_select::take::take_record_batch(&batch, &rows)?;
             m.send_stage(SendStage::Take, t.elapsed());
+            parts.push((bucket, part, keys));
+        }
+        Ok(PreparedSend { parts })
+    }
+
+    /// Second half of [`send`](Self::send): admit a prepared batch into the
+    /// shared buffer under the ordering lock, bucket by bucket. Callers that
+    /// pipeline [`prepare`](Self::prepare) must call this in stream order.
+    pub async fn admit_prepared(&self, prepared: PreparedSend) -> Result<()> {
+        let _order = self.sender.lock().await;
+        use metrics::SendStage;
+        let m = &self.shared.metrics;
+        for (bucket, part, keys) in prepared.parts {
             let t = std::time::Instant::now();
             self.admit(bucket, part).await?;
             m.send_stage(SendStage::Admit, t.elapsed());
