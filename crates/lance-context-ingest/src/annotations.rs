@@ -1666,7 +1666,23 @@ impl Driver {
         };
         let result = match applied {
             ApplyOutcome::Applied => MutationResult::Applied,
-            ApplyOutcome::Rejected(rejected) => MutationResult::Rejected(rejected),
+            ApplyOutcome::Rejected(rejected) => {
+                service
+                    .shared
+                    .body_lookups
+                    .lock()
+                    .unwrap()
+                    .rejected
+                    .record(&rejected.reason);
+                eprintln!(
+                    "WARN annotation WAL record rejected: bucket={} wal_index={} row={} reason={:?}",
+                    service.bucket(),
+                    self.pending.as_ref().map_or(0, |p| p.index),
+                    rejected.row,
+                    rejected.reason,
+                );
+                MutationResult::Rejected(rejected)
+            }
             ApplyOutcome::Backpressure => {
                 self.ahead = None;
                 self.staging_pressure = Some(capacity);

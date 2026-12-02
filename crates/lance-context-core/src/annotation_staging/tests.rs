@@ -357,7 +357,7 @@ async fn pressure_keeps_the_committed_record_pending_until_publication_releases_
 }
 
 #[tokio::test]
-async fn impossible_atomic_batches_are_rejected_instead_of_waiting_forever() -> Result<()> {
+async fn over_budget_batches_apply_from_empty_staging_instead_of_rejecting() -> Result<()> {
     let root = tempfile::tempdir()?;
     let base = fixture(&root.path().join("turns.lance")).await?;
     let staging = AnnotationStaging::new(
@@ -382,13 +382,10 @@ async fn impossible_atomic_batches_are_rejected_instead_of_waiting_forever() -> 
     ];
     assert_eq!(
         staging.apply_committed(0, 1, &batch).await?,
-        ApplyOutcome::Rejected(Rejection {
-            row: 1,
-            reason: RejectionReason::BatchTooLarge,
-        })
+        ApplyOutcome::Applied
     );
     assert_eq!(staging.observation().await.applied, 1);
-    assert_eq!(staging.observation().await.retained_entries, 0);
+    assert_eq!(staging.observation().await.active_entries, 2);
     let invalid = TurnAnnotationPatch {
         score: Set(f32::NAN),
         ..Default::default()

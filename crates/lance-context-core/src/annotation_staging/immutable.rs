@@ -315,7 +315,11 @@ impl AnnotationStaging {
             }
         }
         let mut pending = Values::new();
-        let mut batch_bytes = 0usize;
+        // A valid record is never rejected for the retained-key budget. When
+        // it does not fit, Backpressure lets publication drain staging. Once
+        // nothing is staged, retrying cannot help, so the record is admitted
+        // whole over budget (bounded by the 65_536-row record limit).
+        let oversize = staging_empty(state);
         for (row, value) in rows.iter().enumerate() {
             if value.exists_in_base
                 || pending.contains_key(value.key)
@@ -337,18 +341,7 @@ impl AnnotationStaging {
             let annotation = TurnAnnotation::default();
             let bytes =
                 registration::retained_charge(charge(value.key, &annotation)?, Some(&source))?;
-            batch_bytes = batch_bytes
-                .checked_add(bytes)
-                .ok_or_else(|| invalid("body key charge overflow"))?;
-            if batch_bytes > self.limits.retained_bytes / 2
-                || pending.len() == self.limits.retained_entries
-            {
-                return Ok(reject(row, RejectionReason::BatchTooLarge));
-            }
-            let Ok(allocation) = self.bytes.clone().try_acquire_many_owned(bytes as u32) else {
-                return Ok(PendingBatch::Backpressure);
-            };
-            let Ok(entry) = self.entries.clone().try_acquire_owned() else {
+            let Some((allocation, entry)) = self.acquire_or_oversize(bytes, true, oversize)? else {
                 return Ok(PendingBatch::Backpressure);
             };
             pending.insert(
@@ -357,7 +350,7 @@ impl AnnotationStaging {
                     value: annotation,
                     pending_turn: Some(source),
                     _bytes: allocation,
-                    _entry: Arc::new(entry),
+                    _entry: entry.expect("new key acquires an entry"),
                 }),
             );
         }
