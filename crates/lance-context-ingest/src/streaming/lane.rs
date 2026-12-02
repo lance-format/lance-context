@@ -161,8 +161,18 @@ async fn commit(
     })
     .await?;
     shared.metrics.committed(started.elapsed(), bytes, rows);
-    // Commit-only keys never enter the skip cache: a committed record can
-    // still be Rejected. Keys are cached only after an Applied outcome.
+    // A durably committed record is skipped on replay (CLAUDE design: insert
+    // on WAL commit-ack, remove on Rejected). Its keys are removed again at
+    // the fence if the owner Rejects it; a key wrongly skipped can only be one
+    // whose record is already in the replicated WAL.
+    if let Some(cache) = shared.key_cache.clone() {
+        if !keys.is_empty() {
+            let committed = keys.clone();
+            tokio::task::spawn_blocking(move || cache.insert(&committed, super::key_cache::Reason::Commit))
+                .await
+                .map_err(|e| anyhow::anyhow!("commit cache insert task: {e}"))??;
+        }
+    }
     let mut pending = slot.pending.lock().unwrap();
     if let Some(last) = pending.back() {
         anyhow::ensure!(reply.index >= last.reply.index, "lane commit index regressed");

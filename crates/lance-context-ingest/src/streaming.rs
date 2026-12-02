@@ -758,6 +758,9 @@ impl StreamingProducer {
                     if applied_ok {
                         cache.stage_applied(bucket, index, keys)?;
                     } else {
+                        // Inserted at commit-ack; a Rejected record must
+                        // not be skipped on replay.
+                        cache.remove(&keys)?;
                         self.shared.metrics.unproven_skipped(keys.len());
                     }
                 }
