@@ -173,6 +173,15 @@ pub struct BodyLookupObservation {
     pub lance_requests: u64,
     pub lance_indices_loaded: u64,
     pub fragments_scanned: LookupMetricObservation,
+    /// Lookups whose native plan consumed a scalar index input.
+    pub plan_index_used: u64,
+    /// Lookups planned with zero indexed primary-key columns on the base.
+    pub no_indexed_key_columns: u64,
+    /// Last lookup: primary-key columns covered by a scalar index, whether
+    /// the plan used one, and the base's total fragment count.
+    pub last_indexed_key_columns: u64,
+    pub last_index_used: bool,
+    pub last_base_fragments: u64,
     /// Native range count; an approximation when decoded batches finish out of order.
     pub ranges_scanned: LookupMetricObservation,
     /// Native source rows scanned, distinct from returned projected rows.
@@ -224,6 +233,13 @@ impl BodyLookupObservation {
             .max_fragment_streams_peak
             .max(value.fragment_streams_peak.unwrap_or(0));
         self.fragments_scanned.record(value.fragments_scanned);
+        if value.scans_started > 0 {
+            self.plan_index_used += u64::from(value.index_used);
+            self.no_indexed_key_columns += u64::from(value.indexed_key_columns == 0);
+            self.last_indexed_key_columns = value.indexed_key_columns as u64;
+            self.last_index_used = value.index_used;
+            self.last_base_fragments = value.base_fragments as u64;
+        }
         self.ranges_scanned.record(value.ranges_scanned);
         self.rows_scanned.record(value.rows_scanned);
         self.task_wait_time_ns.record(value.task_wait_time_ns);

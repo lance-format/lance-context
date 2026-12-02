@@ -90,6 +90,8 @@ pub struct TurnLookupObservation {
     pub indexed_key_columns: usize,
     /// The native plan consumed a scalar index input for the key filter.
     pub index_used: bool,
+    /// Fragments in the captured base when the scan was planned.
+    pub base_fragments: usize,
 }
 
 /// Key-only results for a bounded window on one captured base, augmented by
@@ -336,6 +338,7 @@ impl TurnIngestionSpec {
         // reading. Enable scalar index use explicitly and record coverage.
         let indexed = indexed_key_columns(&base, &self.primary_key).await?;
         observation.indexed_key_columns = indexed;
+        observation.base_fragments = base.get_fragments().len();
         if indexed > 0 {
             scan.use_scalar_index(true);
         }
