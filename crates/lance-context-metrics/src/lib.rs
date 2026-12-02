@@ -9,11 +9,11 @@
 //! Master exposes only its *own* metrics; it does not scrape workers.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{MatchedPath, State},
-    http::Request,
+    http::{Method, Request},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
@@ -106,6 +106,9 @@ pub struct MetricsHandle {
 ///
 /// Must be called exactly once, before any metrics are emitted. Panics if a
 /// recorder was already installed (mirrors the metrics ecosystem contract).
+/// Starts one process-lifetime upkeep thread to aggregate buffered histogram
+/// samples every five seconds, even when no metrics are scraped. Installation
+/// does not require a Tokio runtime; failure to start upkeep is a startup error.
 ///
 /// Latency histograms (`*_duration_seconds`) are configured with explicit
 /// buckets so they export as true Prometheus histograms (`_bucket{le="..."}`)
@@ -151,6 +154,16 @@ pub fn install_recorder() -> MetricsHandle {
     let prometheus = builder
         .install_recorder()
         .expect("failed to install Prometheus recorder");
+    // install_recorder() does not start the exporter's normal upkeep task.
+    // Keep aggregation independent of both HTTP scraping and Tokio availability.
+    let upkeep = prometheus.clone();
+    std::thread::Builder::new()
+        .name("metrics-upkeep".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            upkeep.run_upkeep();
+        })
+        .expect("failed to start Prometheus upkeep");
 
     let process = Collector::default();
     // Register the process metric descriptions once up front.
@@ -496,7 +509,7 @@ pub async fn http_metrics_layer(req: Request<axum::body::Body>, next: Next) -> R
     let status = response.status().as_u16().to_string();
     let elapsed = elapsed.as_secs_f64();
     let labels = [
-        ("method", method.to_string()),
+        ("method", method_label(&method).to_owned()),
         ("path", path),
         ("status", status),
     ];
@@ -504,6 +517,23 @@ pub async fn http_metrics_layer(req: Request<axum::body::Body>, next: Next) -> R
     metrics::histogram!("http_request_duration_seconds", &labels).record(elapsed);
 
     response
+}
+
+// Extension methods are valid HTTP, but their names are unbounded client input.
+// Keep the original method for routing and recovery signals; normalize only labels.
+fn method_label(method: &Method) -> &str {
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::DELETE
+        | Method::CONNECT
+        | Method::OPTIONS
+        | Method::TRACE
+        | Method::PATCH => method.as_str(),
+        _ => "OTHER",
+    }
 }
 
 #[cfg(test)]
