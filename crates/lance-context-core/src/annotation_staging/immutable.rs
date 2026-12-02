@@ -72,7 +72,7 @@ impl AnnotationStaging {
     /// Capture without waiting for reader capacity. `None` means existing
     /// readers hold every permit; callers must retain their unapplied request.
     pub async fn try_capture_immutable_base(&self) -> Result<Option<ImmutableBase>> {
-        self.try_capture_immutable_lookup(None).await
+        self.try_capture_immutable_lookup(None, false).await
     }
 
     /// Mark keys present in active/frozen or the committed membership cache,
@@ -86,12 +86,26 @@ impl AnnotationStaging {
         &self,
         keys: &mut BTreeMap<String, bool>,
     ) -> Result<Option<ImmutableBase>> {
-        self.try_capture_immutable_lookup(Some(keys)).await
+        self.try_capture_immutable_lookup(Some(keys), false).await
+    }
+
+    /// Recapture after an invalidated lookup: like
+    /// [`Self::try_capture_immutable_base_with_staged`], but existing `true`
+    /// answers are kept (only absent keys are re-probed in active/frozen and
+    /// the committed membership cache). The caller must then resolve the
+    /// remaining absent keys against every fragment of the new base that its
+    /// previous lookup did not already scan.
+    pub async fn try_recapture_immutable_base_with_staged(
+        &self,
+        keys: &mut BTreeMap<String, bool>,
+    ) -> Result<Option<ImmutableBase>> {
+        self.try_capture_immutable_lookup(Some(keys), true).await
     }
 
     async fn try_capture_immutable_lookup(
         &self,
         keys: Option<&mut BTreeMap<String, bool>>,
+        keep_present: bool,
     ) -> Result<Option<ImmutableBase>> {
         self.require_immutable()?;
         let reader = match self.readers.clone().try_acquire_owned() {
@@ -110,7 +124,7 @@ impl AnnotationStaging {
         let materialized = state.materialized;
         let mut cached_keys = 0;
         if let Some(keys) = keys {
-            for (key, present) in keys.iter_mut() {
+            for (key, present) in keys.iter_mut().filter(|(_, p)| !(keep_present && **p)) {
                 *present = state.active.contains_key(key)
                     || state
                         .frozen

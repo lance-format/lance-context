@@ -262,6 +262,81 @@ impl Service {
             .context("immutable body historical lookup failed")
     }
 
+    /// Repair a lookup whose captured base was replaced before apply. Keeps
+    /// every positive answer, recaptures the current base (same admission),
+    /// and probes the still-absent keys only in fragments the previous lookup
+    /// did not scan. The result is exact for the new base. `None` means the
+    /// delta cannot be computed safely or admission/backpressure refused it;
+    /// the caller then falls back to the existing full re-lookup.
+    pub(super) async fn delta_lookup_bodies(&self, lookup: Lookup) -> Result<Option<Lookup>> {
+        let spec = self
+            .ingress
+            .turn_spec
+            .as_ref()
+            .context("missing body spec")?;
+        if !lookup.keys.matches(lookup.base.dataset()) {
+            return Ok(None);
+        }
+        let previous = lookup.keys.base().clone();
+        let mut prepared = lookup.keys.into_prepared();
+        let old_base = lookup.base;
+        let Some(base) = self
+            .shared
+            .staging
+            .try_recapture_immutable_base_with_staged(&mut prepared.keys)
+            .await?
+        else {
+            return Ok(None);
+        };
+        drop(old_base);
+        let Some(fragments) =
+            crate::turn_ingestion::delta_fragments(&previous, base.dataset())
+        else {
+            {
+                let mut observed = self.shared.body_lookups.lock().unwrap();
+                observed.delta_lookup_fallbacks =
+                    observed.delta_lookup_fallbacks.saturating_add(1);
+            }
+            return Ok(None);
+        };
+        drop(previous);
+        prepared.cached_keys = base.cached_keys();
+        let scanned = fragments.len();
+        let keys = self
+            .shared
+            .phases
+            .measure(
+                Phase::AnnotationRegistrationLookup,
+                spec.lookup_prepared_fragments(
+                    base.dataset().clone(),
+                    prepared,
+                    self.body_lookup_parallelism,
+                    fragments,
+                ),
+            )
+            .await;
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<lance::Error>()
+                        .is_some_and(lance::Error::is_backpressure)
+                }) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.context("immutable body delta lookup failed")),
+        };
+        let mut observed = self.shared.body_lookups.lock().unwrap();
+        observed.delta_lookups = observed.delta_lookups.saturating_add(1);
+        observed.delta_lookup_fragments = observed
+            .delta_lookup_fragments
+            .saturating_add(scanned as u64);
+        drop(observed);
+        Ok(Some(Lookup { base, keys }))
+    }
+
     pub(super) async fn apply_bodies(
         &self,
         after: u64,
