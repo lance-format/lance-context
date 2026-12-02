@@ -808,8 +808,13 @@ impl Publisher {
             let started = self
                 .batch_started
                 .get_or_insert_with(tokio::time::Instant::now);
-            if source.bytes < self.options.min_source_bytes as u64
-                && source.records < self.options.max_records
+            // Survivor-driven owners ignore the source-size triggers until
+            // enough rows survived dedup to make a large fragment.
+            let survivors_short = self.options.min_survivor_rows > 0
+                && self.service.write_batch_rows() < self.options.min_survivor_rows;
+            if (survivors_short
+                || (source.bytes < self.options.min_source_bytes as u64
+                    && source.records < self.options.max_records))
                 && !self.service.write_batch_full()
                 && self.service.shared.progress.borrow().backpressure.is_none()
                 && started.elapsed() < self.options.max_batch_wait
