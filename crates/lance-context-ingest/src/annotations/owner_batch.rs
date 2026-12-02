@@ -75,11 +75,21 @@ pub(super) struct Survivors {
     pub index: u64,
     pub meta: BatchMeta,
     pub rows: Vec<u32>,
+    /// (routing, id) of each survivor row, captured at apply time while the
+    /// body is decoded, so publication never refetches bodies to sort keys.
+    #[serde(default)]
+    pub keys: Vec<(String, String)>,
 }
 
 impl Survivors {
     fn ram_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.rows.capacity() * std::mem::size_of::<u32>()
+        std::mem::size_of::<Self>()
+            + self.rows.capacity() * std::mem::size_of::<u32>()
+            + self
+                .keys
+                .iter()
+                .map(|(r, i)| 48 + r.len() + i.len())
+                .sum::<usize>()
     }
 }
 
@@ -475,13 +485,13 @@ impl Service {
         let stream_schema = schema.clone();
         let stream = async_stream::try_stream! {
             let schema = stream_schema;
-            // Pass 1: sorted key runs.
+            // Pass 1: sorted key runs from keys captured at apply time. Only
+            // records without captured keys (older spills) refetch bodies.
             let mut runs = KeyRuns::new(dir.clone(), options.spill_bytes);
             let mut seen = BTreeMap::<u64, u32>::new();
             let mut files = frozen.segment.spilled.iter();
             let mut ram = Some(&frozen.segment.ram);
             loop {
-                // Spill files hold older records than the RAM tail.
                 let entries = if let Some(file) = files.next() {
                     read_spill(file).map_err(external)?
                 } else if let Some(ram) = ram.take() {
@@ -493,14 +503,15 @@ impl Service {
                     if survivors.rows.is_empty() {
                         continue;
                     }
-                    // Holds nothing while waiting, so waiting cannot deadlock.
+                    if survivors.keys.len() == survivors.rows.len() {
+                        for (&row, (routing, id)) in survivors.rows.iter().zip(survivors.keys) {
+                            runs.push(SortKey { routing, id, index: survivors.index, row }).map_err(external)?;
+                        }
+                        *seen.entry(survivors.index).or_default() += survivors.rows.len() as u32;
+                        continue;
+                    }
                     let (bodies, reservation) =
                         refetch_waiting(&service, survivors.index, &survivors.meta).await.map_err(external)?;
-                    {
-                        let mut metrics = service.shared.batch_metrics.lock().unwrap();
-                        metrics.observed.refetched_records += 1;
-                        metrics.observed.refetched_bytes += survivors.meta.body_bytes;
-                    }
                     let body = spec.body_schema().clone();
                     let mut locate = Locate::new(&bodies);
                     for &row in &survivors.rows {
@@ -725,32 +736,56 @@ async fn fetch_window_prefix(
     records: &BTreeMap<u64, BatchMeta>,
     sorted: &[(u64, u32)],
 ) -> Result<(BTreeMap<u64, (Vec<RecordBatch>, MergeReservation)>, usize)> {
-    let mut held = BTreeMap::new();
-    let mut admitted = 0;
-    let mut fetched_bytes = 0;
+    use futures::StreamExt;
+    // Distinct records in first-use order.
+    let mut order = Vec::<u64>::new();
+    let mut set = std::collections::BTreeSet::new();
     for &(index, _) in sorted {
-        if let std::collections::btree_map::Entry::Vacant(entry) = held.entry(index) {
-            let meta = records
-                .get(&index)
-                .context("sorted source record missing")?;
-            let fetched = if admitted == 0 {
-                refetch_waiting(service, index, meta).await?
-            } else {
-                let Some(fetched) = service.try_refetch_bodies(index, meta.clone()).await? else {
-                    break;
-                };
-                fetched
-            };
-            fetched_bytes += meta.body_bytes;
-            entry.insert(fetched);
+        if set.insert(index) {
+            order.push(index);
         }
-        admitted += 1;
     }
+    let mut held = BTreeMap::new();
+    let mut fetched_bytes = 0;
+    // The first record may wait for admission (holding nothing); the rest
+    // are fetched concurrently and stop at the first admission refusal.
+    let Some(&first) = order.first() else {
+        return Ok((held, 0));
+    };
+    let meta = records.get(&first).context("sorted source record missing")?;
+    fetched_bytes += meta.body_bytes;
+    held.insert(first, refetch_waiting(service, first, meta).await?);
+    let mut rest = futures::stream::iter(order[1..].iter().map(|&index| async move {
+        let meta = records.get(&index).context("sorted source record missing")?;
+        let fetched = service.try_refetch_bodies(index, meta.clone()).await?;
+        Ok::<_, anyhow::Error>((index, meta.body_bytes, fetched))
+    }))
+    .buffered(WINDOW_FETCH_PARALLELISM);
+    let mut refused = false;
+    while let Some(next) = rest.next().await {
+        let (index, bytes, fetched) = next?;
+        match fetched {
+            Some(fetched) if !refused => {
+                fetched_bytes += bytes;
+                held.insert(index, fetched);
+            }
+            _ => refused = true,
+        }
+    }
+    // Admit the longest sorted prefix whose records were all fetched.
+    let admitted = sorted
+        .iter()
+        .take_while(|(index, _)| held.contains_key(index))
+        .count();
+    held.retain(|index, _| sorted[..admitted].iter().any(|(i, _)| i == index));
     let mut metrics = service.shared.batch_metrics.lock().unwrap();
     metrics.observed.refetched_records += held.len() as u64;
     metrics.observed.refetched_bytes += fetched_bytes;
     Ok((held, admitted))
 }
+
+/// Concurrent WAL body fetches per publication window.
+const WINDOW_FETCH_PARALLELISM: usize = 64;
 
 /// Copy the window's rows, in key order, into one storage-schema batch.
 fn gather(

@@ -1699,12 +1699,40 @@ impl Driver {
                     if owner_batch {
                         // Write stage input: only surviving ordinals. A spill
                         // failure stops the driver before progress advances.
-                        drop(bodies);
                         let rows = if result == MutationResult::Applied {
                             full_body_inserted_rows.take().unwrap_or_default()
                         } else {
                             Vec::new()
                         };
+                        // Capture survivor keys now, while the body is decoded,
+                        // so publication does not refetch every record.
+                        let keys = match ingress.turn_spec.as_ref() {
+                            Some(spec) if !rows.is_empty() => {
+                                let schema = spec.body_schema().clone();
+                                let mut ends = Vec::with_capacity(bodies.len());
+                                let mut end = 0u32;
+                                for b in &bodies {
+                                    end += b.num_rows() as u32;
+                                    ends.push(end);
+                                }
+                                let mut keys = Vec::with_capacity(rows.len());
+                                for &row in &rows {
+                                    let b = ends.partition_point(|e| *e <= row);
+                                    let Some(batch) = bodies.get(b) else {
+                                        keys.clear();
+                                        break;
+                                    };
+                                    let local = (row - if b == 0 { 0 } else { ends[b - 1] }) as usize;
+                                    let original = RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?;
+                                    let id = spec.row_key(&original, local, service.limits.value_bytes)?;
+                                    let routing = spec.routing_key(&id)?;
+                                    keys.push((routing, id));
+                                }
+                                keys
+                            }
+                            _ => Vec::new(),
+                        };
+                        drop(bodies);
                         if rows.is_empty() && result == MutationResult::Applied {
                             let mut observed = service.shared.body_lookups.lock().unwrap();
                             observed.all_duplicate_batches =
@@ -1723,6 +1751,7 @@ impl Driver {
                                 index: pending.index,
                                 meta: pending.meta.clone(),
                                 rows,
+                                keys,
                             })?;
                     } else if result == MutationResult::Applied {
                         let retained = service.shared.frames.lock().unwrap().record_with_spec(
