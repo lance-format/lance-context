@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
 use lance_context_wal::replication::runtime::client::payload_memory::Reservation;
 
-use super::{encode, LaneSlot, Pending, RowExceedsRecord, Shared, BACKOFF_MAX, BACKOFF_MIN};
+use super::{encode, Commit, LaneSlot, RowExceedsRecord, Shared, BACKOFF_MAX, BACKOFF_MIN};
 
 pub(super) async fn run(
     shared: Arc<Shared>,
@@ -64,7 +64,7 @@ pub(super) async fn run(
         inflight = Some(tokio::spawn(async move {
             let mut result = Ok(());
             for (encoded, rows, keys) in parts {
-                result = commit(&shared2, &slot2, encoded, rows, keys).await;
+                result = commit(&shared2, &slot2, min_seq, encoded, rows, keys).await;
                 if result.is_err() {
                     break;
                 }
@@ -137,6 +137,7 @@ fn prepare(
 async fn commit(
     shared: &Shared,
     slot: &LaneSlot,
+    seq: u64,
     body: bytes::Bytes,
     rows: usize,
     keys: Vec<super::key_cache::Key>,
@@ -163,23 +164,15 @@ async fn commit(
     // Commit-only keys never enter the skip cache: a committed record can
     // still be Rejected. Keys are cached only after an Applied outcome.
     let mut pending = slot.pending.lock().unwrap();
-    match pending.as_mut() {
-        Some(p) => {
-            anyhow::ensure!(reply.index >= p.latest.index, "lane commit index regressed");
-            p.latest = reply;
-            p.records += 1;
-            p.rows += rows;
-            p.keys.extend(keys);
-        }
-        None => {
-            *pending = Some(Pending {
-                latest: reply,
-                records: 1,
-                rows,
-                keys,
-            })
-        }
+    if let Some(last) = pending.back() {
+        anyhow::ensure!(reply.index >= last.reply.index, "lane commit index regressed");
     }
+    pending.push_back(Commit {
+        seq,
+        reply,
+        rows,
+        keys,
+    });
     Ok(())
 }
 

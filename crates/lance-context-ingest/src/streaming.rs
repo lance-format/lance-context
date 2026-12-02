@@ -172,7 +172,17 @@ impl std::fmt::Display for RowExceedsRecord {
 }
 impl std::error::Error for RowExceedsRecord {}
 
-/// Latest commit on one lane whose applied outcome is not yet joined.
+/// One committed record on a lane whose applied outcome is not yet joined.
+/// `seq` is the lowest buffer seq in the record, so a fence joins exactly the
+/// records its cut covers and later commits wait for the next fence.
+struct Commit {
+    seq: u64,
+    reply: CommitReply,
+    rows: usize,
+    keys: Vec<key_cache::Key>,
+}
+
+/// Commits of one lane joined by a fence; `latest` covers all of them.
 struct Pending {
     latest: CommitReply,
     records: u64,
@@ -186,7 +196,7 @@ struct LaneSlot {
     index: usize,
     client: Arc<DurableMutationClient>,
     key: usize,
-    pending: Mutex<Option<Pending>>,
+    pending: Mutex<std::collections::VecDeque<Commit>>,
 }
 
 struct Shared {
@@ -308,7 +318,7 @@ impl StreamingProducer {
                     index,
                     client: lane.client,
                     key: lane.key,
-                    pending: Mutex::new(None),
+                    pending: Mutex::new(std::collections::VecDeque::new()),
                 });
                 tasks.push(tokio::spawn(lane::run(
                     shared.clone(),
@@ -581,16 +591,38 @@ impl StreamingProducer {
             self.tasks.iter().all(|task| !task.is_finished()),
             "streaming fence: a lane stopped with records possibly uncommitted"
         );
-        // Take each lane's pending commits now: lanes keep committing turns
-        // after the cut, and those start a fresh pending for the next join.
-        // The taken receipt is the latest commit of that lane, so its Applied
-        // outcome covers every taken key. On failure the producer is poisoned
-        // below, so the taken receipts are never needed again.
+        // Take only the commits this cut covers (record seq <= cut.seq).
+        // Lanes keep committing after the cut; joining those too would move
+        // the fence target forward with every commit, so a fence never ends
+        // while commit outruns apply. Per lane, commits are in seq order and
+        // the last taken receipt's Applied outcome covers every taken key.
+        // On failure the producer is poisoned below.
         let touched: Vec<_> = self
             .lanes
             .iter()
             .filter_map(|slot| {
-                let taken = slot.pending.lock().unwrap().take();
+                let mut queue = slot.pending.lock().unwrap();
+                let mut taken: Option<Pending> = None;
+                while queue.front().is_some_and(|c| c.seq <= cut.seq) {
+                    let c = queue.pop_front().unwrap();
+                    match taken.as_mut() {
+                        Some(p) => {
+                            p.latest = c.reply;
+                            p.records += 1;
+                            p.rows += c.rows;
+                            p.keys.extend(c.keys);
+                        }
+                        None => {
+                            taken = Some(Pending {
+                                latest: c.reply,
+                                records: 1,
+                                rows: c.rows,
+                                keys: c.keys,
+                            })
+                        }
+                    }
+                }
+                drop(queue);
                 taken.map(|p| (slot.clone(), p))
             })
             .collect();
@@ -653,8 +685,8 @@ impl StreamingProducer {
             // poison the producer so no later fence, empty or not, reports
             // success over the unresolved prefix.
             for slot in &self.lanes {
-                if let Some(pending) = slot.pending.lock().unwrap().as_mut() {
-                    pending.keys.clear();
+                for commit in slot.pending.lock().unwrap().iter_mut() {
+                    commit.keys.clear();
                 }
             }
             self.shared.buffer.fail(&error);
