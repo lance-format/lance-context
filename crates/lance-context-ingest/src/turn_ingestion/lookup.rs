@@ -19,6 +19,14 @@ use std::{
 };
 
 const ADMITTED_SCAN_READAHEAD: usize = 8;
+/// Read-scheduler buffer for one history lookup scan. With 8 MiB only a few
+/// ~200 KB key-column requests were in flight and the scan spent ~86% of its
+/// time in task_wait (waiting on the read scheduler). Production executors
+/// run LANCE_IO_THREADS=256; 256 MiB holds >1,000 such requests, so IO
+/// concurrency, not this buffer, is the limit. Per pod: 8 owners x 2 lookups
+/// (foreground + one speculative) x 256 MiB = 4 GiB. Decoded pages are still
+/// admitted by the shared native memory pool.
+const LOOKUP_IO_BUFFER_BYTES: u64 = 256 << 20;
 /// Default fragments read concurrently by a membership scan. Each fragment's
 /// key columns are small (~200 KB per request on production tables), so the
 /// scan is bound by object-store round trips, not bandwidth.
@@ -349,7 +357,7 @@ impl TurnIngestionSpec {
         let readahead = if base.session().native_memory().is_some() {
             // These are scanner targets, not a replacement for admission of
             // actual native pages. Keep the caller's pool and shared runtime.
-            scan.batch_size_bytes(1 << 20).io_buffer_size(8 << 20);
+            scan.batch_size_bytes(1 << 20).io_buffer_size(LOOKUP_IO_BUFFER_BYTES);
             ADMITTED_SCAN_READAHEAD
         } else {
             1
