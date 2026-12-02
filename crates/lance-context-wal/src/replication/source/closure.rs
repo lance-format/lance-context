@@ -265,6 +265,24 @@ pub(super) fn apply(
         );
         state.accepted.remove(i);
     }
+    // Drop receipts of superseded (reopened) slot generations whose exact
+    // tail just retired; current generations keep theirs for reuse checks.
+    let stale: Vec<_> = state
+        .producers
+        .iter()
+        .filter(|(key, (meta, index))| {
+            state.producer_superseded(meta)
+                && state
+                    .retired
+                    .get(key)
+                    .is_some_and(|r| r.sequence == meta.sequence && r.index == *index)
+        })
+        .map(|(key, _)| *key)
+        .collect();
+    for key in stale {
+        state.producers.remove(&key);
+        state.retired.remove(&key);
+    }
     // Latest producer receipts survive even if their payload has been retired.
     Ok(Reply::Closed { index })
 }

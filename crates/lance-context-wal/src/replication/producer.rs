@@ -1,7 +1,7 @@
 //! Bounded producer identities with durable generation fences.
 //!
-//! Configure slots when creating a group. Reuse requires a committed close and
-//! retirement of its latest source record. Neither a timeout nor a new UUID can
+//! Configure slots when creating a group. Reuse requires a committed close;
+//! the closed generation's receipt is retained until its tail retires. Neither a timeout nor a new UUID can
 //! discard an uncertain write. Control commands require a trusted caller; scope
 //! validation is not authorization. In particular, revocation is administrative.
 
@@ -283,6 +283,17 @@ impl State {
         })
     }
 
+    /// A receipt of an older generation of a slot that has since reopened:
+    /// retained only until source closure retires its tail.
+    pub(super) fn producer_superseded(&self, meta: &BatchMeta) -> bool {
+        let Some((slot, generation)) = handle(meta.producer) else {
+            return false;
+        };
+        self.producer_slots
+            .get(slot)
+            .is_some_and(|cell| generation > 0 && generation < cell.generation)
+    }
+
     pub(super) fn validate_producers(
         &self,
         layout: &Layout,
@@ -296,10 +307,7 @@ impl State {
         if self.producer_slots.is_empty() {
             return Ok(());
         }
-        ensure!(
-            self.producers.len() <= self.producer_slots.len(),
-            "producer receipts exceed slot capacity"
-        );
+
         for cell in &self.producer_slots {
             match &cell.lease {
                 None => ensure!(cell.generation == 0, "missing producer generation lease"),
@@ -315,7 +323,8 @@ impl State {
         ensure!(
             self.producers
                 .values()
-                .all(|(meta, _)| self.producer_admission(meta, true)),
+                .all(|(meta, _)| self.producer_admission(meta, true)
+                    || self.producer_superseded(meta)),
             "producer receipt has stale slot scope"
         );
         Ok(())
@@ -355,12 +364,17 @@ impl State {
                 if cell.generation != expected_generation {
                     return Reply::Fenced;
                 }
-                if !self.producer_reusable(slot, &cell) {
+                if cell.lease.as_ref().is_some_and(|lease| !lease.closed) {
                     return Reply::Busy;
                 }
-                if let Some(key) = Self::producer_key(slot, &cell) {
-                    self.producers.remove(&key);
-                    self.retired.remove(&key);
+                // A closed predecessor no longer blocks reuse: its distinct
+                // producer id keeps its receipt (and data) until source
+                // closure retires its tail, which then drops the stale entry.
+                if self.producer_reusable(slot, &cell) {
+                    if let Some(key) = Self::producer_key(slot, &cell) {
+                        self.producers.remove(&key);
+                        self.retired.remove(&key);
+                    }
                 }
                 self.producer_slots[slot as usize] = Cell {
                     generation,
