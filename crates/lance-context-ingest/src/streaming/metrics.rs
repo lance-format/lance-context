@@ -162,6 +162,23 @@ fn nanos(d: Duration) -> u64 {
 }
 
 impl Metrics {
+    pub fn send_stage(&self, stage: SendStage, elapsed: std::time::Duration) {
+        let n = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        match stage {
+            SendStage::Route => &self.send_route_nanos,
+            SendStage::Keys => &self.send_keys_nanos,
+            SendStage::CacheLookup => &self.send_cache_lookup_nanos,
+            SendStage::Take => &self.send_take_nanos,
+            SendStage::Admit => &self.send_admit_nanos,
+            SendStage::Pending => &self.send_pending_nanos,
+        }
+        .fetch_add(n, Relaxed);
+    }
+
+    pub fn send_call(&self) {
+        self.send_calls.fetch_add(1, Relaxed);
+    }
+
     pub(super) fn buffered(&self, ram: usize, spill: u64, turns: usize) {
         self.buffer_ram_bytes.store(ram as u64, Relaxed);
         self.buffer_spill_bytes.store(spill, Relaxed);
