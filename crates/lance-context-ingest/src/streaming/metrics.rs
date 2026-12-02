@@ -43,6 +43,7 @@ pub struct Metrics {
     cache_hit: AtomicU64,
     cache_miss: AtomicU64,
     cache_skipped: AtomicU64,
+    rejected_fences: AtomicU64,
     pending_hit: AtomicU64,
     applied_hit: AtomicU64,
     batch_dup: AtomicU64,
@@ -83,6 +84,7 @@ impl Default for Metrics {
             cache_hit: AtomicU64::new(0),
             cache_miss: AtomicU64::new(0),
             cache_skipped: AtomicU64::new(0),
+            rejected_fences: AtomicU64::new(0),
             pending_hit: AtomicU64::new(0),
             applied_hit: AtomicU64::new(0),
             batch_dup: AtomicU64::new(0),
@@ -128,6 +130,8 @@ pub struct MetricsSnapshot {
     pub cache_miss_turns: u64,
     /// Turns whose keys were never offered to the cache (non-Applied outcome).
     pub cache_skipped_turns: u64,
+    /// Fences that found a committed record Rejected by its owner.
+    pub rejected_fences: u64,
     /// Turns dropped because their key was in flight (pending layer).
     pub pending_hit_turns: u64,
     /// Turns dropped because their key was Applied and proven.
@@ -225,6 +229,10 @@ impl Metrics {
         self.cache_miss.fetch_add(misses as u64, Relaxed);
     }
 
+    pub(super) fn rejected_fence(&self) {
+        self.rejected_fences.fetch_add(1, Relaxed);
+    }
+
     pub(super) fn unproven_skipped(&self, rows: usize) {
         self.cache_skipped.fetch_add(rows as u64, Relaxed);
     }
@@ -276,6 +284,7 @@ impl Metrics {
             cache_hit_turns: self.cache_hit.load(Relaxed),
             cache_miss_turns: self.cache_miss.load(Relaxed),
             cache_skipped_turns: self.cache_skipped.load(Relaxed),
+            rejected_fences: self.rejected_fences.load(Relaxed),
             pending_hit_turns: self.pending_hit.load(Relaxed),
             applied_hit_turns: self.applied_hit.load(Relaxed),
             batch_duplicate_turns: self.batch_dup.load(Relaxed),

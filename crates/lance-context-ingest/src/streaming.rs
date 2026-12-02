@@ -554,6 +554,29 @@ impl StreamingProducer {
         self.join(cut).await
     }
 
+    /// Commit fence: wait until every turn admitted at or before `cut` is
+    /// durably committed to the WAL, and return per shard the highest commit
+    /// index this cut covers. Does not wait for Applied: source progress may
+    /// be acknowledged on WAL commit while dedup/apply runs behind it. The
+    /// pending commits stay queued for a later [`Self::applied_through`],
+    /// which still stages applied keys and surfaces rejections.
+    pub async fn committed_through(&self, cut: Cut) -> Result<BTreeMap<u32, u64>> {
+        self.shared.buffer.drained_through(cut.seq).await?;
+        anyhow::ensure!(
+            self.tasks.iter().all(|task| !task.is_finished()),
+            "streaming commit fence: a lane stopped with records possibly uncommitted"
+        );
+        let mut through = BTreeMap::new();
+        for slot in &self.lanes {
+            let queue = slot.pending.lock().unwrap();
+            if let Some(last) = queue.iter().take_while(|c| c.seq <= cut.seq).last() {
+                let entry = through.entry(slot.shard.bucket).or_insert(0u64);
+                *entry = (*entry).max(last.reply.index);
+            }
+        }
+        Ok(through)
+    }
+
     async fn join(&self, cut: Cut) -> Result<Fence> {
         let _join = self.joining.lock().await;
         // Fails if any lane failed a commit (the failure is sticky), so an
@@ -571,6 +594,17 @@ impl StreamingProducer {
                 cache.clear_pending();
                 if let Ok(fence) = &result {
                     if let Some((cut, lane)) = fence.rejected() {
+                        self.shared.metrics.rejected_fence();
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "operation": "streaming_record_rejected",
+                                "bucket": cut.shard.bucket,
+                                "lane": lane.lane,
+                                "wal_index": lane.reply.completion.index,
+                                "result": format!("{:?}", lane.reply.completion.result),
+                            })
+                        );
                         self.shared.buffer.fail(&anyhow::anyhow!(
                             "streaming fence: shard {} lane {} rejected",
                             cut.shard.bucket,
