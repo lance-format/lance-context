@@ -127,10 +127,6 @@ impl Ingress {
             ProducerReplacementFenced
         );
 
-        // A pending poll is a quorum read, not another replicated Open command.
-        if view.lease.as_ref().unwrap().closed && !view.reusable {
-            return Ok(ProducerReplacement::WaitingForRetirement { last: view.last });
-        }
 
         if !view.lease.as_ref().unwrap().closed {
             let response = self
