@@ -23,6 +23,7 @@
 //! base. Applied progress and receipts move only at that ordered decision.
 //! Source WAL records are retired only after the publication that contains
 //! their survivors is selected, so recovery replays and rebuilds the lists.
+use futures::StreamExt as _;
 use super::*;
 use datafusion_common::arrow::compute::interleave_record_batch;
 use datafusion_common::DataFusionError;
@@ -478,43 +479,44 @@ impl Service {
             // Pass 1: sorted key runs.
             let mut runs = KeyRuns::new(dir.clone(), options.spill_bytes);
             let mut seen = BTreeMap::<u64, u32>::new();
-            let mut files = frozen.segment.spilled.iter();
-            let mut ram = Some(&frozen.segment.ram);
-            loop {
-                // Spill files hold older records than the RAM tail.
-                let entries = if let Some(file) = files.next() {
-                    read_spill(file).map_err(external)?
-                } else if let Some(ram) = ram.take() {
-                    ram.clone()
-                } else {
-                    break;
-                };
-                for survivors in entries {
-                    if survivors.rows.is_empty() {
-                        continue;
-                    }
-                    // Holds nothing while waiting, so waiting cannot deadlock.
-                    let (bodies, reservation) =
-                        refetch_waiting(&service, survivors.index, &survivors.meta).await.map_err(external)?;
-                    {
-                        let mut metrics = service.shared.batch_metrics.lock().unwrap();
-                        metrics.observed.refetched_records += 1;
-                        metrics.observed.refetched_bytes += survivors.meta.body_bytes;
-                    }
-                    let body = spec.body_schema().clone();
-                    let mut locate = Locate::new(&bodies);
-                    for &row in &survivors.rows {
-                        let (b, local) = locate.at(row).map_err(external)?;
-                        let original = RecordBatch::try_new(body.clone(), bodies[b].columns().to_vec())
-                            .map_err(|e| external(e.into()))?;
-                        let id = spec.row_key(&original, local, value_bytes).map_err(external)?;
-                        let routing = spec.routing_key(&id).map_err(external)?;
-                        runs.push(SortKey { routing, id, index: survivors.index, row }).map_err(external)?;
-                    }
-                    *seen.entry(survivors.index).or_default() += survivors.rows.len() as u32;
-                    drop(bodies);
-                    drop(reservation);
+            // Collect survivor metadata (small), then refetch bodies with
+            // bounded concurrency; completion order is irrelevant because
+            // keys are sorted below. Waiters hold no reservation, and each
+            // completed body is consumed and released immediately.
+            let mut all = Vec::new();
+            for file in frozen.segment.spilled.iter() {
+                all.extend(read_spill(file).map_err(external)?);
+            }
+            all.extend(frozen.segment.ram.clone());
+            all.retain(|s| !s.rows.is_empty());
+            let mut fetches = futures::stream::iter(all.into_iter().map(|survivors| {
+                let service = service.clone();
+                async move {
+                    let fetched = refetch_waiting(&service, survivors.index, &survivors.meta).await?;
+                    Ok::<_, anyhow::Error>((survivors, fetched))
                 }
+            }))
+            .buffer_unordered(REFETCH_PARALLELISM);
+            while let Some(next) = futures::StreamExt::next(&mut fetches).await {
+                let (survivors, (bodies, reservation)) = next.map_err(external)?;
+                {
+                    let mut metrics = service.shared.batch_metrics.lock().unwrap();
+                    metrics.observed.refetched_records += 1;
+                    metrics.observed.refetched_bytes += survivors.meta.body_bytes;
+                }
+                let body = spec.body_schema().clone();
+                let mut locate = Locate::new(&bodies);
+                for &row in &survivors.rows {
+                    let (b, local) = locate.at(row).map_err(external)?;
+                    let original = RecordBatch::try_new(body.clone(), bodies[b].columns().to_vec())
+                        .map_err(|e| external(e.into()))?;
+                    let id = spec.row_key(&original, local, value_bytes).map_err(external)?;
+                    let routing = spec.routing_key(&id).map_err(external)?;
+                    runs.push(SortKey { routing, id, index: survivors.index, row }).map_err(external)?;
+                }
+                *seen.entry(survivors.index).or_default() += survivors.rows.len() as u32;
+                drop(bodies);
+                drop(reservation);
             }
             if seen != expected {
                 Err::<(), _>(external(anyhow::anyhow!(
@@ -703,6 +705,9 @@ impl Locate {
         Ok((b, (row - start) as usize))
     }
 }
+
+/// Concurrent WAL body refetches while extracting survivor keys.
+const REFETCH_PARALLELISM: usize = 16;
 
 async fn refetch_waiting(
     service: &Service,
