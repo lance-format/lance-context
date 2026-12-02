@@ -164,6 +164,15 @@ pub(crate) async fn commit_prepared_indexes(
     Ok(())
 }
 
+/// Reclaim only history no current index needs. Run in its own fenced
+/// maintenance execution after index publication has completed: a cleanup
+/// commit can fail or need reconciliation without changing the index outcome.
+/// Older snapshots retain their original manifests and mappings.
+pub(crate) async fn cleanup_index_remapping(store: &StorageBase) -> Result<()> {
+    let mut dataset = store.dataset().clone();
+    lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset).await
+}
+
 /// Return the exact post-index handle; callers can retain it without opening latest.
 pub(crate) async fn indexed_dataset(store: &StorageBase) -> Result<lance::Dataset> {
     let mut dataset = store.dataset().clone();
@@ -240,10 +249,12 @@ mod tests {
     ) -> Result<()> {
         if prepared {
             let work = prepare_indexes(store, kind).await?;
-            commit_prepared_indexes(store, work).await
+            commit_prepared_indexes(store, work).await?;
         } else {
-            maintain_indexes(store, kind).await
+            maintain_indexes(store, kind).await?;
         }
+        cleanup_index_remapping(store).await?;
+        store.reload().await
     }
 
     #[tokio::test]
@@ -473,8 +484,8 @@ mod tests {
         }
 
         // A covered index still needs its deferred remapping. Incremental
-        // updates must preserve complete indexed reads while leaving historical
-        // mapping reclamation separate from index publication.
+        // updates consume that mapping. Separate cleanup must trim it without
+        // changing indexed reads through the retained pre-update snapshot.
         for value in 4..7 {
             let retained = store.dataset().clone();
             assert!(!retained
@@ -499,6 +510,18 @@ mod tests {
             maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
                 .await
                 .unwrap();
+            assert!(
+                store
+                    .dataset()
+                    .frag_reuse_index()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .details
+                    .versions
+                    .is_empty(),
+                "consumed history must not accumulate across compactions"
+            );
             assert!(
                 !index_work(&store, KeyIndexType::Btree)
                     .await

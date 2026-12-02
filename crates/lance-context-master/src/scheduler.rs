@@ -224,6 +224,13 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
             },
         }
     };
+    if outcome.is_ok() && task.kind == TaskKind::IndexId && task.snapshot_tag.is_none() {
+        // The index execution has already completed and released its durable
+        // mutation scope. Cleanup gets a separate execution and fresh handle;
+        // even an ambiguous cleanup commit cannot poison the index's outcome.
+        // Keep the task claim and permits until cleanup has drained or fenced.
+        cleanup_after_index(state, &claim).await;
+    }
     let work_elapsed = started.elapsed();
     let result = if outcome.is_ok() { "success" } else { "failed" };
 
@@ -909,6 +916,36 @@ async fn index_id_inner(state: &Arc<MasterState>, name: &str) -> Result<String, 
         state.config.key_index_type.as_str(),
         store.key_column()
     ))
+}
+
+async fn cleanup_after_index(state: &Arc<MasterState>, claim: &TaskClaim) {
+    let started = std::time::Instant::now();
+    let result = async {
+        crate::maintenance_execution::reconcile_previous(state, claim).await?;
+        crate::maintenance_execution::run(state, claim, async {
+            let uri = maintenance_uri(state, &claim.task.target).await?;
+            let store = crate::registered_store::open(state, &uri)
+                .await
+                .map_err(|error| error.to_string())?;
+            crate::registered_store::cleanup_index_remapping(&store)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok("reclaimed consumed index remapping history".into())
+        })
+        .await
+    }
+    .await;
+    metrics::histogram!("master_index_history_cleanup_duration_seconds")
+        .record(started.elapsed().as_secs_f64());
+    metrics::counter!(
+        "master_index_history_cleanup_total",
+        "result" => if result.is_ok() { "success" } else { "error" },
+    )
+    .increment(1);
+    if let Err(error) = result {
+        tracing::warn!(task = %claim.task.id, target = %claim.task.target, %error,
+            "index publication succeeded but remap-history cleanup failed; retry on later maintenance");
+    }
 }
 
 async fn run_prepared_index(
@@ -1777,6 +1814,10 @@ fn spawn_filtered_pool_poller(
 }
 
 #[cfg(test)]
+#[path = "scheduler/index_cleanup_tests.rs"]
+mod index_cleanup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::MasterConfig;
@@ -1784,7 +1825,7 @@ mod tests {
     use lance_context_core::generate_id;
     use tempfile::TempDir;
 
-    fn config(dir: &TempDir) -> MasterConfig {
+    pub(super) fn config(dir: &TempDir) -> MasterConfig {
         MasterConfig {
             legacy_retirement_request: None,
             local_merge: Default::default(),
