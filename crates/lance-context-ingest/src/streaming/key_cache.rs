@@ -900,11 +900,11 @@ impl AppliedKeyCache {
             // tens of millions of history keys into the bounded RAM LRU held its
             // mutex (plus eviction/compaction) and synchronous RocksDB writes on
             // tokio workers, stalling every send's cache lookup by seconds.
+            let rows = keys.len() as u64;
             let cache = std::sync::Arc::clone(self);
             tokio::task::spawn_blocking(move || cache.insert_warm(&keys))
                 .await
                 .map_err(|e| anyhow::anyhow!("applied-key warm insert task: {e}"))??;
-            let rows = keys.len() as u64;
             read_bytes += bytes;
             self.metrics.warm_rows.fetch_add(rows, Relaxed);
             self.metrics.warm_bytes.fetch_add(bytes, Relaxed);
