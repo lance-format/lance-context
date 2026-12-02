@@ -5,9 +5,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use lance_context_api::{
     AddDatagenEventsRequest, AddDatagenEventsResponse, CreateDatagenStoreRequest,
-    DatagenRootItemStatusesResponse, DatagenStoreApi, DatagenStoreInfo,
-    GetFoldedDatagenItemResponse, ListDatagenEventsResponse, ListDatagenFailuresResponse,
-    ListDatagenStoresResponse,
+    DatagenRootItemStatusesRequest, DatagenRootItemStatusesResponse, DatagenStoreApi,
+    DatagenStoreInfo, GetFoldedDatagenItemResponse, ListDatagenEventsResponse,
+    ListDatagenFailuresResponse, ListDatagenStoresResponse,
 };
 use lance_context_core::{DatagenStore, DatagenStoreOptions};
 use tokio::sync::RwLock;
@@ -367,8 +367,21 @@ pub async fn datagen_root_item_statuses(
         })
         .unwrap_or_default();
 
+    datagen_root_item_statuses_batch(
+        State(state),
+        Path(name),
+        Json(DatagenRootItemStatusesRequest { ids }),
+    )
+    .await
+}
+
+pub async fn datagen_root_item_statuses_batch(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(req): Json<DatagenRootItemStatusesRequest>,
+) -> Result<Json<DatagenRootItemStatusesResponse>, AppError> {
     let store_lock = state.get_or_open_datagen_store(&name).await?;
-    let resp = datagen_root_statuses_refreshing_on_missing(&store_lock, &ids).await?;
+    let resp = datagen_root_statuses_refreshing_on_missing(&store_lock, &req.ids).await?;
     Ok(Json(resp))
 }
 
@@ -443,6 +456,90 @@ mod tests {
             event_ts: Utc::now(),
             schema_version: DATAGEN_SCHEMA_VERSION,
         }
+    }
+
+    #[tokio::test]
+    async fn root_status_preserves_ids_through_http_and_rust_client() {
+        use lance_context_client::ContextClient;
+        use tower::ServiceExt;
+
+        let (state, _dir) = test_state().await;
+        let app = crate::routes::router().with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_app = app.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, server_app).await.unwrap() });
+        let client = ContextClient::new(&url);
+        client
+            .create_datagen_store(&CreateDatagenStoreRequest {
+                name: "statuses".into(),
+                storage_options: None,
+            })
+            .await
+            .unwrap();
+
+        let ids = ["invoice,42", " padded ", "雪?#%&+'\"", "plain"];
+        let events: Vec<_> = ids
+            .iter()
+            .chain(["invoice", "42", "padded"].iter())
+            .map(|id| event(id, 0, "created", 0, DatagenEventType::ItemCreated))
+            .collect();
+        state
+            .get_or_open_datagen_store("statuses")
+            .await
+            .unwrap()
+            .write()
+            .await
+            .append(&events)
+            .await
+            .unwrap();
+
+        let requested: Vec<String> = ids
+            .iter()
+            .chain(["invoice,42", "missing", ""].iter())
+            .map(|id| id.to_string())
+            .collect();
+        let statuses = client
+            .datagen_root_item_statuses("statuses", &requested)
+            .await
+            .unwrap()
+            .statuses;
+        let expected = ids
+            .iter()
+            .map(|id| (id.to_string(), "running".to_string()))
+            .collect();
+        assert_eq!(statuses, expected);
+        assert!(client
+            .datagen_root_item_statuses("statuses", &[])
+            .await
+            .unwrap()
+            .statuses
+            .is_empty());
+
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/datagen/statuses/root-status?ids=plain,%20padded%20,,missing")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let legacy: DatagenRootItemStatusesResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            legacy.statuses,
+            [
+                ("plain".to_string(), "running".to_string()),
+                ("padded".to_string(), "running".to_string()),
+            ]
+            .into_iter()
+            .collect()
+        );
+        server.abort();
     }
 
     #[tokio::test]

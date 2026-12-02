@@ -398,7 +398,11 @@ fn parse_target(path: &str, matched: &str, method: &Method) -> Option<(String, b
     }
     let read = method == Method::GET
         || method == Method::HEAD
-        || (method == Method::POST && matches!(suffix, "/get-rows" | "/search" | "/retrieve"));
+        || (method == Method::POST
+            && matches!(
+                suffix,
+                "/get-rows" | "/search" | "/retrieve" | "/root-status"
+            ));
     if !matches!(
         *method,
         Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
@@ -496,6 +500,13 @@ mod tests {
                 "/api/v1/generic/{name}/get-rows",
                 Method::POST,
                 "generic:g",
+                true,
+            ),
+            (
+                "/api/v1/datagen/d/root-status",
+                "/api/v1/datagen/{name}/root-status",
+                Method::POST,
+                "datagen:d",
                 true,
             ),
             (
