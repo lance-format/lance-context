@@ -1,4 +1,5 @@
-//! One speculative whole window, owned and cancelled with the ordered driver.
+//! A bounded, WAL-ordered queue of speculative whole windows, owned and
+//! cancelled with the ordered driver.
 use super::*;
 use futures::future::BoxFuture;
 use lance_context_wal::replication::Page;
@@ -291,6 +292,21 @@ impl Ahead {
         }
     }
 
+    /// Cursor for a contiguous successor of this window: only a loaded window
+    /// whose query already started is sealed. A deferred window (query not
+    /// yet started) still grows from its page at promotion, so nothing may be
+    /// chained after it.
+    fn successor(&self) -> Option<(u64, Page)> {
+        let Some(Ok(Loaded::Ready(window))) = self.result.as_ref() else {
+            return None;
+        };
+        window.query.as_ref()?;
+        Some((
+            window.tail.back().unwrap_or(&window.head).index,
+            window.page.clone(),
+        ))
+    }
+
     pub(super) async fn ready(
         &mut self,
         service: &Service,
@@ -337,9 +353,72 @@ impl Ahead {
     }
 }
 
+/// Up to `depth` speculative windows, contiguous in WAL order after the
+/// foreground window. Each starts its own key-only history query as soon as
+/// it is sealed, so several read-only lookups overlap the ordered apply.
+/// Apply still revalidates every captured lookup against the current base;
+/// a stale one falls back to a fresh lookup. Dropping a queued window drops
+/// its query (counted as `prefetched_lookups_cancelled`) and its records,
+/// whose validated metadata is still in the driver's source page.
+#[derive(Default)]
+pub(super) struct Speculation {
+    queue: VecDeque<Ahead>,
+}
+
+impl Speculation {
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        // Drop newest first so no later window outlives an earlier one.
+        while self.queue.pop_back().is_some() {}
+    }
+
+    pub(super) fn start(&mut self, ahead: Ahead) {
+        debug_assert!(self.queue.is_empty());
+        self.queue.push_back(ahead);
+    }
+
+    pub(super) fn front_mut(&mut self) -> Option<&mut Ahead> {
+        self.queue.front_mut()
+    }
+
+    /// Remove the promoted front window; later windows keep their order.
+    pub(super) fn pop_front(&mut self) {
+        self.queue.pop_front();
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>, current: Option<&Query>) {
+        loop {
+            for ahead in self.queue.iter_mut() {
+                ahead.poll(cx, current);
+            }
+            let Some(back) = self.queue.back() else {
+                return;
+            };
+            let service = &back.service;
+            if self.queue.len() >= service.body_lookup_depth
+                || service.apply_backpressure().is_some()
+            {
+                return;
+            }
+            let Some((after, page)) = back.successor() else {
+                return;
+            };
+            if back.cut.is_some_and(|cut| after >= cut) {
+                return;
+            }
+            let next = Ahead::new(service, after, page, back.cut, back.batch_wait);
+            self.queue.push_back(next);
+            // Poll the new window now to register its waker.
+        }
+    }
+}
+
 pub(super) async fn resolve(
     query: &mut Query,
-    ahead: &mut Option<Ahead>,
+    ahead: &mut Speculation,
 ) -> Result<Option<single_body::Lookup>> {
     futures::future::poll_fn(|cx| {
         // Foreground acquires native capacity before speculative work.
@@ -347,41 +426,35 @@ pub(super) async fn resolve(
         if matches!(query.result, Some(Err(_)) | Some(Ok(None))) {
             return Poll::Ready(query.take_result().unwrap());
         }
-        if let Some(ahead) = ahead {
-            ahead.poll(cx, Some(query));
-        }
+        ahead.poll(cx, Some(query));
         query.take_result().map_or(Poll::Pending, Poll::Ready)
     })
     .await
 }
 
-pub(super) async fn tick(ahead: &mut Option<Ahead>) {
+pub(super) async fn tick(ahead: &mut Speculation) {
     futures::future::poll_fn(|cx| {
-        if let Some(ahead) = ahead {
-            ahead.poll(cx, None);
-        }
+        ahead.poll(cx, None);
         Poll::Ready(())
     })
     .await
 }
 
-/// Drive `foreground` to completion, also polling the speculative successor
+/// Drive `foreground` to completion, also polling the speculative windows
 /// on each wakeup. The foreground is polled first so it claims native
-/// capacity before speculative work; the successor never gates completion.
-/// No task is spawned: dropping this future drops neither the successor nor
-/// its retained records, which stay owned by the driver's `ahead` slot.
+/// capacity before speculative work; speculation never gates completion.
+/// No task is spawned: dropping this future drops neither the windows nor
+/// their retained records, which stay owned by the driver's queue.
 pub(super) async fn drive<F: std::future::Future>(
     foreground: F,
-    ahead: &mut Option<Ahead>,
+    ahead: &mut Speculation,
 ) -> F::Output {
     let mut foreground = std::pin::pin!(foreground);
     futures::future::poll_fn(|cx| {
         if let Poll::Ready(output) = foreground.as_mut().poll(cx) {
             return Poll::Ready(output);
         }
-        if let Some(ahead) = ahead {
-            ahead.poll(cx, None);
-        }
+        ahead.poll(cx, None);
         Poll::Pending
     })
     .await
@@ -393,13 +466,13 @@ mod drive_tests {
 
     #[tokio::test]
     async fn drive_returns_foreground_without_successor() {
-        let mut ahead = None;
+        let mut ahead = Speculation::default();
         assert_eq!(drive(async { 7 }, &mut ahead).await, 7);
     }
 
     #[tokio::test]
     async fn drive_completes_pending_foreground() {
-        let mut ahead = None;
+        let mut ahead = Speculation::default();
         let out = drive(
             async {
                 tokio::task::yield_now().await;

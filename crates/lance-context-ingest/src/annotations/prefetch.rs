@@ -291,13 +291,15 @@ fn key_charge(service: &Service, pending: &Pending) -> Result<(usize, usize)> {
     ))
 }
 
-/// Key workspace one full-body window may use: half the reserved lookup
-/// budget, so the foreground window and one speculative successor both fit.
+/// Key workspace one full-body window may use: the reserved lookup budget
+/// split evenly, so the foreground window and `body_lookup_depth`
+/// speculative successors all fit at once.
 fn key_window(service: &Service) -> usize {
+    let windows = service.body_lookup_depth.saturating_add(1);
     let limit = service
         .lookup_budget
         .as_ref()
-        .map_or(0, |budget| budget.limit() / 2);
+        .map_or(0, |budget| budget.limit() / windows);
     limit.min(test_key_window(service))
 }
 

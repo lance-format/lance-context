@@ -147,7 +147,12 @@ pub struct Service {
     apply_budget: Arc<MergeMemoryBudget>,
     lookup_budget: Option<Arc<MergeMemoryBudget>>,
     body_lookup_parallelism: Option<crate::turn_ingestion::TurnLookupParallelism>,
+    /// Maximum speculative full-body windows queued after the foreground.
+    body_lookup_depth: usize,
 }
+
+/// Default speculative full-body lookup windows per owner.
+pub(crate) const DEFAULT_BODY_LOOKUP_DEPTH: usize = 4;
 
 struct Pending {
     index: u64,
@@ -206,7 +211,7 @@ pub struct Driver {
     source_page: Option<lance_context_wal::replication::Page>,
     staging_pressure: Option<(u64, usize, usize)>,
     body_query: Option<pipeline::Query>,
-    ahead: Option<pipeline::Ahead>,
+    ahead: pipeline::Speculation,
     prefetched_lookup: bool,
     prefetched_reused: bool,
     body_batch_wait: Duration,
@@ -634,6 +639,7 @@ impl Service {
             apply_budget,
             lookup_budget,
             body_lookup_parallelism: None,
+            body_lookup_depth: DEFAULT_BODY_LOOKUP_DEPTH,
             shared: Arc::new(Shared {
                 owner_fence: tokio::sync::Mutex::new(None),
                 owner_heartbeat: std::sync::atomic::AtomicBool::new(false),
@@ -681,7 +687,7 @@ impl Service {
             source_page: None,
             staging_pressure: None,
             body_query: None,
-            ahead: None,
+            ahead: pipeline::Speculation::default(),
             prefetched_lookup: false,
             prefetched_reused: false,
             body_batch_wait: Duration::ZERO,
@@ -1306,7 +1312,7 @@ impl Driver {
                     // tail bodies, keeping their keys, validated metadata and
                     // this window's lookup) and retry once. Neither apply nor
                     // publication progress advances here.
-                    self.ahead = None;
+                    self.ahead.clear();
                     for record in self.lookahead.iter_mut().skip(1) {
                         if !record.keys_only {
                             record.drop_body();
@@ -1337,7 +1343,7 @@ impl Driver {
                 self.body_query = None;
                 self.prefetched_lookup = false;
                 self.prefetched_reused = false;
-                if let Some(ahead) = self.ahead.as_mut() {
+                if let Some(ahead) = self.ahead.front_mut() {
                     ensure!(
                         ahead.after == after,
                         "speculative window lost its ordered prefix"
@@ -1349,8 +1355,11 @@ impl Driver {
                         self.prefetched_lookup =
                             window.query.as_ref().is_some_and(|query| query.speculative);
                         self.body_query = window.query;
+                        // Later queued windows stay contiguous after this one.
+                        self.ahead.pop_front();
+                    } else {
+                        self.ahead.clear();
                     }
-                    self.ahead = None;
                 }
             }
         }
@@ -1470,7 +1479,8 @@ impl Driver {
                 self.body_query = pipeline::Query::new(service, pending, &self.lookahead, false)?;
             }
             if self.body_query.is_some()
-                && self.ahead.is_none()
+                && self.ahead.is_empty()
+                && service.body_lookup_depth > 0
                 && !prefetch::exceeds_key_window(service, pending)?
                 && self.staging_pressure.is_none()
                 && service.apply_backpressure().is_none()
@@ -1478,7 +1488,7 @@ impl Driver {
             {
                 if let Some(page) = &self.source_page {
                     let through = self.lookahead.back().unwrap_or(pending).index;
-                    self.ahead = Some(pipeline::Ahead::new(
+                    self.ahead.start(pipeline::Ahead::new(
                         service,
                         through,
                         page.clone(),
@@ -1494,7 +1504,7 @@ impl Driver {
             if self.lookup.bodies.is_none() {
                 // Speculation must never prevent the ordered head or publisher
                 // from obtaining capacity. The original source page is intact.
-                self.ahead = None;
+                self.ahead.clear();
                 self.prefetched_lookup = false;
             }
             if self.lookup.bodies.is_none() && !self.lookahead.is_empty() {
@@ -1537,7 +1547,7 @@ impl Driver {
         let _ordered = pipeline::drive(service.shared.ordered.lock(), &mut self.ahead).await;
         ordered_wait.complete();
         if !service.shared.window.lock().unwrap().admits(&pending.meta) {
-            self.ahead = None;
+            self.ahead.clear();
             Self::record_pressure(
                 service,
                 &mut self.pressure_episode,
@@ -1610,7 +1620,7 @@ impl Driver {
                         .lock()
                         .unwrap()
                         .invalidated_lookup();
-                    self.ahead = None;
+                    self.ahead.clear();
                     self.lookup.bodies = None;
                     return Ok(());
                 }
@@ -1712,7 +1722,7 @@ impl Driver {
                 MutationResult::Rejected(rejected)
             }
             ApplyOutcome::Backpressure => {
-                self.ahead = None;
+                self.ahead.clear();
                 self.staging_pressure = Some(capacity);
                 Self::record_pressure(
                     service,

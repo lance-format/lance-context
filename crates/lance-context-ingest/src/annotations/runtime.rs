@@ -97,6 +97,22 @@ impl Runtime {
         Ok(self)
     }
 
+    /// Set how many speculative full-body lookup windows (each with its own
+    /// read-only history query) may run ahead of the ordered foreground
+    /// window. The lookup budget is split evenly over `depth + 1` windows.
+    /// `0` disables speculation. Apply order and exactness are unchanged:
+    /// every lookup is revalidated against the current base at apply.
+    /// Configure before running the owner.
+    pub fn with_body_lookup_depth(mut self, depth: usize) -> Result<Self> {
+        ensure!(
+            self.driver.service.is_single_body(),
+            "body lookup depth requires full-body ingestion"
+        );
+        ensure!(depth <= 64, "body lookup depth {depth} exceeds 64");
+        self.driver.service.body_lookup_depth = depth;
+        Ok(self)
+    }
+
     /// Opt in to bounded coalescing of underfilled full-body lookup windows.
     /// This gives producer lanes released by Applied time to submit their next
     /// record. It can add up to `wait` of intentional delay per short window;
@@ -140,7 +156,7 @@ impl Runtime {
         Ok(self)
     }
 
-    /// Cap the full-body key window below its half-lookup-budget default,
+    /// Cap the full-body key window below its budget/(depth+1) default,
     /// so a fixture can force a real `KeyBound` window boundary.
     #[cfg(test)]
     pub(crate) fn with_body_key_window_for_test(self, bytes: usize) -> Self {
