@@ -348,18 +348,30 @@ impl StreamingProducer {
             batch.schema() == *self.shared.spec.body_schema(),
             "foreign turn body schema"
         );
-        for (bucket, rows) in self.route(&batch)? {
+        use metrics::SendStage;
+        let m = &self.shared.metrics;
+        m.send_call();
+        let t = std::time::Instant::now();
+        let routed = self.route(&batch)?;
+        m.send_stage(SendStage::Route, t.elapsed());
+        for (bucket, rows) in routed {
             let (rows, keys) = self.drop_known(bucket, &batch, rows).await?;
             if rows.is_empty() {
                 continue;
             }
+            let t = std::time::Instant::now();
             let part = arrow_select::take::take_record_batch(&batch, &rows)?;
+            m.send_stage(SendStage::Take, t.elapsed());
+            let t = std::time::Instant::now();
             self.admit(bucket, part).await?;
+            m.send_stage(SendStage::Admit, t.elapsed());
             // Mark in flight only once admitted: a duplicate may be dropped
             // only if its original is already in the shared buffer (or a
             // lane), hence covered by the next fence. See `PendingKeys`.
             if let (Some(cache), Some(keys)) = (&self.shared.key_cache, keys) {
+                let t = std::time::Instant::now();
                 cache.add_pending(&keys, self.shared.epoch.load(Ordering::Acquire))?;
+                m.send_stage(SendStage::Pending, t.elapsed());
             }
         }
         Ok(())
@@ -378,8 +390,10 @@ impl StreamingProducer {
         let Some(cache) = self.shared.key_cache.clone() else {
             return Ok((rows, None));
         };
+        let t = std::time::Instant::now();
         let keys = cache.routed_keys(bucket, batch, &self.shared.key_columns, rows.values())?;
         let pending = cache.pending_many(&keys);
+        self.shared.metrics.send_stage(metrics::SendStage::Keys, t.elapsed());
         let mut seen = std::collections::HashSet::with_capacity(keys.len());
         let mut drop = vec![false; keys.len()];
         let mut lookup = Vec::new();
@@ -396,7 +410,9 @@ impl StreamingProducer {
             }
         }
         let probe: Vec<_> = lookup.iter().map(|&i| keys[i]).collect();
+        let t = std::time::Instant::now();
         let found = tokio::task::spawn_blocking(move || cache.contains_many(&probe)).await??;
+        self.shared.metrics.send_stage(metrics::SendStage::CacheLookup, t.elapsed());
         let applied_hits = found.iter().filter(|hit| **hit).count();
         self.shared
             .metrics

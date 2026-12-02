@@ -6,6 +6,17 @@ use std::{
 
 use serde::Serialize;
 
+/// Producer `send` stages, timed separately to locate pre-lane cost.
+#[derive(Clone, Copy, Debug)]
+pub enum SendStage {
+    Route,
+    Keys,
+    CacheLookup,
+    Take,
+    Admit,
+    Pending,
+}
+
 pub struct Metrics {
     opened: Instant,
     buffer_ram_bytes: AtomicU64,
@@ -35,6 +46,13 @@ pub struct Metrics {
     pending_hit: AtomicU64,
     applied_hit: AtomicU64,
     batch_dup: AtomicU64,
+    send_route_nanos: AtomicU64,
+    send_keys_nanos: AtomicU64,
+    send_cache_lookup_nanos: AtomicU64,
+    send_take_nanos: AtomicU64,
+    send_admit_nanos: AtomicU64,
+    send_pending_nanos: AtomicU64,
+    send_calls: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -68,6 +86,13 @@ impl Default for Metrics {
             pending_hit: AtomicU64::new(0),
             applied_hit: AtomicU64::new(0),
             batch_dup: AtomicU64::new(0),
+            send_route_nanos: AtomicU64::new(0),
+            send_keys_nanos: AtomicU64::new(0),
+            send_cache_lookup_nanos: AtomicU64::new(0),
+            send_take_nanos: AtomicU64::new(0),
+            send_admit_nanos: AtomicU64::new(0),
+            send_pending_nanos: AtomicU64::new(0),
+            send_calls: AtomicU64::new(0),
         }
     }
 }
@@ -109,6 +134,13 @@ pub struct MetricsSnapshot {
     pub applied_hit_turns: u64,
     /// Turns dropped as repeats of an earlier row of the same send batch.
     pub batch_duplicate_turns: u64,
+    pub send_route_seconds: f64,
+    pub send_keys_seconds: f64,
+    pub send_cache_lookup_seconds: f64,
+    pub send_take_seconds: f64,
+    pub send_admit_seconds: f64,
+    pub send_pending_seconds: f64,
+    pub send_calls: u64,
     /// Filled by the producer from its key cache.
     pub pending_entries: u64,
     pub promoted_keys: u64,
@@ -230,6 +262,13 @@ impl Metrics {
             pending_hit_turns: self.pending_hit.load(Relaxed),
             applied_hit_turns: self.applied_hit.load(Relaxed),
             batch_duplicate_turns: self.batch_dup.load(Relaxed),
+            send_route_seconds: self.send_route_nanos.load(Relaxed) as f64 / 1e9,
+            send_keys_seconds: self.send_keys_nanos.load(Relaxed) as f64 / 1e9,
+            send_cache_lookup_seconds: self.send_cache_lookup_nanos.load(Relaxed) as f64 / 1e9,
+            send_take_seconds: self.send_take_nanos.load(Relaxed) as f64 / 1e9,
+            send_admit_seconds: self.send_admit_nanos.load(Relaxed) as f64 / 1e9,
+            send_pending_seconds: self.send_pending_nanos.load(Relaxed) as f64 / 1e9,
+            send_calls: self.send_calls.load(Relaxed),
             pending_entries: 0,
             promoted_keys: 0,
             cleared_keys: 0,
