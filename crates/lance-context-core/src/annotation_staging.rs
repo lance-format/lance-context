@@ -474,7 +474,7 @@ impl AnnotationStaging {
             }
         }
         let mut pending = Values::new();
-        let mut batch_bytes = 0;
+        let oversize = staging_empty(state);
         for start in (0..mutations.len()).step_by(COLD_LOOKUP_KEYS) {
             let end = (start + COLD_LOOKUP_KEYS).min(mutations.len());
             let mut keys = (start..end)
@@ -565,35 +565,19 @@ impl AnnotationStaging {
                     return Ok(reject(row, RejectionReason::ValueTooLarge));
                 }
                 let bytes = registration::retained_charge(value_bytes, pending_turn.as_ref())?;
-                // Patch rejection cannot depend on transient new-row metadata:
-                // publication may retire that metadata before suffix replay.
-                batch_bytes += if matches!(input, Input::Register(_)) {
-                    bytes
-                } else {
-                    value_bytes
-                };
-                if let Some(old) = pending.get(turn) {
-                    batch_bytes -= charge(turn, &old.value)?;
-                }
-                // Reject batches that could never fit, even with empty staging.
-                // Leave half the byte budget for an old value held during replace.
-                if batch_bytes > self.limits.retained_bytes / 2
-                    || (!pending.contains_key(turn)
-                        && pending.len() == self.limits.retained_entries)
-                {
-                    return Ok(reject(row, RejectionReason::BatchTooLarge));
-                }
-                let Ok(allocation) = self.bytes.clone().try_acquire_many_owned(bytes as u32) else {
+                // A valid batch is never rejected for the retained budget.
+                // Backpressure lets publication drain staging; once nothing is
+                // staged, retrying cannot help, so the batch is admitted whole
+                // over budget (bounded by the 65_536-row batch limit).
+                let existing = pending.get(turn).or_else(|| state.active.get(turn));
+                let Some((allocation, entry)) =
+                    self.acquire_or_oversize(bytes, existing.is_none(), oversize)?
+                else {
                     return Ok(PendingBatch::Backpressure);
                 };
-                let entry = match pending.get(turn).or_else(|| state.active.get(turn)) {
+                let entry = match existing {
                     Some(old) => old._entry.clone(),
-                    None => {
-                        let Ok(entry) = self.entries.clone().try_acquire_owned() else {
-                            return Ok(PendingBatch::Backpressure);
-                        };
-                        Arc::new(entry)
-                    }
+                    None => entry.expect("new key acquires an entry"),
                 };
                 pending.insert(
                     turn.to_owned(),
@@ -773,6 +757,48 @@ fn check_order(state: &State, after: u64, through: u64) -> Result<()> {
         return Err(invalid("annotation apply is not an ordered suffix"));
     }
     Ok(())
+}
+
+/// Nothing staged that publication could drain: Backpressure cannot help.
+fn staging_empty(state: &State) -> bool {
+    state.active.is_empty() && state.frozen.is_none()
+}
+
+impl AnnotationStaging {
+    /// Reserve retained capacity for one value. `None` means Backpressure.
+    /// In `oversize` mode (nothing staged) a shortfall is admitted with
+    /// zero-permit reservations instead, so the batch is never rejected.
+    #[allow(clippy::type_complexity)]
+    fn acquire_or_oversize(
+        &self,
+        bytes: usize,
+        new_entry: bool,
+        oversize: bool,
+    ) -> Result<Option<(OwnedSemaphorePermit, Option<Arc<OwnedSemaphorePermit>>)>> {
+        let bytes = u32::try_from(bytes).map_err(|_| invalid("retained charge overflow"))?;
+        let allocation = match self.bytes.clone().try_acquire_many_owned(bytes) {
+            Ok(allocation) => allocation,
+            Err(_) if oversize => self
+                .bytes
+                .clone()
+                .try_acquire_many_owned(0)
+                .map_err(|_| invalid("annotation staging closed"))?,
+            Err(_) => return Ok(None),
+        };
+        if !new_entry {
+            return Ok(Some((allocation, None)));
+        }
+        let entry = match self.entries.clone().try_acquire_owned() {
+            Ok(entry) => entry,
+            Err(_) if oversize => self
+                .entries
+                .clone()
+                .try_acquire_many_owned(0)
+                .map_err(|_| invalid("annotation staging closed"))?,
+            Err(_) => return Ok(None),
+        };
+        Ok(Some((allocation, Some(Arc::new(entry)))))
+    }
 }
 
 fn reject(row: usize, reason: RejectionReason) -> PendingBatch {
