@@ -70,6 +70,14 @@ pub struct ApplyLookupObservation {
     pub completed_lookups: u64,
     /// In-flight `annotation_registration_lookup` phases (sampled gauge).
     pub active_lookups: u64,
+    /// History lookup scans executing right now in this whole process
+    /// (all owners on the executor), and the peak since process start.
+    pub process_active_scans: u64,
+    pub process_peak_scans: u64,
+    /// Peak concurrent fragment streams observed in one scan.
+    pub max_fragment_streams_peak: u64,
+    /// Lookups that overlapped another native lookup of this owner.
+    pub history_query_overlaps: u64,
     pub elapsed_us: u64,
     pub task_wait_time_ns: u64,
     pub fragments_scanned: u64,
@@ -301,6 +309,10 @@ impl Tracker {
             lookup: ApplyLookupObservation {
                 completed_lookups: lookups.completed_lookups,
                 active_lookups: lookup_phase.active,
+                process_active_scans: crate::turn_ingestion::lookup_scan_concurrency().0 as u64,
+                process_peak_scans: crate::turn_ingestion::lookup_scan_concurrency().1 as u64,
+                max_fragment_streams_peak: lookups.max_fragment_streams_peak as u64,
+                history_query_overlaps: lookups.history_query_overlaps,
                 elapsed_us: lookups.elapsed_us,
                 task_wait_time_ns: lookups.task_wait_time_ns.total,
                 fragments_scanned: lookups.fragments_scanned.total,

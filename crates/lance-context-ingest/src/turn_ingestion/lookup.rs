@@ -577,11 +577,23 @@ fn collect_scan_activity(plan: &dyn ExecutionPlan, observation: &mut TurnLookupO
 
 struct NativeActivity(Option<Arc<AtomicBool>>);
 
+/// Process-wide history lookup scans currently executing (all owners).
+static ACTIVE_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Highest ACTIVE_SCANS since process start.
+static PEAK_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// (in-flight, peak) native history lookup scans in this process.
+pub fn lookup_scan_concurrency() -> (usize, usize) {
+    (ACTIVE_SCANS.load(Ordering::Relaxed), PEAK_SCANS.load(Ordering::Relaxed))
+}
+
 impl NativeActivity {
     fn start(active: Option<Arc<AtomicBool>>) -> Self {
         if let Some(active) = &active {
             active.store(true, Ordering::Relaxed);
         }
+        let now = ACTIVE_SCANS.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK_SCANS.fetch_max(now, Ordering::Relaxed);
         Self(active)
     }
 }
@@ -591,5 +603,6 @@ impl Drop for NativeActivity {
         if let Some(active) = &self.0 {
             active.store(false, Ordering::Relaxed);
         }
+        ACTIVE_SCANS.fetch_sub(1, Ordering::Relaxed);
     }
 }
