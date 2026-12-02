@@ -782,6 +782,9 @@ fn open_db(dir: &std::path::Path, config: &Config) -> Result<rocksdb::DB> {
     Ok(rocksdb::DB::open(&options, dir)?)
 }
 
+/// Fragments scanned concurrently by one shard's warm (consumed in order).
+const WARM_FRAGMENT_PARALLELISM: usize = 8;
+
 /// IO bounds for the background warm.
 #[derive(Clone, Copy, Debug)]
 pub struct WarmLimits {
@@ -794,8 +797,8 @@ pub struct WarmLimits {
 impl AppliedKeyCache {
     /// Warm one shard from its canonical Turns dataset's key columns, in
     /// ascending fragment order, resuming after the persisted warmed-through
-    /// fragment. Fragments are read one at a time with a single readahead
-    /// batch and a byte-rate limit. Run it as a background task; it stops at
+    /// fragment. Fragments are scanned concurrently and applied in order,
+    /// under a byte-rate limit. Run it as a background task; it stops at
     /// the end of the snapshot it opened.
     ///
     /// `selected` is the owner's verified selected full body for `shard` and
@@ -836,13 +839,16 @@ impl AppliedKeyCache {
         });
         let started = std::time::Instant::now();
         let mut read_bytes = 0u64;
-        for fragment in fragments {
-            if resume.is_some_and(|through| fragment.id <= through) {
-                continue;
-            }
-            if stop.load(Relaxed) {
-                return Ok(());
-            }
+        // Fragments are scanned WARM_FRAGMENT_PARALLELISM at a time (each is
+        // a separate object-store round trip, ~4 s live), but consumed in
+        // ascending id order so the persisted warmed-through cursor stays a
+        // contiguous prefix and resume semantics are unchanged.
+        let pending: Vec<_> = fragments
+            .into_iter()
+            .filter(|fragment| !resume.is_some_and(|through| fragment.id <= through))
+            .collect();
+        let digest_ref = &digest;
+        let mut scans = futures::stream::iter(pending.into_iter().map(|fragment| async move {
             let id = fragment.id;
             let mut scanner = dataset.scan();
             scanner.project(key_columns)?;
@@ -853,25 +859,34 @@ impl AppliedKeyCache {
             scanner.io_buffer_size(limits.io_buffer_bytes);
             scanner.use_scalar_index(false);
             let mut stream = scanner.try_into_stream().await?;
-            let mut rows = 0u64;
+            let mut keys = Vec::new();
+            let mut bytes = 0u64;
             while let Some(batch) = stream.try_next().await? {
                 if stop.load(Relaxed) {
-                    return Ok(());
+                    break;
                 }
-                let bytes = batch.get_array_memory_size() as u64;
-                let keys = batch_keys(&digest, &batch, key_columns, 0..batch.num_rows())?;
-                self.insert(&keys, Reason::Warm)?;
-                rows += keys.len() as u64;
-                read_bytes += bytes;
-                self.metrics.warm_rows.fetch_add(keys.len() as u64, Relaxed);
-                self.metrics.warm_bytes.fetch_add(bytes, Relaxed);
-                if limits.bytes_per_second > 0 {
-                    let due = std::time::Duration::from_secs_f64(
-                        read_bytes as f64 / limits.bytes_per_second as f64,
-                    );
-                    if let Some(wait) = due.checked_sub(started.elapsed()) {
-                        tokio::time::sleep(wait).await;
-                    }
+                bytes += batch.get_array_memory_size() as u64;
+                keys.extend(batch_keys(digest_ref, &batch, key_columns, 0..batch.num_rows())?);
+            }
+            anyhow::Ok((id, keys, bytes))
+        }))
+        .buffered(WARM_FRAGMENT_PARALLELISM);
+        while let Some(next) = futures::StreamExt::next(&mut scans).await {
+            if stop.load(Relaxed) {
+                return Ok(());
+            }
+            let (id, keys, bytes) = next?;
+            self.insert(&keys, Reason::Warm)?;
+            let rows = keys.len() as u64;
+            read_bytes += bytes;
+            self.metrics.warm_rows.fetch_add(rows, Relaxed);
+            self.metrics.warm_bytes.fetch_add(bytes, Relaxed);
+            if limits.bytes_per_second > 0 {
+                let due = std::time::Duration::from_secs_f64(
+                    read_bytes as f64 / limits.bytes_per_second as f64,
+                );
+                if let Some(wait) = due.checked_sub(started.elapsed()) {
+                    tokio::time::sleep(wait).await;
                 }
             }
             self.set_warmed_through(shard, id)?;
