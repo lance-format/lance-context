@@ -429,6 +429,16 @@ impl Service {
         *total = total.saturating_add(us);
     }
 
+    /// Surviving rows not yet frozen into a publication (zero without a batch).
+    pub(super) fn write_batch_rows(&self) -> u64 {
+        self.shared
+            .write_batch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |b| b.active_rows())
+    }
+
     /// Whether publication should run now because the write batch is large.
     pub(super) fn write_batch_full(&self) -> bool {
         self.shared

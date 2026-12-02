@@ -66,6 +66,14 @@ pub struct Options {
     pub min_source_bytes: usize,
     /// Flush a smaller tail after this delay, on the next scheduled poll.
     pub max_batch_wait: Duration,
+    /// Streamed annotation owners only: while the write batch holds fewer
+    /// surviving rows than this, the source byte/record thresholds do not
+    /// trigger publication, so mostly-duplicate replay does not emit one tiny
+    /// fragment per source window. Publication still runs on apply
+    /// backpressure (including a full source window, i.e. the WAL plan cap),
+    /// retirement demand, a full write batch, or `max_batch_wait`.
+    /// Zero (default) keeps the source-driven behavior.
+    pub min_survivor_rows: u64,
     pub max_records: usize,
     pub fetch_parallelism: usize,
     pub write_parallelism: usize,
@@ -102,12 +110,18 @@ pub struct Options {
     #[serde(skip)]
     pub streamed_workspace: Option<usize>,
 }
+/// Upper bound for `max_batch_wait`. A pending window pins WAL retention and
+/// delays visibility; 15 minutes keeps both bounded while letting survivor-
+/// driven owners accumulate large fragments under replay.
+pub const MAX_BATCH_WAIT: Duration = Duration::from_secs(15 * 60);
+
 impl Default for Options {
     fn default() -> Self {
         Self {
             max_source_bytes: 64 << 20,
             min_source_bytes: 0,
             max_batch_wait: Duration::from_secs(1),
+            min_survivor_rows: 0,
             max_records: 128,
             fetch_parallelism: 4,
             write_parallelism: 2,
@@ -187,7 +201,7 @@ impl Options {
         );
         ensure!(
             self.min_source_bytes <= self.max_source_bytes
-                && self.max_batch_wait <= Duration::from_secs(60),
+                && self.max_batch_wait <= MAX_BATCH_WAIT,
             "invalid materializer batch thresholds"
         );
         ensure!(
