@@ -1763,47 +1763,48 @@ impl Driver {
                         .map(|rows| rows.len() as u64),
                     result == MutationResult::Applied,
                 );
-                if let mixed::Decoded::Creates { bodies, rows } = pending.decoded {
+                if let mixed::Decoded::Creates { bodies, mut rows } = pending.decoded {
                     let input_rows = rows.len() as u64;
-                    // Release decoded narrow rows before returning transient decode
-                    // credit. The retained body frame keeps every shared IPC allocation.
-                    drop(rows);
                     if owner_batch {
                         // Write stage input: only surviving ordinals. A spill
                         // failure stops the driver before progress advances.
-                        let rows = if result == MutationResult::Applied {
+                        let survivors = if result == MutationResult::Applied {
                             full_body_inserted_rows.take().unwrap_or_default()
                         } else {
                             Vec::new()
                         };
-                        // Capture survivor keys now, while the body is decoded,
-                        // so publication does not refetch every record.
-                        let keys = match ingress.turn_spec.as_ref() {
-                            Some(spec) if !rows.is_empty() => {
-                                let schema = spec.body_schema().clone();
-                                let mut ends = Vec::with_capacity(bodies.len());
-                                let mut end = 0u32;
-                                for b in &bodies {
-                                    end += b.num_rows() as u32;
-                                    ends.push(end);
-                                }
-                                let mut keys = Vec::with_capacity(rows.len());
-                                for &row in &rows {
-                                    let b = ends.partition_point(|e| *e <= row);
-                                    let Some(batch) = bodies.get(b) else {
-                                        keys.clear();
-                                        break;
-                                    };
-                                    let local = (row - if b == 0 { 0 } else { ends[b - 1] }) as usize;
-                                    let original = RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?;
-                                    let id = spec.row_key(&original, local, service.limits.value_bytes)?;
-                                    let routing = spec.routing_key(&id)?;
-                                    keys.push((routing, id));
-                                }
-                                keys
-                            }
-                            _ => Vec::new(),
+                        // Capture survivor keys from the decoded rows. Owner
+                        // batch records are applied keys-only (bodies were
+                        // dropped at prefetch), so the body batches are empty
+                        // here; the decoded rows still hold exactly
+                        // `row_key`/`routing_key` per source ordinal (see
+                        // `single_body::decode`). Without these keys pass 1 of
+                        // publication refetched every survivor record from the
+                        // WAL, one at a time.
+                        let keys = if survivors
+                            .iter()
+                            .all(|&r| rows.get(r as usize).is_some_and(|c| !c.turn.is_empty()))
+                        {
+                            survivors
+                                .iter()
+                                .map(|&r| {
+                                    let created = &mut rows[r as usize];
+                                    (
+                                        std::mem::take(&mut created.rollout_id),
+                                        std::mem::take(&mut created.turn),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
                         };
+                        // A repeated ordinal would have been taken empty above.
+                        let keys = if keys.iter().all(|(_, id)| !id.is_empty()) {
+                            keys
+                        } else {
+                            Vec::new()
+                        };
+                        let rows = survivors;
                         drop(bodies);
                         if rows.is_empty() && result == MutationResult::Applied {
                             let mut observed = service.shared.body_lookups.lock().unwrap();
@@ -1826,6 +1827,9 @@ impl Driver {
                                 keys,
                             })?;
                     } else if result == MutationResult::Applied {
+                        // Release decoded narrow rows before the frame takes
+                        // the transient decode credit.
+                        drop(rows);
                         let retained = service.shared.frames.lock().unwrap().record_with_spec(
                             pending.index,
                             bodies,
