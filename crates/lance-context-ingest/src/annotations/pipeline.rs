@@ -398,8 +398,10 @@ impl Speculation {
                 return;
             };
             let service = &back.service;
+            // History lookups are read-only, so they may run ahead of a full
+            // source window; only memory/staging pressure stops speculation.
             if self.queue.len() >= service.body_lookup_depth
-                || service.apply_backpressure().is_some()
+                || service.apply_backpressure().is_some_and(blocks_speculation)
             {
                 return;
             }
@@ -414,6 +416,10 @@ impl Speculation {
             // Poll the new window now to register its waker.
         }
     }
+}
+
+pub(super) fn blocks_speculation(reason: super::ApplyBackpressure) -> bool {
+    !matches!(reason, super::ApplyBackpressure::SourceWindow)
 }
 
 pub(super) async fn resolve(

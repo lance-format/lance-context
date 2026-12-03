@@ -12,7 +12,15 @@ pub(super) fn budget_parts(limit: usize) -> Result<(usize, usize)> {
         limit >= 4 * MIB,
         "single body apply needs at least four MiB"
     );
-    let lookup = (limit / (4 * MIB)).max(1) * MIB;
+    // Lookup share of the apply budget is limit / divisor (default 2, was 4):
+    // the key window is this share split across depth+1 windows, and a 1/4
+    // share capped production lookups at ~9k keys. Env-tunable.
+    let divisor = std::env::var("TRACE_LOOKUP_BUDGET_DIVISOR")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v >= 2)
+        .unwrap_or(2);
+    let lookup = (limit / (divisor * MIB)).max(1) * MIB;
     Ok((limit - lookup, lookup))
 }
 

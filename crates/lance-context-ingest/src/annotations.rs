@@ -152,7 +152,7 @@ pub struct Service {
 }
 
 /// Default speculative full-body lookup windows per owner.
-pub(crate) const DEFAULT_BODY_LOOKUP_DEPTH: usize = 4;
+pub(crate) const DEFAULT_BODY_LOOKUP_DEPTH: usize = 8;
 
 struct Pending {
     index: u64,
@@ -1483,7 +1483,9 @@ impl Driver {
                 && service.body_lookup_depth > 0
                 && !prefetch::exceeds_key_window(service, pending)?
                 && self.staging_pressure.is_none()
-                && service.apply_backpressure().is_none()
+                && !service
+                    .apply_backpressure()
+                    .is_some_and(pipeline::blocks_speculation)
                 && service.shared.narrow.session.native_memory().is_some()
             {
                 if let Some(page) = &self.source_page {
