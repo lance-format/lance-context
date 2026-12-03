@@ -16,6 +16,20 @@ pub(super) fn budget_parts(limit: usize) -> Result<(usize, usize)> {
     Ok((limit - lookup, lookup))
 }
 
+/// Extra history lookup key workspace per full-body owner, in bytes, from
+/// `TRACE_BODY_LOOKUP_MEMORY_BYTES` (0 when unset). It only ever raises the
+/// default apply/4 reservation; each of the `depth + 1` concurrent lookup
+/// windows gets an equal share, which sets the keys covered by one scan.
+pub(super) fn lookup_memory_override() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("TRACE_BODY_LOOKUP_MEMORY_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
 #[cfg(test)]
 mod tests;
 

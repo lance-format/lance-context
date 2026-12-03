@@ -154,6 +154,16 @@ pub struct Service {
 /// Default speculative full-body lookup windows per owner.
 pub(crate) const DEFAULT_BODY_LOOKUP_DEPTH: usize = 4;
 
+/// `TRACE_BODY_LOOKUP_DEPTH` (0..=64) overrides the default; invalid values
+/// keep it. `Runtime::with_body_lookup_depth` still takes precedence.
+fn default_body_lookup_depth() -> usize {
+    std::env::var("TRACE_BODY_LOOKUP_DEPTH")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|depth| *depth <= 64)
+        .unwrap_or(DEFAULT_BODY_LOOKUP_DEPTH)
+}
+
 struct Pending {
     index: u64,
     meta: BatchMeta,
@@ -579,6 +589,9 @@ impl Service {
         // These two budgets partition, rather than increase, configured apply memory.
         let (apply_budget, lookup_budget) = if immutable {
             let (frames, lookup) = single_body::budget_parts(apply_budget.limit())?;
+            // Optional process override, so a host can widen lookup windows
+            // (keys per history scan) without re-plumbing its configuration.
+            let lookup = lookup.max(single_body::lookup_memory_override());
             (
                 MergeMemoryBudget::new(frames),
                 Some(MergeMemoryBudget::new(lookup)),
@@ -639,7 +652,7 @@ impl Service {
             apply_budget,
             lookup_budget,
             body_lookup_parallelism: None,
-            body_lookup_depth: DEFAULT_BODY_LOOKUP_DEPTH,
+            body_lookup_depth: default_body_lookup_depth(),
             shared: Arc::new(Shared {
                 owner_fence: tokio::sync::Mutex::new(None),
                 owner_heartbeat: std::sync::atomic::AtomicBool::new(false),
@@ -1215,6 +1228,18 @@ impl Service {
     pub fn apply_backpressure(&self) -> Option<ApplyBackpressure> {
         self.shared.progress.borrow().backpressure
     }
+
+    /// Whether new speculative full-body windows must not start or grow.
+    /// Source-window pressure in owner batch mode does not pause them: they
+    /// hold only keys and lookup reservations, and the publisher that
+    /// clears that pressure does not need either.
+    pub(super) fn speculation_paused(&self) -> bool {
+        match self.apply_backpressure() {
+            None => false,
+            Some(ApplyBackpressure::SourceWindow) => !self.owner_batch(),
+            Some(_) => true,
+        }
+    }
 }
 
 impl Driver {
@@ -1483,7 +1508,7 @@ impl Driver {
                 && service.body_lookup_depth > 0
                 && !prefetch::exceeds_key_window(service, pending)?
                 && self.staging_pressure.is_none()
-                && service.apply_backpressure().is_none()
+                && !service.speculation_paused()
                 && service.shared.narrow.session.native_memory().is_some()
             {
                 if let Some(page) = &self.source_page {
@@ -1547,7 +1572,17 @@ impl Driver {
         let _ordered = pipeline::drive(service.shared.ordered.lock(), &mut self.ahead).await;
         ordered_wait.complete();
         if !service.shared.window.lock().unwrap().admits(&pending.meta) {
-            self.ahead.clear();
+            // Owner batch speculation holds only keys and lookup-budget
+            // reservations (bodies stay in the WAL), never the apply budget
+            // the publisher refetches with, so it cannot block the freeze
+            // that clears this pressure. Keep its in-flight read-only history
+            // scans (each ~tens of seconds on a large base) instead of
+            // cancelling them every time the source window fills; apply
+            // still revalidates each captured lookup. Other modes retain
+            // resident bodies and keep releasing them here.
+            if !owner_batch {
+                self.ahead.clear();
+            }
             Self::record_pressure(
                 service,
                 &mut self.pressure_episode,

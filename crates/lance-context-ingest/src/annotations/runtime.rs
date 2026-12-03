@@ -113,6 +113,33 @@ impl Runtime {
         Ok(self)
     }
 
+    /// Reserve `bytes` for full-body history lookup key workspace instead of
+    /// the default quarter of the apply budget. Each lookup window may use
+    /// `bytes / (depth + 1)`, so this sets how many keys one scan covers
+    /// (a scan's cost is per scan, not per key) while `body_lookup_depth`
+    /// windows still run concurrently. This is additional, explicitly
+    /// configured memory; it can only grow the default. Configure before
+    /// running the owner.
+    pub fn with_body_lookup_memory(mut self, bytes: usize) -> Result<Self> {
+        let service = &mut self.driver.service;
+        ensure!(
+            service.is_single_body(),
+            "body lookup memory requires full-body ingestion"
+        );
+        let current = service
+            .lookup_budget
+            .as_ref()
+            .context("missing body lookup budget")?;
+        ensure!(
+            current.reserved() == 0,
+            "body lookup memory must be configured before running the owner"
+        );
+        if bytes > current.limit() {
+            service.lookup_budget = Some(MergeMemoryBudget::new(bytes));
+        }
+        Ok(self)
+    }
+
     /// Opt in to bounded coalescing of underfilled full-body lookup windows.
     /// This gives producer lanes released by Applied time to submit their next
     /// record. It can add up to `wait` of intentional delay per short window;

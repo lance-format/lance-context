@@ -398,9 +398,7 @@ impl Speculation {
                 return;
             };
             let service = &back.service;
-            if self.queue.len() >= service.body_lookup_depth
-                || service.apply_backpressure().is_some()
-            {
+            if self.queue.len() >= service.body_lookup_depth || service.speculation_paused() {
                 return;
             }
             let Some((after, page)) = back.successor() else {
