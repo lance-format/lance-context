@@ -1549,7 +1549,14 @@ impl Driver {
         let _ordered = pipeline::drive(service.shared.ordered.lock(), &mut self.ahead).await;
         ordered_wait.complete();
         if !service.shared.window.lock().unwrap().admits(&pending.meta) {
-            self.ahead.clear();
+            // Owner batch speculation holds only keys and lookup-budget
+            // reservations (bodies stay in the WAL), so it cannot block the
+            // freeze that clears this pressure. Keep in-flight read-only
+            // history scans instead of cancelling them each time the window
+            // fills; apply still revalidates every captured lookup.
+            if !service.owner_batch() {
+                self.ahead.clear();
+            }
             Self::record_pressure(
                 service,
                 &mut self.pressure_episode,
