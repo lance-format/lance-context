@@ -156,7 +156,23 @@ async fn prepare_index_results(
         // only the unindexed data, applying the reader's row-address remapping.
         // Direct segment merge can instead withdraw appended coverage after a
         // compaction when its merged segment retained an older build version.
-        built.extend(task.execute(dataset).await?);
+        let result = task.execute(dataset).await?;
+        // A steady-state BTree has no task. Native execution can also return
+        // None after an index-open failure; that must not acknowledge pending
+        // work as successful preparation.
+        if result.is_none()
+            && task
+                .reference
+                .index_details
+                .as_ref()
+                .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
+        {
+            return Err(LanceError::io(format!(
+                "native BTree optimization produced no result for planned index '{}'; retry preparation",
+                task.reference.name
+            )));
+        }
+        built.extend(result);
     }
     let mut results = Vec::with_capacity(plan.merges.len());
     for merge in &plan.merges {

@@ -169,6 +169,52 @@ async fn maintain(
     current
 }
 
+async fn unreadable_index_fails_preparation(key_entrypoint: bool, capture: &Capture) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write(uri, vec![10, 20], WriteMode::Create, false).await;
+    dataset
+        .create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+        .name("id_idx".into())
+        .await
+        .unwrap();
+    write(uri, vec![30, 40], WriteMode::Append, false).await;
+
+    // Hide only this fixture's index files. Fresh handles must really try to
+    // open the existing segment, rather than reuse a cached reader.
+    let indices = dir.path().join("_indices");
+    let unavailable = dir.path().join("unavailable-indices");
+    std::fs::rename(&indices, &unavailable).unwrap();
+    let store = StorageBase::from_dataset_for_read(
+        Dataset::open(uri).await.unwrap(),
+        StorageBaseOptions::new(schema(), "id"),
+    )
+    .unwrap();
+    let before = store.version();
+    let result = if key_entrypoint {
+        store.prepare_key_index().await.map(|_| ())
+    } else {
+        store
+            .prepare_index_optimization(vec!["id_idx".into()])
+            .await
+            .map(|_| ())
+    };
+    let error = result.expect_err("unreadable planned BTree work must not report success");
+    assert!(
+        error
+            .to_string()
+            .contains("native BTree optimization produced no result"),
+        "{error}"
+    );
+    assert_eq!(Dataset::open(uri).await.unwrap().version().version, before);
+
+    // Once the index is readable again, retry uses the original sorted pages
+    // and publishes complete coverage without a full rebuild.
+    std::fs::rename(&unavailable, &indices).unwrap();
+    let recovered = maintain(uri, key_entrypoint, capture, 2).await;
+    assert_eq!(values(&recovered, true).await, vec![10, 20, 30, 40]);
+}
+
 #[tokio::test]
 async fn native_reuse_survives_repeated_compaction_deletes_and_updates() {
     // This integration executable owns its subscriber, including events from
@@ -176,6 +222,7 @@ async fn native_reuse_survives_repeated_compaction_deletes_and_updates() {
     let capture = Capture::default();
     tracing::subscriber::set_global_default(capture.clone()).unwrap();
     for key_entrypoint in [false, true] {
+        unreadable_index_fails_preparation(key_entrypoint, &capture).await;
         for stable_ids in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let uri = dir.path().to_str().unwrap();
