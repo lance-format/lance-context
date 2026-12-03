@@ -666,59 +666,34 @@ impl Service {
                 }
             }
             if !read_once {
-            // Pass 2: merge runs, refetch bodies in key order.
-            let mut pending: Option<SortKey> = None;
+            // Pass 2: merge runs, refetch bodies in key order. A producer task
+            // computes windows and fetches/gathers the next ones while the
+            // writer encodes and uploads the current batch. Each sent batch
+            // carries its source reservations, so apply_budget admission
+            // still bounds memory; the channel depth bounds look-ahead.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(WINDOW_PIPELINE_DEPTH);
+            let mut producer = AbortOnDrop(Some(tokio::spawn(produce_windows(
+                service.clone(),
+                frozen.clone(),
+                merge,
+                schema.clone(),
+                options.refetch_bytes,
+                tx,
+            ))));
             loop {
-                let mut window = Vec::<(u64, u32)>::new();
-                let mut records = BTreeMap::<u64, BatchMeta>::new();
-                let mut bytes = 0u64;
-                loop {
-                    let next = match pending.take() {
-                        Some(key) => Some(key),
-                        None => merge.next().map_err(external)?,
-                    };
-                    let Some(key) = next else { break };
-                    if !records.contains_key(&key.index) {
-                        let meta = frozen
-                            .segment
-                            .metas
-                            .get(&key.index)
-                            .cloned()
-                            .context("survivor metadata missing")
-                            .map_err(external)?;
-                        if !records.is_empty() && bytes + meta.body_bytes > options.refetch_bytes {
-                            pending = Some(key);
-                            break;
+                let Some(next) = rx.recv().await else {
+                    if let Some(handle) = producer.0.take() {
+                        if let Err(error) = handle.await {
+                            Err::<(), _>(external(anyhow::anyhow!("owner window producer failed: {error}")))?;
                         }
-                        bytes += meta.body_bytes;
-                        records.insert(key.index, meta);
                     }
-                    window.push((key.index, key.row));
-                }
-                if window.is_empty() {
                     break;
-                }
-                let mut start = 0;
-                while start < window.len() {
-                    let fetch_wall = Instant::now();
-                    let (fetched, admitted) = fetch_window_prefix(&service, &records, &window[start..])
-                        .await
-                        .map_err(external)?;
-                    service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_fetch_wall_us, elapsed_us(fetch_wall));
-                    let end = start + admitted;
-                    let gathered = Instant::now();
-                    let batch = gather(&schema, &fetched, &window[start..end]).map_err(external)?;
-                    {
-                        let mut metrics = service.shared.batch_metrics.lock().unwrap();
-                        metrics.add(|o| &mut o.write_gather_us, elapsed_us(gathered));
-                        metrics.observed.clustered_chunks += 1;
-                    }
-                    drop(fetched);
-                    start = end;
-                    let held = Instant::now();
-                    yield batch;
-                    service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_consumer_us, elapsed_us(held));
-                }
+                };
+                let (batch, fetched) = next.map_err(external)?;
+                let held = Instant::now();
+                yield batch;
+                drop(fetched);
+                service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_consumer_us, elapsed_us(held));
             }
             }
         };
@@ -858,6 +833,92 @@ impl Locate {
     }
 }
 
+type FetchedBodies = BTreeMap<u64, (Vec<RecordBatch>, MergeReservation)>;
+
+/// Gathered output batches the window producer may run ahead of the writer.
+const WINDOW_PIPELINE_DEPTH: usize = 2;
+
+/// Aborts the window producer when the survivor stream is dropped.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Windowed pass 2 producer: merge keys into windows of at most
+/// `refetch_bytes` distinct records, fetch admission-bounded prefixes and
+/// gather them in global key order. Each batch is sent with the reservations
+/// of its source bodies; the consumer drops them after the writer took it.
+async fn produce_windows(
+    service: Service,
+    frozen: Arc<Frozen>,
+    mut merge: KeyMerge,
+    schema: SchemaRef,
+    refetch_bytes: u64,
+    tx: tokio::sync::mpsc::Sender<Result<(RecordBatch, FetchedBodies)>>,
+) {
+    let result = async {
+        let mut pending: Option<SortKey> = None;
+        loop {
+            let mut window = Vec::<(u64, u32)>::new();
+            let mut records = BTreeMap::<u64, BatchMeta>::new();
+            let mut bytes = 0u64;
+            loop {
+                let next = match pending.take() {
+                    Some(key) => Some(key),
+                    None => merge.next()?,
+                };
+                let Some(key) = next else { break };
+                if !records.contains_key(&key.index) {
+                    let meta = frozen
+                        .segment
+                        .metas
+                        .get(&key.index)
+                        .cloned()
+                        .context("survivor metadata missing")?;
+                    if !records.is_empty() && bytes + meta.body_bytes > refetch_bytes {
+                        pending = Some(key);
+                        break;
+                    }
+                    bytes += meta.body_bytes;
+                    records.insert(key.index, meta);
+                }
+                window.push((key.index, key.row));
+            }
+            if window.is_empty() {
+                return anyhow::Ok(());
+            }
+            let mut start = 0;
+            while start < window.len() {
+                let fetch_wall = Instant::now();
+                let (fetched, admitted) =
+                    fetch_window_prefix(&service, &records, &window[start..]).await?;
+                service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_fetch_wall_us, elapsed_us(fetch_wall));
+                let end = start + admitted;
+                let gathered = Instant::now();
+                let batch = gather(&schema, &fetched, &window[start..end])?;
+                {
+                    let mut metrics = service.shared.batch_metrics.lock().unwrap();
+                    metrics.add(|o| &mut o.write_gather_us, elapsed_us(gathered));
+                    metrics.observed.clustered_chunks += 1;
+                }
+                start = end;
+                if tx.send(Ok((batch, fetched))).await.is_err() {
+                    // Consumer dropped the stream.
+                    return anyhow::Ok(());
+                }
+            }
+        }
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = tx.send(Err(error)).await;
+    }
+}
+
 async fn refetch_waiting(
     service: &Service,
     index: u64,
@@ -892,22 +953,21 @@ async fn fetch_window_prefix(
     }
     let mut held = BTreeMap::new();
     let mut fetched_bytes = 0;
-    // The first record may wait for admission (holding nothing); the rest
-    // are fetched concurrently and stop at the first admission refusal.
     let Some(&first) = order.first() else {
         return Ok((held, 0));
     };
-    let meta = records.get(&first).context("sorted source record missing")?;
-    fetched_bytes += meta.body_bytes;
-    held.insert(first, refetch_waiting(service, first, meta).await?);
+    // All records start concurrently without waiting and stop at the first
+    // admission refusal (in sorted order). If even the first record was
+    // refused, every other reservation is released and the first record
+    // alone waits for admission, holding nothing, as before.
     // Owned inputs only: the future must not borrow from the iterator, or the
-    // enclosing try_stream fails the higher-ranked Send/FnOnce bound.
-    let mut tail = Vec::with_capacity(order.len().saturating_sub(1));
-    for &index in &order[1..] {
+    // enclosing stream fails the higher-ranked Send/FnOnce bound.
+    let mut all = Vec::with_capacity(order.len());
+    for &index in &order {
         let meta = records.get(&index).context("sorted source record missing")?.clone();
-        tail.push((index, meta, service.clone()));
+        all.push((index, meta, service.clone()));
     }
-    let mut rest = futures::stream::iter(tail.into_iter().map(|(index, meta, service)| async move {
+    let mut rest = futures::stream::iter(all.into_iter().map(|(index, meta, service)| async move {
         let bytes = meta.body_bytes;
         let started = Instant::now();
         let fetched = service.try_refetch_bodies(index, meta).await?;
@@ -925,6 +985,12 @@ async fn fetch_window_prefix(
             }
             _ => refused = true,
         }
+    }
+    drop(rest);
+    if held.is_empty() {
+        let meta = records.get(&first).context("sorted source record missing")?;
+        fetched_bytes = meta.body_bytes;
+        held.insert(first, refetch_waiting(service, first, meta).await?);
     }
     // Admit the longest sorted prefix whose records were all fetched.
     let admitted = sorted
