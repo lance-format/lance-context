@@ -11,6 +11,7 @@ use lance::index::DatasetIndexExt;
 use lance::Dataset;
 use lance_context_core::{StorageBase, StorageBaseOptions};
 use lance_index::{scalar::ScalarIndexParams, IndexType};
+use lance_table::feature_flags::frag_reuse_with_stable_row_ids_enabled;
 use tracing::{field, span, Event, Metadata, Subscriber};
 
 #[derive(Debug, Default)]
@@ -241,7 +242,8 @@ async fn native_reuse_survives_repeated_compaction_deletes_and_updates() {
                 if round == 1 {
                     dataset.delete("id = 30").await.unwrap();
                 }
-                let metrics = compact_files(
+                let before_compaction = dataset.version().version;
+                let result = compact_files(
                     &mut dataset,
                     CompactionOptions {
                         target_rows_per_fragment: 1000,
@@ -251,8 +253,26 @@ async fn native_reuse_survives_repeated_compaction_deletes_and_updates() {
                     },
                     None,
                 )
-                .await
-                .unwrap();
+                .await;
+                if stable_ids && !frag_reuse_with_stable_row_ids_enabled() {
+                    // Lance 14 only permits this combination in debug builds.
+                    // Release must reject it without publishing a new manifest;
+                    // keep testing incremental updates after that rejection.
+                    let error = result.expect_err("unsupported stable-ID remapping must fail");
+                    assert!(
+                        matches!(&error, lance::Error::NotSupported { .. }),
+                        "{error}"
+                    );
+                    assert!(error.to_string().contains("stable row IDs"), "{error}");
+                    let fresh = Dataset::open(uri).await.unwrap();
+                    assert_eq!(fresh.version().version, before_compaction);
+                    assert_eq!(values(&fresh, true).await, retained.last().unwrap().1);
+                    assert_eq!(values(&fresh, false).await, retained.last().unwrap().1);
+                    println!("key={key_entrypoint} stable-ID deferred remapping rejected without publication");
+                    dataset = fresh;
+                    break;
+                }
+                let metrics = result.unwrap();
                 assert_eq!(metrics.fragments_removed, 2);
                 assert_eq!(metrics.fragments_added, 1);
                 write(
