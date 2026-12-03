@@ -25,11 +25,12 @@
 //! their survivors is selected, so recovery replays and rebuilds the lists.
 use super::*;
 use datafusion_common::arrow::compute::interleave_record_batch;
+use arrow_array::Array as _;
 use datafusion_common::DataFusionError;
 use datafusion_physical_plan::{stream::RecordBatchStreamAdapter, SendableRecordBatchStream};
 use std::{
     collections::BTreeMap,
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -176,7 +177,7 @@ impl WriteBatch {
         self.active.ram.push(survivors);
         if self.active.ram_bytes >= self.options.spill_bytes {
             if let Some(dir) = &self.dir {
-                let file = spill(dir, &self.active.ram)?;
+                let file = spill_survivors(dir, &self.active.ram)?;
                 self.active.ram = Vec::new();
                 self.active.ram_bytes = 0;
                 self.active.spilled.push(file);
@@ -245,166 +246,235 @@ impl WriteBatch {
     }
 }
 
-/// Compact little-endian spill encoding. Spill files are transient: the spill
-/// directory is cleared on `WriteBatch::open` and every file is removed when
-/// its owner drops, so no on-disk format compatibility is required.
-trait SpillCodec: Sized {
-    fn encode(&self, out: &mut impl Write) -> Result<()>;
-    /// `None` on a clean end of file at a record boundary.
-    fn decode(input: &mut impl Read) -> Result<Option<Self>>;
-}
-
-fn put_bytes(out: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    out.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
-    out.write_all(bytes)?;
-    Ok(())
-}
-
-fn get_u32(input: &mut impl Read) -> Result<u32> {
-    let mut buf = [0u8; 4];
-    input.read_exact(&mut buf)?;
-    Ok(u32::from_le_bytes(buf))
-}
-
-fn get_u64(input: &mut impl Read) -> Result<u64> {
-    let mut buf = [0u8; 8];
-    input.read_exact(&mut buf)?;
-    Ok(u64::from_le_bytes(buf))
-}
-
-/// Read the leading u64 of a record, or `None` at a clean end of file.
-fn first_u64(input: &mut impl Read) -> Result<Option<u64>> {
-    let mut buf = [0u8; 8];
-    let mut filled = 0;
-    while filled < buf.len() {
-        match input.read(&mut buf[filled..]) {
-            Ok(0) if filled == 0 => return Ok(None),
-            Ok(0) => anyhow::bail!("truncated spill record"),
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(Some(u64::from_le_bytes(buf)))
-}
-
-fn get_bytes(input: &mut impl Read) -> Result<Vec<u8>> {
-    let len = get_u32(input)? as usize;
-    let mut buf = vec![0u8; len];
-    input.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
-fn get_string(input: &mut impl Read) -> Result<String> {
-    Ok(String::from_utf8(get_bytes(input)?)?)
-}
-
-impl SpillCodec for Survivors {
-    fn encode(&self, out: &mut impl Write) -> Result<()> {
-        out.write_all(&self.index.to_le_bytes())?;
-        put_bytes(out, &serde_json::to_vec(&self.meta)?)?;
-        out.write_all(&u32::try_from(self.rows.len())?.to_le_bytes())?;
-        for row in &self.rows {
-            out.write_all(&row.to_le_bytes())?;
-        }
-        out.write_all(&u32::try_from(self.keys.len())?.to_le_bytes())?;
-        for (routing, id) in &self.keys {
-            put_bytes(out, routing.as_bytes())?;
-            put_bytes(out, id.as_bytes())?;
-        }
-        Ok(())
-    }
-    fn decode(input: &mut impl Read) -> Result<Option<Self>> {
-        let Some(index) = first_u64(input)? else {
-            return Ok(None);
-        };
-        let meta = serde_json::from_slice(&get_bytes(input)?)?;
-        let n = get_u32(input)? as usize;
-        let mut rows = Vec::with_capacity(n);
-        for _ in 0..n {
-            rows.push(get_u32(input)?);
-        }
-        let n = get_u32(input)? as usize;
-        let mut keys = Vec::with_capacity(n);
-        for _ in 0..n {
-            let routing = get_string(input)?;
-            let id = get_string(input)?;
-            keys.push((routing, id));
-        }
-        Ok(Some(Self {
-            index,
-            meta,
-            rows,
-            keys,
-        }))
-    }
-}
-
-impl SpillCodec for SortKey {
-    fn encode(&self, out: &mut impl Write) -> Result<()> {
-        out.write_all(&self.index.to_le_bytes())?;
-        out.write_all(&self.row.to_le_bytes())?;
-        put_bytes(out, self.routing.as_bytes())?;
-        put_bytes(out, self.id.as_bytes())?;
-        Ok(())
-    }
-    fn decode(input: &mut impl Read) -> Result<Option<Self>> {
-        let Some(index) = first_u64(input)? else {
-            return Ok(None);
-        };
-        let row = get_u32(input)?;
-        let routing = get_string(input)?;
-        let id = get_string(input)?;
-        Ok(Some(Self {
-            routing,
-            id,
-            index,
-            row,
-        }))
-    }
-}
+// Spill files are Arrow IPC files. They are transient: the spill directory is
+// cleared on `WriteBatch::open` and every file is removed when its owner
+// drops, so no on-disk format compatibility is required.
 
 const SPILL_IO_BUFFER: usize = 1 << 20;
+
+/// Rows per Arrow batch in a spill file; bounds per-run merge memory.
+const SPILL_BATCH_ROWS: usize = 8192;
 
 /// Concurrent pass-1 spill file reads (each on a blocking thread).
 const SPILL_READ_PARALLELISM: usize = 8;
 
-fn spill<T: SpillCodec>(dir: &Path, entries: &[T]) -> Result<SpillFile> {
-    let path = dir.join(format!("{}.bin", Uuid::new_v4()));
+/// One row per survivor row. `meta` (JSON `BatchMeta`) is non-null exactly on
+/// the first row of each `Survivors` entry and marks entry boundaries.
+/// `routing`/`id` are null when keys were not captured at apply time.
+fn survivor_schema() -> arrow_schema::SchemaRef {
+    use arrow_schema::{DataType, Field, Schema};
+    Arc::new(Schema::new(vec![
+        Field::new("index", DataType::UInt64, false),
+        Field::new("row", DataType::UInt32, false),
+        Field::new("routing", DataType::Utf8, true),
+        Field::new("id", DataType::Utf8, true),
+        Field::new("meta", DataType::Binary, true),
+    ]))
+}
+
+fn run_schema() -> arrow_schema::SchemaRef {
+    use arrow_schema::{DataType, Field, Schema};
+    Arc::new(Schema::new(vec![
+        Field::new("routing", DataType::Utf8, false),
+        Field::new("id", DataType::Utf8, false),
+        Field::new("index", DataType::UInt64, false),
+        Field::new("row", DataType::UInt32, false),
+    ]))
+}
+
+/// Write `batches` to a new IPC file in `dir`, fsynced.
+fn write_ipc(
+    dir: &Path,
+    schema: &arrow_schema::SchemaRef,
+    batches: impl IntoIterator<Item = Result<RecordBatch>>,
+) -> Result<SpillFile> {
+    let path = dir.join(format!("{}.arrow", Uuid::new_v4()));
     let file = std::fs::File::create(&path)
         .with_context(|| format!("create write batch spill {}", path.display()))?;
     // Own the path before writing so an error still removes a partial file.
     let mut owned = SpillFile { path, bytes: 0 };
-    let mut writer = BufWriter::with_capacity(SPILL_IO_BUFFER, file);
-    for entry in entries {
-        entry.encode(&mut writer)?;
+    let mut writer = arrow_ipc::writer::FileWriter::try_new(
+        BufWriter::with_capacity(SPILL_IO_BUFFER, file),
+        schema.as_ref(),
+    )?;
+    for batch in batches {
+        writer.write(&batch?)?;
     }
-    let file = writer.into_inner().map_err(|e| e.into_error())?;
+    writer.finish()?;
+    let file = writer
+        .into_inner()?
+        .into_inner()
+        .map_err(|e| e.into_error())?;
     file.sync_data()?;
     owned.bytes = file.metadata()?.len();
     Ok(owned)
 }
 
-fn read_spill(path: &Path) -> Result<Vec<Survivors>> {
-    let mut reader = BufReader::with_capacity(
-        SPILL_IO_BUFFER,
-        std::fs::File::open(path)
-            .with_context(|| format!("open write batch spill {}", path.display()))?,
-    );
-    let mut out = Vec::new();
-    while let Some(entry) = Survivors::decode(&mut reader)? {
-        out.push(entry);
-    }
-    Ok(out)
+fn open_ipc(
+    path: &Path,
+) -> Result<arrow_ipc::reader::FileReader<BufReader<std::fs::File>>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("open write batch spill {}", path.display()))?;
+    Ok(arrow_ipc::reader::FileReader::try_new(
+        BufReader::with_capacity(SPILL_IO_BUFFER, file),
+        None,
+    )?)
 }
 
-/// Push every survivor with captured keys into `runs` (moving the key
-/// strings, no clones) and count it in `seen`. Returns the survivors whose
-/// keys were not captured; the caller refetches their bodies.
-fn push_captured(
+fn spill_survivors(dir: &Path, entries: &[Survivors]) -> Result<SpillFile> {
+    use arrow_array::builder::{BinaryBuilder, StringBuilder, UInt32Builder, UInt64Builder};
+    let schema = survivor_schema();
+    let mut batches = Vec::new();
+    let mut index = UInt64Builder::new();
+    let mut row = UInt32Builder::new();
+    let mut routing = StringBuilder::new();
+    let mut id = StringBuilder::new();
+    let mut meta = BinaryBuilder::new();
+    let mut pending = 0usize;
+    for entry in entries {
+        // Empty entries are skipped by pass 1 and carry no meta.
+        if entry.rows.is_empty() {
+            continue;
+        }
+        let captured = entry.keys.len() == entry.rows.len();
+        let blob = serde_json::to_vec(&entry.meta)?;
+        for (at, &r) in entry.rows.iter().enumerate() {
+            index.append_value(entry.index);
+            row.append_value(r);
+            if captured {
+                routing.append_value(&entry.keys[at].0);
+                id.append_value(&entry.keys[at].1);
+            } else {
+                routing.append_null();
+                id.append_null();
+            }
+            if at == 0 {
+                meta.append_value(&blob);
+            } else {
+                meta.append_null();
+            }
+        }
+        pending += entry.rows.len();
+        if pending >= SPILL_BATCH_ROWS {
+            pending = 0;
+            batches.push(RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(index.finish()),
+                    Arc::new(row.finish()),
+                    Arc::new(routing.finish()),
+                    Arc::new(id.finish()),
+                    Arc::new(meta.finish()),
+                ],
+            )?);
+        }
+    }
+    if pending > 0 {
+        batches.push(RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(index.finish()),
+                Arc::new(row.finish()),
+                Arc::new(routing.finish()),
+                Arc::new(id.finish()),
+                Arc::new(meta.finish()),
+            ],
+        )?);
+    }
+    write_ipc(dir, &schema, batches.into_iter().map(Ok))
+}
+
+fn read_spill(path: &Path) -> Result<Vec<RecordBatch>> {
+    Ok(open_ipc(path)?.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+fn spill_run(dir: &Path, run: &[SortKey]) -> Result<SpillFile> {
+    use arrow_array::{StringArray, UInt32Array, UInt64Array};
+    let schema = run_schema();
+    let batches = run.chunks(SPILL_BATCH_ROWS).map(|chunk| {
+        Ok(RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    chunk.iter().map(|k| k.routing.as_str()),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    chunk.iter().map(|k| k.id.as_str()),
+                )),
+                Arc::new(UInt64Array::from_iter_values(chunk.iter().map(|k| k.index))),
+                Arc::new(UInt32Array::from_iter_values(chunk.iter().map(|k| k.row))),
+            ],
+        )?)
+    });
+    write_ipc(dir, &schema, batches)
+}
+
+fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<T>())
+        .with_context(|| format!("spill column {name} missing or mistyped"))
+}
+
+/// Push every survivor row with captured keys from spill batches into
+/// `runs` and count it in `seen`, reading straight from the column arrays.
+/// Returns the entries whose keys were not captured; the caller refetches
+/// their bodies.
+fn push_spilled(
     runs: &mut KeyRuns,
     seen: &mut BTreeMap<u64, u32>,
-    entries: Vec<Survivors>,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<Survivors>> {
+    use arrow_array::{BinaryArray, StringArray, UInt32Array, UInt64Array};
+    let mut missing = Vec::<Survivors>::new();
+    // True while the current entry (started by a non-null meta) lacks keys.
+    let mut uncaptured = false;
+    for batch in &batches {
+        let index = column::<UInt64Array>(batch, "index")?;
+        let row = column::<UInt32Array>(batch, "row")?;
+        let routing = column::<StringArray>(batch, "routing")?;
+        let id = column::<StringArray>(batch, "id")?;
+        let meta = column::<BinaryArray>(batch, "meta")?;
+        for at in 0..batch.num_rows() {
+            let i = index.value(at);
+            let r = row.value(at);
+            if meta.is_valid(at) {
+                uncaptured = routing.is_null(at);
+                if uncaptured {
+                    missing.push(Survivors {
+                        index: i,
+                        meta: serde_json::from_slice(meta.value(at))?,
+                        rows: Vec::new(),
+                        keys: Vec::new(),
+                    });
+                }
+            }
+            if uncaptured {
+                missing
+                    .last_mut()
+                    .context("spill row precedes its entry")?
+                    .rows
+                    .push(r);
+                continue;
+            }
+            runs.push(SortKey {
+                routing: routing.value(at).to_owned(),
+                id: id.value(at).to_owned(),
+                index: i,
+                row: r,
+            })?;
+            *seen.entry(i).or_default() += 1;
+        }
+    }
+    Ok(missing)
+}
+
+/// Same as `push_spilled` for in-RAM survivors (strings cloned once, the
+/// frozen batch is shared).
+fn push_ram(
+    runs: &mut KeyRuns,
+    seen: &mut BTreeMap<u64, u32>,
+    entries: &[Survivors],
 ) -> Result<Vec<Survivors>> {
     let mut missing = Vec::new();
     for survivors in entries {
@@ -412,34 +482,34 @@ fn push_captured(
             continue;
         }
         if survivors.keys.len() != survivors.rows.len() {
-            missing.push(survivors);
+            missing.push(survivors.clone());
             continue;
         }
-        let index = survivors.index;
-        let count = survivors.rows.len() as u32;
-        for (row, (routing, id)) in survivors.rows.into_iter().zip(survivors.keys) {
+        for (&row, (routing, id)) in survivors.rows.iter().zip(&survivors.keys) {
             runs.push(SortKey {
-                routing,
-                id,
-                index,
+                routing: routing.clone(),
+                id: id.clone(),
+                index: survivors.index,
                 row,
             })?;
         }
-        *seen.entry(index).or_default() += count;
+        *seen.entry(survivors.index).or_default() += survivors.rows.len() as u32;
     }
     Ok(missing)
 }
 
-/// Run `push_captured` on a blocking thread so key run spill writes never
-/// stall the async executor. `runs` and `seen` move in and back out.
-async fn push_captured_blocking(
+/// Run a key push on a blocking thread so key run spill writes never stall
+/// the async executor. `runs` and `seen` move in and back out.
+async fn push_blocking(
     runs: KeyRuns,
     seen: BTreeMap<u64, u32>,
-    entries: Vec<Survivors>,
+    push: impl FnOnce(&mut KeyRuns, &mut BTreeMap<u64, u32>) -> Result<Vec<Survivors>>
+        + Send
+        + 'static,
 ) -> Result<(KeyRuns, BTreeMap<u64, u32>, Vec<Survivors>)> {
     tokio::task::spawn_blocking(move || {
         let (mut runs, mut seen) = (runs, seen);
-        let missing = push_captured(&mut runs, &mut seen, entries)?;
+        let missing = push(&mut runs, &mut seen)?;
         anyhow::Ok((runs, seen, missing))
     })
     .await
@@ -723,12 +793,17 @@ impl Service {
                 .buffer_unordered(SPILL_READ_PARALLELISM);
                 while let Some(entries) = reads.next().await {
                     let entries = entries.map_err(external)?;
-                    let (r, s, m) = push_captured_blocking(runs, seen, entries).await.map_err(external)?;
+                    let (r, s, m) = push_blocking(runs, seen, move |runs, seen| push_spilled(runs, seen, entries))
+                        .await
+                        .map_err(external)?;
                     runs = r;
                     seen = s;
                     missing.extend(m);
                 }
-                let (r, s, m) = push_captured_blocking(runs, seen, frozen.segment.ram.clone()).await.map_err(external)?;
+                let ram_frozen = frozen.clone();
+                let (r, s, m) = push_blocking(runs, seen, move |runs, seen| push_ram(runs, seen, &ram_frozen.segment.ram))
+                    .await
+                    .map_err(external)?;
                 runs = r;
                 seen = s;
                 missing.extend(m);
@@ -923,7 +998,7 @@ impl KeyRuns {
                 let mut run = std::mem::take(&mut self.current);
                 self.current_bytes = 0;
                 run.sort_unstable();
-                self.files.push(spill(dir, &run)?);
+                self.files.push(spill_run(dir, &run)?);
             }
         }
         Ok(())
@@ -932,12 +1007,10 @@ impl KeyRuns {
         self.current.sort_unstable();
         let mut sources = Vec::with_capacity(self.files.len() + 1);
         for file in &self.files {
-            let reader = BufReader::with_capacity(
-                SPILL_IO_BUFFER,
-                std::fs::File::open(&file.path)
-                    .with_context(|| format!("open key run {}", file.path.display()))?,
-            );
-            sources.push(RunSource::File(reader));
+            sources.push(RunSource::File {
+                reader: open_ipc(&file.path)?,
+                cursor: None,
+            });
         }
         sources.push(RunSource::Ram(
             std::mem::take(&mut self.current).into_iter(),
@@ -955,8 +1028,47 @@ impl KeyRuns {
 }
 
 enum RunSource {
-    File(BufReader<std::fs::File>),
+    /// A spilled run: IPC batches read one at a time, a cursor over the
+    /// current batch's column arrays.
+    File {
+        reader: arrow_ipc::reader::FileReader<BufReader<std::fs::File>>,
+        cursor: Option<RunCursor>,
+    },
     Ram(std::vec::IntoIter<SortKey>),
+}
+
+/// Position in one spilled run batch.
+struct RunCursor {
+    routing: arrow_array::StringArray,
+    id: arrow_array::StringArray,
+    index: arrow_array::UInt64Array,
+    row: arrow_array::UInt32Array,
+    at: usize,
+}
+impl RunCursor {
+    fn new(batch: RecordBatch) -> Result<Self> {
+        Ok(Self {
+            routing: column::<arrow_array::StringArray>(&batch, "routing")?.clone(),
+            id: column::<arrow_array::StringArray>(&batch, "id")?.clone(),
+            index: column::<arrow_array::UInt64Array>(&batch, "index")?.clone(),
+            row: column::<arrow_array::UInt32Array>(&batch, "row")?.clone(),
+            at: 0,
+        })
+    }
+    /// The next key; strings are allocated only for the emitted SortKey.
+    fn next(&mut self) -> Option<SortKey> {
+        if self.at >= self.index.len() {
+            return None;
+        }
+        let at = self.at;
+        self.at += 1;
+        Some(SortKey {
+            routing: self.routing.value(at).to_owned(),
+            id: self.id.value(at).to_owned(),
+            index: self.index.value(at),
+            row: self.row.value(at),
+        })
+    }
 }
 
 /// K-way merge of sorted runs; run files are removed when it drops.
@@ -968,7 +1080,20 @@ struct KeyMerge {
 impl KeyMerge {
     fn refill(&mut self, at: usize) -> Result<()> {
         let next = match &mut self.sources[at] {
-            RunSource::File(reader) => SortKey::decode(reader)?,
+            RunSource::File { reader, cursor } => loop {
+                if let Some(c) = cursor {
+                    if let Some(key) = c.next() {
+                        break Some(key);
+                    }
+                }
+                match reader.next() {
+                    Some(batch) => *cursor = Some(RunCursor::new(batch?)?),
+                    None => {
+                        *cursor = None;
+                        break None;
+                    }
+                }
+            },
             RunSource::Ram(keys) => keys.next(),
         };
         if let Some(key) = next {
