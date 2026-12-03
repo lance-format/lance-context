@@ -343,7 +343,7 @@ async fn build(
     let id = fragment.id;
     let path = global().dir.as_ref().map(|dir| persist_path(dir, uri, id, fp));
     if let Some(path) = &path {
-        if let Ok(bytes) = tokio::fs::read(path).await {
+        if let Ok(bytes) = std::fs::read(path) {
             if let Some(filter) = BlockedBloom::decode(&bytes, fp) {
                 return Ok(filter);
             }
@@ -391,14 +391,13 @@ async fn build(
     if let Some(path) = &path {
         let bytes = filter.encode(fp);
         let tmp = path.with_extension("tmp");
-        let persisted = async {
+        let persisted = (|| -> std::io::Result<()> {
             if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+                std::fs::create_dir_all(parent)?;
             }
-            tokio::fs::write(&tmp, &bytes).await?;
-            tokio::fs::rename(&tmp, path).await
-        }
-        .await;
+            std::fs::write(&tmp, &bytes)?;
+            std::fs::rename(&tmp, path)
+        })();
         if let Err(error) = persisted {
             eprintln!("lookup fragment filter persist failed at {}: {error}", path.display());
         }
