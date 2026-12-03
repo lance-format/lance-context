@@ -141,6 +141,14 @@ pub struct Config {
 }
 
 #[derive(Default)]
+const RAM_SHARDS: usize = 64;
+/// RocksDB keys per multi_get call; misses are probed in parallel chunks.
+const DISK_PROBE_CHUNK: usize = 4096;
+
+fn shard_of(key: &Key) -> usize {
+    (*key as usize) % RAM_SHARDS
+}
+
 struct Ram {
     map: HashMap<Key, ()>,
     order: VecDeque<Key>,
@@ -151,7 +159,9 @@ pub struct AppliedKeyCache {
     /// Applied keys per shard awaiting a selected-body proof, in WAL order.
     staged: Mutex<std::collections::BTreeMap<u32, VecDeque<(u64, Vec<Key>)>>>,
     scopes: std::collections::BTreeMap<u32, (Scope, [u8; 16])>,
-    ram: Mutex<Ram>,
+    /// RAM tier split into RAM_SHARDS independently locked LRU shards so
+    /// concurrent send preparers do not serialize on one mutex.
+    ram: Vec<Mutex<Ram>>,
     #[cfg(feature = "applied-key-cache")]
     disk: Option<rocksdb::DB>,
     metrics: CacheMetrics,
@@ -314,7 +324,7 @@ impl AppliedKeyCache {
             capacity: config.ram_keys,
             staged: Mutex::default(),
             scopes,
-            ram: Mutex::default(),
+            ram: (0..RAM_SHARDS).map(|_| Mutex::default()).collect(),
             #[cfg(feature = "applied-key-cache")]
             disk,
             metrics: CacheMetrics::default(),
@@ -404,25 +414,35 @@ impl AppliedKeyCache {
         };
         counter.fetch_add(keys.len() as u64, Relaxed);
         {
-            let mut ram = self.ram.lock().unwrap();
+            let per_shard = (self.capacity / RAM_SHARDS).max(1);
+            let mut by_shard: Vec<Vec<Key>> = vec![Vec::new(); RAM_SHARDS];
             for &key in keys {
-                if ram.map.insert(key, ()).is_none() {
-                    ram.order.push_back(key);
-                }
+                by_shard[shard_of(&key)].push(key);
             }
             let mut evicted = 0;
-            while ram.map.len() > self.capacity {
-                let Some(old) = ram.order.pop_front() else {
-                    break;
-                };
-                if ram.map.remove(&old).is_some() {
-                    evicted += 1;
+            for (shard, shard_keys) in by_shard.into_iter().enumerate() {
+                if shard_keys.is_empty() {
+                    continue;
                 }
-            }
-            // Removed keys leave stale order slots; compact occasionally.
-            if ram.order.len() > self.capacity.saturating_mul(2) {
-                let Ram { map, order } = &mut *ram;
-                order.retain(|key| map.contains_key(key));
+                let mut ram = self.ram[shard].lock().unwrap();
+                for key in shard_keys {
+                    if ram.map.insert(key, ()).is_none() {
+                        ram.order.push_back(key);
+                    }
+                }
+                while ram.map.len() > per_shard {
+                    let Some(old) = ram.order.pop_front() else {
+                        break;
+                    };
+                    if ram.map.remove(&old).is_some() {
+                        evicted += 1;
+                    }
+                }
+                // Removed keys leave stale order slots; compact occasionally.
+                if ram.order.len() > per_shard.saturating_mul(2) {
+                    let Ram { map, order } = &mut *ram;
+                    order.retain(|key| map.contains_key(key));
+                }
             }
             self.metrics.evictions.fetch_add(evicted, Relaxed);
         }
@@ -640,11 +660,8 @@ impl AppliedKeyCache {
         self.metrics
             .removed_rejected
             .fetch_add(keys.len() as u64, Relaxed);
-        {
-            let mut ram = self.ram.lock().unwrap();
-            for key in keys {
-                ram.map.remove(key);
-            }
+        for key in keys {
+            self.ram[shard_of(key)].lock().unwrap().map.remove(key);
         }
         #[cfg(feature = "applied-key-cache")]
         if let Some(db) = &self.disk {
@@ -660,12 +677,10 @@ impl AppliedKeyCache {
     /// Per-key membership. Blocking when the disk tier is enabled; call from
     /// a blocking context.
     pub fn contains_many(&self, keys: &[Key]) -> Result<Vec<bool>> {
-        let mut found = {
-            let ram = self.ram.lock().unwrap();
-            keys.iter()
-                .map(|key| ram.map.contains_key(key))
-                .collect::<Vec<_>>()
-        };
+        let mut found: Vec<bool> = keys
+            .iter()
+            .map(|key| self.ram[shard_of(key)].lock().unwrap().map.contains_key(key))
+            .collect();
         let ram_hits = found.iter().filter(|hit| **hit).count() as u64;
         self.metrics.ram_hits.fetch_add(ram_hits, Relaxed);
         #[allow(unused_mut)]
@@ -674,9 +689,31 @@ impl AppliedKeyCache {
         if let Some(db) = &self.disk {
             let missing: Vec<usize> = (0..keys.len()).filter(|&i| !found[i]).collect();
             if !missing.is_empty() {
-                let lookups = db.multi_get(missing.iter().map(|&i| keys[i].to_be_bytes()));
-                for (&i, value) in missing.iter().zip(lookups) {
-                    if value?.is_some() {
+                // Probe RocksDB in parallel chunks: one multi_get per chunk
+                // on scoped threads, so a large miss set uses several cores
+                // and PVC queue depth instead of one serial batch.
+                let hits: Vec<Result<Vec<usize>>> = std::thread::scope(|scope| {
+                    missing
+                        .chunks(DISK_PROBE_CHUNK)
+                        .map(|chunk| {
+                            scope.spawn(move || -> Result<Vec<usize>> {
+                                let lookups = db.multi_get(chunk.iter().map(|&i| keys[i].to_be_bytes()));
+                                let mut hit = Vec::new();
+                                for (&i, value) in chunk.iter().zip(lookups) {
+                                    if value?.is_some() {
+                                        hit.push(i);
+                                    }
+                                }
+                                Ok(hit)
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|h| h.join().map_err(|_| anyhow::anyhow!("applied-key disk probe panicked"))?)
+                        .collect()
+                });
+                for chunk in hits {
+                    for i in chunk? {
                         found[i] = true;
                         disk_hits += 1;
                     }
@@ -705,7 +742,7 @@ impl AppliedKeyCache {
             disk_hits: m.disk_hits.load(Relaxed),
             misses: m.misses.load(Relaxed),
             evictions: m.evictions.load(Relaxed),
-            ram_keys: self.ram.lock().unwrap().map.len() as u64,
+            ram_keys: self.ram.iter().map(|s| s.lock().unwrap().map.len() as u64).sum(),
             disk_enabled: self.disk_enabled(),
             warm_rows: m.warm_rows.load(Relaxed),
             warm_bytes: m.warm_bytes.load(Relaxed),
