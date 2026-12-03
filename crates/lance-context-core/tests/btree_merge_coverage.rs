@@ -11,6 +11,7 @@ use lance::Dataset;
 use lance_file::writer::FileWriterOptions;
 use lance_index::{scalar::ScalarIndexParams, IndexType};
 use lance_io::utils::CachedFileSize;
+use lance_table::feature_flags::{can_write_dataset, FLAG_UNSTABLE_DATA_OVERLAY_FILES};
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{DataFile, IndexMetadata};
 use roaring::RoaringBitmap;
@@ -169,11 +170,48 @@ async fn ids(dataset: &Dataset, value: i32, indexed: bool) -> Vec<i32> {
     result
 }
 
+async fn unsupported_overlay_rejects_index_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dataset = table(dir.path().to_str().unwrap()).await;
+    let source = stage(&mut dataset, false).await;
+    // The raw transaction constructs an overlay manifest even when a release
+    // client cannot subsequently write it. Publishing index pages must retain
+    // that capability gate, after the coverage validation succeeds.
+    let mut dataset = overlay(dataset).await;
+    let before = dataset.version().version;
+    let merged = dataset.merge_existing_index_segments(source).await.unwrap();
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 1]))
+    );
+    let error = dataset
+        .commit_existing_index_segments("val_idx", "val", vec![merged])
+        .await
+        .expect_err("unsupported overlay datasets must reject index publication");
+    assert!(
+        matches!(error, lance::Error::NotSupported { .. }),
+        "{error}"
+    );
+    assert_eq!(dataset.version().version, before);
+    assert_eq!(dataset.latest_version_id().await.unwrap(), before);
+    println!("unsupported overlay publication rejected without advancing the manifest");
+}
+
 #[tokio::test]
 async fn merging_keeps_stale_values_off_the_index_path() {
+    let overlays_enabled = can_write_dataset(FLAG_UNSTABLE_DATA_OVERLAY_FILES);
+    if !overlays_enabled {
+        unsupported_overlay_rejects_index_publication().await;
+    }
+    let mut cases = 0;
     for registered in [false, true] {
         for compact in [false, true] {
             for change in ["overlay", "replace", "restore_overlay", "restore_delete"] {
+                // Debug enables overlays; release can exercise the same cases
+                // with LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES explicitly set.
+                if !overlays_enabled && matches!(change, "overlay" | "restore_overlay") {
+                    continue;
+                }
                 let dir = tempfile::tempdir().unwrap();
                 let mut dataset = table(dir.path().to_str().unwrap()).await;
                 let before_change = dataset.version().version;
@@ -256,7 +294,9 @@ async fn merging_keeps_stale_values_off_the_index_path() {
                         "registered={registered} compact={compact} change={change} value={value}"
                     );
                 }
+                cases += 1;
             }
         }
     }
+    println!("validated {cases} coverage cases; overlays_enabled={overlays_enabled}");
 }
