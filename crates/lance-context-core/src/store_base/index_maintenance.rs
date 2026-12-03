@@ -2,10 +2,7 @@
 
 use super::*;
 use chrono::SubsecRound;
-use lance::index::optimize::{
-    commit_optimize_indices, plan_optimize_indices, IndexSegmentResult, OptimizeIndexTask,
-};
-use lance::index::DatasetIndexInternalExt;
+use lance::index::optimize::{commit_optimize_indices, plan_optimize_indices, IndexSegmentResult};
 use lance_index::optimize::OptimizeOptions;
 use lance_table::format::{Fragment, IndexMetadata};
 
@@ -114,16 +111,14 @@ fn reusable_btree(dataset: &Dataset, fields: &[i32], segments: &[IndexMetadata])
         })
 }
 
-/// RocketKeep's key-index builder generalized to any named scalar index.
-/// Both the key wrapper and Lance's multi-index plan use this file builder;
-/// their existing publishers retain responsibility for validating and committing.
+/// Prepare the key index with the same native optimizer as multi-index maintenance.
+/// Missing or incompatible indexes still need a replacement build.
 pub(super) async fn prepare_scalar_index(
     dataset: &Dataset,
     column: &str,
     name: &str,
     kind: IndexType,
     existing: &[IndexMetadata],
-    planned_fragments: Option<&[u32]>,
 ) -> LanceResult<Option<IndexMetadata>> {
     let mut snapshot = dataset.clone();
     let field = snapshot
@@ -131,53 +126,13 @@ pub(super) async fn prepare_scalar_index(
         .field(column)
         .ok_or_else(|| LanceError::invalid_input("configured index column is missing"))?;
     if matches!(kind, IndexType::BTree) && reusable_btree(&snapshot, &[field.id], existing) {
-        let fragments = match planned_fragments {
-            Some(fragments) => fragments.to_vec(),
-            None => snapshot
-                .unindexed_fragments(name)
-                .await?
-                .iter()
-                .map(|fragment| {
-                    u32::try_from(fragment.id).map_err(|_| {
-                        LanceError::invalid_input("index fragment id exceeds row-address range")
-                    })
-                })
-                .collect::<LanceResult<Vec<_>>>()?,
-        };
-        if fragments.is_empty() && existing.len() == 1 {
-            return Ok(None);
+        let mut results = prepare_index_results(dataset, vec![name.to_owned()]).await?;
+        if results.len() > 1 {
+            return Err(LanceError::invalid_input(
+                "unbounded key-index optimization produced multiple segments",
+            ));
         }
-        let mut segments = existing.to_vec();
-        if !fragments.is_empty() {
-            segments.push(
-                snapshot
-                    .create_index_builder(
-                        &[column],
-                        IndexType::BTree,
-                        &ScalarIndexParams::default(),
-                    )
-                    .name(name.to_owned())
-                    .replace(true)
-                    .fragments(fragments)
-                    .execute_uncommitted()
-                    .await?,
-            );
-        }
-        let index = snapshot.merge_existing_index_segments(segments).await?;
-        // Never publish partial reuse: index-only readers would omit rows.
-        let covered = snapshot.manifest().fragments.iter().all(|fragment| {
-            u32::try_from(fragment.id).ok().is_some_and(|id| {
-                index
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| bitmap.contains(id))
-            })
-        });
-        if covered {
-            return Ok(Some(index));
-        }
-        warn!(index = %name, version = snapshot.version().version,
-            "BTree segment reuse cannot cover the snapshot; rebuilding this index");
+        return Ok(results.pop().map(|result| result.segment));
     }
     Ok(Some(
         snapshot
@@ -189,35 +144,57 @@ pub(super) async fn prepare_scalar_index(
     ))
 }
 
-async fn prepare_index_task(
+async fn prepare_index_results(
     dataset: &Dataset,
-    task: &OptimizeIndexTask,
-) -> LanceResult<Option<IndexSegmentResult>> {
-    if !reusable_btree(dataset, &task.reference.fields, &task.old_segments) {
-        return task.execute(dataset).await;
+    names: Vec<String>,
+) -> LanceResult<Vec<IndexSegmentResult>> {
+    let options = OptimizeOptions::merge(usize::MAX).index_names(names);
+    let plan = plan_optimize_indices(dataset, &options).await?;
+    let mut built = Vec::with_capacity(plan.tasks.len());
+    for task in &plan.tasks {
+        // Keep the native incremental path: it merges sorted index pages with
+        // only the unindexed data, applying the reader's row-address remapping.
+        // Direct segment merge can instead withdraw appended coverage after a
+        // compaction when its merged segment retained an older build version.
+        built.extend(task.execute(dataset).await?);
     }
-    let column = dataset.schema().field_path(task.reference.fields[0])?;
-    let index = prepare_scalar_index(
-        dataset,
-        &column,
-        &task.reference.name,
-        IndexType::BTree,
-        &task.old_segments,
-        Some(&task.fragments),
-    )
-    .await?;
-    Ok(index.map(|segment| IndexSegmentResult {
-        plan_id: task.plan_id,
-        read_version: task.read_version,
-        group: task.group,
-        segment,
-        replaces: task.old_segments.iter().map(|index| index.uuid).collect(),
-    }))
+    let mut results = Vec::with_capacity(plan.merges.len());
+    for merge in &plan.merges {
+        results.extend(merge.execute(dataset, &built).await?);
+    }
+    for result in &mut results {
+        let index = &result.segment;
+        if !reusable_btree(dataset, &index.fields, std::slice::from_ref(index)) {
+            continue;
+        }
+        // These plans are unbounded and merge every segment of each named index.
+        // Keep the complete-snapshot guard for index-only readers.
+        let covered = dataset.manifest().fragments.iter().all(|fragment| {
+            u32::try_from(fragment.id).ok().is_some_and(|id| {
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| bitmap.contains(id))
+            })
+        });
+        if !covered {
+            warn!(index = %index.name, version = dataset.version().version,
+                "BTree segment reuse cannot cover the snapshot; rebuilding this index");
+            let column = dataset.schema().field_path(index.fields[0])?;
+            let mut snapshot = dataset.clone();
+            result.segment = snapshot
+                .create_index_builder(&[&column], IndexType::BTree, &ScalarIndexParams::default())
+                .name(index.name.clone())
+                .replace(true)
+                .execute_uncommitted()
+                .await?;
+        }
+    }
+    Ok(results)
 }
 
 impl StorageBase {
-    /// Use Lance's optimization plan and RocketKeep's reusable BTree segment
-    /// builder. Other index types retain Lance's ordinary optimization path.
+    /// Run Lance's native optimization plan/build/merge stages for every index.
     /// Leave manifest publication to the caller's existing commit protocol.
     /// Open this handle inside a preparation-only write scope.
     pub async fn prepare_index_optimization(
@@ -226,16 +203,7 @@ impl StorageBase {
     ) -> LanceResult<PreparedIndexOptimization> {
         self.ensure_writable()?;
         let source = PreparedIndexSource::capture(&self.dataset, &names).await?;
-        let options = OptimizeOptions::merge(usize::MAX).index_names(names);
-        let plan = plan_optimize_indices(&self.dataset, &options).await?;
-        let mut built = Vec::with_capacity(plan.tasks.len());
-        for task in &plan.tasks {
-            built.extend(prepare_index_task(&self.dataset, task).await?);
-        }
-        let mut results = Vec::with_capacity(plan.merges.len());
-        for merge in &plan.merges {
-            results.extend(merge.execute(&self.dataset, &built).await?);
-        }
+        let results = prepare_index_results(&self.dataset, names).await?;
         Ok(PreparedIndexOptimization { source, results })
     }
 
