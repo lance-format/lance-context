@@ -24,6 +24,18 @@ pub(super) fn budget_parts(limit: usize) -> Result<(usize, usize)> {
     Ok((limit - lookup, lookup))
 }
 
+/// Dedicated lookup key-workspace bytes per owner from
+/// `TRACE_BODY_LOOKUP_MEMORY_BYTES`; 0 (unset) keeps the apply-budget share.
+pub(super) fn lookup_memory_override() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("TRACE_BODY_LOOKUP_MEMORY_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
 #[cfg(test)]
 mod tests;
 

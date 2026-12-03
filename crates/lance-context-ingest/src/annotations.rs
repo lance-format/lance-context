@@ -579,6 +579,10 @@ impl Service {
         // These two budgets partition, rather than increase, configured apply memory.
         let (apply_budget, lookup_budget) = if immutable {
             let (frames, lookup) = single_body::budget_parts(apply_budget.limit())?;
+            // Optional dedicated lookup memory (TRACE_BODY_LOOKUP_MEMORY_BYTES),
+            // added on top of the apply budget: keys per history scan scale with
+            // it while the per-scan fixed cost stays the same.
+            let lookup = lookup.max(single_body::lookup_memory_override());
             (
                 MergeMemoryBudget::new(frames),
                 Some(MergeMemoryBudget::new(lookup)),
