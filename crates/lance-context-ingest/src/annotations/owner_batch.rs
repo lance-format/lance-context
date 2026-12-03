@@ -29,7 +29,7 @@ use datafusion_common::DataFusionError;
 use datafusion_physical_plan::{stream::RecordBatchStreamAdapter, SendableRecordBatchStream};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufWriter, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -245,16 +245,139 @@ impl WriteBatch {
     }
 }
 
-fn spill<T: Serialize>(dir: &Path, survivors: &[T]) -> Result<SpillFile> {
-    let path = dir.join(format!("{}.jsonl", Uuid::new_v4()));
+/// Compact little-endian spill encoding. Spill files are transient: the spill
+/// directory is cleared on `WriteBatch::open` and every file is removed when
+/// its owner drops, so no on-disk format compatibility is required.
+trait SpillCodec: Sized {
+    fn encode(&self, out: &mut impl Write) -> Result<()>;
+    /// `None` on a clean end of file at a record boundary.
+    fn decode(input: &mut impl Read) -> Result<Option<Self>>;
+}
+
+fn put_bytes(out: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    out.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+    out.write_all(bytes)?;
+    Ok(())
+}
+
+fn get_u32(input: &mut impl Read) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    input.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn get_u64(input: &mut impl Read) -> Result<u64> {
+    let mut buf = [0u8; 8];
+    input.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+/// Read the leading u64 of a record, or `None` at a clean end of file.
+fn first_u64(input: &mut impl Read) -> Result<Option<u64>> {
+    let mut buf = [0u8; 8];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match input.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => anyhow::bail!("truncated spill record"),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(u64::from_le_bytes(buf)))
+}
+
+fn get_bytes(input: &mut impl Read) -> Result<Vec<u8>> {
+    let len = get_u32(input)? as usize;
+    let mut buf = vec![0u8; len];
+    input.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn get_string(input: &mut impl Read) -> Result<String> {
+    Ok(String::from_utf8(get_bytes(input)?)?)
+}
+
+impl SpillCodec for Survivors {
+    fn encode(&self, out: &mut impl Write) -> Result<()> {
+        out.write_all(&self.index.to_le_bytes())?;
+        put_bytes(out, &serde_json::to_vec(&self.meta)?)?;
+        out.write_all(&u32::try_from(self.rows.len())?.to_le_bytes())?;
+        for row in &self.rows {
+            out.write_all(&row.to_le_bytes())?;
+        }
+        out.write_all(&u32::try_from(self.keys.len())?.to_le_bytes())?;
+        for (routing, id) in &self.keys {
+            put_bytes(out, routing.as_bytes())?;
+            put_bytes(out, id.as_bytes())?;
+        }
+        Ok(())
+    }
+    fn decode(input: &mut impl Read) -> Result<Option<Self>> {
+        let Some(index) = first_u64(input)? else {
+            return Ok(None);
+        };
+        let meta = serde_json::from_slice(&get_bytes(input)?)?;
+        let n = get_u32(input)? as usize;
+        let mut rows = Vec::with_capacity(n);
+        for _ in 0..n {
+            rows.push(get_u32(input)?);
+        }
+        let n = get_u32(input)? as usize;
+        let mut keys = Vec::with_capacity(n);
+        for _ in 0..n {
+            let routing = get_string(input)?;
+            let id = get_string(input)?;
+            keys.push((routing, id));
+        }
+        Ok(Some(Self {
+            index,
+            meta,
+            rows,
+            keys,
+        }))
+    }
+}
+
+impl SpillCodec for SortKey {
+    fn encode(&self, out: &mut impl Write) -> Result<()> {
+        out.write_all(&self.index.to_le_bytes())?;
+        out.write_all(&self.row.to_le_bytes())?;
+        put_bytes(out, self.routing.as_bytes())?;
+        put_bytes(out, self.id.as_bytes())?;
+        Ok(())
+    }
+    fn decode(input: &mut impl Read) -> Result<Option<Self>> {
+        let Some(index) = first_u64(input)? else {
+            return Ok(None);
+        };
+        let row = get_u32(input)?;
+        let routing = get_string(input)?;
+        let id = get_string(input)?;
+        Ok(Some(Self {
+            routing,
+            id,
+            index,
+            row,
+        }))
+    }
+}
+
+const SPILL_IO_BUFFER: usize = 1 << 20;
+
+/// Concurrent pass-1 spill file reads (each on a blocking thread).
+const SPILL_READ_PARALLELISM: usize = 8;
+
+fn spill<T: SpillCodec>(dir: &Path, entries: &[T]) -> Result<SpillFile> {
+    let path = dir.join(format!("{}.bin", Uuid::new_v4()));
     let file = std::fs::File::create(&path)
         .with_context(|| format!("create write batch spill {}", path.display()))?;
     // Own the path before writing so an error still removes a partial file.
     let mut owned = SpillFile { path, bytes: 0 };
-    let mut writer = BufWriter::new(file);
-    for entry in survivors {
-        serde_json::to_writer(&mut writer, entry)?;
-        writer.write_all(b"\n")?;
+    let mut writer = BufWriter::with_capacity(SPILL_IO_BUFFER, file);
+    for entry in entries {
+        entry.encode(&mut writer)?;
     }
     let file = writer.into_inner().map_err(|e| e.into_error())?;
     file.sync_data()?;
@@ -262,15 +385,65 @@ fn spill<T: Serialize>(dir: &Path, survivors: &[T]) -> Result<SpillFile> {
     Ok(owned)
 }
 
-fn read_spill(file: &SpillFile) -> Result<Vec<Survivors>> {
-    let reader = std::io::BufReader::new(
-        std::fs::File::open(&file.path)
-            .with_context(|| format!("open write batch spill {}", file.path.display()))?,
+fn read_spill(path: &Path) -> Result<Vec<Survivors>> {
+    let mut reader = BufReader::with_capacity(
+        SPILL_IO_BUFFER,
+        std::fs::File::open(path)
+            .with_context(|| format!("open write batch spill {}", path.display()))?,
     );
-    reader
-        .lines()
-        .map(|line| Ok(serde_json::from_str(&line?)?))
-        .collect()
+    let mut out = Vec::new();
+    while let Some(entry) = Survivors::decode(&mut reader)? {
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+/// Push every survivor with captured keys into `runs` (moving the key
+/// strings, no clones) and count it in `seen`. Returns the survivors whose
+/// keys were not captured; the caller refetches their bodies.
+fn push_captured(
+    runs: &mut KeyRuns,
+    seen: &mut BTreeMap<u64, u32>,
+    entries: Vec<Survivors>,
+) -> Result<Vec<Survivors>> {
+    let mut missing = Vec::new();
+    for survivors in entries {
+        if survivors.rows.is_empty() {
+            continue;
+        }
+        if survivors.keys.len() != survivors.rows.len() {
+            missing.push(survivors);
+            continue;
+        }
+        let index = survivors.index;
+        let count = survivors.rows.len() as u32;
+        for (row, (routing, id)) in survivors.rows.into_iter().zip(survivors.keys) {
+            runs.push(SortKey {
+                routing,
+                id,
+                index,
+                row,
+            })?;
+        }
+        *seen.entry(index).or_default() += count;
+    }
+    Ok(missing)
+}
+
+/// Run `push_captured` on a blocking thread so key run spill writes never
+/// stall the async executor. `runs` and `seen` move in and back out.
+async fn push_captured_blocking(
+    runs: KeyRuns,
+    seen: BTreeMap<u64, u32>,
+    entries: Vec<Survivors>,
+) -> Result<(KeyRuns, BTreeMap<u64, u32>, Vec<Survivors>)> {
+    tokio::task::spawn_blocking(move || {
+        let (mut runs, mut seen) = (runs, seen);
+        let missing = push_captured(&mut runs, &mut seen, entries)?;
+        anyhow::Ok((runs, seen, missing))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("key run task failed: {e}"))?
 }
 
 /// Rolling stage metrics for the owner batch pipeline.
@@ -534,43 +707,49 @@ impl Service {
             let pass1 = Instant::now();
             let mut runs = KeyRuns::new(dir.clone(), options.spill_bytes);
             let mut seen = BTreeMap::<u64, u32>::new();
-            let mut files = frozen.segment.spilled.iter();
-            let mut ram = Some(&frozen.segment.ram);
-            loop {
-                let entries = if let Some(file) = files.next() {
-                    read_spill(file).map_err(external)?
-                } else if let Some(ram) = ram.take() {
-                    ram.clone()
-                } else {
-                    break;
-                };
-                for survivors in entries {
-                    if survivors.rows.is_empty() {
-                        continue;
-                    }
-                    if survivors.keys.len() == survivors.rows.len() {
-                        for (&row, (routing, id)) in survivors.rows.iter().zip(survivors.keys) {
-                            runs.push(SortKey { routing, id, index: survivors.index, row }).map_err(external)?;
-                        }
-                        *seen.entry(survivors.index).or_default() += survivors.rows.len() as u32;
-                        continue;
-                    }
-                    let (bodies, reservation) =
-                        refetch_waiting(&service, survivors.index, &survivors.meta).await.map_err(external)?;
-                    let body = spec.body_schema().clone();
-                    let mut locate = Locate::new(&bodies);
-                    for &row in &survivors.rows {
-                        let (b, local) = locate.at(row).map_err(external)?;
-                        let original = RecordBatch::try_new(body.clone(), bodies[b].columns().to_vec())
-                            .map_err(|e| external(e.into()))?;
-                        let id = spec.row_key(&original, local, value_bytes).map_err(external)?;
-                        let routing = spec.routing_key(&id).map_err(external)?;
-                        runs.push(SortKey { routing, id, index: survivors.index, row }).map_err(external)?;
-                    }
-                    *seen.entry(survivors.index).or_default() += survivors.rows.len() as u32;
-                    drop(bodies);
-                    drop(reservation);
+            // Spill files are decoded on blocking threads, up to
+            // SPILL_READ_PARALLELISM at once; captured keys are pushed (and
+            // run spills written) on a blocking thread too. Push order does
+            // not matter (runs are sorted) and `seen` stays exact.
+            let mut missing = Vec::<Survivors>::new();
+            {
+                use futures::StreamExt;
+                let paths: Vec<PathBuf> = frozen.segment.spilled.iter().map(|f| f.path.clone()).collect();
+                let mut reads = futures::stream::iter(paths.into_iter().map(|path| async move {
+                    tokio::task::spawn_blocking(move || read_spill(&path))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("spill read task failed: {e}"))?
+                }))
+                .buffer_unordered(SPILL_READ_PARALLELISM);
+                while let Some(entries) = reads.next().await {
+                    let entries = entries.map_err(external)?;
+                    let (r, s, m) = push_captured_blocking(runs, seen, entries).await.map_err(external)?;
+                    runs = r;
+                    seen = s;
+                    missing.extend(m);
                 }
+                let (r, s, m) = push_captured_blocking(runs, seen, frozen.segment.ram.clone()).await.map_err(external)?;
+                runs = r;
+                seen = s;
+                missing.extend(m);
+            }
+            // Records without captured keys (older spills) refetch bodies.
+            for survivors in missing {
+                let (bodies, reservation) =
+                    refetch_waiting(&service, survivors.index, &survivors.meta).await.map_err(external)?;
+                let body = spec.body_schema().clone();
+                let mut locate = Locate::new(&bodies);
+                for &row in &survivors.rows {
+                    let (b, local) = locate.at(row).map_err(external)?;
+                    let original = RecordBatch::try_new(body.clone(), bodies[b].columns().to_vec())
+                        .map_err(|e| external(e.into()))?;
+                    let id = spec.row_key(&original, local, value_bytes).map_err(external)?;
+                    let routing = spec.routing_key(&id).map_err(external)?;
+                    runs.push(SortKey { routing, id, index: survivors.index, row }).map_err(external)?;
+                }
+                *seen.entry(survivors.index).or_default() += survivors.rows.len() as u32;
+                drop(bodies);
+                drop(reservation);
             }
             if seen != expected {
                 Err::<(), _>(external(anyhow::anyhow!(
@@ -592,7 +771,10 @@ impl Service {
                 None
             };
             let read_once = upfront.is_some();
-            let mut merge = runs.finish().map_err(external)?;
+            let mut merge = tokio::task::spawn_blocking(move || runs.finish())
+                .await
+                .map_err(|e| external(anyhow::anyhow!("key run finish failed: {e}")))?
+                .map_err(external)?;
             {
                 let mut metrics = service.shared.batch_metrics.lock().unwrap();
                 metrics.add(|o| &mut o.write_key_runs_us, elapsed_us(pass1));
@@ -702,7 +884,7 @@ impl Service {
 }
 
 /// One survivor's global sort key and source ordinal.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct SortKey {
     routing: String,
     id: String,
@@ -750,11 +932,12 @@ impl KeyRuns {
         self.current.sort_unstable();
         let mut sources = Vec::with_capacity(self.files.len() + 1);
         for file in &self.files {
-            let reader = std::io::BufReader::new(
+            let reader = BufReader::with_capacity(
+                SPILL_IO_BUFFER,
                 std::fs::File::open(&file.path)
                     .with_context(|| format!("open key run {}", file.path.display()))?,
             );
-            sources.push(RunSource::File(reader.lines()));
+            sources.push(RunSource::File(reader));
         }
         sources.push(RunSource::Ram(
             std::mem::take(&mut self.current).into_iter(),
@@ -772,7 +955,7 @@ impl KeyRuns {
 }
 
 enum RunSource {
-    File(std::io::Lines<std::io::BufReader<std::fs::File>>),
+    File(BufReader<std::fs::File>),
     Ram(std::vec::IntoIter<SortKey>),
 }
 
@@ -785,10 +968,7 @@ struct KeyMerge {
 impl KeyMerge {
     fn refill(&mut self, at: usize) -> Result<()> {
         let next = match &mut self.sources[at] {
-            RunSource::File(lines) => match lines.next() {
-                Some(line) => Some(serde_json::from_str(&line?)?),
-                None => None,
-            },
+            RunSource::File(reader) => SortKey::decode(reader)?,
             RunSource::Ram(keys) => keys.next(),
         };
         if let Some(key) = next {
