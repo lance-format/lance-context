@@ -763,8 +763,10 @@ impl StreamingProducer {
                     commit.keys.clear();
                 }
             }
-            self.shared.buffer.fail(&error);
-            return Err(error.context("streaming fence: applied wait failed"));
+            self.shared
+                .buffer
+                .fail(error.context("streaming fence: applied wait failed"));
+            return Err(self.shared.buffer.failure());
         }
         let mut cache_updates = Vec::new();
         for (slot, keys, applied) in resolved {
@@ -806,8 +808,9 @@ impl StreamingProducer {
                 Ok(())
             })();
             if let Err(error) = update {
-                let error = error.context("streaming fence: key cache update failed");
-                self.shared.buffer.fail(&error);
+                self.shared
+                    .buffer
+                    .fail(error.context("streaming fence: key cache update failed"));
             }
         }
         for cut in fence.shards.values_mut() {

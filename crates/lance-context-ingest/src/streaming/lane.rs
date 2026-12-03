@@ -55,7 +55,7 @@ pub(super) async fn run(
         let parts = match prepared {
             Ok(parts) => parts,
             Err(error) => {
-                shared.buffer.fail(&error);
+                shared.buffer.fail(error.context("streaming lane prepare failed"));
                 shared.buffer.done(min_seq);
                 return;
             }
@@ -77,7 +77,7 @@ pub(super) async fn run(
                     true
                 }
                 Err(error) => {
-                    shared2.buffer.fail(&error);
+                    shared2.buffer.fail(error.context("streaming lane commit failed"));
                     shared2.buffer.done(min_seq);
                     false
                 }

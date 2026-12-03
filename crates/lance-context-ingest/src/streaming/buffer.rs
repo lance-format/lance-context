@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use arrow_array::RecordBatch;
 use lance_context_wal::replication::runtime::client::payload_memory::{Pool, Reservation};
 use tokio::sync::Notify;
@@ -62,7 +62,7 @@ struct State {
     // Admission sequence of the latest pushed entry (0 = none yet).
     last_seq: u64,
     next_file: u64,
-    failed: Option<String>,
+    failed: Option<Arc<anyhow::Error>>,
     closed: bool,
 }
 
@@ -295,8 +295,8 @@ impl Buffer {
             }
             self.freed.notify_waiters();
             if let Some(error) = error {
-                self.fail(&error);
-                return Err(error);
+                self.fail(error);
+                return Err(check(&self.state.lock().unwrap()).unwrap_err());
             }
             return Ok(Some(Pulled {
                 batches,
@@ -325,12 +325,23 @@ impl Buffer {
         self.state.lock().unwrap().last_seq
     }
 
-    pub fn fail(&self, error: &anyhow::Error) {
+    pub fn fail(&self, error: anyhow::Error) {
         let mut state = self.state.lock().unwrap();
-        state.failed.get_or_insert_with(|| format!("{error:#}"));
+        // Keep the first failure as a typed chain (HTTP status, io kind,
+        // AppendResponseError, ...) rather than flattened text, so every
+        // later caller still sees the original cause through `source()`.
+        state.failed.get_or_insert_with(|| Arc::new(error));
         drop(state);
         self.pushed.notify_waiters();
         self.freed.notify_waiters();
+    }
+
+    /// The recorded first failure as a fresh error (fixed label, typed source).
+    pub fn failure(&self) -> anyhow::Error {
+        match check(&self.state.lock().unwrap()) {
+            Err(error) => error,
+            Ok(()) => anyhow::anyhow!("streaming producer failed"),
+        }
     }
 
     /// Resolves when no turn is buffered and no pulled record is uncommitted.
@@ -385,9 +396,27 @@ impl Buffer {
     }
 }
 
+/// The producer's first failure. Display is fixed; the original typed chain
+/// is reachable through `source()` for classification.
+#[derive(Debug)]
+pub struct ProducerFailed(Arc<anyhow::Error>);
+
+impl std::fmt::Display for ProducerFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("streaming producer failed")
+    }
+}
+
+impl std::error::Error for ProducerFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let inner: &anyhow::Error = &self.0;
+        Some(AsRef::<dyn std::error::Error + 'static>::as_ref(inner))
+    }
+}
+
 fn check(state: &State) -> Result<()> {
     if let Some(error) = &state.failed {
-        bail!("streaming producer failed: {error}");
+        return Err(ProducerFailed(error.clone()).into());
     }
     Ok(())
 }
