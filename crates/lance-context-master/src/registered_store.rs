@@ -483,9 +483,9 @@ mod tests {
             );
         }
 
-        // A covered index still needs its deferred remapping. Incremental
-        // updates consume that mapping. Separate cleanup must trim it without
-        // changing indexed reads through the retained pre-update snapshot.
+        // Native incremental optimization retains its source build version.
+        // Cleanup must keep the history it still needs, without changing
+        // indexed reads through the current or retained pre-update snapshot.
         for value in 4..7 {
             let retained = store.dataset().clone();
             assert!(!retained
@@ -511,7 +511,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                store
+                !store
                     .dataset()
                     .frag_reuse_index()
                     .await
@@ -520,7 +520,7 @@ mod tests {
                     .details
                     .versions
                     .is_empty(),
-                "consumed history must not accumulate across compactions"
+                "native reuse must retain history required by its source build version"
             );
             assert!(
                 !index_work(&store, KeyIndexType::Btree)

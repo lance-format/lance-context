@@ -3,6 +3,7 @@
 use super::*;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use lance::index::DatasetIndexExt;
 use lance::session::Session;
 use lance_context_api::TaskState;
 use lance_context_core::{CompactionConfig, KeyIndexType, RolloutStore};
@@ -194,6 +195,12 @@ async fn check_failure(prepared: bool, after_publication: bool) {
         .unwrap();
     writer.cleanup_own_shard().await.unwrap();
     drop(writer);
+
+    // A native incremental merge retains its source version and still needs
+    // this history. A missing key forces a fresh build, making the history
+    // reclaimable so the following cleanup fault really is exercised.
+    let mut current = lance::Dataset::open(&uri).await.unwrap();
+    current.drop_index("id_idx").await.unwrap();
 
     let fault = Arc::new(Fault {
         commits: AtomicUsize::new(0),
