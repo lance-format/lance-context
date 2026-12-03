@@ -923,7 +923,15 @@ impl Publisher {
             .shared
             .phases
             .clone()
-            .measure(Phase::Commit, self.resolve_prepared_inner(view))
+            .measure(Phase::Commit, async {
+                let started = std::time::Instant::now();
+                let result = self.resolve_prepared_inner(view).await;
+                self.service.shared.batch_metrics.lock().unwrap().add(
+                    |o| &mut o.commit_us,
+                    super::owner_batch::elapsed_us(started),
+                );
+                result
+            })
             .await
     }
 
@@ -943,6 +951,7 @@ impl Publisher {
             selection.scope()?;
         }
         let phases = self.service.shared.phases.clone();
+        let base_started = std::time::Instant::now();
         let base = phases
             .measure(
                 Phase::AnnotationCommitBase,
@@ -952,7 +961,12 @@ impl Publisher {
                     pending.plan.read_version,
                 ),
             )
-            .await?;
+            .await;
+        self.service.shared.batch_metrics.lock().unwrap().add(
+            |o| &mut o.commit_base_us,
+            super::owner_batch::elapsed_us(base_started),
+        );
+        let base = base?;
         let target = pending.plan.target_version()?;
         let manifests = view
             .manifests

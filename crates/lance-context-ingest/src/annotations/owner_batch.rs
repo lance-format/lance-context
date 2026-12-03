@@ -308,6 +308,25 @@ pub struct OwnerBatchObservation {
     pub lookup_us: u64,
     pub decide_us: u64,
     pub write_us: u64,
+    /// Write-stage breakdown (microseconds, cumulative). `write_key_runs_us`:
+    /// pass 1 (spill reads, key extraction, run sort/merge setup).
+    /// `write_refetch_us`: sum of per-record WAL body refetch time, incl.
+    /// admission waits (overlapping fetches each count). `write_fetch_wall_us`:
+    /// wall time of the fetch phases. `write_gather_us`: gather/interleave.
+    /// `write_consumer_us`: time the Lance writer held each yielded batch
+    /// (encode/upload) before pulling the next; the rest of `write_us` is the
+    /// writer waiting on the survivor stream.
+    pub write_key_runs_us: u64,
+    pub write_refetch_us: u64,
+    pub write_fetch_wall_us: u64,
+    pub write_gather_us: u64,
+    pub write_consumer_us: u64,
+    /// Fragments written through the read-once vs windowed refetch path.
+    pub write_read_once: u64,
+    pub write_windowed: u64,
+    /// Commit (resolve prepared) total and its `checkpoint::load` base part.
+    pub commit_us: u64,
+    pub commit_base_us: u64,
     /// Apply-side positions, backlog, rates, lookup and publish totals for
     /// this bucket owner. Filled at snapshot time; see `apply_progress`.
     pub apply_progress: super::ApplyProgressObservation,
@@ -319,7 +338,16 @@ pub(crate) struct Metrics {
     recent_lookups: std::collections::VecDeque<Instant>,
 }
 
+pub(super) fn elapsed_us(started: Instant) -> u64 {
+    started.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
+}
+
 impl Metrics {
+    pub fn add(&mut self, field: fn(&mut OwnerBatchObservation) -> &mut u64, us: u64) {
+        let slot = field(&mut self.observed);
+        *slot = slot.saturating_add(us);
+    }
+
     pub fn lookup(&mut self, keys: usize, elapsed_us: u64, indexed: bool) {
         let o = &mut self.observed;
         let keys = keys as u64;
@@ -503,6 +531,7 @@ impl Service {
             let schema = stream_schema;
             // Pass 1: sorted key runs from keys captured at apply time. Only
             // records without captured keys (older spills) refetch bodies.
+            let pass1 = Instant::now();
             let mut runs = KeyRuns::new(dir.clone(), options.spill_bytes);
             let mut seen = BTreeMap::<u64, u32>::new();
             let mut files = frozen.segment.spilled.iter();
@@ -564,6 +593,15 @@ impl Service {
             };
             let read_once = upfront.is_some();
             let mut merge = runs.finish().map_err(external)?;
+            {
+                let mut metrics = service.shared.batch_metrics.lock().unwrap();
+                metrics.add(|o| &mut o.write_key_runs_us, elapsed_us(pass1));
+                if read_once {
+                    metrics.observed.write_read_once += 1;
+                } else {
+                    metrics.observed.write_windowed += 1;
+                }
+            }
             if let Some(_compact_charge) = upfront {
                 use futures::StreamExt;
                 let mut order = Vec::<(u64, u32)>::new();
@@ -582,12 +620,15 @@ impl Service {
                         let bytes = meta.body_bytes;
                         let single = BTreeMap::from([(index, fetched)]);
                         let pairs: Vec<(u64, u32)> = rows.iter().map(|row| (index, *row)).collect();
+                        let gathered = Instant::now();
                         let compact = gather(&schema, &single, &pairs)?;
+                        service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_gather_us, elapsed_us(gathered));
                         drop(single);
                         anyhow::Ok((index, rows, compact, bytes))
                     }
                 }))
                 .buffer_unordered(WINDOW_FETCH_PARALLELISM);
+                let fetch_wall = Instant::now();
                 let mut batches = Vec::<RecordBatch>::new();
                 let mut position = BTreeMap::<(u64, u32), (usize, usize)>::new();
                 while let Some(next) = fetches.next().await {
@@ -603,6 +644,7 @@ impl Service {
                     }
                     batches.push(compact);
                 }
+                service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_fetch_wall_us, elapsed_us(fetch_wall));
                 let refs = batches.iter().collect::<Vec<_>>();
                 let chunk_rows = options.cluster_rows.max(1);
                 for chunk in order.chunks(chunk_rows) {
@@ -611,9 +653,16 @@ impl Service {
                         .map(|key| position.get(key).copied().context("survivor row missing"))
                         .collect::<Result<Vec<_>>>()
                         .map_err(external)?;
+                    let gathered = Instant::now();
                     let batch = interleave_record_batch(&refs, &indices).map_err(|e| external(e.into()))?;
-                    service.shared.batch_metrics.lock().unwrap().observed.clustered_chunks += 1;
+                    {
+                        let mut metrics = service.shared.batch_metrics.lock().unwrap();
+                        metrics.add(|o| &mut o.write_gather_us, elapsed_us(gathered));
+                        metrics.observed.clustered_chunks += 1;
+                    }
+                    let held = Instant::now();
                     yield batch;
+                    service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_consumer_us, elapsed_us(held));
                 }
             }
             if !read_once {
@@ -651,15 +700,24 @@ impl Service {
                 }
                 let mut start = 0;
                 while start < window.len() {
+                    let fetch_wall = Instant::now();
                     let (fetched, admitted) = fetch_window_prefix(&service, &records, &window[start..])
                         .await
                         .map_err(external)?;
+                    service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_fetch_wall_us, elapsed_us(fetch_wall));
                     let end = start + admitted;
+                    let gathered = Instant::now();
                     let batch = gather(&schema, &fetched, &window[start..end]).map_err(external)?;
-                    service.shared.batch_metrics.lock().unwrap().observed.clustered_chunks += 1;
+                    {
+                        let mut metrics = service.shared.batch_metrics.lock().unwrap();
+                        metrics.add(|o| &mut o.write_gather_us, elapsed_us(gathered));
+                        metrics.observed.clustered_chunks += 1;
+                    }
                     drop(fetched);
                     start = end;
+                    let held = Instant::now();
                     yield batch;
+                    service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_consumer_us, elapsed_us(held));
                 }
             }
             }
@@ -805,8 +863,10 @@ async fn refetch_waiting(
     index: u64,
     meta: &BatchMeta,
 ) -> Result<(Vec<RecordBatch>, MergeReservation)> {
+    let started = Instant::now();
     loop {
         if let Some(fetched) = service.try_refetch_bodies(index, meta.clone()).await? {
+            service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_refetch_us, elapsed_us(started));
             return Ok(fetched);
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -849,7 +909,9 @@ async fn fetch_window_prefix(
     }
     let mut rest = futures::stream::iter(tail.into_iter().map(|(index, meta, service)| async move {
         let bytes = meta.body_bytes;
+        let started = Instant::now();
         let fetched = service.try_refetch_bodies(index, meta).await?;
+        service.shared.batch_metrics.lock().unwrap().add(|o| &mut o.write_refetch_us, elapsed_us(started));
         Ok::<_, anyhow::Error>((index, bytes, fetched))
     }))
     .buffered(WINDOW_FETCH_PARALLELISM);
