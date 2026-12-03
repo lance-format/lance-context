@@ -15,6 +15,8 @@ use std::{collections::HashSet, mem::size_of};
 const SPEC_KEY: &str = "lance-context.turn-ingestion-spec.v1";
 
 #[cfg(feature = "materializer")]
+mod fragment_filter;
+#[cfg(feature = "materializer")]
 mod lookup;
 #[cfg(feature = "materializer")]
 pub(crate) use lookup::PreparedTurnLookup;

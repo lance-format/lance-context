@@ -14,7 +14,7 @@ http-client = ["http", "dep:reqwest", "lance-context-wal/client-journal"]
 lance-io-metrics = ["lance-context-core/lance-io-metrics", "dep:lance-context-metrics"]
 streaming-producer = ["http-client", "materializer", "dep:arrow-select", "dep:xxhash-rust"]
 applied-key-cache = ["streaming-producer", "dep:rocksdb"]
-materializer = ["lance-context-wal/lance-integration", "dep:arrow-ipc", "dep:lance", "dep:lance-table", "dep:lance-io", "dep:lance-index", "dep:lance-file", "dep:lance-datafusion", "dep:datafusion-common", "dep:datafusion-physical-plan", "dep:prost", "dep:prost-types", "dep:object_store", "dep:futures", "dep:async-stream", "dep:async-trait"]
+materializer = ["lance-context-wal/lance-integration", "dep:arrow-ipc", "dep:lance", "dep:lance-table", "dep:lance-io", "dep:lance-index", "dep:lance-file", "dep:lance-datafusion", "dep:datafusion-common", "dep:datafusion-physical-plan", "dep:prost", "dep:prost-types", "dep:object_store", "dep:futures", "dep:async-stream", "dep:async-trait", "dep:xxhash-rust"]
 
 [dependencies]
 async-trait = { version = "0.1.92", optional = true }

@@ -182,6 +182,14 @@ pub struct BodyLookupObservation {
     pub last_indexed_key_columns: u64,
     pub last_index_used: bool,
     pub last_base_fragments: u64,
+    /// Per-fragment key filter gating: fragments with a valid filter and
+    /// fragments selected for scanning (totals over lookups), keys proven
+    /// absent without scanning, and last process filter build time / RAM.
+    pub filter_fragments: u64,
+    pub filter_candidate_fragments: u64,
+    pub filter_keys_pruned: u64,
+    pub filter_build_us: u64,
+    pub filter_cache_bytes: u64,
     /// Native range count; an approximation when decoded batches finish out of order.
     pub ranges_scanned: LookupMetricObservation,
     /// Native source rows scanned, distinct from returned projected rows.
@@ -268,6 +276,17 @@ impl BodyLookupObservation {
             self.last_index_used = value.index_used;
             self.last_base_fragments = value.base_fragments as u64;
         }
+        self.filter_fragments = self
+            .filter_fragments
+            .saturating_add(value.filter_fragments as u64);
+        self.filter_candidate_fragments = self
+            .filter_candidate_fragments
+            .saturating_add(value.filter_candidate_fragments as u64);
+        self.filter_keys_pruned = self
+            .filter_keys_pruned
+            .saturating_add(value.filter_keys_pruned as u64);
+        self.filter_build_us = value.filter_build_us;
+        self.filter_cache_bytes = value.filter_cache_bytes as u64;
         self.ranges_scanned.record(value.ranges_scanned);
         self.rows_scanned.record(value.rows_scanned);
         self.task_wait_time_ns.record(value.task_wait_time_ns);

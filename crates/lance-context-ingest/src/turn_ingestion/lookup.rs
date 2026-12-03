@@ -124,6 +124,17 @@ pub struct TurnLookupObservation {
     pub index_used: bool,
     /// Fragments in the captured base when the scan was planned.
     pub base_fragments: usize,
+    /// Fragments with a valid per-fragment key filter at lookup time.
+    pub filter_fragments: usize,
+    /// Fragments selected for scanning after filter gating (filter hits plus
+    /// fragments without a filter yet).
+    pub filter_candidate_fragments: usize,
+    /// Unresolved keys proven absent by the filters without any scan.
+    pub filter_keys_pruned: usize,
+    /// Process-cumulative microseconds spent building/loading filters.
+    pub filter_build_us: u64,
+    /// Process-wide RAM held by cached fragment filters.
+    pub filter_cache_bytes: usize,
 }
 
 /// Key-only results for a bounded window on one captured base, augmented by
@@ -324,9 +335,53 @@ impl TurnIngestionSpec {
                 _workspace: reservation,
             });
         }
+        // Per-fragment key filters: keys that miss every filter (with all
+        // fragments filtered) are definitively absent; only fragments some key
+        // may hit are scanned, with only the candidate keys.
+        let mut scan_fragments = None;
+        let mut pruned = BTreeSet::new();
+        if super::fragment_filter::enabled() {
+            let unresolved = requested
+                .iter()
+                .filter(|(_, present)| !**present)
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>();
+            let hashes = unresolved
+                .iter()
+                .map(|key| super::fragment_filter::key_hash(key))
+                .collect::<Vec<_>>();
+            let plan = super::fragment_filter::plan(self, &base, &hashes);
+            observation.filter_fragments = plan.filtered_fragments;
+            observation.filter_candidate_fragments = plan.fragments.len();
+            for (key, candidate) in unresolved.iter().zip(&plan.candidate_keys) {
+                if !*candidate {
+                    pruned.insert((*key).to_owned());
+                }
+            }
+            observation.filter_keys_pruned = pruned.len();
+            remaining -= pruned.len();
+            if plan.unfiltered_fragments > 0 || plan.filtered_fragments > 0 {
+                scan_fragments = Some(plan.fragments);
+            }
+        }
+        observation.filter_build_us = super::fragment_filter::build_us();
+        observation.filter_cache_bytes = super::fragment_filter::cache_bytes();
+        let no_fragments = scan_fragments.as_ref().is_some_and(|f| f.is_empty());
+        if remaining == 0 || no_fragments {
+            observation.base_fragments = base.get_fragments().len();
+            observation.history_hits = 0;
+            observation.history_misses = remaining + pruned.len();
+            observation.elapsed_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+            return Ok(TurnLookup {
+                base,
+                keys: requested,
+                observation,
+                _workspace: reservation,
+            });
+        }
         let mut column_values = vec![BTreeSet::new(); self.primary_key.len()];
         for (key, present) in &requested {
-            if *present {
+            if *present || pruned.contains(key) {
                 continue;
             }
             for (values, value) in column_values.iter_mut().zip(self.key_values(key)?) {
@@ -365,6 +420,9 @@ impl TurnIngestionSpec {
                 .collect::<Vec<_>>(),
         )?;
         scan.filter(&predicate)?;
+        if let Some(fragments) = scan_fragments {
+            scan.with_fragments(fragments);
+        }
         // The filter is a per-column IN list on exactly the key columns, so a
         // ZoneMap/Bloom index on any of them prunes fragments/zones before
         // reading. Enable scalar index use explicitly and record coverage.
@@ -467,8 +525,8 @@ impl TurnIngestionSpec {
             }
         }
         drop(stream);
-        observation.history_hits = requested.len() - known_keys - remaining;
-        observation.history_misses = remaining;
+        observation.history_hits = requested.len() - known_keys - pruned.len() - remaining;
+        observation.history_misses = remaining + pruned.len();
         // One snapshot for either completion path. Do not wait for cancelled
         // background work: these are observed plan metrics, not all store I/O.
         let mut stats = ExecutionSummaryCounts::default();
