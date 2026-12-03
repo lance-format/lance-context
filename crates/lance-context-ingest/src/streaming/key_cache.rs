@@ -655,6 +655,38 @@ impl AppliedKeyCache {
         }
     }
 
+    /// Insert keys already known to be applied (disk hits) into the RAM tier
+    /// only; no disk write and no insert counters.
+    fn promote(&self, keys: &[Key]) {
+        if keys.is_empty() {
+            return;
+        }
+        let per_shard = (self.capacity / RAM_SHARDS).max(1);
+        let mut by_shard: Vec<Vec<Key>> = vec![Vec::new(); RAM_SHARDS];
+        for &key in keys {
+            by_shard[shard_of(&key)].push(key);
+        }
+        let mut evicted = 0;
+        for (shard, shard_keys) in by_shard.into_iter().enumerate() {
+            if shard_keys.is_empty() {
+                continue;
+            }
+            let mut ram = self.ram[shard].lock().unwrap();
+            for key in shard_keys {
+                if ram.map.insert(key, ()).is_none() {
+                    ram.order.push_back(key);
+                }
+            }
+            while ram.map.len() > per_shard {
+                let Some(old) = ram.order.pop_front() else { break };
+                if ram.map.remove(&old).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+        self.metrics.evictions.fetch_add(evicted, Relaxed);
+    }
+
     /// Remove keys of a record later reported Rejected.
     pub fn remove(&self, keys: &[Key]) -> Result<()> {
         self.metrics
@@ -712,12 +744,19 @@ impl AppliedKeyCache {
                         .map(|h| h.join().map_err(|_| anyhow::anyhow!("applied-key disk probe panicked"))?)
                         .collect()
                 });
+                let mut promoted = Vec::new();
                 for chunk in hits {
                     for i in chunk? {
                         found[i] = true;
                         disk_hits += 1;
+                        promoted.push(keys[i]);
                     }
                 }
+                // Warm writes go straight to RocksDB, so after a restart the
+                // RAM tier starts empty and replayed keys always probe the
+                // PVC (MAPI: 0 RAM / 791,620 disk hits in 64 s). Promote disk
+                // hits into the RAM tier so the next replay hits RAM.
+                self.promote(&promoted);
             }
         }
         self.metrics.disk_hits.fetch_add(disk_hits, Relaxed);
