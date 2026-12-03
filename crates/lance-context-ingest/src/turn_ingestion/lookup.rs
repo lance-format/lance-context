@@ -25,14 +25,28 @@ const ADMITTED_SCAN_READAHEAD: usize = 8;
 /// (~200 KB key requests). 8 left lookups in task_wait; executors run
 /// LANCE_IO_THREADS=256, so allow 256 concurrent decode/read tasks per scan.
 const INDEXED_LOOKUP_TASKS: usize = 256;
-/// Read-scheduler buffer for one history lookup scan. With 8 MiB only a few
-/// ~200 KB key-column requests were in flight and the scan spent ~86% of its
-/// time in task_wait (waiting on the read scheduler). Production executors
-/// run LANCE_IO_THREADS=256; 256 MiB holds >1,000 such requests, so IO
-/// concurrency, not this buffer, is the limit. Per pod: 8 owners x 2 lookups
-/// (foreground + one speculative) x 256 MiB = 4 GiB. Decoded pages are still
-/// admitted by the shared native memory pool.
-const LOOKUP_IO_BUFFER_BYTES: u64 = 256 << 20;
+/// Process-wide read-scheduler budget shared by all concurrent history lookup
+/// scans. A fixed 256 MiB per scan multiplied by owners x lookup depth and
+/// could exceed the executor memory limit (62G pods were OOMKilled). Each
+/// scan now gets `budget / active scans`, clamped to [MIN, MAX], so memory is
+/// fixed while concurrency stays high. Override with
+/// `TRACE_LOOKUP_IO_BUDGET_BYTES`.
+const LOOKUP_IO_BUDGET_BYTES: u64 = 4 << 30;
+const LOOKUP_IO_BUFFER_MIN: u64 = 16 << 20;
+const LOOKUP_IO_BUFFER_MAX: u64 = 256 << 20;
+
+fn lookup_io_buffer_bytes() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let budget = *BUDGET.get_or_init(|| {
+        std::env::var("TRACE_LOOKUP_IO_BUDGET_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(LOOKUP_IO_BUDGET_BYTES)
+    });
+    let active = ACTIVE_SCANS.load(Ordering::Relaxed).max(1) as u64;
+    (budget / active).clamp(LOOKUP_IO_BUFFER_MIN, LOOKUP_IO_BUFFER_MAX)
+}
 /// Default fragments read concurrently by a membership scan. Each fragment's
 /// key columns are small (~200 KB per request on production tables), so the
 /// scan is bound by object-store round trips, not bandwidth.
@@ -363,7 +377,7 @@ impl TurnIngestionSpec {
         let readahead = if base.session().native_memory().is_some() {
             // These are scanner targets, not a replacement for admission of
             // actual native pages. Keep the caller's pool and shared runtime.
-            scan.batch_size_bytes(1 << 20).io_buffer_size(LOOKUP_IO_BUFFER_BYTES);
+            scan.batch_size_bytes(1 << 20).io_buffer_size(lookup_io_buffer_bytes());
             ADMITTED_SCAN_READAHEAD
         } else {
             1
