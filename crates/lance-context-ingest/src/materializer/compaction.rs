@@ -48,6 +48,13 @@ impl SmallFileCompaction {
             })
             .context("compaction workspace overflow")
     }
+    /// Sort pool for a sorted rewrite, carved from the admitted
+    /// [`Self::workspace`] (6x target + 12 records): it leaves 2x target for
+    /// the output file and 4 records for late materialization, so the pool
+    /// never exceeds what admission already reserved.
+    pub(crate) fn sort_memory_bytes(&self, record_bytes: usize) -> u64 {
+        (4 * self.target_file_bytes as u64).saturating_add(8 * record_bytes as u64)
+    }
     pub(super) fn validate(&self, record_bytes: usize, budget: usize) -> Result<()> {
         ensure!(
             (64 << 10..=1 << 30).contains(&self.target_file_bytes)
@@ -139,8 +146,9 @@ impl SmallFileCompaction {
 
     /// Native rewrite options for one admitted task of `rows` source rows.
     /// A sorted rewrite re-encodes, and its sort pool is part of the same
-    /// admitted workspace: the larger of twice the target file size and
-    /// eight maximum records, so one batch always fits; it spills beyond it.
+    /// admitted workspace: everything that workspace reserves beyond one
+    /// output file (2x target) and four late-materialization batches, i.e.
+    /// 4x target + 8 maximum records. It spills beyond it.
     pub(crate) fn native_options(
         &self,
         rows: usize,
@@ -163,7 +171,7 @@ impl SmallFileCompaction {
             binary_copy_read_batch_bytes: Some(record_bytes),
             sort_by,
             sort_memory_bytes: sorted
-                .then(|| (2 * self.target_file_bytes as u64).max(8 * record_bytes as u64)),
+                .then(|| self.sort_memory_bytes(record_bytes)),
             ..Default::default()
         }
     }
