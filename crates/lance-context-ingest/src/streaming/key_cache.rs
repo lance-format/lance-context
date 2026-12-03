@@ -140,7 +140,6 @@ pub struct Config {
     pub bloom_bits_per_key: f64,
 }
 
-#[derive(Default)]
 const RAM_SHARDS: usize = 64;
 /// RocksDB keys per multi_get call; misses are probed in parallel chunks.
 const DISK_PROBE_CHUNK: usize = 4096;
@@ -149,6 +148,7 @@ fn shard_of(key: &Key) -> usize {
     (*key as usize) % RAM_SHARDS
 }
 
+#[derive(Default)]
 struct Ram {
     map: HashMap<Key, ()>,
     order: VecDeque<Key>,
