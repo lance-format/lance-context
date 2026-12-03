@@ -18,6 +18,19 @@ Shared queues remain independent of any one caller. See ../lance-core/BACKPORT.m
 
 Existing correctness patches are retained as well:
 
+- index.rs stamps materialized BTree merges with the snapshot their output
+  coverage describes, including merges without compaction. Retaining the oldest
+  input version made subsequent provenance validation look for appended fragments
+  before they existed and withdraw valid coverage. Exact entries in the current
+  index listing provide committed coverage for existing native-produced indexes;
+  newer indexed overlays are withdrawn before advancing the output version.
+  Readers still open every source with its original version for address remapping.
+  Staged sources retain historical checks for changed columns, removed overlays,
+  revived rows, and missing history. The persisted format and native incremental
+  training path in index/append.rs are unchanged. Workspace regressions
+  `native_btree_reuse` and `btree_merge_coverage` exercise migration without
+  rescanning old rows, repeated
+  compaction and cleanup, retained reads, and stale-value rejection.
 - index/scalar_logical.rs restricts each index segment's results to its committed
   fragment coverage before combining them (#706).
 - dataset/mem_wal/manifest.rs uses a successor probe for a current version hint,
