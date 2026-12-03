@@ -570,6 +570,13 @@ pub struct OwnerBatchObservation {
     /// Commit (resolve prepared) total and its `checkpoint::load` base part.
     pub commit_us: u64,
     pub commit_base_us: u64,
+    /// Inside the Lance commit: quorum manifest reads (count and time) and
+    /// the manifest reservation round trip. `commit_us - commit_base_us -
+    /// commit_catalog_read_us - commit_reserve_us` is object-store I/O
+    /// (transaction/manifest writes, descriptor reads) and select/confirm.
+    pub commit_catalog_reads: u64,
+    pub commit_catalog_read_us: u64,
+    pub commit_reserve_us: u64,
     /// Apply-side positions, backlog, rates, lookup and publish totals for
     /// this bucket owner. Filled at snapshot time; see `apply_progress`.
     pub apply_progress: super::ApplyProgressObservation,

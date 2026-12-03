@@ -1000,7 +1000,14 @@ impl Publisher {
                             predecessor: predecessor.identity,
                             target,
                         };
-                        let catalog = Arc::new(self.service.ingress.client.manifest_catalog());
+                        // Time the catalog round trips Lance makes inside
+                        // its commit (head/version reads while resolving
+                        // concurrent transactions, then the reservation);
+                        // the rest of publish is object-store I/O.
+                        let catalog = Arc::new(TimedCatalog {
+                            inner: self.service.ingress.client.manifest_catalog(),
+                            service: self.service.clone(),
+                        });
                         if let Some(body) = &self.service.shared.body {
                             publication::mixed::publish(
                                 catalog,
@@ -1093,6 +1100,48 @@ impl Publisher {
     }
 }
 
+/// Manifest catalog that charges each quorum read and reservation to the
+/// owner batch commit metrics. Pure pass-through otherwise.
+struct TimedCatalog {
+    inner: lance_context_wal::replication::runtime::client::Catalog,
+    service: Service,
+}
+impl std::fmt::Debug for TimedCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+#[async_trait::async_trait]
+impl p::lance::ManifestCatalog for TimedCatalog {
+    async fn read_manifest(
+        &self,
+        table: Uuid,
+        version: Option<u64>,
+    ) -> Result<lance_context_wal::replication::query::Outcome> {
+        let started = std::time::Instant::now();
+        let result = self.inner.read_manifest(table, version).await;
+        let mut metrics = self.service.shared.batch_metrics.lock().unwrap();
+        metrics.add(
+            |o| &mut o.commit_catalog_read_us,
+            super::owner_batch::elapsed_us(started),
+        );
+        metrics.observed.commit_catalog_reads += 1;
+        result
+    }
+    async fn reserve_manifest(
+        &self,
+        request: p::ReserveManifest,
+    ) -> Result<lance_context_wal::replication::Outcome> {
+        let started = std::time::Instant::now();
+        let result = self.inner.reserve_manifest(request).await;
+        self.service.shared.batch_metrics.lock().unwrap().add(
+            |o| &mut o.commit_reserve_us,
+            super::owner_batch::elapsed_us(started),
+        );
+        result
+    }
+}
+
 /// Floor for one streamed owner generation's source bytes. Bodies are not
 /// resident at publication (they are refetched from the WAL), so this only
 /// bounds WAL retention per plan, not RAM.
@@ -1119,7 +1168,22 @@ fn widen_streamed_source_window(c: &mut Configuration, ingress: &Ingress) -> Res
         records /= 2;
     }
     c.publication.max_records = c.publication.max_records.max(records);
-    let bytes = STREAMED_SOURCE_BYTES.min(ingress.client.max_plan_source_bytes());
+    let policy = ingress.client.max_plan_source_bytes();
+    if policy < STREAMED_SOURCE_BYTES {
+        // The catalog policy, not this owner, caps one generation: a plan's
+        // source bytes are validated by every voter against
+        // `Limits::max_plan_source_bytes` (default 64 MiB). With ~0.5 MB WAL
+        // records that is ~130 records per publication, so each fragment
+        // holds only that generation's survivors and the applier stalls on
+        // `SourceWindow` pressure while the publisher runs its fixed
+        // per-cycle costs. Raising it is a group policy change.
+        eprintln!(
+            "WARN streamed owner generation capped by catalog policy: \
+             max_plan_source_bytes={policy} < {STREAMED_SOURCE_BYTES}; \
+             fragments stay small and apply stalls on source_window pressure"
+        );
+    }
+    let bytes = STREAMED_SOURCE_BYTES.min(policy);
     let bytes = usize::try_from(bytes)?;
     c.publication.max_source_bytes = c.publication.max_source_bytes.max(bytes);
     Ok(())
