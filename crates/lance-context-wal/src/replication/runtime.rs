@@ -998,7 +998,14 @@ impl Worker {
                 reply.finish(result.and_then(|batch| {
                     if require_applied && batch.is_none() {
                         let status = self.node.status(self.group)?;
-                        if status.applied < index {
+                        // A miss is authoritative only on the current leader.
+                        // A follower may have applied past `index` yet hold a
+                        // different accepted set (a closure it applied that
+                        // retired the record, or a diverged/locally restored
+                        // state). Answering `Record(None)` from such a replica
+                        // looks like "retired" to the owner and fails its
+                        // Fetch. Redirect instead; the leader answers.
+                        if status.applied < index || status.leader != self.node.id {
                             return Err(client::FetchAhead {
                                 leader: status.leader,
                             }

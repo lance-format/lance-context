@@ -1113,7 +1113,10 @@ impl Client {
         let Reply::Status(status) = &response.reply else {
             anyhow::bail!("fetch replica status unavailable");
         };
-        if status.applied < index {
+        // A legacy follower answers a local miss without redirecting. Only the
+        // leader's miss is authoritative (see Worker Fetch); send the read
+        // there instead of trusting a lagging or diverged replica.
+        if status.applied < index || status.leader != node {
             response.reply = Reply::Redirect {
                 leader: status.leader,
             };
