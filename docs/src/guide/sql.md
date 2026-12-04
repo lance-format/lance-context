@@ -1,0 +1,227 @@
+# SQL queries
+
+Lance Context can serve read-only SQL over its registered stores through a
+REST API. It is off by default: a server started without `SQL_ENABLED=true`
+mounts no SQL routes and starts no query runtime.
+
+Queries are planned and executed by [DataFusion](https://datafusion.apache.org)
+over committed Lance dataset versions; inputs stream from version-bound Lance
+scans rather than being loaded into memory first.
+
+## Enabling SQL
+
+```bash
+SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `SQL_ENABLED` | `false` | Serve `/api/v1/sql` and `/api/v1/queries/...`. |
+| `SQL_NODE_ID` | `INSTANCE_ID` or `HOSTNAME` | This node's name in query ids. |
+| `SQL_CATALOG` | `lance` | SQL catalog name of the store registries. |
+| `SQL_DEFAULT_SCHEMA` | `generic` | Store kind that unqualified table names refer to. |
+| `SQL_TIME_ZONE` | `+00:00` | Session time zone of every query. |
+| `SQL_THREADS` | one per CPU | Threads of the dedicated query runtime. Query work never runs on the threads that serve the other routes. |
+| `SQL_TARGET_PARTITIONS` | `SQL_THREADS` | Parallelism of query plans. |
+| `SQL_BATCH_SIZE` | `8192` | Target rows per batch. |
+| `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill do so at the limit; others fail with `resources_exhausted`. |
+| `SQL_SPILL_DIR` / `SQL_SPILL_LIMIT_BYTES` | OS temp dir / 10 GiB | Spill location and budget across all queries; `0` disables spilling. |
+| `SQL_INDEX_CACHE_BYTES` / `SQL_METADATA_CACHE_BYTES` | 512 MiB / 256 MiB | Lance caches shared by all queries. |
+| `SQL_MAX_RUNNING_QUERIES` | CPUs, at most 8 | Queries executing at once. |
+| `SQL_MAX_QUEUED_QUERIES` | `64` | Admitted queries waiting for a slot; more are rejected with `503 overloaded`. |
+| `SQL_MAX_OPEN_QUERIES` | `256` | Queries holding state (queued, running, or with unread results); more are rejected. |
+| `SQL_DEFAULT_TIMEOUT_MS` / `SQL_MAX_TIMEOUT_MS` | 5 min / 6 h | Deadline of requests without `timeout_ms`, and the largest allowed. |
+| `SQL_RESULT_IDLE_TIMEOUT_MS` | 5 min | A query whose results nobody reads or polls for this long expires. |
+| `SQL_JSON_MAX_ROWS` / `SQL_JSON_MAX_BYTES` | 100 000 / 64 MiB | Bounds of JSON results. |
+| `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
+
+Every setting is also a `--sql-...` flag.
+
+## Tables
+
+Each store registry is a SQL schema, and each registered store is a table:
+
+```text
+lance.<kind>.<store name>      kind: rollout | generic | datagen
+```
+
+Unqualified names use the default schema, so `SELECT * FROM events` reads
+`lance.generic.events`. Identifiers follow DataFusion rules: unquoted names are
+lower-cased, so quote names with upper-case letters or punctuation, as in
+`lance.rollout."Exp-1"`.
+
+The registries stay authoritative: every query resolves its tables through
+them, and column types, fragments and versions come from each store's Lance
+dataset. A query reads exactly one committed dataset version per table,
+chosen when it is planned (or pinned by the request), even when it references
+a table several times. Rows that are still in a store's write-ahead log
+(appended but not yet merged into its dataset) are not visible to SQL.
+
+## Statements
+
+One read-only statement per request:
+
+- `SELECT`, `WITH`, `VALUES` and set operations, with joins, aggregates,
+  windows, subqueries, `ORDER BY`, `LIMIT` and `OFFSET`;
+- `SHOW TABLES`, `SHOW COLUMNS FROM t`, `DESCRIBE t` and
+  `information_schema` views;
+- `EXPLAIN` and `EXPLAIN ANALYZE`.
+
+Writes, DDL, transactions and session statements are rejected with
+`statement_not_allowed`. Clauses that DataFusion would parse but ignore, such
+as `TABLESAMPLE`, `FOR UPDATE` or `GROUP BY ... WITH ROLLUP`, are rejected with
+`unsupported_sql` rather than silently changing the result.
+
+## API
+
+| Endpoint | Behavior |
+| --- | --- |
+| `POST /api/v1/sql` | Parse, bind, plan and submit. Returns `202 Accepted` with the query's id, schema, bound versions, execution mode and URLs. Planning errors are returned directly and create no query. |
+| `GET /api/v1/queries/{id}` | Status, error and statistics. |
+| `GET /api/v1/queries/{id}/results` | The results, once: JSON by default, NDJSON with `?format=ndjson`. |
+| `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
+
+### Submitting
+
+```bash
+curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d '{
+  "sql": "SELECT category, COUNT(*) AS n FROM lance.generic.events WHERE value >= $1 GROUP BY category",
+  "parameters": [{"type": "Float64", "value": 10.0}],
+  "format": "json",
+  "execution": "auto",
+  "timeout_ms": 30000
+}'
+```
+
+| Field | Meaning |
+| --- | --- |
+| `sql` | The statement. |
+| `parameters` | Typed values for `$1, $2, ...` (an array) or `$name` (an object), each `{"type": ..., "value": ...}`. Types are SQL names (`BIGINT`, `DOUBLE`, `VARCHAR`, `DATE`, `TIMESTAMP`, `DECIMAL(p, s)`, `BOOLEAN`, `BYTEA`) or the Arrow type names results report. Values convert exactly or fail: 64-bit integers may be strings, decimals and temporal values are strings, binary values are base64, `null` is a typed NULL. |
+| `format` | `json` (default) or `ndjson`: the results format when the results request does not choose. |
+| `execution` | `auto` (default), `single` or `streaming`. `single` runs on the receiving node. A mode the node cannot run fails with `unsupported_mode`; it is never replaced by another mode. `scales` is not implemented yet. |
+| `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
+| `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
+| `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |
+
+The response describes the query:
+
+```json
+{
+  "query_id": "node-a.e3a45f833702.6c3ceb7ada0d4a76b94ca62c74d3d618",
+  "state": "queued",
+  "results": "pending",
+  "statement": "query",
+  "execution": {"requested": "auto", "mode": "single", "reason": "..."},
+  "schema": {"fields": [{"name": "category", "type": "Utf8", "nullable": true, "encoding": "string"},
+                        {"name": "n", "type": "Int64", "nullable": false, "encoding": "int-string"}]},
+  "bindings": [{"catalog": "lance", "schema": "generic", "table": "events", "version": 3, "pinned": false}],
+  "estimate": {"scans": 1, "fragments": 1, "rows": 500, "bytes": 5938},
+  "status_url": "/api/v1/queries/node-a.e3a45f833702.6c3ceb7ada0d4a76b94ca62c74d3d618",
+  "results_url": "/api/v1/queries/node-a.e3a45f833702.6c3ceb7ada0d4a76b94ca62c74d3d618/results"
+}
+```
+
+`state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
+`expired`; `results` is `pending`, `reading`, `streaming`, `delivered` or
+`discarded`. `stats` reports planning, queueing, time to first batch and
+execution time in milliseconds, and the rows produced and delivered.
+
+### Results
+
+Results are delivered once. A second results request gets `409
+results_consumed`; the query is never re-executed. Rows are arrays in schema
+order.
+
+**JSON** (default) returns the complete result in one document:
+
+```json
+{"query_id": "...", "state": "succeeded", "schema": {...}, "stats": {...},
+ "row_count": 2, "rows": [["c0", "96"], ["c1", "96"]]}
+```
+
+A result over `SQL_JSON_MAX_ROWS` or `SQL_JSON_MAX_BYTES` fails with `422
+result_too_large` instead of being truncated. Nothing is lost: the same
+results can then be read as NDJSON.
+
+**NDJSON** (`?format=ndjson`, `application/x-ndjson`) streams one JSON object
+per line:
+
+```text
+{"type":"schema","query_id":"...","schema":{"fields":[...]}}
+{"type":"rows","rows":[["e0000","9007199254740993",true], ...]}
+{"type":"complete","query_id":"...","row_count":500,"stats":{...}}
+```
+
+The last line is `complete` on success or
+`{"type":"error","error":{"code":...,"message":...},"row_count":...}` on
+failure. Only a `complete` record means the result is complete: an HTTP 200
+response that ends without one (for example because the connection broke) is
+not a successful result. Rows arrive in the order of the query's final plan, so
+`ORDER BY` order is preserved.
+
+### Value encodings
+
+Values are encoded so that clients recover them exactly, including clients
+whose numbers are doubles. Each schema field reports its `encoding`:
+
+| `encoding` | Arrow types | JSON value |
+| --- | --- | --- |
+| `null` | `Null` | `null` |
+| `boolean` | `Boolean` | `true` / `false` |
+| `number` | 8–32-bit integers, floats | number; `"NaN"`, `"Infinity"`, `"-Infinity"` as strings |
+| `int-string` | `Int64`, `UInt64`, `Duration` | decimal integer string (durations count the type's unit) |
+| `decimal-string` | decimals | exact decimal string, e.g. `"12.30"` |
+| `string` | strings | string |
+| `base64` | binary | standard base64 |
+| `date` | `Date32`, `Date64` | `"2024-02-29"` |
+| `time` | `Time32`, `Time64` | `"12:34:56.789"` |
+| `timestamp` | `Timestamp` | RFC 3339; with the zone's offset (`Z` for UTC) when the type has a time zone, without an offset when it has none |
+| `interval` | intervals | `{"months":..,"days":..,"nanoseconds":".."}` (the type's components) |
+| `array` | lists | array |
+| `object` | structs | object |
+| `map` | maps | array of `[key, value]` pairs |
+| `display` | other types | Arrow's display text |
+
+SQL `NULL` is always `null`. Nested fields list their element or member fields
+under `children`.
+
+### Errors
+
+Errors are `{"error": {"code": "...", "message": "..."}}`:
+
+| Code | HTTP | Meaning |
+| --- | --- | --- |
+| `invalid_request` | 400 | Malformed body, parameters, options or version pins. |
+| `invalid_sql` | 400 | Syntax error, unknown table/column/function, type error. |
+| `unsupported_sql` | 400 | Valid SQL this engine does not support. |
+| `statement_not_allowed` | 400 | Not exactly one read-only statement. |
+| `too_many_tables` | 400 | The query binds more than `SQL_MAX_TABLES_PER_QUERY` tables. |
+| `unsupported_mode` | 400 | The requested execution mode is not available. |
+| `query_not_found` | 404 | Unknown query id, or its record has expired. |
+| `results_consumed`, `results_busy` | 409 | The results were already read, or another request is reading them. |
+| `cancelled` | 409 | The query was cancelled. |
+| `source_unavailable` | 409 | A bound dataset version or file cannot be read. The query never falls back to another version. |
+| `query_expired` | 410 | The results were not fetched in time. |
+| `owner_lost` | 410 | The process that owned the query restarted; its state is gone. |
+| `result_too_large` | 422 | The result exceeds the JSON bounds; read it as NDJSON. |
+| `owner_unreachable` | 502 | The query's owner node cannot be reached. |
+| `catalog_unavailable` | 503 | A store registry cannot be read. |
+| `resources_exhausted` | 503 | The query exceeded the memory or spill budget. |
+| `overloaded`, `shutting_down` | 503 | Admission limits reached, or the node is stopping; retry later (`Retry-After`). |
+| `deadline_exceeded` | 504 | The query's deadline passed. |
+| `execution_failed`, `internal` | 500 | Execution failed. |
+
+## Query lifecycle
+
+A query id names the node and process that own the query
+(`<node>.<instance>.<token>`). Status, results and cancellation must reach
+that process; a request for a query owned by a process that has since
+restarted fails with `owner_lost` rather than re-running anything.
+
+A query ends when its results have been delivered, or when it fails, is
+cancelled, passes its deadline, or its results go unread for
+`SQL_RESULT_IDLE_TIMEOUT_MS`. Execution pauses while its result buffer is full,
+so an unread query holds no more than a few batches. Cancelling, a client that
+disconnects from an NDJSON stream, and node shutdown all stop the query's scans
+and release its resources. Finished queries keep their final status for an
+hour (up to 10 000 queries) so clients can still read it.

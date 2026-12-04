@@ -4474,6 +4474,7 @@ dependencies = [
  "lance-context-core",
  "lance-context-merge",
  "lance-context-metrics",
+ "lance-context-query",
  "lru 0.12.5",
  "metrics",
  "metrics-util",

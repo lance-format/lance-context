@@ -2,4 +2,5 @@ nav:
   - Quickstart: quickstart.md
   - Rollouts (RolloutDB): rollouts.md
   - Storage backends: storage.md
+  - SQL queries: sql.md
   - Development: development.md
