@@ -192,6 +192,7 @@ impl Ahead {
                 return Ok(Loaded::Unavailable);
             };
             if service.owner_batch() {
+                service.stash_body(&head).await;
                 head.drop_body();
             }
             if prefetch::exceeds_key_window(&service, &head)? {

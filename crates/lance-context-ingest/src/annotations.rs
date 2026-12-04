@@ -21,6 +21,7 @@ use tokio::sync::watch;
 
 mod accepted;
 mod apply_progress;
+mod body_store;
 pub(crate) mod checkpoint;
 mod local_payload;
 pub mod lookup_capture;
@@ -132,6 +133,10 @@ struct Shared {
     /// Opt-in owner batch pipeline: keys-only survivors deferred to the WAL.
     write_batch: Mutex<Option<owner_batch::WriteBatch>>,
     batch_metrics: Mutex<owner_batch::Metrics>,
+    /// Decoded owner batch bodies, fetched once (RAM + PVC spill).
+    body_store: Mutex<Option<Arc<body_store::BodyStore>>>,
+    /// Last body store WARN and events suppressed since.
+    body_store_warn: Mutex<(Option<std::time::Instant>, u64)>,
     apply_progress: Mutex<apply_progress::Tracker>,
 }
 
@@ -679,6 +684,8 @@ impl Service {
                 phases: Arc::default(),
                 write_batch: Mutex::new(None),
                 batch_metrics: Mutex::new(Default::default()),
+                body_store: Mutex::new(None),
+                body_store_warn: Mutex::new((None, 0)),
                 apply_progress: Mutex::new(apply_progress::Tracker::recovered(through)),
             }),
         };
@@ -1294,9 +1301,8 @@ impl Driver {
         }
         let owner_batch = service.owner_batch();
         if self.pending.is_none() {
-            // Owner batch mode applies keys-only records directly: their
-            // bodies are refetched from the WAL only for survivors, at
-            // publication. Other modes rehydrate the ordered head.
+            // Owner batch mode applies keys-only records directly: survivor
+            // bodies are read from the owner body store at publication. Other modes rehydrate the ordered head.
             if let Some(stub) = self
                 .lookahead
                 .front()
@@ -1405,9 +1411,15 @@ impl Driver {
                     );
                     return Ok(());
                 };
+                if owner_batch {
+                    // Keep the decoded body locally so publication never
+                    // refetches it from the WAL.
+                    service.stash_body(&pending).await;
+                }
                 self.pending = Some(pending);
                 if owner_batch {
-                    // Collect stage: keep keys only; the body stays in the WAL.
+                    // Collect stage: keep keys only; the body lives in the
+                    // owner body store (RAM or PVC), the WAL only on a miss.
                     self.pending.as_mut().unwrap().drop_body();
                 }
                 // Keep the entry until fetch/decode succeeds. Cancellation or
@@ -1810,6 +1822,7 @@ impl Driver {
                         };
                         let rows = survivors;
                         drop(bodies);
+                        service.body_store_decided(pending.index, !rows.is_empty());
                         if rows.is_empty() && result == MutationResult::Applied {
                             let mut observed = service.shared.body_lookups.lock().unwrap();
                             observed.all_duplicate_batches =

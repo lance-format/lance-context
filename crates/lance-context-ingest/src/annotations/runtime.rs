@@ -146,6 +146,7 @@ impl Runtime {
         let service = &self.driver.service;
         service.ensure_owner_batch_unstarted()?;
         *service.shared.write_batch.lock().unwrap() = None;
+        *service.shared.body_store.lock().unwrap() = None;
         service
             .shared
             .batch_metrics
