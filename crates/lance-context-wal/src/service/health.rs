@@ -30,6 +30,10 @@ struct Group {
     durable_poll: runtime::PollObservation,
     persistence: Option<runtime::PersistenceObservation>,
     append: runtime::AppendObservation,
+    /// WAL payload retirement (accepted/unretired, closure outcomes, lag).
+    retirement: crate::replication::retire_metrics::GroupView,
+    /// Per source table closure/pin/unretired view.
+    sources: BTreeMap<uuid::Uuid, crate::replication::retire_metrics::SourceView>,
 }
 #[derive(Serialize)]
 struct View {
@@ -83,6 +87,8 @@ impl State {
                     durable_poll: o.durable_poll,
                     persistence: o.persistence,
                     append: o.append,
+                    retirement: o.retirement.retirement,
+                    sources: o.retirement.sources,
                 },
             );
         }

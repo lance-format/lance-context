@@ -295,10 +295,50 @@ pub(super) fn apply(
     index: u64,
     limits: &Limits,
 ) -> Result<Reply> {
-    match command {
+    // Metrics only: classify the reply after the deterministic decision.
+    let (group, kind) = match &command {
+        Command::Pin(p) => (p.selection().group, "pin"),
+        Command::Close(p) => (p.closure().group, "close"),
+        Command::Recover(p) => (
+            p.closure().group,
+            if state.pins.contains_key(&p.closure().table) {
+                "recover"
+            } else {
+                "recover_pinless"
+            },
+        ),
+    };
+    let reply = match command {
         Command::Pin(permit) => Ok(pin(state, permit, index, limits)),
         Command::Close(permit) => closure::apply(state, permit, index, limits),
         Command::Recover(permit) => closure::recover(state, permit, index, limits),
+    }?;
+    super::retire_metrics::outcome(group, outcome_name(kind, &reply, index));
+    Ok(reply)
+}
+fn outcome_name(kind: &str, reply: &Reply, index: u64) -> &'static str {
+    let duplicate = match reply {
+        Reply::Pinned { index: i } | Reply::Closed { index: i } => *i != index,
+        Reply::Rejected(_) => false,
+    };
+    macro_rules! by_kind {
+        ($suffix:literal) => {
+            match kind {
+                "pin" => concat!("pin.", $suffix),
+                "close" => concat!("close.", $suffix),
+                "recover" => concat!("recover.", $suffix),
+                _ => concat!("recover_pinless.", $suffix),
+            }
+        };
+    }
+    match reply {
+        _ if duplicate => by_kind!("duplicate"),
+        Reply::Pinned { .. } => by_kind!("pinned"),
+        Reply::Closed { .. } => by_kind!("closed"),
+        Reply::Rejected(Rejection::Prefix) => by_kind!("rejected_prefix"),
+        Reply::Rejected(Rejection::Pending) => by_kind!("rejected_pending"),
+        Reply::Rejected(Rejection::Closed) => by_kind!("rejected_closed"),
+        Reply::Rejected(Rejection::Capacity) => by_kind!("rejected_capacity"),
     }
 }
 fn pin(state: &mut State, permit: Permit, index: u64, limits: &Limits) -> Reply {
@@ -337,6 +377,7 @@ fn pin(state: &mut State, permit: Permit, index: u64, limits: &Limits) -> Reply 
                 "previous_plan_index": previous.map(|c| c.plan_index),
             })
         );
+        super::retire_metrics::outcome(selection.group, "pin.gap_admitted");
     }
     if state.pins.len() as u64 >= limits.max_tables.min(limits.max_active_plans) {
         return Reply::Rejected(Rejection::Capacity);

@@ -379,6 +379,9 @@ pub struct Observation {
     pub persistence: Option<PersistenceObservation>,
     /// Per-append completed intervals, grouped by the worker's outcome.
     pub append: AppendObservation,
+    /// WAL retirement view, refreshed at most once per second (metrics only).
+    pub retirement: super::RetirementObservation,
+    pub retirement_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -769,6 +772,8 @@ impl Runtime {
                 durable_poll: PollObservation::default(),
                 persistence: None,
                 append: AppendObservation::default(),
+                retirement: Default::default(),
+                retirement_at: None,
                 status,
                 checkpoint_index,
                 first_retained_index,
@@ -1175,6 +1180,15 @@ impl Worker {
                 observation.checkpoint_index = checkpoint_index;
                 observation.first_retained_index = first_retained_index;
                 observation.persistence = self.node.persistence_observation(self.group);
+                if observation
+                    .retirement_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+                {
+                    if let Ok(retirement) = self.node.retirement_observation(self.group) {
+                        observation.retirement = retirement;
+                        observation.retirement_at = Some(Instant::now());
+                    }
+                }
                 observation.observed_at = Instant::now();
                 observation.polling = false;
             }

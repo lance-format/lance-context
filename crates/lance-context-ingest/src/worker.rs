@@ -106,6 +106,9 @@ pub struct Observation {
     pub errors: u64,
     pub last_failure: Option<Failure>,
     pub draining: bool,
+    /// Per-table publication pipeline: stage timings, current stage, close
+    /// outcomes, publication sizes and rates (process-local).
+    pub tables: std::collections::BTreeMap<Uuid, crate::materializer::pipeline_metrics::TableView>,
 }
 pub struct Worker {
     stop: watch::Sender<bool>,
@@ -163,6 +166,7 @@ impl Worker {
     pub fn observation(&self) -> Observation {
         Observation {
             phases: self.counters.phases.observation(),
+            tables: crate::materializer::pipeline_metrics::observation(),
             running: self.task.as_ref().is_some_and(|task| !task.is_finished()),
             active: self.counters.active.load(Ordering::Acquire),
             claims: self.counters.claimed.load(Ordering::Relaxed),

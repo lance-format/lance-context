@@ -72,8 +72,14 @@ impl Publisher {
                         _ => false,
                     };
                     if gap {
-                        return self.recover_closure(permit, 1).await;
+                        let recovered = self.recover_closure(permit, 1).await;
+                        super::pipeline_metrics::close_outcome(
+                            self.authority.table,
+                            if recovered.is_ok() { "close.recovered" } else { "close.recover_failed" },
+                        );
+                        return recovered;
                     }
+                    super::pipeline_metrics::close_outcome(self.authority.table, "close.rejected");
                     bail!("source closure rejected: {reply:?}");
                 }
             }
@@ -148,8 +154,14 @@ impl Publisher {
                 Ok(None)
             }
             .await;
+            if result.is_err() {
+                super::pipeline_metrics::close_outcome(self.authority.table, "close.unknown");
+            }
             match (result, observed) {
-                (_, Ok(Some(proof))) => return Ok(proof),
+                (_, Ok(Some(proof))) => {
+                    super::pipeline_metrics::close_outcome(self.authority.table, "close.closed");
+                    return Ok(proof);
+                }
                 (_, Ok(None)) => continue,
                 (Err(error), Err(observation)) => {
                     return Err(error).context(format!(
@@ -248,6 +260,10 @@ impl Publisher {
                     "plan_index": expected.plan_index,
                     "result": match &pinned { Ok(()) => "pinned".to_string(), Err(e) => format!("error: {e:#}") },
                 })
+            );
+            super::pipeline_metrics::close_outcome(
+                self.authority.table,
+                if pinned.is_ok() { "close.repin_ok" } else { "close.repin_failed" },
             );
             if pinned.is_ok() {
                 result = commit(&self.ingress.client, Command::RecoverClose(permit)).await;

@@ -245,6 +245,7 @@ async fn commit(
 ) -> Result<()> {
     let bytes = body.len();
     let started = Instant::now();
+    let _in_flight = shared.metrics.in_flight(slot.index, slot.shard.bucket);
     let mut body = Some(body);
     let reply = retry(shared, || {
         let body = body.take();
@@ -260,7 +261,8 @@ async fn commit(
             }
         }
     })
-    .await?;
+    .await
+    .inspect_err(|_| shared.metrics.commit_failed())?;
     shared.metrics.committed(started.elapsed(), bytes, rows);
     // A durably committed record is skipped on replay (CLAUDE design: insert
     // on WAL commit-ack, remove on Rejected). Its keys are removed again at
@@ -295,7 +297,11 @@ where
 {
     let mut delay = BACKOFF_MIN;
     loop {
-        match attempt().await {
+        let result = attempt().await;
+        if let Err(error) = &result {
+            shared.metrics.append_error(error);
+        }
+        match result {
             Ok(value) => return Ok(value),
             // A draining owner closed admission for good: its incarnation will
             // never answer again, so a 503 `draining` is terminal, not network

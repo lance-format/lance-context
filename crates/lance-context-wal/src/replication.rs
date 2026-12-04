@@ -30,6 +30,8 @@ pub mod runtime;
 pub mod source;
 pub mod source_read;
 mod state;
+pub mod retire_metrics;
+pub use retire_metrics::Observation as RetirementObservation;
 #[cfg(test)]
 mod tests;
 
@@ -1264,6 +1266,7 @@ fn apply(
             "application precedes durable commit"
         );
         let result = group.state.apply(&entry, limits)?;
+        retire_metrics::applied(id, entry.index);
         if let Some((request, meta, _reservation)) =
             group.pending.remove(&(entry.index, entry.term))
         {
