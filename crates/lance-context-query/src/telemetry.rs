@@ -1,0 +1,299 @@
+//! Prometheus metrics of the SQL engine.
+//!
+//! Emitted through the `metrics` facade when the `metrics` feature is on
+//! (the default). Without it every function here does nothing and the crate
+//! takes no `metrics` dependency. The embedding application's recorder
+//! exports the series, and `lance-context-metrics` describes them.
+//!
+//! Labels are bounded: backends, query states, error codes and fixed
+//! outcomes. Per-query detail (stages, per-stage rows and bytes) is in each
+//! query's statistics, never in labels.
+
+use std::time::Duration;
+
+use crate::error::ErrorCode;
+use crate::service::handle::ExecutionCounters;
+use crate::service::{Backend, QueryState};
+
+/// Queries that finished executing on this node, their owner. Labels:
+/// `mode` (`single` | `streaming`), `state` (`succeeded` | `failed` |
+/// `cancelled` | `expired`).
+pub const QUERIES: &str = "sql_queries_total";
+/// Submission-to-completion time of the queries that succeeded. Label:
+/// `mode`. Failures are counted by [`QUERIES`], not timed.
+pub const QUERY_DURATION: &str = "sql_query_duration_seconds";
+/// Submissions that created no query (invalid SQL, overload, ...). Label:
+/// `code`, the error code.
+pub const REJECTED: &str = "sql_rejected_total";
+/// Queries executing on this node now.
+pub const RUNNING_QUERIES: &str = "sql_running_queries";
+/// Distributed tasks of the queries this node owns. Label `placement`:
+/// `owner` (run by this node) | `remote` (run by another member).
+pub const EXECUTION_TASKS: &str = "sql_execution_tasks_total";
+/// Bytes the stages of the queries this node owns read from each other over
+/// the network.
+pub const SHUFFLE_BYTES: &str = "sql_shuffle_bytes_total";
+/// Distributed tasks this node's worker was asked to run, for any member's
+/// queries. Label `outcome`: `admitted` | `rejected` (at the task limit).
+pub const WORKER_TASKS: &str = "sql_worker_tasks_total";
+/// Distributed tasks this node's worker runs now.
+pub const WORKER_RUNNING_TASKS: &str = "sql_worker_running_tasks";
+/// Worker calls refused because they lacked the pool secret.
+pub const WORKER_REFUSED_CALLS: &str = "sql_worker_refused_calls_total";
+/// Pool members, this node included, ready to run tasks at the last probe.
+pub const POOL_READY_MEMBERS: &str = "sql_pool_ready_members";
+
+/// A query finished executing.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn query_finished(
+    mode: Backend,
+    state: QueryState,
+    elapsed: Duration,
+    counters: &ExecutionCounters,
+) {
+    #[cfg(feature = "metrics")]
+    {
+        let mode = backend_label(mode);
+        metrics::counter!(QUERIES, "mode" => mode, "state" => state_label(state)).increment(1);
+        if state == QueryState::Succeeded {
+            metrics::histogram!(QUERY_DURATION, "mode" => mode).record(elapsed.as_secs_f64());
+        }
+        let remote = counters.remote_execution_tasks;
+        let owner = counters.execution_tasks.saturating_sub(remote);
+        if owner > 0 {
+            metrics::counter!(EXECUTION_TASKS, "placement" => "owner").increment(owner);
+        }
+        if remote > 0 {
+            metrics::counter!(EXECUTION_TASKS, "placement" => "remote").increment(remote);
+        }
+        if let Some(bytes) = counters.shuffle_bytes.filter(|bytes| *bytes > 0) {
+            metrics::counter!(SHUFFLE_BYTES).increment(bytes);
+        }
+    }
+}
+
+/// A submission failed before it created a query.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn rejected(code: ErrorCode) {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(REJECTED, "code" => code.as_str()).increment(1);
+}
+
+/// Counts a query as running while it lives.
+pub(crate) struct Running(());
+
+impl Running {
+    pub(crate) fn start() -> Self {
+        #[cfg(feature = "metrics")]
+        metrics::gauge!(RUNNING_QUERIES).increment(1.0);
+        Self(())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        #[cfg(feature = "metrics")]
+        metrics::gauge!(RUNNING_QUERIES).decrement(1.0);
+    }
+}
+
+/// The worker was asked to run a task.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn worker_task(admitted: bool) {
+    #[cfg(feature = "metrics")]
+    {
+        let outcome = if admitted { "admitted" } else { "rejected" };
+        metrics::counter!(WORKER_TASKS, "outcome" => outcome).increment(1);
+    }
+}
+
+/// Counts a worker task as running while it lives.
+pub(crate) struct WorkerTask(());
+
+impl WorkerTask {
+    pub(crate) fn start() -> Self {
+        #[cfg(feature = "metrics")]
+        metrics::gauge!(WORKER_RUNNING_TASKS).increment(1.0);
+        Self(())
+    }
+}
+
+impl Drop for WorkerTask {
+    fn drop(&mut self) {
+        #[cfg(feature = "metrics")]
+        metrics::gauge!(WORKER_RUNNING_TASKS).decrement(1.0);
+    }
+}
+
+/// The worker refused a call that lacked the pool secret.
+pub(crate) fn worker_call_refused() {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(WORKER_REFUSED_CALLS).increment(1);
+}
+
+/// The pool's members were probed.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn pool_probed(ready_members: usize) {
+    #[cfg(feature = "metrics")]
+    metrics::gauge!(POOL_READY_MEMBERS).set(ready_members as f64);
+}
+
+#[cfg(feature = "metrics")]
+fn backend_label(mode: Backend) -> &'static str {
+    match mode {
+        Backend::Single => "single",
+        Backend::Streaming => "streaming",
+        Backend::Scales => "scales",
+    }
+}
+
+#[cfg(feature = "metrics")]
+fn state_label(state: QueryState) -> &'static str {
+    match state {
+        QueryState::Queued => "queued",
+        QueryState::Running => "running",
+        QueryState::Succeeded => "succeeded",
+        QueryState::Failed => "failed",
+        QueryState::Cancelled => "cancelled",
+        QueryState::Expired => "expired",
+    }
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+    use metrics_util::MetricKind;
+
+    use super::*;
+
+    /// Every series in the snapshot as `(kind, name, sorted labels, value)`.
+    fn series(snapshotter: &Snapshotter) -> Vec<(MetricKind, String, Vec<String>, DebugValue)> {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(key, _, _, value)| {
+                let mut labels: Vec<String> = key
+                    .key()
+                    .labels()
+                    .map(|label| format!("{}={}", label.key(), label.value()))
+                    .collect();
+                labels.sort();
+                (key.kind(), key.key().name().to_string(), labels, value)
+            })
+            .collect()
+    }
+
+    fn value<'a>(
+        series: &'a [(MetricKind, String, Vec<String>, DebugValue)],
+        name: &str,
+        labels: &[&str],
+    ) -> Option<&'a DebugValue> {
+        series
+            .iter()
+            .find(|(_, found, found_labels, _)| found == name && found_labels == labels)
+            .map(|(_, _, _, value)| value)
+    }
+
+    #[test]
+    fn queries_tasks_and_workers_are_counted_with_bounded_labels() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            // A snapshot drains histogram samples, so the gauges are checked
+            // while running before anything is timed.
+            let task = WorkerTask::start();
+            let running = Running::start();
+            let series = series(&snapshotter);
+            for gauge in [WORKER_RUNNING_TASKS, RUNNING_QUERIES] {
+                assert_eq!(
+                    value(&series, gauge, &[]),
+                    Some(&DebugValue::Gauge(1.0.into()))
+                );
+            }
+            drop(task);
+            let distributed = ExecutionCounters {
+                execution_tasks: 6,
+                remote_execution_tasks: 3,
+                shuffle_bytes: Some(17_931),
+                stages: Vec::new(),
+            };
+            query_finished(
+                Backend::Streaming,
+                QueryState::Succeeded,
+                Duration::from_millis(250),
+                &distributed,
+            );
+            drop(running);
+            query_finished(
+                Backend::Single,
+                QueryState::Failed,
+                Duration::from_secs(1),
+                &ExecutionCounters::local(),
+            );
+            rejected(ErrorCode::InvalidSql);
+            worker_task(true);
+            worker_task(false);
+            worker_call_refused();
+            pool_probed(2);
+        });
+        let series = series(&snapshotter);
+        let counter = |name: &str, labels: &[&str]| value(&series, name, labels);
+        assert_eq!(
+            counter(QUERIES, &["mode=streaming", "state=succeeded"]),
+            Some(&DebugValue::Counter(1))
+        );
+        assert_eq!(
+            counter(QUERIES, &["mode=single", "state=failed"]),
+            Some(&DebugValue::Counter(1))
+        );
+        // Only successes are timed.
+        let Some(DebugValue::Histogram(samples)) = counter(QUERY_DURATION, &["mode=streaming"])
+        else {
+            panic!("the streaming query's duration is recorded: {series:?}");
+        };
+        assert_eq!(samples.len(), 1);
+        assert_eq!(counter(QUERY_DURATION, &["mode=single"]), None);
+        assert_eq!(
+            counter(EXECUTION_TASKS, &["placement=owner"]),
+            Some(&DebugValue::Counter(3))
+        );
+        assert_eq!(
+            counter(EXECUTION_TASKS, &["placement=remote"]),
+            Some(&DebugValue::Counter(3))
+        );
+        assert_eq!(
+            counter(SHUFFLE_BYTES, &[]),
+            Some(&DebugValue::Counter(17_931))
+        );
+        assert_eq!(
+            counter(REJECTED, &["code=invalid_sql"]),
+            Some(&DebugValue::Counter(1))
+        );
+        assert_eq!(
+            counter(WORKER_TASKS, &["outcome=admitted"]),
+            Some(&DebugValue::Counter(1))
+        );
+        assert_eq!(
+            counter(WORKER_TASKS, &["outcome=rejected"]),
+            Some(&DebugValue::Counter(1))
+        );
+        assert_eq!(
+            counter(WORKER_REFUSED_CALLS, &[]),
+            Some(&DebugValue::Counter(1))
+        );
+        // The guards leave nothing running.
+        assert_eq!(
+            counter(RUNNING_QUERIES, &[]),
+            Some(&DebugValue::Gauge(0.0.into()))
+        );
+        assert_eq!(
+            counter(WORKER_RUNNING_TASKS, &[]),
+            Some(&DebugValue::Gauge(0.0.into()))
+        );
+        assert_eq!(
+            counter(POOL_READY_MEMBERS, &[]),
+            Some(&DebugValue::Gauge(2.0.into()))
+        );
+    }
+}

@@ -289,6 +289,7 @@ impl ResultReader {
 #[derive(Debug)]
 pub(crate) struct QueryHandle {
     pub meta: QueryMeta,
+    pub submitted: Instant,
     pub deadline: Instant,
     pub cancel: CancellationToken,
     progress: Mutex<Progress>,
@@ -323,6 +324,7 @@ impl QueryHandle {
         };
         Self {
             meta,
+            submitted,
             deadline,
             cancel: CancellationToken::new(),
             progress: Mutex::new(Progress {
@@ -433,6 +435,11 @@ impl QueryHandle {
         progress.state = QueryState::Running;
         progress.started = Some(Instant::now());
         true
+    }
+
+    /// Where the query is in its lifecycle.
+    pub fn state(&self) -> QueryState {
+        self.progress().state
     }
 
     /// Record where the query's tasks ran and what they exchanged.

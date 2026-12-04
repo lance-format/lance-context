@@ -32,6 +32,7 @@ use crate::distributed::{LanceWorkerSessionBuilder, TASK_REJECTED_HEADER};
 use crate::engine::QueryEngine;
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{PoolChannels, PROTOCOL_VERSION};
+use crate::telemetry;
 
 /// Worker endpoint limits.
 #[derive(Debug, Clone)]
@@ -250,6 +251,7 @@ where
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
         if !self.authorized(request.headers()) {
             self.counters.refused.fetch_add(1, Ordering::Relaxed);
+            telemetry::worker_call_refused();
             return Box::pin(async {
                 Ok(
                     tonic::Status::unauthenticated("the call does not carry the query pool secret")
@@ -270,6 +272,7 @@ where
             None => &self.counters.rejected,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        telemetry::worker_task(permit.is_some());
         if permit.is_none() {
             request
                 .headers_mut()
@@ -283,6 +286,7 @@ where
                     tonic::body::Body::new(PermitBody {
                         body,
                         _permit: permit,
+                        _running: telemetry::WorkerTask::start(),
                     })
                 }),
                 None => response,
@@ -295,6 +299,7 @@ where
 struct PermitBody {
     body: tonic::body::Body,
     _permit: OwnedSemaphorePermit,
+    _running: telemetry::WorkerTask,
 }
 
 impl http_body::Body for PermitBody {

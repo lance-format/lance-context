@@ -314,3 +314,25 @@ so an unread query holds no more than a few batches. Cancelling, a client that
 disconnects from an NDJSON stream, and node shutdown all stop the query's scans
 and release its resources. Finished queries keep their final status for an
 hour (up to 10 000 queries) so clients can still read it.
+
+## Metrics
+
+The server's `/metrics` endpoint exports the SQL engine's series. Labels are
+bounded (mode, state, error code, placement, outcome); per-query detail such as
+stages and their rows is in each query's `stats`, not in labels.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `sql_queries_total{mode, state}` | counter | Queries that finished executing on this node, their owner. `state` is `succeeded`, `failed`, `cancelled` or `expired`. |
+| `sql_query_duration_seconds{mode}` | histogram | Submission-to-completion time of queries that succeeded (10 ms to 1 h buckets). |
+| `sql_rejected_total{code}` | counter | Submissions that created no query, by error code (`invalid_sql`, `overloaded`, ...). |
+| `sql_running_queries` | gauge | Queries executing on this node now. |
+| `sql_execution_tasks_total{placement}` | counter | Distributed tasks of the queries this node owns: `owner` (run here) or `remote`. |
+| `sql_shuffle_bytes_total` | counter | Bytes the stages of the queries this node owns read from each other over the network. |
+| `sql_worker_tasks_total{outcome}` | counter | Tasks this node's worker was asked to run for any member's queries: `admitted` or `rejected` at `SQL_WORKER_MAX_TASKS`. |
+| `sql_worker_running_tasks` | gauge | Tasks this node's worker runs now. |
+| `sql_worker_refused_calls_total` | counter | Worker calls refused for lacking the pool secret. |
+| `sql_pool_ready_members` | gauge | Pool members, this node included, ready to run tasks at the last probe. |
+
+Process memory (`process_resident_memory_bytes`) and CPU are exported as
+well, for watching a node's footprint while it runs queries.

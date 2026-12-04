@@ -51,6 +51,7 @@ use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{MemberStatus, NodePool};
 use crate::sql::StatementKind;
+use crate::telemetry;
 use crate::worker::{NodeWorker, WorkerConfig, WorkerStats};
 use handle::{QueryHandle, QueryMeta, ResultReader};
 use tokio_util::sync::CancellationToken;
@@ -371,6 +372,14 @@ impl QueryService {
 
     /// Validate, bind, plan and start a query.
     pub async fn submit(&self, request: SubmitRequest) -> Result<QueryInfo, QueryError> {
+        let submitted = self.submit_query(request).await;
+        if let Err(error) = &submitted {
+            telemetry::rejected(error.code);
+        }
+        submitted
+    }
+
+    async fn submit_query(&self, request: SubmitRequest) -> Result<QueryInfo, QueryError> {
         let inner = &self.inner;
         inner.check_accepting()?;
         let config = &inner.config;
@@ -856,10 +865,17 @@ async fn produce(
     } else {
         planned.placement_counters()
     };
+    let counters_for_metrics = counters.clone();
     handle.record_counters(counters);
     // Record the outcome before closing the channel: a reader that sees the
     // channel closed reads the outcome next.
     handle.finish_execution(result);
+    telemetry::query_finished(
+        handle.meta.routing.mode,
+        handle.state(),
+        handle.submitted.elapsed(),
+        &counters_for_metrics,
+    );
     drop(tx);
     drop(planned);
     drop(prepared);
@@ -882,6 +898,7 @@ async fn execute(
     if !handle.start_running() {
         return Err(handle.terminal_error());
     }
+    let _running = telemetry::Running::start();
     // The stream is declared after the slot, so it is dropped (stopping every
     // scan and exchange) before the slot is released.
     let mut stream = planned.execute()?;

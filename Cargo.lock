@@ -4441,6 +4441,8 @@ dependencies = [
  "lance-index",
  "lance-table",
  "lru 0.12.5",
+ "metrics",
+ "metrics-util",
  "moka",
  "prost",
  "reqwest 0.12.28",

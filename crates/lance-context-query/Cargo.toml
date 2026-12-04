@@ -5,6 +5,13 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Read-only SQL query engine over registered Lance datasets"
 
+[features]
+default = ["metrics"]
+# Emit Prometheus metrics (queries, tasks, exchanged bytes, worker admission)
+# through the `metrics` facade. Optional so embedders are not forced to take
+# the dependency; the call sites compile to nothing when disabled.
+metrics = ["dep:metrics"]
+
 [dependencies]
 lance = "14.0.3"
 lance-core = "14.0.3"
@@ -36,6 +43,7 @@ futures = "0.3"
 http-body = "1"
 itoa = "1"
 lru = "0.12"
+metrics = { version = "0.24", optional = true }
 moka = { version = "0.12", features = ["future"] }
 prost = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
@@ -54,6 +62,7 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 arrow-select = "58"
 lance-index = "14.0.3"
+metrics-util = { version = "0.19", default-features = false, features = ["debugging"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

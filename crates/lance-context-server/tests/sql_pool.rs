@@ -209,6 +209,36 @@ fn assert_ran_distributed(result: &Value) {
     assert!(per_stage > 0, "{stats}");
 }
 
+/// `node`'s Prometheus exposition.
+async fn scrape(client: &reqwest::Client, node: &Node) -> String {
+    let response = client.get(node.url("/metrics")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    response.text().await.unwrap()
+}
+
+/// The value of the series `name` with exactly `labels`.
+fn sample(text: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .find_map(|line| {
+            let (series, value) = line.rsplit_once(' ')?;
+            let (series_name, series_labels) = match series.split_once('{') {
+                Some((series_name, rest)) => (series_name, rest.strip_suffix('}')?),
+                None => (series, ""),
+            };
+            let found: Vec<&str> = series_labels
+                .split(',')
+                .filter(|pair| !pair.is_empty())
+                .collect();
+            let matches = series_name == name
+                && found.len() == labels.len()
+                && labels
+                    .iter()
+                    .all(|(key, value)| found.contains(&format!("{key}=\"{value}\"").as_str()));
+            matches.then(|| value.parse().ok()).flatten()
+        })
+}
+
 async fn tasks_admitted(client: &reqwest::Client, node: &Node) -> u64 {
     pool_status(client, node).await["worker"]["tasks_admitted"]
         .as_u64()
@@ -336,6 +366,66 @@ async fn two_processes_share_distributed_queries() {
     }
     // Four fragments and two ready members: every plan spreads its scans.
     assert_eq!(distributed, 2 * QUERIES.len());
+
+    // Each process exports what it ran and what its worker ran for the other.
+    let (status, rejected) = send(
+        client
+            .post(nodes[0].url("/api/v1/sql"))
+            .json(&json!({"sql": "SELEC 1"})),
+    )
+    .await;
+    assert_eq!(status, 400, "{rejected}");
+    for node in &nodes {
+        let text = scrape(&client, node).await;
+        let count = |name: &str, labels: &[(&str, &str)]| sample(&text, name, labels);
+        let queries = QUERIES.len() as f64;
+        for mode in ["single", "streaming"] {
+            let succeeded = count(
+                "sql_queries_total",
+                &[("mode", mode), ("state", "succeeded")],
+            );
+            assert!(succeeded >= Some(queries), "{} {mode}: {text}", node.id);
+        }
+        assert!(
+            text.contains("# HELP sql_queries_total SQL queries that finished"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sql_query_duration_seconds_bucket{mode=\"streaming\",le=\"3600\"}"),
+            "{text}"
+        );
+        for placement in ["owner", "remote"] {
+            let tasks = count("sql_execution_tasks_total", &[("placement", placement)]);
+            assert!(tasks > Some(0.0), "{} {placement}: {text}", node.id);
+        }
+        assert!(count("sql_shuffle_bytes_total", &[]) > Some(0.0), "{text}");
+        let admitted = count("sql_worker_tasks_total", &[("outcome", "admitted")]);
+        assert!(admitted > Some(0.0), "{} {text}", node.id);
+        assert_eq!(count("sql_pool_ready_members", &[]), Some(2.0), "{text}");
+        assert_eq!(count("sql_running_queries", &[]), Some(0.0), "{text}");
+        // The node's memory footprint is exported with the query metrics.
+        let rss = count("process_resident_memory_bytes", &[]);
+        assert!(rss > Some(0.0), "{text}");
+        eprintln!("{} rss_bytes={rss:?}", node.id);
+    }
+    let text = scrape(&client, &nodes[0]).await;
+    assert_eq!(
+        sample(&text, "sql_rejected_total", &[("code", "invalid_sql")]),
+        Some(1.0),
+        "{text}"
+    );
+    // Worker tasks end with their queries' streams.
+    for node in &nodes {
+        let start = Instant::now();
+        loop {
+            let text = scrape(&client, node).await;
+            if sample(&text, "sql_worker_running_tasks", &[]) == Some(0.0) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{text}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 
     // The data is what was written.
     let (_, total) = run(
