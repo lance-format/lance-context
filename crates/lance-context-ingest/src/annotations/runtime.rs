@@ -823,6 +823,11 @@ impl Publisher {
                 self.idle = true;
                 return Ok(());
             }
+            if self.service.row_parts_open() {
+                // An oversized row is still being reassembled; no cut may
+                // land inside it. Freeze after its final part applies.
+                return Ok(());
+            }
             // Clear before freezing: a later demand targets a later tail.
             self.service.clear_retirement_demand();
             self.catalog.retire_history(&view).await?;

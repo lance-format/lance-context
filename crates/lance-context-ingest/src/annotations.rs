@@ -1235,6 +1235,11 @@ impl Service {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// An oversized row split across records is partly applied.
+    pub(crate) fn row_parts_open(&self) -> bool {
+        !self.shared.row_parts.lock().unwrap().is_empty()
+    }
+
     pub(crate) fn clear_retirement_demand(&self) {
         self.shared
             .retirement_demand
