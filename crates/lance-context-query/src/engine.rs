@@ -20,7 +20,9 @@ use crate::catalog::{
 };
 use crate::error::QueryError;
 use crate::resources::{query_runtime_env, QueryMemoryPool};
-use crate::source::{DatasetOpener, LanceScanExec, ScanConfig};
+use crate::source::{
+    DatasetOpener, LanceScanExec, NullEqualJoinFilters, RuntimeFilterOptions, ScanConfig,
+};
 use crate::sql::{parse_read_only, QueryParams, StatementKind, ValidatedStatement};
 
 const INFORMATION_SCHEMA: &str = "information_schema";
@@ -52,6 +54,9 @@ pub struct EngineConfig {
     /// Bytes of the node's memory pool one query may hold; `None` lets a
     /// query use the whole pool.
     pub query_memory_limit: Option<usize>,
+    /// Lance scans apply the filters hash joins and top-k sorts derive while
+    /// the query runs (see `source::runtime_filter`).
+    pub runtime_filters: bool,
 }
 
 impl Default for EngineConfig {
@@ -69,6 +74,7 @@ impl Default for EngineConfig {
             scan: ScanConfig::default(),
             cost_based_joins: true,
             query_memory_limit: None,
+            runtime_filters: true,
         }
     }
 }
@@ -425,13 +431,33 @@ impl QueryEngine {
         if self.config.cost_based_joins {
             config.options_mut().optimizer.use_statistics_registry = true;
         }
+        // Joins and top-k sorts make runtime filters only for scans that take
+        // them: Lance scans do in sessions that ask, which run
+        // `NullEqualJoinFilters` to take those of joins that need NULL keys
+        // back off. Those of `min`/`max` aggregations stay off: in DataFusion
+        // 54 a partition whose accumulator has no value yet (it saw no rows,
+        // or only nulls) resets the shared `min` bound to null, and the
+        // filter then leaves that aggregate out, dropping rows that change
+        // its result.
+        let optimizer = &mut config.options_mut().optimizer;
+        optimizer.enable_dynamic_filter_pushdown = self.config.runtime_filters;
+        optimizer.enable_join_dynamic_filter_pushdown = self.config.runtime_filters;
+        optimizer.enable_topk_dynamic_filter_pushdown = self.config.runtime_filters;
+        optimizer.enable_aggregate_dynamic_filter_pushdown = false;
+        config
+            .options_mut()
+            .extensions
+            .insert(RuntimeFilterOptions {
+                enabled: self.config.runtime_filters,
+            });
         let catalogs = MemoryCatalogProviderList::new();
         catalogs.register_catalog(self.config.catalog.clone(), catalog);
         let mut builder = SessionStateBuilder::new()
             .with_config(config)
             .with_runtime_env(runtime)
             .with_catalog_list(Arc::new(catalogs))
-            .with_default_features();
+            .with_default_features()
+            .with_physical_optimizer_rule(Arc::new(NullEqualJoinFilters));
         if self.config.cost_based_joins {
             builder = builder.with_statistics_registry(crate::cost::statistics_registry());
         }

@@ -11,7 +11,7 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{collect, ExecutionPlan, ExecutionPlanProperties};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use futures::TryStreamExt;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
@@ -19,7 +19,7 @@ use lance_context_query::codec::LanceQueryCodec;
 use lance_context_query::error::SourceError;
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, LanceScanExec,
-    LanceScanSpec, LanceSqlTableProvider, ScanConfig, VersionRef,
+    LanceScanSpec, LanceSqlTableProvider, RuntimeFilterOptions, ScanConfig, VersionRef,
 };
 
 const TABLE: &str = "t";
@@ -91,6 +91,56 @@ async fn sql_over_bound_version_matches_in_memory_reference() {
             .unwrap(),
     );
     assert!(rows.iter().all(|row| qualifying.contains(row)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scans_take_runtime_filters_only_in_sessions_that_ask() {
+    // DataFusion's dynamic filters are on by default, but a join's filter is
+    // sound for a scan only with `NullEqualJoinFilters` (the query
+    // engine's): scans take none unless the session asks.
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+    common::build(&uri).await;
+    let sql = "SELECT a.id FROM t a JOIN t b ON a.k = b.k WHERE b.id = 7";
+    let filters = |plan: &Arc<dyn ExecutionPlan>| {
+        let mut filters = 0;
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+                filters += scan.runtime_filters().len();
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        filters
+    };
+    let plain = context_for(bind(&uri, None).await, opener());
+    let plan = plain
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    assert_eq!(filters(&plan), 0);
+    let mut options = RuntimeFilterOptions::default();
+    options.enabled = true;
+    let config = SessionConfig::new().with_option_extension(options);
+    let asking = SessionContext::new_with_config(config);
+    let provider = LanceSqlTableProvider::new(
+        "lance.test.t",
+        bind(&uri, None).await,
+        opener(),
+        ScanConfig::default(),
+    );
+    asking.register_table(TABLE, Arc::new(provider)).unwrap();
+    let plan = asking
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    assert_eq!(filters(&plan), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -225,6 +225,15 @@ pub struct SqlArgs {
         action = clap::ArgAction::Set
     )]
     pub sql_cost_based_joins: bool,
+    /// Lance scans apply the filters hash joins and top-k sorts derive while
+    /// queries run (see docs/src/guide/sql.md).
+    #[arg(
+        long = "sql-runtime-filters",
+        env = "SQL_RUNTIME_FILTERS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_runtime_filters: bool,
     /// Rows a scan of a large table reads from each sampled fragment to
     /// measure its filter's selectivity (see docs/src/guide/sql.md); 0
     /// disables sampling.
@@ -520,6 +529,7 @@ pub fn start(
         batch_size: args.sql_batch_size,
         max_tables_per_query: args.sql_max_tables_per_query,
         cost_based_joins: args.sql_cost_based_joins,
+        runtime_filters: args.sql_runtime_filters,
         query_memory_limit: (args.sql_query_memory_limit_bytes > 0)
             .then_some(args.sql_query_memory_limit_bytes),
         scan: ScanConfig {

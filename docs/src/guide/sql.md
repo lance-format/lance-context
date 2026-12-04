@@ -38,6 +38,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_RESULT_IDLE_TIMEOUT_MS` | 5 min | A query whose results nobody reads or polls for this long expires. |
 | `SQL_JSON_MAX_ROWS` / `SQL_JSON_MAX_BYTES` | 100 000 / 64 MiB | Bounds of JSON results. |
 | `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
+| `SQL_RUNTIME_FILTERS` | `true` | Lance scans apply the filters hash joins and top-k sorts derive while a query runs (see [Runtime filters](#runtime-filters)); `false` turns them off. |
 | `SQL_COST_BASED_JOINS` | `true` | Choose hash join build sides from estimates of what every plan node produces (see [Join planning](#join-planning)); `false` leaves DataFusion with the statistics of the Lance scans alone. |
 | `SQL_FILTER_SAMPLE_ROWS` | `4096` | Rows a filtered scan of a large table reads from each sampled fragment to measure its filter (see [Join planning](#join-planning)); `0` keeps the guesses. |
 | `SQL_FILTER_SAMPLE_FRAGMENTS` | `8` | Fragments one scan samples, spread over the table; `0` keeps the guesses. |
@@ -97,6 +98,34 @@ query is planned, never its result. At TPC-H scale factor 100, they let Q7,
 Q18 and Q21 run within the default memory pool on one node, where DataFusion
 alone built hash tables over hundreds of millions of lineitem rows and failed
 with `resources_exhausted`.
+
+### Runtime filters
+
+Once a hash join has built its table, it knows which keys its other input
+can match: their bounds, and the keys themselves (a list when there are at
+most 150, otherwise a lookup in the table). With `SQL_RUNTIME_FILTERS` (the
+default) the join hands that filter to the Lance scans below its other
+input, which apply it before the rows go further: comparisons with constants
+and lists of keys join the scan's own Lance filter, so Lance decodes the
+scan's other columns only for the rows that pass; the rest is evaluated on
+each batch the scan returns, until it keeps nine rows in ten or more over
+the first 65,536, when the scan stops evaluating it. A join whose table is
+empty lets its scans return nothing. A top-k sort (`ORDER BY ... LIMIT`)
+hands down the bound a row must beat to enter its top rows, which it
+tightens as rows arrive: scans evaluate it as it stands on each batch.
+Runtime filters only remove rows the operator that built them would
+discard, so results do not change. DataFusion's filters from `min`/`max`
+aggregations stay off: in DataFusion 54 they can drop rows that change the
+result (a partition that has aggregated no value yet resets the `min`
+bound they keep rows against). Nor do joins whose result depends on rows
+with NULL keys filter their scans, since a join's filter rejects every such
+row: joins that match NULL to NULL (`EXCEPT`, `INTERSECT`,
+`IS NOT DISTINCT FROM`) and the anti joins of `NOT IN`, which return nothing
+when the list holds a NULL. `EXPLAIN` shows a scan's filters as
+`runtime_filters=[...]` (their current value under `EXPLAIN ANALYZE`, with
+`runtime_filtered_rows`, the rows removed after Lance returned them).
+Distributed queries do not use them yet: the tasks their workers run are
+encoded without them.
 
 ## Query pools
 
