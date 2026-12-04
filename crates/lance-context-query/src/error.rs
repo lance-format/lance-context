@@ -1,10 +1,26 @@
 //! Classified errors raised by the query engine.
 //!
-//! These errors travel inside [`DataFusionError::External`] so that DataFusion
-//! operators can propagate them unchanged. [`SourceError::find`] recovers the
-//! classification from an arbitrary DataFusion error chain.
+//! Engine errors travel inside [`DataFusionError::External`] so that DataFusion
+//! operators propagate them unchanged; [`find_error`] recovers them from an
+//! arbitrary DataFusion error chain, and [`QueryError::from_datafusion`] maps any
+//! failure to a stable [`ErrorCode`].
+
+use std::error::Error;
 
 use datafusion::error::DataFusionError;
+
+/// Find an error of type `T` anywhere in a DataFusion error chain, following
+/// `External`, `Context`, `Shared`, `Diagnostic` and `Collection` wrappers and
+/// [`Error::source`] links.
+pub fn find_error<T: Error + 'static>(error: &DataFusionError) -> Option<&T> {
+    let mut current: &(dyn Error + 'static) = error;
+    loop {
+        if let Some(found) = current.downcast_ref::<T>() {
+            return Some(found);
+        }
+        current = current.source()?;
+    }
+}
 
 /// A failure to read the exact source data a query was bound to.
 ///
@@ -12,6 +28,14 @@ use datafusion::error::DataFusionError;
 /// against the latest snapshot after one of these errors.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SourceError {
+    /// A registered table's dataset cannot be opened to bind its latest
+    /// version.
+    #[error("table {table}: dataset {uri} is unavailable: {reason}")]
+    DatasetUnavailable {
+        table: String,
+        uri: String,
+        reason: String,
+    },
     /// The bound dataset version (or one of its files) can no longer be opened,
     /// for example because storage cleanup removed it.
     #[error("table {table}: version {version} of {uri} is unavailable: {reason}")]
@@ -56,30 +80,184 @@ impl SourceError {
 
     /// Find a [`SourceError`] anywhere in a DataFusion error chain.
     pub fn find(error: &DataFusionError) -> Option<&SourceError> {
-        let mut current: &(dyn std::error::Error + 'static) = error;
-        loop {
-            if let Some(found) = current.downcast_ref::<SourceError>() {
-                return Some(found);
-            }
-            if let Some(DataFusionError::External(inner)) =
-                current.downcast_ref::<DataFusionError>()
-            {
-                if let Some(found) = inner.downcast_ref::<SourceError>() {
-                    return Some(found);
-                }
-            }
-            if let Some(DataFusionError::Shared(inner)) = current.downcast_ref::<DataFusionError>()
-            {
-                current = inner.as_ref();
-                continue;
-            }
-            if let Some(DataFusionError::Context(_, inner)) =
-                current.downcast_ref::<DataFusionError>()
-            {
-                current = inner.as_ref();
-                continue;
-            }
-            current = current.source()?;
+        find_error(error)
+    }
+}
+
+/// Stable, transport-independent classification of a query failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The request is malformed: options, parameters or version pins.
+    InvalidRequest,
+    /// The SQL does not parse or plan: syntax, unknown tables, columns or
+    /// functions, type errors, unbound parameters.
+    InvalidSql,
+    /// Valid SQL that this engine or DataFusion does not support.
+    UnsupportedSql,
+    /// Anything other than one read-only query: writes, DDL, session or
+    /// transaction statements, multiple statements.
+    StatementNotAllowed,
+    /// The query would bind more tables than a query may bind.
+    TooManyTables,
+    /// The table directory (store registry) could not be read.
+    CatalogUnavailable,
+    /// Source data could not be read exactly as bound: a dataset, version,
+    /// fragment or file is unavailable or changed.
+    SourceUnavailable,
+    /// Memory or another resource limit was exceeded.
+    ResourcesExhausted,
+    /// The query was cancelled.
+    Cancelled,
+    /// The query's deadline passed.
+    DeadlineExceeded,
+    /// Execution failed for another reason.
+    ExecutionFailed,
+    /// An engine invariant was violated.
+    Internal,
+}
+
+impl ErrorCode {
+    /// The `snake_case` name used on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidSql => "invalid_sql",
+            Self::UnsupportedSql => "unsupported_sql",
+            Self::StatementNotAllowed => "statement_not_allowed",
+            Self::TooManyTables => "too_many_tables",
+            Self::CatalogUnavailable => "catalog_unavailable",
+            Self::SourceUnavailable => "source_unavailable",
+            Self::ResourcesExhausted => "resources_exhausted",
+            Self::Cancelled => "cancelled",
+            Self::DeadlineExceeded => "deadline_exceeded",
+            Self::ExecutionFailed => "execution_failed",
+            Self::Internal => "internal",
         }
+    }
+}
+
+/// A classified query failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct QueryError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl QueryError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidRequest, message)
+    }
+
+    pub fn not_allowed(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::StatementNotAllowed, message)
+    }
+
+    /// Wrap this error for propagation through DataFusion.
+    pub fn into_datafusion(self) -> DataFusionError {
+        DataFusionError::External(Box::new(self))
+    }
+
+    /// Classify any DataFusion failure, keeping its message.
+    pub fn from_datafusion(error: &DataFusionError) -> Self {
+        if let Some(query) = find_error::<QueryError>(error) {
+            return query.clone();
+        }
+        if let Some(source) = find_error::<SourceError>(error) {
+            return Self::new(ErrorCode::SourceUnavailable, source.to_string());
+        }
+        let code = match root(error) {
+            DataFusionError::SQL(..)
+            | DataFusionError::Plan(_)
+            | DataFusionError::SchemaError(..) => ErrorCode::InvalidSql,
+            DataFusionError::NotImplemented(_) => ErrorCode::UnsupportedSql,
+            DataFusionError::ResourcesExhausted(_) => ErrorCode::ResourcesExhausted,
+            DataFusionError::Configuration(_) => ErrorCode::InvalidRequest,
+            DataFusionError::Internal(_) => ErrorCode::Internal,
+            _ => ErrorCode::ExecutionFailed,
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+impl From<DataFusionError> for QueryError {
+    fn from(error: DataFusionError) -> Self {
+        Self::from_datafusion(&error)
+    }
+}
+
+/// The innermost DataFusion error behind context and sharing wrappers.
+fn root(error: &DataFusionError) -> &DataFusionError {
+    match error {
+        DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => root(inner),
+        DataFusionError::Shared(inner) => root(inner),
+        DataFusionError::Collection(errors) => errors.first().map(root).unwrap_or(error),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_names_match_serialization() {
+        for code in [
+            ErrorCode::InvalidRequest,
+            ErrorCode::InvalidSql,
+            ErrorCode::UnsupportedSql,
+            ErrorCode::StatementNotAllowed,
+            ErrorCode::TooManyTables,
+            ErrorCode::CatalogUnavailable,
+            ErrorCode::SourceUnavailable,
+            ErrorCode::ResourcesExhausted,
+            ErrorCode::Cancelled,
+            ErrorCode::DeadlineExceeded,
+            ErrorCode::ExecutionFailed,
+            ErrorCode::Internal,
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
+        }
+    }
+
+    #[test]
+    fn classification_sees_through_wrappers() {
+        let source = SourceError::MissingFragment {
+            table: "lance.generic.t".into(),
+            uri: "memory://t".into(),
+            version: 3,
+            fragment: 9,
+        };
+        let wrapped = DataFusionError::Context(
+            "scanning".into(),
+            Box::new(DataFusionError::Shared(std::sync::Arc::new(
+                source.clone().into_datafusion(),
+            ))),
+        );
+        let error = QueryError::from_datafusion(&wrapped);
+        assert_eq!(error.code, ErrorCode::SourceUnavailable);
+        assert_eq!(error.message, source.to_string());
+
+        let limit = QueryError::new(ErrorCode::TooManyTables, "too many").into_datafusion();
+        assert_eq!(
+            QueryError::from_datafusion(&DataFusionError::Collection(vec![limit])).code,
+            ErrorCode::TooManyTables
+        );
+        let not_implemented = DataFusionError::Context(
+            "planning".into(),
+            Box::new(DataFusionError::NotImplemented("PIVOT".into())),
+        );
+        assert_eq!(
+            QueryError::from_datafusion(&not_implemented).code,
+            ErrorCode::UnsupportedSql
+        );
     }
 }

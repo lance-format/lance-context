@@ -10,8 +10,15 @@
 //!   remote workers.
 //! - [`distributed`]: DataFusion Distributed (DFD) hooks that size and split
 //!   Lance leaves across tasks.
+//! - [`catalog`]: the SQL catalog over the store registries, with
+//!   query-scoped version bindings.
+//! - [`sql`]: read-only statement validation and typed parameters.
+//! - [`engine`]: per-query sessions, planning and local execution.
 
+pub mod catalog;
 pub mod codec;
 pub mod distributed;
+pub mod engine;
 pub mod error;
 pub mod source;
+pub mod sql;
