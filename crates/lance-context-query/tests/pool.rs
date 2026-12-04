@@ -21,9 +21,10 @@ use datafusion::common::Result;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion_distributed::grpc::{create_worker_client, BoxCloneSyncChannel};
 use datafusion_distributed::GetWorkerInfoRequest;
+use lance::dataset::NewColumnTransform;
 use lance::Dataset;
 use lance_context_query::catalog::StaticDirectory;
-use lance_context_query::engine::{EngineConfig, QueryEngine, QueryRequest};
+use lance_context_query::engine::{EngineConfig, QueryEngine, QueryRequest, VersionPin};
 use lance_context_query::error::{ErrorCode, SourceError};
 use lance_context_query::pool::{
     MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
@@ -398,7 +399,18 @@ async fn run(
     (QueryInfo, Vec<arrow_array::RecordBatch>),
     lance_context_query::error::QueryError,
 > {
-    let info = node.service.submit(request(sql, execution)).await?;
+    run_request(node, request(sql, execution)).await
+}
+
+/// Submit `submitted` on `node` and return the final status and the rows.
+async fn run_request(
+    node: &Node,
+    submitted: SubmitRequest,
+) -> std::result::Result<
+    (QueryInfo, Vec<arrow_array::RecordBatch>),
+    lance_context_query::error::QueryError,
+> {
+    let info = node.service.submit(submitted).await?;
     let (done, batches) = node
         .service
         .collect(&info.query_id, 1_000_000, 1 << 30)
@@ -1815,6 +1827,110 @@ async fn staged_queries_survive_faults_at_every_point() {
         "only {recovered} queries recovered from faults"
     );
     println!("injected faults: {injected:?}; {recovered} queries recovered");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_mode_reads_the_schema_of_the_version_it_binds() {
+    // `t` gains a column and loses rows in new versions. Queries of the
+    // latest version read the column, without those rows, in every mode;
+    // queries pinned to the version before read that version's schema and
+    // rows on every task, and the new column is unknown to them.
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let uri = pool.fixture.dir.path().join("t.lance");
+    let mut dataset = Dataset::open(uri.to_str().unwrap()).await.unwrap();
+    let before = dataset.version().version;
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("w".to_string(), "id * 2".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // A task that opened another version than its query bound would return
+    // other rows, not only other columns.
+    dataset.delete("id % 7 = 0").await.unwrap();
+    let after = dataset.version().version;
+    assert!(after > before);
+    let pinned = |sql: &str, mode: ExecutionMode| {
+        let mut submitted = request(sql, mode);
+        submitted.query.versions = vec![VersionPin {
+            catalog: None,
+            schema: None,
+            table: "t".to_string(),
+            version: before,
+        }];
+        submitted
+    };
+    let names = |batches: &[arrow_array::RecordBatch]| -> Vec<String> {
+        batches[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect()
+    };
+    let original: Vec<String> = common::schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    let latest = "SELECT k, count(*), sum(w) FROM t GROUP BY k";
+    let expected = common::row_multiset(
+        &reference("SELECT k, count(*), sum(id * 2) FROM t WHERE id % 7 <> 0 GROUP BY k").await,
+    );
+    let everything = common::row_multiset(&reference("SELECT * FROM t").await);
+    let ran_as_requested = |info: &QueryInfo, mode: ExecutionMode| match mode {
+        ExecutionMode::Single => assert_ran_locally(info),
+        ExecutionMode::Streaming => {
+            assert!(info.execution.distribution.as_ref().unwrap().distributed);
+            assert_ran_distributed(info);
+        }
+        _ => assert_ran_staged(info),
+    };
+    for mode in [
+        ExecutionMode::Single,
+        ExecutionMode::Streaming,
+        ExecutionMode::Scales,
+    ] {
+        // The latest version, with the new column, on every task.
+        let (info, rows) = run(&pool.nodes[0], latest, mode)
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
+        let binding = &info.bindings[0];
+        assert_eq!(
+            (binding.version, binding.pinned),
+            (after, false),
+            "{mode:?}"
+        );
+        ran_as_requested(&info, mode);
+        assert_eq!(common::row_multiset(&rows), expected, "{mode:?}");
+
+        // The version before, with the columns it had then, on every task.
+        let (info, rows) = run_request(&pool.nodes[1], pinned("SELECT * FROM t", mode))
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
+        let binding = &info.bindings[0];
+        assert_eq!(
+            (binding.version, binding.pinned),
+            (before, true),
+            "{mode:?}"
+        );
+        ran_as_requested(&info, mode);
+        assert_eq!(names(&rows), original, "{mode:?}");
+        assert_eq!(common::row_multiset(&rows), everything, "{mode:?}");
+        let error = run_request(&pool.nodes[1], pinned(latest, mode))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{mode:?}: {error:?}");
+    }
     wait_until_removed(intermediate.path()).await;
     pool.wait_until_idle().await;
 }
