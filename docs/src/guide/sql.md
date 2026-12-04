@@ -90,6 +90,16 @@ for metadata statements, and otherwise streams it across the ready members.
 `execution` reports the decision, its reason, the estimate and, for streaming,
 the stages and their task counts.
 
+**EXPLAIN.** `EXPLAIN` reads no data and runs on the node that receives it,
+but it is routed as the statement it explains would be (with the request's
+`execution` mode), and its `execution` and `estimate` are that statement's.
+Its output ends with a `routing` row (mode, reason, estimate and, for
+streaming, the stages and their tasks) and, when the statement would be
+distributed, a `distributed_plan` row showing each stage, its tasks and the
+fragments each task scans. `EXPLAIN ANALYZE` runs the statement in the chosen
+mode; when it streams, its plan includes the metrics of every stage, and its
+output ends with the `routing` row.
+
 **Failures.** A distributed query whose member fails or becomes unreachable
 fails with an explicit error; it is not retried or re-run elsewhere. Status,
 results and cancel requests sent to a member that does not own the query are

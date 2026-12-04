@@ -417,10 +417,32 @@ async fn metadata_statements_over_http() {
         .submit(json!({"sql": "EXPLAIN SELECT id FROM t WHERE k = 3"}))
         .await;
     assert_eq!(submitted["statement"], "explain");
+    // The decision is the explained query's, and so is the estimate.
+    let execution = &submitted["execution"];
+    assert_eq!(execution["mode"], "single", "{submitted}");
+    assert!(
+        execution["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no query pool"),
+        "{submitted}"
+    );
+    assert!(execution["estimate"]["scan_rows"].as_u64().unwrap() > 0);
+    assert_eq!(submitted["estimate"]["scans"], 1, "{submitted}");
     let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     let plans = body["rows"].to_string();
     assert!(plans.contains("LanceScan"), "{plans}");
+    let rows = body["rows"].as_array().unwrap();
+    let routing = rows.last().unwrap();
+    assert_eq!(routing[0], "routing", "{body}");
+    let text = routing[1].as_str().unwrap();
+    assert!(
+        text.starts_with("mode: single (requested: auto)\nreason: auto: no query pool"),
+        "{text}"
+    );
+    assert!(text.contains("\nestimate: "), "{text}");
+    assert!(!plans.contains("distributed_plan"), "{plans}");
 
     let submitted = server
         .submit(json!({"sql": "EXPLAIN ANALYZE SELECT count(*) FROM t"}))
@@ -429,6 +451,13 @@ async fn metadata_statements_over_http() {
     let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["rows"].to_string().contains("output_rows"), "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let routing = rows.last().unwrap();
+    assert_eq!(routing[0], "routing", "{body}");
+    assert!(
+        routing[1].as_str().unwrap().starts_with("mode: single"),
+        "{body}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

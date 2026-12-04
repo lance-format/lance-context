@@ -17,6 +17,7 @@
 //! concurrent planning, per-query deadlines (`max_timeout`), an idle timeout
 //! for results nobody fetches, and the batches buffered per query.
 
+mod explain;
 pub mod handle;
 pub mod id;
 pub mod routing;
@@ -49,6 +50,7 @@ use crate::codec::LanceQueryCodec;
 use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{MemberStatus, NodePool};
+use crate::sql::StatementKind;
 use crate::worker::{NodeWorker, WorkerConfig, WorkerStats};
 use handle::{QueryHandle, QueryMeta, ResultReader};
 use tokio_util::sync::CancellationToken;
@@ -449,10 +451,34 @@ impl QueryService {
             }
         };
         let id = QueryId::new(&config.node_id, &inner.instance);
-        let planned = tokio::time::timeout_at(deadline, backend.plan(&prepared, &id.to_string()))
-            .await
-            .map_err(|_| deadline_error())??;
-        routing.distribution = planned.distribution().cloned();
+        let planned = match prepared.explained() {
+            // EXPLAIN reads no data: the chosen backend plans the explained
+            // statement to describe it, and the EXPLAIN runs on this node.
+            Some(explained) => {
+                let described =
+                    tokio::time::timeout_at(deadline, backend.plan(explained, &id.to_string()))
+                        .await
+                        .map_err(|_| deadline_error())??;
+                routing.distribution = described.distribution().cloned();
+                let described = explain::shows_distribution(&routing).then(|| described.plan());
+                let rows = explain::routing_rows(&routing, described);
+                let plan =
+                    explain::AppendRowsExec::try_new(Arc::clone(prepared.physical_plan()), &rows)?;
+                PlannedExecution::new(Arc::new(plan), prepared.session().task_ctx(), None)
+            }
+            None => {
+                let planned =
+                    tokio::time::timeout_at(deadline, backend.plan(&prepared, &id.to_string()))
+                        .await
+                        .map_err(|_| deadline_error())??;
+                routing.distribution = planned.distribution().cloned();
+                if prepared.kind() == StatementKind::ExplainAnalyze {
+                    planned.append_rows(&explain::routing_rows(&routing, None))?
+                } else {
+                    planned
+                }
+            }
+        };
         let planning_time = submitted.elapsed();
         let admitted = Arc::clone(&inner.admission)
             .try_acquire_owned()
@@ -474,7 +500,8 @@ impl QueryService {
             schema: prepared.schema(),
             bindings: prepared.bindings().to_vec(),
             routing,
-            estimate: prepared.estimate(),
+            // EXPLAIN reports the work of the statement it explains.
+            estimate: prepared.explained().unwrap_or(&prepared).estimate(),
             format: request.format,
             submitted_at,
             timeout,

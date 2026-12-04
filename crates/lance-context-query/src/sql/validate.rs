@@ -44,6 +44,8 @@ pub enum StatementKind {
 pub struct ValidatedStatement {
     pub statement: DfStatement,
     pub kind: StatementKind,
+    /// For `EXPLAIN [ANALYZE]`, what the explained statement is.
+    pub explained: Option<StatementKind>,
 }
 
 /// Parse `sql` in `dialect` and accept exactly one read-only statement.
@@ -73,9 +75,13 @@ pub fn parse_read_only(
             "the request contains no SQL statement",
         ));
     };
-    let kind = classify(&statement)?;
+    let (kind, explained) = classify(&statement)?;
     reject_ignored_clauses(&statement)?;
-    Ok(ValidatedStatement { statement, kind })
+    Ok(ValidatedStatement {
+        statement,
+        kind,
+        explained,
+    })
 }
 
 /// Reject clauses that parse but that DataFusion would silently ignore, such
@@ -200,16 +206,18 @@ fn ignored_in_body(body: &SetExpr) -> ControlFlow<&'static str> {
     }
 }
 
-fn classify(statement: &DfStatement) -> Result<StatementKind, QueryError> {
+/// What a statement is and, for `EXPLAIN`, what the explained statement is.
+fn classify(statement: &DfStatement) -> Result<(StatementKind, Option<StatementKind>), QueryError> {
     match statement {
         DfStatement::Statement(statement) => classify_sql(statement),
         DfStatement::Explain(explain) => {
-            classify(&explain.statement)?;
-            Ok(if explain.analyze {
+            let (explained, _) = classify(&explain.statement)?;
+            let kind = if explain.analyze {
                 StatementKind::ExplainAnalyze
             } else {
                 StatementKind::Explain
-            })
+            };
+            Ok((kind, Some(explained)))
         }
         DfStatement::CreateExternalTable(_) => Err(not_allowed("CREATE EXTERNAL TABLE")),
         DfStatement::CopyTo(_) => Err(not_allowed("COPY")),
@@ -217,21 +225,24 @@ fn classify(statement: &DfStatement) -> Result<StatementKind, QueryError> {
     }
 }
 
-fn classify_sql(statement: &SqlStatement) -> Result<StatementKind, QueryError> {
+fn classify_sql(
+    statement: &SqlStatement,
+) -> Result<(StatementKind, Option<StatementKind>), QueryError> {
     match statement {
-        SqlStatement::Query(_) => Ok(StatementKind::Query),
-        SqlStatement::ShowTables { .. } => Ok(StatementKind::ShowTables),
-        SqlStatement::ShowColumns { .. } => Ok(StatementKind::ShowColumns),
-        SqlStatement::ExplainTable { .. } => Ok(StatementKind::Describe),
+        SqlStatement::Query(_) => Ok((StatementKind::Query, None)),
+        SqlStatement::ShowTables { .. } => Ok((StatementKind::ShowTables, None)),
+        SqlStatement::ShowColumns { .. } => Ok((StatementKind::ShowColumns, None)),
+        SqlStatement::ExplainTable { .. } => Ok((StatementKind::Describe, None)),
         SqlStatement::Explain {
             statement, analyze, ..
         } => {
-            classify_sql(statement)?;
-            Ok(if *analyze {
+            let (explained, _) = classify_sql(statement)?;
+            let kind = if *analyze {
                 StatementKind::ExplainAnalyze
             } else {
                 StatementKind::Explain
-            })
+            };
+            Ok((kind, Some(explained)))
         }
         other => Err(not_allowed(statement_name(other))),
     }
