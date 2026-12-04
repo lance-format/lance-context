@@ -10,10 +10,50 @@ impl Publisher {
         for attempt in 0..2 {
             let result = commit(&self.ingress.client, Command::Close(permit.clone())).await;
             if let Ok(reply) = &result {
-                ensure!(
-                    matches!(reply, Applied::Source(source::Reply::Closed { .. })),
-                    "source closure rejected: {reply:?}"
-                );
+                if !matches!(reply, Applied::Source(source::Reply::Closed { .. })) {
+                    // Name the violated boundary: compare the rejected closure
+                    // with the group's last durable closure for this table.
+                    let observed = query(
+                        &self.ingress,
+                        expected.group,
+                        query::Query::ClosedProof {
+                            table: self.authority.table,
+                        },
+                    )
+                    .await;
+                    let previous = match &observed {
+                        Ok(query::Value::ClosedProof(Some(proof))) => {
+                            let c = proof.closed().permit.closure();
+                            serde_json::json!({
+                                "plan_index": c.plan_index, "after": c.after,
+                                "through": c.through, "version": c.version,
+                                "incarnation": c.incarnation.to_string(),
+                                "published_index": c.published_index,
+                            })
+                        }
+                        Ok(query::Value::ClosedProof(None)) => serde_json::json!(null),
+                        Ok(_) => serde_json::json!("unexpected"),
+                        Err(error) => serde_json::json!(format!("query failed: {error:#}")),
+                    };
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "operation": "source_closure_rejected",
+                            "level": "WARN",
+                            "reply": format!("{reply:?}"),
+                            "table": expected.table.to_string(),
+                            "group": expected.group,
+                            "expected": {
+                                "plan_index": expected.plan_index, "after": expected.after,
+                                "through": expected.through, "version": expected.version,
+                                "incarnation": expected.incarnation.to_string(),
+                                "published_index": expected.published_index,
+                            },
+                            "previous": previous,
+                        })
+                    );
+                    bail!("source closure rejected: {reply:?}");
+                }
             }
             // A timeout or lost response says nothing about whether Close committed.
             // A missing first closure or the exact preceding source boundary may
