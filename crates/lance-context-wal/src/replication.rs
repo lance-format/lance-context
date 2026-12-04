@@ -69,11 +69,17 @@ pub struct Limits {
     pub max_active_plans: u64,
     /// Total source payload in one immutable publication, at most 2 GiB.
     /// The default remains 64 MiB. Materializers separately reserve their
-    /// configured workspace; changing this bound changes the group policy.
+    /// configured workspace. This is a capacity limit: it is not part of the
+    /// persisted policy identity (see `bound_max_plan_source_bytes`), so it
+    /// may be raised on an existing group. Every voter must run with the same
+    /// value before any voter applies under it: stop the whole group, restart
+    /// all voters with the new value, then raise clients/owners.
     pub max_plan_source_bytes: u64,
     pub max_descriptor_bytes: u64,
     pub max_manifest_records: u64,
     pub max_record_bytes: u64,
+    /// Capacity limit (not identity); same rollout rule as
+    /// `max_plan_source_bytes`. Must not drop below `bound_max_records`.
     pub max_records: u64,
     pub max_producers: u64,
     pub max_pending: u64,
@@ -82,6 +88,16 @@ pub struct Limits {
     /// Set only on fresh groups. Changing this policy requires migration.
     #[serde(default)]
     pub producer_slots: u32,
+    /// `max_plan_source_bytes` value bound into the group's persisted
+    /// application identity when it was created. `None` means the historical
+    /// default (64 MiB), which is what every existing default-config group was
+    /// bound with. Only set this for a group created with a non-default value.
+    #[serde(default)]
+    pub bound_max_plan_source_bytes: Option<u64>,
+    /// `max_records` value bound into the persisted identity; `None` means
+    /// the historical default (100,000).
+    #[serde(default)]
+    pub bound_max_records: Option<u64>,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -99,10 +115,27 @@ impl Default for Limits {
             max_pending: 128,
             max_uncommitted_bytes: 64 * 1024 * 1024,
             producer_slots: 0,
+            bound_max_plan_source_bytes: None,
+            bound_max_records: None,
         }
     }
 }
+/// Historical values of the capacity limits that existing logs were bound with.
+const LEGACY_PLAN_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const LEGACY_MAX_RECORDS: u64 = 100_000;
 impl Limits {
+    /// Capacity values serialized into the persisted identity/policy hash.
+    /// The live values may be raised above these without changing identity,
+    /// so existing logs, checkpoint bindings, pins, proofs and closures keep
+    /// validating against the same policy hash.
+    fn bound_capacity(&self) -> (u64, u64) {
+        (
+            self.bound_max_plan_source_bytes
+                .unwrap_or(LEGACY_PLAN_SOURCE_BYTES),
+            self.bound_max_records.unwrap_or(LEGACY_MAX_RECORDS),
+        )
+    }
+
     pub(crate) fn identity(&self) -> Result<Vec<u8>> {
         ensure!(
             (1..=16_384).contains(&self.max_tables)
@@ -130,12 +163,17 @@ impl Limits {
                 && u64::from(self.producer_slots) <= self.max_producers
                 && (1..=4096).contains(&self.max_pending)
                 && self.max_uncommitted_bytes >= self.max_record_bytes.max(1024 * 1024)
-                && self.max_uncommitted_bytes <= 256 * 1024 * 1024,
+                && self.max_uncommitted_bytes <= 256 * 1024 * 1024
+                && (1..=2_u64 << 30).contains(&self.bound_capacity().0)
+                && (1..=500_000).contains(&self.bound_capacity().1),
             "invalid replication limits"
         );
+        let (bound_plan_source_bytes, bound_records) = self.bound_capacity();
         if self.producer_slots > 0 {
             let mut legacy = self.clone();
             legacy.producer_slots = 0;
+            legacy.max_plan_source_bytes = bound_plan_source_bytes;
+            legacy.max_records = bound_records;
             return Ok(bincode::serialize(&(
                 "lance-context/replicated-append/v11",
                 legacy.identity()?,
@@ -150,11 +188,11 @@ impl Limits {
                 self.catalog_key,
                 self.max_tables,
                 self.max_active_plans,
-                self.max_plan_source_bytes,
+                bound_plan_source_bytes,
                 self.max_descriptor_bytes,
                 self.max_manifest_records,
                 self.max_record_bytes,
-                self.max_records,
+                bound_records,
                 self.max_producers,
                 self.max_pending,
                 self.max_uncommitted_bytes,
@@ -167,11 +205,11 @@ impl Limits {
                 &self.source_keys,
                 self.max_tables,
                 self.max_active_plans,
-                self.max_plan_source_bytes,
+                bound_plan_source_bytes,
                 self.max_descriptor_bytes,
                 self.max_manifest_records,
                 self.max_record_bytes,
-                self.max_records,
+                bound_records,
                 self.max_producers,
                 self.max_pending,
                 self.max_uncommitted_bytes,
