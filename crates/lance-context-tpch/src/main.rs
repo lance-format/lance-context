@@ -5,6 +5,7 @@
 //! lance-context-tpch run --endpoint http://127.0.0.1:3000 --manifest sf1.json \
 //!     --modes single,auto,streaming --verify official --out samples.jsonl
 //! lance-context-tpch summarize samples.jsonl
+//! lance-context-tpch calibrate samples.jsonl --profile profile.json
 //! lance-context-tpch query 15
 //! ```
 
@@ -17,6 +18,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context as _};
 use clap::{Parser, Subcommand};
+use lance_context_query::cost::ReferenceBudget;
+use lance_context_tpch::calibrate;
 use lance_context_tpch::fixture::{self, FixtureOptions, Manifest};
 use lance_context_tpch::queries;
 use lance_context_tpch::run::{self, JsonLines, RunOptions, Sample, Verify};
@@ -113,6 +116,29 @@ enum Command {
         files: Vec<PathBuf>,
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Fit the routing cost model's reference node to measured runs, and
+    /// write it as a profile for `SQL_COST_PROFILE`.
+    Calibrate {
+        /// Samples files of runs whose server reported estimate breakdowns.
+        files: Vec<PathBuf>,
+        /// The reference the runs estimated with (their `SQL_COST_PROFILE`);
+        /// the engine's default otherwise.
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// Only runs in these modes (the modes that ran); all by default.
+        #[arg(long, value_delimiter = ',')]
+        modes: Vec<String>,
+        /// How strongly each multiplier is pulled toward 1, against the
+        /// squared log errors of the queries.
+        #[arg(long, default_value_t = 0.1)]
+        ridge: f64,
+        /// Where to write the calibrated profile (JSON).
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Where to write the calibration report (JSON).
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
     /// Print a query's text.
     Query {
@@ -230,22 +256,47 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Summarize { files, out } => {
-            let mut samples = Vec::new();
-            for path in &files {
-                let file =
-                    File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-                for (number, line) in std::io::BufReader::new(file).lines().enumerate() {
-                    let line = line?;
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let sample: Sample = serde_json::from_str(&line).with_context(|| {
-                        format!("{}:{} is not a sample", path.display(), number + 1)
-                    })?;
-                    samples.push(sample);
+            report(&read_samples(&files)?, out)?;
+        }
+        Command::Calibrate {
+            files,
+            base,
+            modes,
+            ridge,
+            profile,
+            report,
+        } => {
+            let base = match base {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("cannot read {}", path.display()))?;
+                    serde_json::from_str::<ReferenceBudget>(&text)
+                        .with_context(|| format!("invalid profile {}", path.display()))?
                 }
+                None => ReferenceBudget::default(),
+            };
+            let observations: Vec<_> = calibrate::observations(&read_samples(&files)?)
+                .into_iter()
+                .filter(|o| modes.is_empty() || modes.contains(&o.mode))
+                .collect();
+            if observations.is_empty() {
+                bail!("no measured run reports an estimate breakdown");
             }
-            report(&samples, out)?;
+            let calibration = calibrate::calibrate(&observations, ridge, &base);
+            print!("{}", calibrate::render(&calibration));
+            if let Some(invalid) = calibration.profile.invalid() {
+                bail!("the calibrated profile is unusable: {invalid}");
+            }
+            if let Some(path) = profile {
+                let text = serde_json::to_string_pretty(&calibration.profile)?;
+                std::fs::write(&path, format!("{text}\n"))
+                    .with_context(|| format!("cannot write {}", path.display()))?;
+            }
+            if let Some(path) = report {
+                let text = serde_json::to_string_pretty(&calibration)?;
+                std::fs::write(&path, format!("{text}\n"))
+                    .with_context(|| format!("cannot write {}", path.display()))?;
+            }
         }
         Command::Query {
             number,
@@ -256,6 +307,23 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn read_samples(files: &[PathBuf]) -> anyhow::Result<Vec<Sample>> {
+    let mut samples = Vec::new();
+    for path in files {
+        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        for (number, line) in std::io::BufReader::new(file).lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let sample: Sample = serde_json::from_str(&line)
+                .with_context(|| format!("{}:{} is not a sample", path.display(), number + 1))?;
+            samples.push(sample);
+        }
+    }
+    Ok(samples)
 }
 
 fn report(samples: &[Sample], out: Option<PathBuf>) -> anyhow::Result<()> {
