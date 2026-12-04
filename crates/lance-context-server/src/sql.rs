@@ -39,7 +39,9 @@ use lance_context_query::service::{
     validate_node_id, Compression, PoolSetup, QueryRuntime, QueryService, ServiceConfig,
     StreamingConfig,
 };
-use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
+use lance_context_query::source::{
+    DatasetOpenerConfig, LanceDatasetOpener, SampleConfig, ScanConfig,
+};
 use lance_context_query::worker::WorkerConfig;
 
 use crate::state::AppState;
@@ -193,6 +195,38 @@ pub struct SqlArgs {
         action = clap::ArgAction::Set
     )]
     pub sql_cost_based_joins: bool,
+    /// Rows a scan of a large table reads from each sampled fragment to
+    /// measure its filter's selectivity (see docs/src/guide/sql.md); 0
+    /// disables sampling.
+    #[arg(
+        long = "sql-filter-sample-rows",
+        env = "SQL_FILTER_SAMPLE_ROWS",
+        default_value_t = 4096
+    )]
+    pub sql_filter_sample_rows: usize,
+    /// Fragments one scan samples, spread over the table; 0 disables
+    /// sampling.
+    #[arg(
+        long = "sql-filter-sample-fragments",
+        env = "SQL_FILTER_SAMPLE_FRAGMENTS",
+        default_value_t = 8
+    )]
+    pub sql_filter_sample_fragments: usize,
+    /// Live rows below which a table's filters keep their guessed
+    /// selectivity.
+    #[arg(
+        long = "sql-filter-sample-min-table-rows",
+        env = "SQL_FILTER_SAMPLE_MIN_TABLE_ROWS",
+        default_value_t = 1_000_000
+    )]
+    pub sql_filter_sample_min_table_rows: u64,
+    /// Milliseconds one scan's sample may take before its guess is kept.
+    #[arg(
+        long = "sql-filter-sample-timeout-ms",
+        env = "SQL_FILTER_SAMPLE_TIMEOUT_MS",
+        default_value_t = 2000
+    )]
+    pub sql_filter_sample_timeout_ms: u64,
     /// The query pool this node belongs to: `;`-separated members, each
     /// `<node_id>=<http_url>,<worker_url>`, this node (`SQL_NODE_ID`)
     /// included. Every member lists the same pool. Unset: queries run on this
@@ -456,6 +490,15 @@ pub fn start(
         batch_size: args.sql_batch_size,
         max_tables_per_query: args.sql_max_tables_per_query,
         cost_based_joins: args.sql_cost_based_joins,
+        scan: ScanConfig {
+            sample: SampleConfig {
+                rows_per_fragment: args.sql_filter_sample_rows,
+                fragments: args.sql_filter_sample_fragments,
+                min_table_rows: args.sql_filter_sample_min_table_rows,
+                timeout: Duration::from_millis(args.sql_filter_sample_timeout_ms),
+            },
+            ..Default::default()
+        },
         ..Default::default()
     };
     let resources = ResourceConfig {

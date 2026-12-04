@@ -3,6 +3,7 @@
 mod binding;
 mod exec;
 mod provider;
+mod sample;
 mod spec;
 mod split;
 
@@ -11,5 +12,6 @@ pub use binding::{
 };
 pub use exec::{LanceScanExec, ScanWork};
 pub use provider::{LanceSqlTableProvider, ScanConfig};
+pub use sample::{FilterSample, SampleConfig};
 pub use spec::{LanceScanSpec, ScanOptions};
 pub use split::{split_for_tasks, split_fragments, verify_disjoint_cover, FragmentWork};

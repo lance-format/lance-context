@@ -881,6 +881,9 @@ fn basis(basis: Basis) -> String {
     if basis.guessed_selectivity {
         heuristics.push("filter selectivity guessed per predicate");
     }
+    if basis.sampled_selectivity {
+        heuristics.push("filter selectivity of large scans measured on samples");
+    }
     if basis.guessed_join {
         heuristics.push("join sizes estimated without distinct counts");
     }

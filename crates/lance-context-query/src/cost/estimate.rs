@@ -9,7 +9,9 @@
 //! - **Filters** keep a fraction of their input per conjunct: `=` 1/10,
 //!   ranges 1/3 (a range on both sides of one column 1/4), `LIKE` 1/4,
 //!   `IN (n values)` n/10 up to 1/2, `IS NULL` 1/20, other predicates 1/2;
-//!   `OR` and `NOT` combine them as probabilities.
+//!   `OR` and `NOT` combine them as probabilities. A scan of a large table
+//!   measures its pushed filter on a sample of the table instead (see
+//!   [`crate::source::SampleConfig`]).
 //! - **Equi-joins** are assumed to join a foreign key to a key: the side
 //!   whose largest base table has fewer rows holds the key, and the join
 //!   keeps every row of the other side whose key survived the key side's
@@ -51,6 +53,13 @@ use crate::source::LanceScanExec;
 
 /// Spread of a guessed filter selectivity: within a factor of four.
 pub const FILTER_SIGMA: f64 = std::f64::consts::LN_2 * 2.0;
+/// Spread of a selectivity measured on a sample with at least
+/// [`SAMPLE_MIN_MATCHES`] matching rows: within a factor of two, since the
+/// sampled rows are the first of a few fragments, not random rows.
+pub const SAMPLE_SIGMA: f64 = std::f64::consts::LN_2;
+/// Matching rows below which a sampled selectivity keeps the spread of a
+/// guess.
+pub const SAMPLE_MIN_MATCHES: u64 = 10;
 /// Spread of a join or grouping estimate made without distinct counts:
 /// within a factor of ten.
 pub const KEY_SIGMA: f64 = std::f64::consts::LN_10;
@@ -66,6 +75,8 @@ pub const VARIABLE_VALUE_BYTES: f64 = 24.0;
 pub struct Basis {
     /// A filter's selectivity was guessed.
     pub guessed_selectivity: bool,
+    /// A scan's filter selectivity was measured on a sample of its table.
+    pub sampled_selectivity: bool,
     /// A join's output was estimated without key distinct counts.
     pub guessed_join: bool,
     /// A grouping's distinct count was guessed.
@@ -78,6 +89,7 @@ impl Basis {
     pub(crate) fn union(self, other: Basis) -> Basis {
         Basis {
             guessed_selectivity: self.guessed_selectivity || other.guessed_selectivity,
+            sampled_selectivity: self.sampled_selectivity || other.sampled_selectivity,
             guessed_join: self.guessed_join || other.guessed_join,
             guessed_groups: self.guessed_groups || other.guessed_groups,
             unknown_input: self.unknown_input || other.unknown_input,
@@ -290,11 +302,22 @@ fn scan_estimate(scan: &LanceScanExec, schema: &Schema) -> NodeEstimate {
     let base = base as f64;
     let mut estimate = NodeEstimate::exact(base, schema);
     if let Some(filter) = &spec.filter {
-        let (selectivity, guessed) = logical_selectivity(filter);
-        estimate = estimate.with_rows(base * selectivity, schema);
-        if guessed {
-            estimate = estimate.widened(FILTER_SIGMA);
-            estimate.basis.guessed_selectivity = true;
+        let sample = scan.work().and_then(|work| work.filter_sample);
+        if let Some(sample) = sample {
+            estimate = estimate.with_rows(base * sample.selectivity(), schema);
+            estimate = estimate.widened(if sample.matched >= SAMPLE_MIN_MATCHES {
+                SAMPLE_SIGMA
+            } else {
+                FILTER_SIGMA
+            });
+            estimate.basis.sampled_selectivity = true;
+        } else {
+            let (selectivity, guessed) = logical_selectivity(filter);
+            estimate = estimate.with_rows(base * selectivity, schema);
+            if guessed {
+                estimate = estimate.widened(FILTER_SIGMA);
+                estimate.basis.guessed_selectivity = true;
+            }
         }
     }
     if let Some(limit) = spec.limit {

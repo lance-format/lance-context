@@ -25,6 +25,7 @@ use lance::Dataset;
 use lance_table::format::Fragment;
 
 use super::binding::{DatasetOpener, VersionRef};
+use super::sample::FilterSample;
 use super::spec::LanceScanSpec;
 use super::split::{split_for_tasks, FragmentWork};
 use crate::error::{find_error, SourceError};
@@ -39,6 +40,9 @@ pub struct ScanWork {
     /// Estimated fraction of rows that pass the pushed filter; `None` when the
     /// scan has no filter.
     pub filter_selectivity: Option<f64>,
+    /// The rows the pushed filter kept in a sample of the table, when the
+    /// scan sampled it (see [`super::SampleConfig`]).
+    pub filter_sample: Option<FilterSample>,
 }
 
 impl ScanWork {
@@ -52,6 +56,7 @@ impl ScanWork {
                 .copied()
                 .collect(),
             filter_selectivity: self.filter_selectivity,
+            filter_sample: self.filter_sample,
         }
     }
 
@@ -189,7 +194,10 @@ impl LanceScanExec {
             None => Precision::Absent,
             Some(rows) => match work.filter_selectivity {
                 None => Precision::Exact(rows as usize),
-                Some(selectivity) => {
+                Some(guessed) => {
+                    let selectivity = work
+                        .filter_sample
+                        .map_or(guessed, |sample| sample.selectivity());
                     Precision::Inexact(((rows as f64) * selectivity).ceil() as usize)
                 }
             },
@@ -223,6 +231,9 @@ impl DisplayAs for LanceScanExec {
         write!(f, ", projection=[{}]", spec.columns.join(", "))?;
         if let Some(filter) = &spec.filter {
             write!(f, ", filter={filter}")?;
+        }
+        if let Some(sample) = self.work.as_ref().and_then(|work| work.filter_sample) {
+            write!(f, ", filter_sample={}/{}", sample.matched, sample.rows)?;
         }
         if let Some(limit) = spec.limit {
             write!(f, ", limit={limit}")?;
