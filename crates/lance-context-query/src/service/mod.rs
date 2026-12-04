@@ -739,7 +739,8 @@ fn start_distribution(
                     Arc::new(lance::io::ObjectStoreRegistry::default()),
                     scales.storage_options.clone(),
                 )
-                .restricted_to(scales.storage_uri.clone()),
+                .restricted_to(scales.storage_uri.clone())
+                .with_faults(scales.faults.clone()),
             );
             codec = codec.with_scales(Arc::clone(&runtime));
             Some((scales, runtime))

@@ -105,6 +105,10 @@ pub struct QueryStats {
     pub remote_execution_tasks: u64,
     /// Task attempts that failed and ran again (staged execution only).
     pub task_retries: u64,
+    /// Tasks that ran again because committed intermediate outputs were
+    /// lost: the tasks that wrote them, and consumer tasks whose inputs that
+    /// changed (staged execution only).
+    pub recomputed_tasks: u64,
     /// Bytes the query's tasks exchanged over the network, or in staged
     /// execution wrote to the intermediate storage. Absent until a
     /// distributed query's task metrics arrive, and when some never do.
@@ -136,6 +140,7 @@ pub struct ExecutionCounters {
     pub execution_tasks: u64,
     pub remote_execution_tasks: u64,
     pub task_retries: u64,
+    pub recomputed_tasks: u64,
     pub shuffle_bytes: Option<u64>,
     pub stages: Vec<StageStats>,
 }
@@ -379,6 +384,7 @@ impl QueryHandle {
             execution_tasks: progress.counters.execution_tasks,
             remote_execution_tasks: progress.counters.remote_execution_tasks,
             task_retries: progress.counters.task_retries,
+            recomputed_tasks: progress.counters.recomputed_tasks,
             shuffle_bytes: progress.counters.shuffle_bytes,
             stages: progress.counters.stages.clone(),
         };

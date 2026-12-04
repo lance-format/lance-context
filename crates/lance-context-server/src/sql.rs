@@ -287,6 +287,12 @@ pub struct SqlArgs {
         default_value_t = 86_400
     )]
     pub sql_scales_retention_seconds: u64,
+    /// Faults to inject into staged execution on this node, for fault drills
+    /// and tests: `seed=<n>,<point>=<rate>,...` (see the SQL guide). Only in
+    /// builds with the `sql-fault-injection` feature.
+    #[cfg(feature = "sql-fault-injection")]
+    #[arg(long = "sql-scales-faults", env = "SQL_SCALES_FAULTS")]
+    pub sql_scales_faults: Option<String>,
     /// Stored Lance bytes per second one reference node scans, for routing
     /// estimates.
     #[arg(
@@ -550,6 +556,16 @@ fn pool_setup(args: &SqlArgs, node_id: &str) -> Result<Option<PoolSetup>, String
             scales.task_attempts = args.sql_scales_task_attempts;
             scales.max_running_tasks = args.sql_scales_max_running_tasks;
             scales.retention = Duration::from_secs(args.sql_scales_retention_seconds);
+            #[cfg(feature = "sql-fault-injection")]
+            if let Some(spec) = &args.sql_scales_faults {
+                let faults = lance_context_query::scales::SeededFaults::parse(spec)
+                    .map_err(|error| format!("SQL_SCALES_FAULTS: {}", error.message))?;
+                tracing::warn!(
+                    spec = %spec,
+                    "staged SQL execution injects faults (SQL_SCALES_FAULTS); never in production"
+                );
+                scales.faults = Some(std::sync::Arc::new(faults));
+            }
             scales
                 .validate()
                 .map_err(|error| format!("SQL_SCALES_*: {}", error.message))?;

@@ -40,6 +40,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use super::faults::FaultInjector;
 use super::storage::{AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest};
 use crate::error::{wire_error, ErrorCode, QueryError};
 
@@ -51,6 +52,8 @@ pub struct ScalesRuntime {
     storage_options: Option<HashMap<String, String>>,
     /// The only intermediate storage this node opens, when set.
     allowed_uri: Option<String>,
+    /// Faults to inject (tests and fault drills only).
+    faults: Option<Arc<dyn FaultInjector>>,
     stores: tokio::sync::Mutex<HashMap<String, ScalesStorage>>,
 }
 
@@ -59,6 +62,7 @@ impl fmt::Debug for ScalesRuntime {
         f.debug_struct("ScalesRuntime")
             .field("allowed_uri", &self.allowed_uri)
             .field("has_storage_options", &self.storage_options.is_some())
+            .field("faults", &self.faults)
             .finish_non_exhaustive()
     }
 }
@@ -72,8 +76,19 @@ impl ScalesRuntime {
             registry,
             storage_options,
             allowed_uri: None,
+            faults: None,
             stores: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Inject `faults` into the staged plans this node runs and coordinates.
+    pub fn with_faults(mut self, faults: Option<Arc<dyn FaultInjector>>) -> Self {
+        self.faults = faults;
+        self
+    }
+
+    pub fn faults(&self) -> Option<&Arc<dyn FaultInjector>> {
+        self.faults.as_ref()
     }
 
     /// Open no intermediate storage but the one at `uri`, so plans other
@@ -148,6 +163,23 @@ fn task_group(input_tasks: usize, task: usize, tasks: usize) -> TaskGroup {
     TaskGroup {
         start: task * base + task.min(extra),
         len: base + usize::from(task < extra),
+    }
+}
+
+/// The producer tasks (of `input_tasks`) whose outputs consumer task `task`
+/// (of `tasks`) reads.
+pub fn producer_tasks_read(
+    kind: ExchangeKind,
+    input_tasks: usize,
+    task: usize,
+    tasks: usize,
+) -> std::ops::Range<usize> {
+    match kind {
+        ExchangeKind::Shuffle | ExchangeKind::Broadcast => 0..input_tasks,
+        ExchangeKind::Coalesce => {
+            let group = task_group(input_tasks, task, tasks);
+            group.start..group.start + group.len
+        }
     }
 }
 
@@ -234,7 +266,8 @@ pub fn objects_for(
 }
 
 /// Reads the committed outputs of a producer stage, in place of the network
-/// boundary that fed the consumer stage in the streaming plan.
+/// boundary that fed the consumer stage in the streaming plan. Reads that
+/// fail for a passing reason are tried again ([`OBJECT_READ_ATTEMPTS`]).
 pub struct MaterializedReadExec {
     kind: ExchangeKind,
     storage_uri: String,
@@ -371,8 +404,11 @@ impl ExecutionPlan for MaterializedReadExec {
         let schema = self.schema();
         let stream = futures::stream::once(async move {
             let storage = runtime.storage(&uri).await.map_err(wire_error)?;
+            let faults = runtime.faults().cloned();
             let reads = futures::stream::iter(objects)
-                .map(move |object| storage.read_partition(&object, Arc::clone(&schema)))
+                .map(move |object| {
+                    read_object(storage.clone(), object, Arc::clone(&schema), faults.clone())
+                })
                 .flatten();
             Ok::<_, DataFusionError>(reads)
         })
@@ -386,6 +422,104 @@ impl ExecutionPlan for MaterializedReadExec {
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
     }
+}
+
+/// Reads of one committed object that fail for a reason another read may
+/// avoid (`intermediate_unavailable`) are tried this many times in all.
+pub const OBJECT_READ_ATTEMPTS: u32 = 3;
+
+/// Read a committed object. A read that fails for a reason another read may
+/// avoid starts again, skipping the batches already returned: objects are
+/// immutable and decode to the same batches every time, so a consumer is
+/// not disturbed by a storage hiccup even after it saw some of the rows.
+/// Lost or damaged objects (`intermediate_missing`) fail at once; their
+/// producer must run again.
+fn read_object(
+    storage: ScalesStorage,
+    object: PartitionObject,
+    schema: SchemaRef,
+    faults: Option<Arc<dyn FaultInjector>>,
+) -> futures::stream::BoxStream<'static, Result<RecordBatch>> {
+    struct Read {
+        storage: ScalesStorage,
+        object: PartitionObject,
+        schema: SchemaRef,
+        faults: Option<Arc<dyn FaultInjector>>,
+        batches: Option<futures::stream::BoxStream<'static, Result<RecordBatch>>>,
+        returned: u64,
+        skip: u64,
+        failures: u32,
+        ended: bool,
+    }
+    let read = Read {
+        storage,
+        object,
+        schema,
+        faults,
+        batches: None,
+        returned: 0,
+        skip: 0,
+        failures: 0,
+        ended: false,
+    };
+    futures::stream::unfold(read, |mut read| async move {
+        if read.ended {
+            return None;
+        }
+        loop {
+            let batches = match &mut read.batches {
+                Some(batches) => batches,
+                None => {
+                    let fault = read
+                        .faults
+                        .as_ref()
+                        .and_then(|faults| faults.before_read(&read.object));
+                    let batches = match fault {
+                        Some(error) => futures::stream::once(async move {
+                            Err::<RecordBatch, _>(wire_error(error))
+                        })
+                        .boxed(),
+                        None => read
+                            .storage
+                            .read_partition(&read.object, Arc::clone(&read.schema))
+                            .boxed(),
+                    };
+                    read.skip = read.returned;
+                    read.batches.insert(batches)
+                }
+            };
+            match batches.next().await {
+                Some(Ok(_)) if read.skip > 0 => read.skip -= 1,
+                Some(Ok(batch)) => {
+                    read.returned += 1;
+                    return Some((Ok(batch), read));
+                }
+                None => return None,
+                Some(Err(error)) => {
+                    let code = QueryError::from_datafusion(&error).code;
+                    read.failures += 1;
+                    if code != ErrorCode::IntermediateUnavailable
+                        || read.failures >= OBJECT_READ_ATTEMPTS
+                    {
+                        read.ended = true;
+                        return Some((Err(error), read));
+                    }
+                    tracing::warn!(
+                        object = %read.object.path,
+                        failures = read.failures,
+                        error = %error,
+                        "reading an intermediate object failed; reading it again"
+                    );
+                    read.batches = None;
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        50u64 << read.failures.min(5),
+                    ))
+                    .await;
+                }
+            }
+        }
+    })
+    .boxed()
 }
 
 /// Where and as what a staged task writes its output.
@@ -604,6 +738,19 @@ impl ExecutionPlan for MaterializeExec {
         let written_rows = MetricBuilder::new(&self.metrics).output_rows(0);
         let written_bytes = MetricBuilder::new(&self.metrics).counter("bytes_written", 0);
         let stream = futures::stream::once(async move {
+            let faults = runtime.faults().cloned();
+            if let Some(delay) = faults
+                .as_ref()
+                .and_then(|faults| faults.task_delay(&spec.attempt))
+            {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(error) = faults
+                .as_ref()
+                .and_then(|faults| faults.before_task(&spec.attempt))
+            {
+                return Err(wire_error(error));
+            }
             let storage = runtime
                 .storage(&spec.storage_uri)
                 .await
@@ -616,7 +763,10 @@ impl ExecutionPlan for MaterializeExec {
             // outputs consumed at once).
             let mut writers = Vec::with_capacity(partitions);
             for partition in 0..partitions {
-                let stream = input.execute(partition, Arc::clone(&task_context))?;
+                let mut stream = input.execute(partition, Arc::clone(&task_context))?;
+                if let Some(faults) = &faults {
+                    stream = failing_while_writing(stream, Arc::clone(faults), &spec, partition);
+                }
                 let storage = storage.clone();
                 let path = storage.partition_path(&spec.attempt, partition);
                 let schema = Arc::clone(&schema);
@@ -636,6 +786,12 @@ impl ExecutionPlan for MaterializeExec {
                 written_rows.add(object.rows as usize);
                 written_bytes.add(object.bytes as usize);
                 objects.push(object);
+            }
+            if let Some(error) = faults
+                .as_ref()
+                .and_then(|faults| faults.after_write(&spec.attempt))
+            {
+                return Err(wire_error(error));
             }
             written_batch(&objects)
         });
@@ -797,6 +953,28 @@ fn written_batch(objects: &[PartitionObject]) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(written_schema(), columns)?)
 }
 
+/// `stream`, failing where `faults` say while output `partition` of the
+/// attempt in `spec` is written.
+fn failing_while_writing(
+    stream: SendableRecordBatchStream,
+    faults: Arc<dyn FaultInjector>,
+    spec: &TaskOutputSpec,
+    partition: usize,
+) -> SendableRecordBatchStream {
+    let schema = stream.schema();
+    let attempt = spec.attempt.clone();
+    let mut batches = 0u64;
+    let failing = stream.map(move |batch| {
+        let batch = batch?;
+        batches += 1;
+        match faults.while_writing(&attempt, partition, batches) {
+            Some(error) => Err(wire_error(error)),
+            None => Ok(batch),
+        }
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, failing))
+}
+
 /// A copy of `context` that tells the plan which task of its stage it runs.
 fn with_task(context: &TaskContext, task: DistributedTaskContext) -> TaskContext {
     TaskContext::new(
@@ -823,6 +1001,7 @@ mod tests {
         StageManifest {
             query: "q".into(),
             stage: 3,
+            generation: 0,
             tasks: (0..tasks)
                 .map(|task| CommittedTask {
                     task,

@@ -51,6 +51,18 @@ struct Node {
 
 impl Node {
     fn spawn(id: &str, data_dir: &Path, http_port: u16, worker_port: u16, pool: &str) -> Self {
+        Self::spawn_with(id, data_dir, http_port, worker_port, pool, &[])
+    }
+
+    /// [`Node::spawn`] with more environment variables.
+    fn spawn_with(
+        id: &str,
+        data_dir: &Path,
+        http_port: u16,
+        worker_port: u16,
+        pool: &str,
+        env: &[(&str, &str)],
+    ) -> Self {
         let root = data_dir.parent().unwrap();
         let log = root.join(format!("{id}.log"));
         let output = std::fs::File::create(&log).unwrap();
@@ -73,6 +85,7 @@ impl Node {
             .env("SQL_SINGLE_MAX_ESTIMATED_SECONDS", "0.000000001")
             .env("TOKIO_WORKER_THREADS", "2")
             .env("RUST_LOG", "info")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
             .stderr(output)
@@ -512,4 +525,127 @@ async fn two_processes_share_distributed_queries() {
     assert_ran_locally(&actual);
     let (_, expected) = run(&client, &nodes[0], QUERIES[0], "single").await;
     assert_eq!(actual["rows"], expected["rows"]);
+}
+
+/// Staged queries across OS processes survive faults at every point and a
+/// member killed while it runs a task. Needs a server built with the
+/// `sql-fault-injection` feature:
+/// `cargo test -p lance-context-server --features sql-fault-injection --test sql_pool`.
+#[cfg(feature = "sql-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_queries_survive_faults_and_a_killed_process() {
+    // The same seeded faults in every process, so they make the same choices.
+    const FAULTS: &str = "seed=5,before_task=0.15,while_writing=0.15,after_write=0.15,\
+                          before_read=0.15,lose=0.3,duplicate=0.15";
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let intermediate = dir.path().join("intermediate");
+    std::fs::create_dir_all(&intermediate).unwrap();
+    let ports: Vec<(u16, u16)> = (0..3).map(|_| (free_port(), free_port())).collect();
+    let pool = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            format!("node-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let client = reqwest::Client::new();
+    let mut nodes: Vec<Node> = (0..2)
+        .map(|i| {
+            let (http, worker) = ports[i];
+            Node::spawn_with(
+                &format!("node-{i}"),
+                &data_dir,
+                http,
+                worker,
+                &pool,
+                &[("SQL_SCALES_FAULTS", FAULTS)],
+            )
+        })
+        .collect();
+    for node in &mut nodes {
+        node.wait_healthy(&client).await;
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    create_store(&client, &nodes[0]).await;
+
+    // Faults at every point: staged queries still return single-node rows.
+    let mut recovered = 0;
+    for sql in QUERIES {
+        let (_, expected) = run(&client, &nodes[0], sql, "single").await;
+        let (_, staged) = run(&client, &nodes[0], sql, "scales").await;
+        let stats = &staged["stats"];
+        assert_eq!(staged["rows"], expected["rows"], "{sql}: {stats}");
+        let retries = stats["task_retries"].as_u64().unwrap();
+        let recomputed = stats["recomputed_tasks"].as_u64().unwrap();
+        eprintln!("faults {sql:?}: retries {retries}, recomputed {recomputed}");
+        if retries + recomputed > 0 {
+            recovered += 1;
+        }
+    }
+    assert!(recovered > 0, "no query met a fault");
+
+    // A third member whose first attempts wait a minute is killed while it
+    // runs one; the query's tasks run again on the others.
+    let (http, worker) = ports[2];
+    let mut slow = Node::spawn_with(
+        "node-2",
+        &data_dir,
+        http,
+        worker,
+        &pool,
+        &[("SQL_SCALES_FAULTS", "seed=1,slow=1,delay_ms=60000")],
+    );
+    slow.wait_healthy(&client).await;
+    nodes.push(slow);
+    wait_until_ready(&client, &[&nodes[0], &nodes[1], &nodes[2]], 3).await;
+    let sql = QUERIES[2];
+    let (_, expected) = run(&client, &nodes[0], sql, "single").await;
+    let (status, submitted) = send(
+        client
+            .post(nodes[0].url("/api/v1/sql"))
+            .json(&json!({"sql": sql, "execution": "scales"})),
+    )
+    .await;
+    assert_eq!(status, 202, "{submitted}");
+    let start = Instant::now();
+    while pool_status(&client, &nodes[2]).await["worker"]["running_tasks"] == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "node-2 ran no task"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let killed = Instant::now();
+    nodes[2].kill();
+    let (status, result) =
+        send(client.get(nodes[0].url(submitted["results_url"].as_str().unwrap()))).await;
+    assert_eq!(status, 200, "{result}");
+    assert!(
+        killed.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        killed.elapsed()
+    );
+    assert_eq!(result["rows"], expected["rows"], "{}", result["stats"]);
+    assert!(
+        result["stats"]["task_retries"].as_u64().unwrap() >= 1,
+        "{}",
+        result["stats"]
+    );
+
+    // Every staged query removed its intermediate outputs.
+    let start = Instant::now();
+    loop {
+        let left: Vec<_> = std::fs::read_dir(&intermediate)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "{left:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

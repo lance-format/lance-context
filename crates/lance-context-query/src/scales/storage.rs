@@ -5,12 +5,16 @@
 //!
 //! ```text
 //! <root>/<query>/s<stage>/t<task>/a<attempt>/p<partition>.arrow
+//! <root>/<query>/s<stage>/manifest.json         (generation 0)
+//! <root>/<query>/s<stage>/manifest-g<n>.json    (generation n)
 //! ```
 //!
 //! Attempts never share objects, so a retried, duplicated or late attempt
 //! cannot overwrite the output another attempt reported. The coordinator
 //! commits exactly one attempt per task, and consumers only read the objects
-//! of committed attempts. A query's prefix is removed when the query ends;
+//! of committed attempts. When committed outputs are lost and their tasks
+//! run again, the stage commits its next generation, which names the new
+//! attempts. A query's prefix is removed when the query ends;
 //! prefixes left by owners that died are removed by [`ScalesStorage::sweep`]
 //! once they are older than the retention.
 //!
@@ -120,6 +124,10 @@ impl fmt::Display for AttemptId {
 pub struct StageManifest {
     pub query: String,
     pub stage: usize,
+    /// 0 when the stage first commits; one more each time tasks whose
+    /// committed outputs were lost ran again.
+    #[serde(default)]
+    pub generation: u32,
     pub tasks: Vec<CommittedTask>,
 }
 
@@ -227,10 +235,17 @@ impl ScalesStorage {
             .join(format!("a{}", attempt.attempt))
     }
 
-    fn manifest_path(&self, query: &str, stage: usize) -> Path {
-        self.query_prefix(query)
-            .join(format!("s{stage}"))
-            .join("manifest.json")
+    /// Where the objects and manifests of a stage live.
+    pub fn stage_prefix(&self, query: &str, stage: usize) -> Path {
+        self.query_prefix(query).join(format!("s{stage}"))
+    }
+
+    fn manifest_path(&self, query: &str, stage: usize, generation: u32) -> Path {
+        let name = match generation {
+            0 => "manifest.json".to_string(),
+            generation => format!("manifest-g{generation}.json"),
+        };
+        self.stage_prefix(query, stage).join(name)
     }
 
     /// Write `stream` as one Arrow IPC stream at `path`, uploading as it is
@@ -296,6 +311,7 @@ impl ScalesStorage {
         let path = Path::from(object.path.as_str());
         let size = object.bytes as usize;
         let chunk = self.read_chunk_bytes;
+        let decoded_path = path.clone();
         let stream = futures::stream::once(async move {
             let reader = store.open(&path).await.map_err(|error| {
                 let missing = matches!(error, lance::Error::NotFound { .. });
@@ -325,17 +341,23 @@ impl ScalesStorage {
                     })
                 }
             });
-            Ok::<_, DataFusionError>(decode(chunks))
+            let decoded = decode(chunks);
+            // An object that does not decode is damaged: the task that
+            // wrote it must run again, as for a missing one.
+            Ok::<_, DataFusionError>(decoded.map_err(move |error| match error {
+                DataFusionError::ArrowError(..) => read_failure(&decoded_path, true, error),
+                error => error,
+            }))
         })
         .try_flatten();
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 
-    /// Commit a stage's manifest. Returns false when a manifest was already
-    /// committed for the stage (by a previous owner of the query); the
-    /// committed one stands.
+    /// Commit a generation of a stage's manifest. Returns false when that
+    /// generation was already committed (by a previous owner of the query);
+    /// the committed one stands.
     pub async fn commit_manifest(&self, manifest: &StageManifest) -> Result<bool, QueryError> {
-        let path = self.manifest_path(&manifest.query, manifest.stage);
+        let path = self.manifest_path(&manifest.query, manifest.stage, manifest.generation);
         let body = serde_json::to_vec(manifest).map_err(|error| {
             QueryError::new(
                 ErrorCode::Internal,
@@ -359,13 +381,14 @@ impl ScalesStorage {
         }
     }
 
-    /// Read a committed stage manifest.
+    /// Read a committed generation of a stage's manifest.
     pub async fn read_manifest(
         &self,
         query: &str,
         stage: usize,
+        generation: u32,
     ) -> Result<Option<StageManifest>, QueryError> {
-        let path = self.manifest_path(query, stage);
+        let path = self.manifest_path(query, stage, generation);
         match self.store.read_one_all(&path).await {
             Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
                 QueryError::new(
@@ -377,6 +400,37 @@ impl ScalesStorage {
             Err(error) => Err(QueryError::new(
                 ErrorCode::IntermediateUnavailable,
                 format!("cannot read the manifest of stage {stage}: {error}"),
+            )),
+        }
+    }
+
+    /// The sizes of the objects under a stage's prefix, by path.
+    pub async fn stage_objects(
+        &self,
+        query: &str,
+        stage: usize,
+    ) -> Result<HashMap<String, u64>, QueryError> {
+        let prefix = self.stage_prefix(query, stage);
+        self.store
+            .list(Some(prefix.clone()))
+            .map_ok(|meta| (meta.location.to_string(), meta.size))
+            .try_collect()
+            .await
+            .map_err(|error| {
+                QueryError::new(
+                    ErrorCode::IntermediateUnavailable,
+                    format!("cannot list intermediate objects under {prefix}: {error}"),
+                )
+            })
+    }
+
+    /// Delete one object (to inject the loss of a committed output).
+    pub async fn remove_object(&self, path: &str) -> Result<(), QueryError> {
+        match self.store.delete(&Path::from(path)).await {
+            Ok(()) | Err(lance::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(QueryError::new(
+                ErrorCode::IntermediateUnavailable,
+                format!("cannot remove intermediate object {path}: {error}"),
             )),
         }
     }
@@ -663,12 +717,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn damaged_objects_are_missing_and_listed_by_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = storage(dir.path()).await;
+        let id = AttemptId {
+            query: "q".into(),
+            stage: 3,
+            task: 1,
+            attempt: 0,
+        };
+        let path = storage.partition_path(&id, 0);
+        let object = storage
+            .write_partition(
+                &path,
+                schema(),
+                stream(vec![batch(0, 100)]),
+                ObjectCompression::None,
+            )
+            .await
+            .unwrap();
+        let listed = storage.stage_objects("q", 3).await.unwrap();
+        assert_eq!(listed.get(&object.path), Some(&object.bytes), "{listed:?}");
+        assert!(storage.stage_objects("q", 4).await.unwrap().is_empty());
+
+        // Same size, other bytes: it does not decode.
+        let file = std::path::Path::new("/").join(&object.path);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle..].fill(0xA5);
+        std::fs::write(&file, &bytes).unwrap();
+        let error = collect(storage.read_partition(&object, schema()))
+            .await
+            .unwrap_err();
+        let classified = QueryError::from_datafusion(&error);
+        assert_eq!(classified.code, ErrorCode::IntermediateMissing, "{error}");
+        assert!(classified.message.contains(&object.path), "{classified:?}");
+
+        storage.remove_object(&object.path).await.unwrap();
+        assert!(storage.stage_objects("q", 3).await.unwrap().is_empty());
+        storage.remove_object(&object.path).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn the_first_manifest_committed_stands() {
         let dir = tempfile::tempdir().unwrap();
         let storage = storage(dir.path()).await;
         let manifest = |attempt: u32| StageManifest {
             query: "node-1.abc.q1".into(),
             stage: 2,
+            generation: 0,
             tasks: vec![CommittedTask {
                 task: 0,
                 attempt,
@@ -682,16 +779,30 @@ mod tests {
             }],
         };
         assert_eq!(
-            storage.read_manifest("node-1.abc.q1", 2).await.unwrap(),
+            storage.read_manifest("node-1.abc.q1", 2, 0).await.unwrap(),
             None
         );
         assert!(storage.commit_manifest(&manifest(1)).await.unwrap());
         assert!(!storage.commit_manifest(&manifest(2)).await.unwrap());
         assert_eq!(
-            storage.read_manifest("node-1.abc.q1", 2).await.unwrap(),
+            storage.read_manifest("node-1.abc.q1", 2, 0).await.unwrap(),
             Some(manifest(1))
         );
         assert_eq!((manifest(1).rows(), manifest(1).bytes()), (2, 3));
+        // The next generation is committed beside the first.
+        let next = StageManifest {
+            generation: 1,
+            ..manifest(3)
+        };
+        assert!(storage.commit_manifest(&next).await.unwrap());
+        assert_eq!(
+            storage.read_manifest("node-1.abc.q1", 2, 1).await.unwrap(),
+            Some(next)
+        );
+        assert_eq!(
+            storage.read_manifest("node-1.abc.q1", 2, 0).await.unwrap(),
+            Some(manifest(1))
+        );
     }
 
     #[tokio::test]

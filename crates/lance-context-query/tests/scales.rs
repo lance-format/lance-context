@@ -243,6 +243,7 @@ async fn materialize(
     let manifest = StageManifest {
         query: QUERY.into(),
         stage,
+        generation: 0,
         tasks: committed,
     };
     let storage = runtime.storage(uri).await.unwrap();
@@ -516,6 +517,7 @@ async fn codec_round_trips_the_staged_nodes() {
     let manifest = StageManifest {
         query: QUERY.into(),
         stage: 4,
+        generation: 0,
         tasks: vec![CommittedTask {
             task: 0,
             attempt: 2,
