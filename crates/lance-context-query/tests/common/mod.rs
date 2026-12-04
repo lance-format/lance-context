@@ -99,6 +99,11 @@ pub const APPENDED_AFTER_INDEX: i64 = 1013;
 
 pub const TOTAL_IDS: i64 = 1500;
 
+/// Rows in the final fixture version.
+pub fn live_count() -> usize {
+    (0..TOTAL_IDS).filter(|id| live(*id)).count()
+}
+
 /// Build the fixture at `uri` and return the final dataset version.
 ///
 /// Layout: 11 fragments of up to 97 rows plus a 13-row fragment (indexed by a

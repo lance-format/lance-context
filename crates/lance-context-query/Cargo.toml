@@ -11,6 +11,7 @@ lance = "14.0.3"
 lance-core = "14.0.3"
 lance-table = "14.0.3"
 arrow-array = "58"
+arrow-buffer = "58"
 arrow-schema = "58"
 # Same DataFusion feature set as the vendored Lance crates, so the unified build
 # gains no new DataFusion features.
@@ -29,18 +30,26 @@ datafusion-proto = { version = "54", default-features = false }
 # revision 518f25b3 (tag v3.0.0). Parquet support is not needed.
 datafusion-distributed = { version = "=3.0.0", default-features = false, features = ["grpc", "sql"] }
 async-trait = "0.1.92"
+axum = "0.8"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
+itoa = "1"
+lru = "0.12"
 moka = { version = "0.12", features = ["future"] }
 prost = "0.14"
+ryu = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 arrow-select = "58"
 lance-index = "14.0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["net"] }

@@ -146,6 +146,19 @@ impl QueryBindings {
         Ok(provider)
     }
 
+    /// Pinned tables that the query has not bound, ordered by name.
+    pub async fn unused_pins(&self) -> Vec<TableKey> {
+        let bound = self.bound.lock().await;
+        let mut unused: Vec<_> = self
+            .pins
+            .keys()
+            .filter(|table| !bound.contains_key(*table))
+            .cloned()
+            .collect();
+        unused.sort();
+        unused
+    }
+
     /// Every binding made so far, ordered by table name.
     pub async fn bindings(&self) -> Vec<TableBinding> {
         self.bound

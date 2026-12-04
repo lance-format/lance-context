@@ -27,6 +27,7 @@ use crate::error::QueryError;
 
 /// One typed parameter.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypedParam {
     /// SQL or Arrow type name.
     #[serde(rename = "type")]
@@ -43,6 +44,38 @@ pub enum QueryParams {
 }
 
 impl QueryParams {
+    /// Parse request JSON: an array for `$1, $2, ...` or an object for
+    /// `$name`, each value `{"type": ..., "value": ...}`. Errors name the
+    /// parameter.
+    pub fn from_json(value: Value) -> Result<Self, QueryError> {
+        let typed = |label: String, value: Value| {
+            serde_json::from_value::<TypedParam>(value).map_err(|error| {
+                QueryError::invalid_request(format!(
+                    "parameter {label}: {error}; expected {{\"type\": ..., \"value\": ...}}"
+                ))
+            })
+        };
+        match value {
+            Value::Array(items) => items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| typed(format!("${}", index + 1), item))
+                .collect::<Result<_, _>>()
+                .map(Self::Positional),
+            Value::Object(items) => items
+                .into_iter()
+                .map(|(name, item)| {
+                    let label = format!("${}", name.strip_prefix('$').unwrap_or(&name));
+                    typed(label, item).map(|param| (name, param))
+                })
+                .collect::<Result<_, _>>()
+                .map(Self::Named),
+            _ => Err(QueryError::invalid_request(
+                "parameters must be an array (for $1, $2, ...) or an object (for $name)",
+            )),
+        }
+    }
+
     /// Convert to DataFusion parameter values.
     pub fn to_param_values(&self) -> Result<ParamValues, QueryError> {
         match self {

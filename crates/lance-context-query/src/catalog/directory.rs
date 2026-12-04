@@ -6,6 +6,12 @@ use std::fmt;
 use async_trait::async_trait;
 use datafusion::common::Result;
 
+/// The result type of [`TableDirectory`] methods. Errors should be
+/// [`QueryError`](crate::error::QueryError)s converted with `into_datafusion`,
+/// such as [`ErrorCode::CatalogUnavailable`](crate::error::ErrorCode) when the
+/// registry cannot be read.
+pub type DirectoryResult<T> = Result<T>;
+
 /// One registered table: its SQL name within a store kind and the URI of its
 /// Lance dataset.
 #[derive(Debug, Clone, PartialEq, Eq)]

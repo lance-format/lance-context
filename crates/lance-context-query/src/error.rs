@@ -115,6 +115,30 @@ pub enum ErrorCode {
     ExecutionFailed,
     /// An engine invariant was violated.
     Internal,
+    /// The requested execution mode is not available on this node.
+    UnsupportedMode,
+    /// The node is at its query admission limits; retry later.
+    Overloaded,
+    /// The node is shutting down and accepts no new queries.
+    ShuttingDown,
+    /// No query with this id is known to its owner.
+    QueryNotFound,
+    /// The query's handle was reclaimed: its results were not fetched in
+    /// time or its deadline passed after it finished.
+    QueryExpired,
+    /// The query's results were already consumed (or are being streamed to
+    /// another request); results are delivered once and never re-executed.
+    ResultsConsumed,
+    /// Another request is reading the query's results right now.
+    ResultsBusy,
+    /// The result exceeds the bounded JSON limits; the results remain
+    /// available as NDJSON.
+    ResultTooLarge,
+    /// The process that owned the query is gone (for example it restarted);
+    /// its transient state no longer exists.
+    OwnerLost,
+    /// The query's owner node could not be reached.
+    OwnerUnreachable,
 }
 
 impl ErrorCode {
@@ -133,6 +157,16 @@ impl ErrorCode {
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::ExecutionFailed => "execution_failed",
             Self::Internal => "internal",
+            Self::UnsupportedMode => "unsupported_mode",
+            Self::Overloaded => "overloaded",
+            Self::ShuttingDown => "shutting_down",
+            Self::QueryNotFound => "query_not_found",
+            Self::QueryExpired => "query_expired",
+            Self::ResultsConsumed => "results_consumed",
+            Self::ResultsBusy => "results_busy",
+            Self::ResultTooLarge => "result_too_large",
+            Self::OwnerLost => "owner_lost",
+            Self::OwnerUnreachable => "owner_unreachable",
         }
     }
 }
@@ -223,6 +257,16 @@ mod tests {
             ErrorCode::DeadlineExceeded,
             ErrorCode::ExecutionFailed,
             ErrorCode::Internal,
+            ErrorCode::UnsupportedMode,
+            ErrorCode::Overloaded,
+            ErrorCode::ShuttingDown,
+            ErrorCode::QueryNotFound,
+            ErrorCode::QueryExpired,
+            ErrorCode::ResultsConsumed,
+            ErrorCode::ResultsBusy,
+            ErrorCode::ResultTooLarge,
+            ErrorCode::OwnerLost,
+            ErrorCode::OwnerUnreachable,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
         }
