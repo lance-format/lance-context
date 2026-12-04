@@ -1055,3 +1055,144 @@ async fn members_with_another_secret_get_no_tasks() {
     );
     assert_eq!(pool.nodes[1].opener.opens(), before);
 }
+
+/// The `(plan_type, plan)` rows of an EXPLAIN result.
+fn explain_rows(batches: &[arrow_array::RecordBatch]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let column = |index: usize| {
+            let array = datafusion::arrow::compute::cast(
+                batch.column(index),
+                &datafusion::arrow::datatypes::DataType::Utf8,
+            )
+            .unwrap();
+            array
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (kinds, plans) = (column(0), column(1));
+        for row in 0..batch.num_rows() {
+            rows.push((kinds.value(row).to_string(), plans.value(row).to_string()));
+        }
+    }
+    rows
+}
+
+fn plan_of<'a>(rows: &'a [(String, String)], kind: &str) -> Option<&'a str> {
+    rows.iter()
+        .find(|(plan_type, _)| plan_type == kind)
+        .map(|(_, plan)| plan.as_str())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_reports_the_routing_without_running_the_query() {
+    let pool = Pool::start(PoolOptions {
+        single_max_estimated_seconds: 5_000.0,
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[0];
+    let small = "SELECT k, label FROM dim WHERE weight > 1.0";
+    let large = "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k";
+
+    let (info, batches) = run(receiver, &format!("EXPLAIN {small}"), ExecutionMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Single, "{:?}", info.execution);
+    let rows = explain_rows(&batches);
+    let routing = plan_of(&rows, "routing").unwrap();
+    assert!(
+        routing.starts_with("mode: single (requested: auto)\nreason: auto: estimated"),
+        "{routing}"
+    );
+    assert!(plan_of(&rows, "distributed_plan").is_none(), "{rows:?}");
+
+    // EXPLAIN of a large query describes its distributed plan, and no task
+    // runs: the other member opens no dataset.
+    let other = pool.nodes[1].opener.opens();
+    let (info, batches) = run(receiver, &format!("EXPLAIN {large}"), ExecutionMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(
+        info.execution.mode,
+        Backend::Streaming,
+        "{:?}",
+        info.execution
+    );
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    assert!(distribution.distributed, "{distribution:?}");
+    assert_eq!(info.estimate.scans, 1);
+    assert_eq!(info.stats.execution_tasks, 0, "{:?}", info.stats);
+    assert_eq!(pool.nodes[1].opener.opens(), other);
+    let rows = explain_rows(&batches);
+    assert_eq!(rows.last().unwrap().0, "distributed_plan", "{rows:?}");
+    let routing = plan_of(&rows, "routing").unwrap();
+    assert!(
+        routing.starts_with("mode: streaming (requested: auto)\nreason: auto: estimated"),
+        "{routing}"
+    );
+    assert!(routing.contains("at or above"), "{routing}");
+    assert!(
+        routing.contains("\ndistribution: stage 1 with 2 tasks"),
+        "{routing}"
+    );
+    assert!(routing.ends_with("; 2 ready members"), "{routing}");
+    let distributed = plan_of(&rows, "distributed_plan").unwrap();
+    assert!(distributed.contains("DistributedExec"), "{distributed}");
+    for stage in &distribution.stages {
+        assert!(
+            distributed.contains(&format!("Stage {}", stage.stage)),
+            "{distributed}"
+        );
+    }
+    // Forcing a mode explains that mode.
+    let (info, batches) = run(receiver, &format!("EXPLAIN {large}"), ExecutionMode::Single)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Single);
+    let rows = explain_rows(&batches);
+    assert!(
+        plan_of(&rows, "routing")
+            .unwrap()
+            .starts_with("mode: single (requested: single)"),
+        "{rows:?}"
+    );
+    assert!(plan_of(&rows, "distributed_plan").is_none(), "{rows:?}");
+    let error = run(receiver, "EXPLAIN SHOW TABLES", ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedMode);
+
+    // EXPLAIN ANALYZE runs the query: distributed, with its metrics, and
+    // the routing after them.
+    let (info, batches) = run(
+        receiver,
+        &format!("EXPLAIN ANALYZE {large}"),
+        ExecutionMode::Auto,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        info.execution.mode,
+        Backend::Streaming,
+        "{:?}",
+        info.execution
+    );
+    assert_ran_distributed(&info);
+    let rows = explain_rows(&batches);
+    let (plan_type, routing) = rows.last().unwrap();
+    assert_eq!(plan_type, "routing", "{rows:?}");
+    assert!(
+        routing.starts_with("mode: streaming (requested: auto)"),
+        "{routing}"
+    );
+    let analyzed = rows[..rows.len() - 1]
+        .iter()
+        .map(|(_, plan)| plan.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(analyzed.contains("output_rows"), "{analyzed}");
+    pool.wait_until_idle().await;
+}

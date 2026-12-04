@@ -139,6 +139,12 @@ impl PlannedExecution {
         }
     }
 
+    /// Add `(plan_type, plan)` rows after an `EXPLAIN ANALYZE` plan's own.
+    pub(crate) fn append_rows(mut self, rows: &[(String, String)]) -> Result<Self, QueryError> {
+        self.plan = Arc::new(super::explain::AppendRowsExec::try_new(self.plan, rows)?);
+        Ok(self)
+    }
+
     /// The plan that executes.
     pub fn plan(&self) -> &Arc<dyn ExecutionPlan> {
         &self.plan
@@ -356,6 +362,10 @@ pub fn route(
     capacity: Capacity,
     policy: &RoutingPolicy,
 ) -> Result<RoutingDecision, QueryError> {
+    // EXPLAIN reports the decision the statement it explains would get.
+    if let Some(explained) = prepared.explained() {
+        return route(requested, explained, capacity, policy);
+    }
     let estimate = match prepared.kind() {
         StatementKind::Query | StatementKind::ExplainAnalyze => Some(RoutingEstimate::of(
             prepared.physical_plan(),

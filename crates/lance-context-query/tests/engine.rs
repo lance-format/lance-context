@@ -358,6 +358,13 @@ async fn explain_and_explain_analyze() {
         .await
         .unwrap();
     assert_eq!(prepared.kind(), StatementKind::Explain);
+    // The explained statement is planned as well, so it can be routed.
+    let explained = prepared.explained().unwrap();
+    assert_eq!(explained.kind(), StatementKind::Query);
+    assert!(explained.explained().is_none());
+    assert_eq!(explained.estimate().scans, 1);
+    assert_eq!(prepared.estimate().scans, 0);
+    assert_eq!(explained.bindings(), prepared.bindings());
     let text = common::rendered_rows(&collect(&prepared).await.unwrap()).join("\n");
     assert!(
         text.contains("LanceScanExec: table=lance.generic.t"),
@@ -366,12 +373,23 @@ async fn explain_and_explain_analyze() {
     assert!(text.contains("filter=k < Int32(5)"), "{text}");
 
     let prepared = engine
+        .prepare(&request("EXPLAIN SHOW TABLES"))
+        .await
+        .unwrap();
+    assert_eq!(
+        prepared.explained().unwrap().kind(),
+        StatementKind::ShowTables
+    );
+
+    let prepared = engine
         .prepare(&request(
             "EXPLAIN ANALYZE SELECT count(*) FROM t WHERE k = 3",
         ))
         .await
         .unwrap();
     assert_eq!(prepared.kind(), StatementKind::ExplainAnalyze);
+    // EXPLAIN ANALYZE runs its statement and is routed as itself.
+    assert!(prepared.explained().is_none());
     assert_eq!(prepared.estimate().scans, 1);
     let text = common::rendered_rows(&collect(&prepared).await.unwrap()).join("\n");
     assert!(text.contains("LanceScanExec"), "{text}");

@@ -111,11 +111,20 @@ pub struct PreparedQuery {
     logical_plan: LogicalPlan,
     physical_plan: Arc<dyn ExecutionPlan>,
     bindings: Vec<TableBinding>,
+    /// For `EXPLAIN`, the explained statement, planned as if it ran.
+    explained: Option<Box<PreparedQuery>>,
 }
 
 impl PreparedQuery {
     pub fn kind(&self) -> StatementKind {
         self.kind
+    }
+
+    /// For `EXPLAIN` (without `ANALYZE`), the statement it explains, planned
+    /// in the same session as if it ran, so that it can be routed and
+    /// described without executing.
+    pub fn explained(&self) -> Option<&PreparedQuery> {
+        self.explained.as_deref()
     }
 
     /// The result schema.
@@ -264,6 +273,7 @@ impl QueryEngine {
             catalog.load_listing(scope).await?;
         }
         let kind = statement.kind;
+        let explained_kind = statement.explained;
         let plan = state.statement_to_plan(statement.statement).await?;
         SQLOptions::new()
             .with_allow_ddl(false)
@@ -284,6 +294,16 @@ impl QueryEngine {
             )));
         }
         let physical_plan = state.create_physical_plan(&plan).await?;
+        let explained = match (&plan, explained_kind) {
+            (LogicalPlan::Explain(explain), Some(explained_kind))
+                if kind == StatementKind::Explain =>
+            {
+                let logical_plan = explain.plan.as_ref().clone();
+                let physical_plan = state.create_physical_plan(&logical_plan).await?;
+                Some((explained_kind, logical_plan, physical_plan))
+            }
+            _ => None,
+        };
         // A pin that matches no table the query reads would otherwise be
         // ignored silently, and the query would read the latest version.
         // Discovery statements bind tables while they execute, so they are
@@ -299,12 +319,24 @@ impl QueryEngine {
             }
         }
         let bindings = bindings.bindings().await;
+        let session = SessionContext::new_with_state(state);
+        let explained = explained.map(|(kind, logical_plan, physical_plan)| {
+            Box::new(PreparedQuery {
+                session: session.clone(),
+                kind,
+                logical_plan,
+                physical_plan,
+                bindings: bindings.clone(),
+                explained: None,
+            })
+        });
         Ok(PreparedQuery {
-            session: SessionContext::new_with_state(state),
+            session,
             kind,
             logical_plan: plan,
             physical_plan,
             bindings,
+            explained,
         })
     }
 

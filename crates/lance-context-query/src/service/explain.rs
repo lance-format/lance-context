@@ -1,0 +1,210 @@
+//! How `EXPLAIN` reports routing.
+//!
+//! `EXPLAIN` and `EXPLAIN ANALYZE` output rows of `(plan_type, plan)`. The
+//! service appends a `routing` row with the decision (mode, reason and
+//! estimate) and, for a statement that streams across a pool, a
+//! `distributed_plan` row with its stages and their tasks. `EXPLAIN ANALYZE`
+//! in streaming mode already shows the distributed plan with its metrics, so
+//! it gets the `routing` row only.
+
+use std::fmt::{self, Write as _};
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
+use datafusion::arrow::compute::cast;
+use datafusion::common::{internal_err, Result};
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties, SendableRecordBatchStream,
+};
+use datafusion_distributed::display_plan_ascii;
+use futures::StreamExt;
+
+use super::routing::{Backend, RoutingDecision};
+use crate::error::{ErrorCode, QueryError};
+
+/// The rows `EXPLAIN` adds for a routing decision. `described` is the plan
+/// the chosen backend made for the explained statement, when it describes
+/// more than the ordinary physical plan (a distributed plan).
+pub(crate) fn routing_rows(
+    decision: &RoutingDecision,
+    described: Option<&Arc<dyn ExecutionPlan>>,
+) -> Vec<(String, String)> {
+    let mut rows = vec![("routing".to_string(), describe(decision))];
+    if let Some(plan) = described {
+        rows.push((
+            "distributed_plan".to_string(),
+            display_plan_ascii(plan.as_ref(), false),
+        ));
+    }
+    rows
+}
+
+/// The decision as text: mode, reason, estimate and distribution.
+pub(crate) fn describe(decision: &RoutingDecision) -> String {
+    let mut text = String::new();
+    let requested = serde_json::to_value(decision.requested)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let _ = writeln!(text, "mode: {} (requested: {requested})", decision.mode);
+    let _ = writeln!(text, "reason: {}", decision.reason);
+    if let Some(estimate) = &decision.estimate {
+        let seconds = estimate
+            .single_node_seconds
+            .map_or("unknown".to_string(), |seconds| format!("{seconds:.3} s"));
+        let scanned = |value: Option<u64>| value.map_or("unknown".to_string(), |v| v.to_string());
+        let _ = writeln!(
+            text,
+            "estimate: {seconds} on one reference node; scans read {} stored bytes and {} rows; \
+             {} joins, aggregations, sorts or windows",
+            scanned(estimate.scan_bytes),
+            scanned(estimate.scan_rows),
+            estimate.heavy_operators,
+        );
+        let _ = writeln!(text, "estimate basis: {}", estimate.basis);
+    }
+    if let Some(distribution) = &decision.distribution {
+        let stages: Vec<String> = distribution
+            .stages
+            .iter()
+            .map(|stage| format!("stage {} with {} tasks", stage.stage, stage.tasks))
+            .collect();
+        let shape = if distribution.distributed {
+            stages.join(", ")
+        } else {
+            "one task on the owner".to_string()
+        };
+        let _ = writeln!(
+            text,
+            "distribution: {shape}; {} ready members",
+            distribution.ready_workers
+        );
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
+/// Whether a backend's plan for the explained statement is worth showing
+/// beyond the ordinary physical plan `EXPLAIN` already prints.
+pub(crate) fn shows_distribution(decision: &RoutingDecision) -> bool {
+    decision.mode == Backend::Streaming
+        && decision
+            .distribution
+            .as_ref()
+            .is_some_and(|distribution| distribution.distributed)
+}
+
+/// Streams an `EXPLAIN` plan's rows, then rows of its own.
+#[derive(Debug)]
+pub(crate) struct AppendRowsExec {
+    input: Arc<dyn ExecutionPlan>,
+    rows: RecordBatch,
+    properties: Arc<PlanProperties>,
+}
+
+impl AppendRowsExec {
+    /// `input` produces `(plan_type, plan)` rows in one partition.
+    pub(crate) fn try_new(
+        input: Arc<dyn ExecutionPlan>,
+        rows: &[(String, String)],
+    ) -> Result<Self, QueryError> {
+        let schema = input.schema();
+        if schema.fields().len() != 2 || input.output_partitioning().partition_count() != 1 {
+            return Err(QueryError::new(
+                ErrorCode::Internal,
+                format!(
+                    "cannot add rows to an EXPLAIN plan with schema {schema:?} and {} partitions",
+                    input.output_partitioning().partition_count()
+                ),
+            ));
+        }
+        let column = |values: Vec<&str>, index: usize| -> Result<ArrayRef, QueryError> {
+            let array: ArrayRef = Arc::new(StringArray::from(values));
+            cast(&array, schema.field(index).data_type()).map_err(|error| {
+                QueryError::new(
+                    ErrorCode::Internal,
+                    format!("cannot build EXPLAIN rows: {error}"),
+                )
+            })
+        };
+        let plan_types = column(rows.iter().map(|(kind, _)| kind.as_str()).collect(), 0)?;
+        let plans = column(rows.iter().map(|(_, plan)| plan.as_str()).collect(), 1)?;
+        let rows = RecordBatch::try_new(Arc::clone(&schema), vec![plan_types, plans]).map_err(
+            |error| {
+                QueryError::new(
+                    ErrorCode::Internal,
+                    format!("cannot build EXPLAIN rows: {error}"),
+                )
+            },
+        )?;
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Ok(Self {
+            input,
+            rows,
+            properties,
+        })
+    }
+}
+
+impl DisplayAs for AppendRowsExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "AppendRowsExec: rows={}", self.rows.num_rows())
+    }
+}
+
+impl ExecutionPlan for AppendRowsExec {
+    fn name(&self) -> &str {
+        "AppendRowsExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = children.try_into().map_err(|children: Vec<_>| {
+            datafusion::common::DataFusionError::Internal(format!(
+                "AppendRowsExec takes one child, got {}",
+                children.len()
+            ))
+        })?;
+        Ok(Arc::new(Self {
+            input,
+            rows: self.rows.clone(),
+            properties: Arc::clone(&self.properties),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return internal_err!("AppendRowsExec has one partition, not {partition}");
+        }
+        let input = self.input.execute(0, context)?;
+        let rows = futures::stream::once(futures::future::ready(Ok(self.rows.clone())));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.input.schema(),
+            input.chain(rows),
+        )))
+    }
+}
