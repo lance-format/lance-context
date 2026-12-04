@@ -681,6 +681,12 @@ impl Service {
         );
         // Drop the previous batch (and its spill directory) first.
         *self.shared.write_batch.lock().unwrap() = None;
+        // Oversized-row part files survive restarts (not cleared at open):
+        // a cut can retire earlier parts before the final part replays.
+        *self.shared.row_parts_dir.lock().unwrap() = options
+            .spill_dir
+            .as_ref()
+            .map(|root| root.join(format!("{owner}-row-parts")));
         let batch = WriteBatch::open(options, &owner)?;
         *self.shared.write_batch.lock().unwrap() = Some(batch);
         self.shared.batch_metrics.lock().unwrap().observed.enabled = true;

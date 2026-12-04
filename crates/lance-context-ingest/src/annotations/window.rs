@@ -27,17 +27,6 @@ impl Window {
             && meta.body_bytes <= self.max_bytes.saturating_sub(self.bytes)
     }
 
-    /// Room for `records` more records of `bytes` in total.
-    pub fn admits_many(&self, records: usize, bytes: u64) -> bool {
-        self.records.len().saturating_add(records) <= self.max_records
-            && bytes <= self.max_bytes.saturating_sub(self.bytes)
-    }
-
-    /// An empty window could hold `records` records of `bytes`.
-    pub fn fits_empty(&self, records: usize, bytes: u64) -> bool {
-        records <= self.max_records && bytes <= self.max_bytes
-    }
-
     pub fn record(&mut self, index: u64, meta: BatchMeta) {
         self.bytes += meta.body_bytes;
         self.records.push((index, meta));

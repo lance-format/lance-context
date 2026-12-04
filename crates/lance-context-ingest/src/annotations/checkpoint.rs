@@ -665,12 +665,6 @@ impl Service {
     }
 
     async fn freeze_ordered(&self, transaction: Uuid) -> Result<Option<FrozenCheckpoint>> {
-        // Never cut inside an oversized row split across records: replay
-        // from a cut must start at or before part 0 of every open row, and
-        // no part of an open row may be retired.
-        if !self.shared.row_parts.lock().unwrap().is_empty() {
-            return Ok(None);
-        }
         let through = self.shared.progress.borrow().through;
         ensure!(
             self.shared
@@ -792,6 +786,13 @@ impl Service {
             .install_published(&prepared.annotations, selected)
             .await?;
         self.shared.frames.lock().unwrap().retire(&prepared.bodies);
+        if let Some(dir) = self.shared.row_parts_dir.lock().unwrap().as_deref() {
+            row_parts::retire(
+                dir,
+                &mut self.shared.row_parts_done.lock().unwrap(),
+                prepared.annotations.through(),
+            );
+        }
         if let Some(frozen) = &prepared.write_batch {
             if let Some(batch) = self.shared.write_batch.lock().unwrap().as_mut() {
                 batch.retire(frozen);

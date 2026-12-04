@@ -134,9 +134,12 @@ struct Shared {
     write_batch: Mutex<Option<owner_batch::WriteBatch>>,
     batch_metrics: Mutex<owner_batch::Metrics>,
     apply_progress: Mutex<apply_progress::Tracker>,
-    /// Oversized rows being reassembled, by producer slot. Ordered apply and
-    /// `freeze_ordered` both access it under the `ordered` gate.
-    row_parts: Mutex<std::collections::HashMap<usize, row_parts::Assembly>>,
+    /// Durable directory for oversized-row part payloads (`row_parts`),
+    /// next to the owner-batch spill directory; `None` without one.
+    row_parts_dir: Mutex<Option<std::path::PathBuf>>,
+    /// Applied final parts (index, row SHA-256, part count) whose part files
+    /// are deleted once a publication covers them.
+    row_parts_done: Mutex<Vec<(u64, [u8; 32], u32)>>,
 }
 
 /// Multiple independently connected ingresses may keep their own bounded view.
@@ -686,7 +689,8 @@ impl Service {
                 write_batch: Mutex::new(None),
                 batch_metrics: Mutex::new(Default::default()),
                 apply_progress: Mutex::new(apply_progress::Tracker::recovered(through)),
-                row_parts: Mutex::new(Default::default()),
+                row_parts_dir: Mutex::new(None),
+                row_parts_done: Mutex::new(Vec::new()),
             }),
         };
         service.barrier().await?;
@@ -1235,11 +1239,6 @@ impl Service {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// An oversized row split across records is partly applied.
-    pub(crate) fn row_parts_open(&self) -> bool {
-        !self.shared.row_parts.lock().unwrap().is_empty()
-    }
-
     pub(crate) fn clear_retirement_demand(&self) {
         self.shared
             .retirement_demand
@@ -1588,67 +1587,7 @@ impl Driver {
         // ordered gate (e.g. behind publisher install).
         let _ordered = pipeline::drive(service.shared.ordered.lock(), &mut self.ahead).await;
         ordered_wait.complete();
-        let producer_slot = slot(&pending.meta, ingress.client.producer_slots())?;
-        let mut part_step = row_parts::step(
-            service.shared.row_parts.lock().unwrap().get(&producer_slot),
-            &pending.meta,
-            pending.part.as_ref(),
-        );
-        let admitted = {
-            let window = service.shared.window.lock().unwrap();
-            let mut assemblies = service.shared.row_parts.lock().unwrap();
-            // Room this record needs, on top of what open rows reserved.
-            let need = match (part_step, pending.part.as_ref()) {
-                // Part 0 reserves room for the whole row: no cut can land
-                // inside an open row, so the window must hold all its parts.
-                (row_parts::Step::Part, Some(part)) if part.index == 0 => {
-                    let need = row_parts::reserve(&pending.meta, part);
-                    if !window.fits_empty(need.0, need.1) {
-                        part_step = row_parts::Step::TooLarge;
-                    }
-                    (part_step == row_parts::Step::Part).then_some(need)
-                }
-                // Later parts of an open row use the room part 0 reserved.
-                (row_parts::Step::Part | row_parts::Step::Normal, Some(_)) => None,
-                _ => Some((1, pending.meta.body_bytes)),
-            };
-            match need {
-                None => {
-                    if part_step == row_parts::Step::TooLarge {
-                        window.admits(&pending.meta)
-                    } else {
-                        true
-                    }
-                }
-                Some((records, bytes)) => {
-                    let (held, held_bytes) =
-                        row_parts::reserved(&assemblies, Some(producer_slot));
-                    let fits = window.admits_many(
-                        records.saturating_add(held),
-                        bytes.saturating_add(held_bytes),
-                    );
-                    if !fits && !assemblies.is_empty() {
-                        // Open rows block every freeze, and their remaining
-                        // parts lie beyond this record: waiting would stall
-                        // the owner. Abandon them; their later parts are
-                        // Rejected, and the freeze can run again.
-                        eprintln!(
-                            "WARN annotation oversized rows abandoned: bucket={} open={} wal_index={}",
-                            service.bucket(),
-                            assemblies.len(),
-                            pending.index,
-                        );
-                        assemblies.clear();
-                        if pending.part.is_none() {
-                            part_step = row_parts::Step::Normal;
-                        }
-                        window.admits_many(records, bytes)
-                    } else {
-                        fits
-                    }
-                }
-            }
-        };
+        let admitted = service.shared.window.lock().unwrap().admits(&pending.meta);
         if !admitted {
             // Owner batch speculation holds only keys and lookup-budget
             // reservations (bodies stay in the WAL), so it cannot block the
@@ -1690,17 +1629,15 @@ impl Driver {
         let reject = |reason| {
             ApplyOutcome::Rejected(Rejection { row: 0, reason })
         };
-        let synthetic = match part_step {
-            row_parts::Step::Normal => None,
-            // A non-final part: Applied with no rows; the row applies at
-            // its final part.
-            row_parts::Step::Part => Some(ApplyOutcome::Applied),
-            row_parts::Step::Reject => Some(reject(
+        let synthetic = match &pending.part {
+            // An invalid part, or a final part whose row failed reassembly.
+            Some(part) if !part.valid => Some(reject(
                 lance_context_core::annotation_staging::RejectionReason::InvalidTurn,
             )),
-            row_parts::Step::TooLarge => Some(reject(
-                lance_context_core::annotation_staging::RejectionReason::ValueTooLarge,
-            )),
+            // A non-final part: Applied with no rows; the row applies at
+            // its final part.
+            Some(part) if part.index + 1 < part.total => Some(ApplyOutcome::Applied),
+            _ => None,
         };
         let applied = if let Some(outcome) = synthetic {
             service
@@ -1982,14 +1919,17 @@ impl Driver {
                 }
                 self.staging_pressure = None;
                 let slot = slot(&pending.meta, ingress.client.producer_slots())?;
-                row_parts::advance(
-                    &mut service.shared.row_parts.lock().unwrap(),
-                    slot,
-                    pending.index,
-                    &pending.meta,
-                    pending.part.as_ref(),
-                    part_step,
-                );
+                if let Some(part) = pending
+                    .part
+                    .as_ref()
+                    .filter(|p| p.valid && p.index + 1 == p.total)
+                {
+                    service.shared.row_parts_done.lock().unwrap().push((
+                        pending.index,
+                        part.sha256,
+                        part.total,
+                    ));
+                }
                 service
                     .shared
                     .window

@@ -823,19 +823,14 @@ impl Publisher {
                 self.idle = true;
                 return Ok(());
             }
-            if self.service.row_parts_open() {
-                // An oversized row is still being reassembled; no cut may
-                // land inside it. Freeze after its final part applies.
-                return Ok(());
-            }
             // Clear before freezing: a later demand targets a later tail.
             self.service.clear_retirement_demand();
             self.catalog.retire_history(&view).await?;
-            // `None` with a nonempty window: an oversized row is still open
-            // (`row_parts`); freeze after its final part applies.
-            let Some(frozen) = self.service.freeze(Uuid::new_v4()).await? else {
-                return Ok(());
-            };
+            let frozen = self
+                .service
+                .freeze(Uuid::new_v4())
+                .await?
+                .context("nonempty annotation source window has no checkpoint")?;
             let group = self.service.group()?;
             let plan = p::Plan {
                 transaction: Uuid::parse_str(frozen.identity())?,

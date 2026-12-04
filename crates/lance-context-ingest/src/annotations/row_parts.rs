@@ -7,11 +7,16 @@
 //! owner-batch survivor refetch, point reads) reassembles the row by itself.
 //!
 //! Ordered apply treats every earlier part as an Applied record with no rows
-//! and applies the reassembled row at the final part's index. While a row is
-//! open, no publication cut is taken, so replay from a cut always starts at or
-//! before part 0 of every unfinished row.
+//! and applies the reassembled row at the final part's index. When a part is
+//! fetched, its payload is also written to the owner's row-part directory
+//! (normally the owner-batch PVC) as `<sha256>.<i>`. The final part reads the
+//! earlier payloads from there, falling back to the WAL. No in-memory state
+//! spans records, so a publication cut may land inside a split row and retire
+//! its earlier parts, and a restart may replay from the middle of a row. The
+//! SHA-256 of the whole IPC bytes guards the reassembly. Files are deleted
+//! once a publication covers the final part.
 use super::*;
-use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 pub(crate) const MAGIC: [u8; 8] = *b"LCPART1\0";
 /// Magic, row hash, part index, part count, reassembled length, SHA-256.
@@ -133,130 +138,47 @@ pub(crate) fn with_indices(body: &[u8], earlier: &[u64]) -> Bytes {
 /// apply then rejects the record instead of stopping the owner.
 #[derive(Clone, Debug)]
 pub(super) struct Piece {
-    pub row: [u8; 16],
+    pub sha256: [u8; 32],
     pub index: u32,
     pub total: u32,
-    pub earlier: Vec<u64>,
     pub valid: bool,
 }
 
-/// One producer slot's row being reassembled by ordered apply.
-pub(super) struct Assembly {
-    producer: Uuid,
-    row: [u8; 16],
-    total: u32,
-    indices: Vec<u64>,
-    /// Source window bytes reserved per part (estimated from part 0).
-    part_bytes: u64,
+/// Part payload file of row `sha256`, part `index`.
+fn part_path(dir: &Path, sha256: &[u8; 32], index: u32) -> PathBuf {
+    let hex: String = sha256.iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("{hex}.{index}"))
 }
 
-/// Window room (records, bytes) still reserved for the parts open rows have
-/// not applied yet, excluding the row of slot `except`.
-pub(super) fn reserved(
-    assemblies: &HashMap<usize, Assembly>,
-    except: Option<usize>,
-) -> (usize, u64) {
-    assemblies
-        .iter()
-        .filter(|(slot, _)| Some(**slot) != except)
-        .fold((0, 0), |(n, b), (_, a)| {
-            let left = (a.total as usize).saturating_sub(a.indices.len());
-            (
-                n.saturating_add(left),
-                b.saturating_add(a.part_bytes.saturating_mul(left as u64)),
-            )
-        })
-}
-
-/// Window room a row needs, estimated from part 0 (the largest payload),
-/// including the final part's index list.
-pub(super) fn reserve(meta: &BatchMeta, piece: &Piece) -> (usize, u64) {
-    (
-        piece.total as usize,
-        u64::from(piece.total).saturating_mul(meta.body_bytes.saturating_add(INDEX_RESERVE as u64)),
-    )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Step {
-    /// Apply normally (an ordinary record, or a complete final part).
-    Normal,
-    /// A non-final part: Applied with no rows.
-    Part,
-    /// Inconsistent part sequence or invalid reassembly.
-    Reject,
-    /// The whole row can never fit one publication source window.
-    TooLarge,
-}
-
-pub(super) fn step(open: Option<&Assembly>, meta: &BatchMeta, piece: Option<&Piece>) -> Step {
-    let Some(piece) = piece else {
-        // Another producer generation in this slot abandons the open row;
-        // the same producer interleaving a record is inconsistent.
-        return match open {
-            Some(open) if open.producer == meta.producer => Step::Reject,
-            _ => Step::Normal,
-        };
-    };
-    if !piece.valid {
-        return Step::Reject;
+/// Write one part payload (tmp + rename, fsynced) unless already present.
+fn spill_part(dir: &Path, header: &Header, payload: &[u8]) -> Result<()> {
+    let path = part_path(dir, &header.sha256, header.index);
+    if path.exists() {
+        return Ok(());
     }
-    if piece.index == 0 {
-        // (Re)start: earlier parts of an abandoned row are already Applied
-        // with no rows; the replayed row starts over.
-        return Step::Part;
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension(format!("{}.tmp", header.index));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
     }
-    match open {
-        Some(open)
-            if open.producer == meta.producer
-                && open.row == piece.row
-                && open.total == piece.total
-                && open.indices.len() == piece.index as usize =>
-        {
-            if piece.index + 1 < piece.total {
-                Step::Part
-            } else if piece.earlier == open.indices {
-                Step::Normal
-            } else {
-                Step::Reject
-            }
-        }
-        _ => Step::Reject,
-    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
-/// Update the slot's assembly after the record's outcome was decided. Called
-/// in the synchronous apply handoff.
-pub(super) fn advance(
-    assemblies: &mut HashMap<usize, Assembly>,
-    slot: usize,
-    index: u64,
-    meta: &BatchMeta,
-    piece: Option<&Piece>,
-    step: Step,
-) {
-    match (step, piece) {
-        (Step::Part, Some(piece)) if piece.index == 0 => {
-            assemblies.insert(
-                slot,
-                Assembly {
-                    producer: meta.producer,
-                    row: piece.row,
-                    total: piece.total,
-                    indices: vec![index],
-                    part_bytes: meta.body_bytes.saturating_add(INDEX_RESERVE as u64),
-                },
-            );
+/// Delete the part files of rows whose final part is covered by `through`.
+pub(super) fn retire(dir: &Path, done: &mut Vec<(u64, [u8; 32], u32)>, through: u64) {
+    done.retain(|(index, sha256, total)| {
+        if *index > through {
+            return true;
         }
-        (Step::Part, Some(_)) => {
-            if let Some(open) = assemblies.get_mut(&slot) {
-                open.indices.push(index);
-            }
+        for part in 0..*total {
+            let _ = std::fs::remove_file(part_path(dir, sha256, part));
         }
-        _ => {
-            assemblies.remove(&slot);
-        }
-    }
+        false
+    });
 }
 
 fn empty(
@@ -293,68 +215,89 @@ pub(super) async fn fetch(
     body: Bytes,
     mut reservation: MergeReservation,
 ) -> Result<Option<Pending>> {
+    let dir = service.shared.row_parts_dir.lock().unwrap().clone();
     let Ok((header, earlier, payload)) = parse(&body) else {
+        warn(service, index, "invalid row part header");
         let piece = Piece {
-            row: [0; 16],
+            sha256: [0; 32],
             index: 0,
             total: 0,
-            earlier: Vec::new(),
             valid: false,
         };
         return Ok(Some(empty(index, meta, reservation, Some(piece))));
     };
     let mut piece = Piece {
-        row: header.row,
+        sha256: header.sha256,
         index: header.index,
         total: header.total,
-        earlier: earlier.clone(),
         valid: true,
     };
     if header.index + 1 < header.total {
+        if let Some(dir) = dir {
+            let payload = body.slice_ref(payload);
+            let header = header.clone();
+            tokio::task::spawn_blocking(move || spill_part(&dir, &header, &payload))
+                .await?
+                .context("spill row part")?;
+        }
         return Ok(Some(empty(index, meta, reservation, Some(piece))));
     }
     let ingress = &service.ingress;
     let length = usize::try_from(header.length)?;
     let workspace = decode_workspace(&ingress.scope.contract, &service.limits, length)?;
+    if workspace > service.apply_budget.limit() {
+        // Reassembly and decode must fit the apply budget; never wait for
+        // capacity that can not exist.
+        warn(service, index, "row exceeds the apply memory budget");
+        piece.valid = false;
+        return Ok(Some(empty(index, meta, reservation, Some(piece))));
+    }
     if !reservation.try_grow_to(workspace) {
         return Ok(None);
     }
     let mut assembled = Vec::with_capacity(length);
-    let mut consistent = earlier.iter().all(|at| *at < index);
     for (position, &at) in earlier.iter().enumerate() {
-        if !consistent {
+        let local = match &dir {
+            Some(dir) => {
+                let path = part_path(dir, &header.sha256, position as u32);
+                tokio::task::spawn_blocking(move || std::fs::read(path).ok()).await?
+            }
+            None => None,
+        };
+        let slice = match local {
+            Some(slice) => slice,
+            None => match fetch_raw(service, at).await {
+                Ok(Some((observed, part))) => match parse(&part) {
+                    Ok((h, _, slice))
+                        if observed.producer == meta.producer
+                            && h.sha256 == header.sha256
+                            && h.total == header.total
+                            && h.index as usize == position =>
+                    {
+                        slice.to_vec()
+                    }
+                    _ => {
+                        warn(service, index, "foreign earlier row part");
+                        piece.valid = false;
+                        return Ok(Some(empty(index, meta, reservation, Some(piece))));
+                    }
+                },
+                Ok(None) => return Ok(None),
+                Err(error) if error.is::<prefetch::PayloadRetired>() => {
+                    warn(service, index, "earlier row part retired and not spilled");
+                    piece.valid = false;
+                    return Ok(Some(empty(index, meta, reservation, Some(piece))));
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        if assembled.len() + slice.len() > length {
             break;
         }
-        let Some((observed, part)) = fetch_raw(service, at).await? else {
-            return Ok(None);
-        };
-        let back = u64::from(header.total - 1) - position as u64;
-        consistent = observed.stream == meta.stream
-            && observed.bucket == meta.bucket
-            && observed.kind == RecordKind::Data
-            && observed.producer == meta.producer
-            && meta.sequence.checked_sub(back) == Some(observed.sequence)
-            && match parse(&part) {
-                Ok((h, _, slice)) => {
-                    let fits = assembled.len() + slice.len() <= length;
-                    if h.row == header.row
-                        && h.total == header.total
-                        && h.length == header.length
-                        && h.sha256 == header.sha256
-                        && h.index as usize == position
-                        && fits
-                    {
-                        assembled.extend_from_slice(slice);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                Err(_) => false,
-            };
+        assembled.extend_from_slice(&slice);
     }
-    consistent = consistent && assembled.len() + payload.len() == length;
-    if !consistent {
+    if assembled.len() + payload.len() != length {
+        warn(service, index, "row part lengths differ from the header");
         piece.valid = false;
         return Ok(Some(empty(index, meta, reservation, Some(piece))));
     }
@@ -382,6 +325,7 @@ pub(super) async fn fetch(
     })
     .await?;
     let Some(decoded) = decoded else {
+        warn(service, index, "reassembled row failed SHA-256 or decode");
         piece.valid = false;
         return Ok(Some(empty(index, meta, reservation, Some(piece))));
     };
@@ -394,6 +338,13 @@ pub(super) async fn fetch(
         keys_only: false,
         part: Some(piece),
     }))
+}
+
+fn warn(service: &Service, index: u64, reason: &str) {
+    eprintln!(
+        "WARN annotation row part rejected: bucket={} wal_index={index} reason={reason}",
+        service.bucket()
+    );
 }
 
 /// Committed metadata and body of one earlier part; `None` on payload
