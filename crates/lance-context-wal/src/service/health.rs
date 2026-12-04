@@ -63,6 +63,7 @@ struct GroupRetention {
 #[derive(Serialize)]
 struct Group {
     status: crate::replication::Status,
+    elections: crate::replication::ElectionObservation,
     checkpoint_index: u64,
     first_retained_index: u64,
     observed_age_ms: u64,
@@ -129,6 +130,7 @@ impl State {
                 group,
                 Group {
                     status: o.status,
+                    elections: o.elections,
                     checkpoint_index: o.checkpoint_index,
                     first_retained_index: o.first_retained_index,
                     observed_age_ms: age.as_millis().min(u64::MAX as u128) as u64,
@@ -246,7 +248,7 @@ async fn respond(
         .body(Full::new(body))
         .expect("fixed HTTP response"))
 }
-/// Prometheus text exposition of WAL retention, per group and per source
+/// Prometheus text exposition of WAL metrics, per group and per source
 /// table. Derived from the same observation as `/status` (refreshed at most
 /// once per second by each group worker); nothing here touches apply state.
 fn prometheus_text(view: &View) -> String {
@@ -277,6 +279,30 @@ fn prometheus_text(view: &View) -> String {
             })
             .collect::<Vec<_>>()
     };
+    family(
+        "lance_wal_raft_term",
+        "gauge",
+        "Raft term observed on this node.",
+        per_group(&|x| x.status.term as f64),
+    );
+    family(
+        "lance_wal_raft_leader",
+        "gauge",
+        "Leader node ID observed on this node (0 when unknown).",
+        per_group(&|x| x.status.leader as f64),
+    );
+    family(
+        "lance_wal_election_timeouts_total",
+        "counter",
+        "Local Raft election timer expirations on non-leaders since process start.",
+        per_group(&|x| x.elections.timeouts as f64),
+    );
+    family(
+        "lance_wal_leadership_acquisitions_total",
+        "counter",
+        "Local transitions into the Raft Leader role since process start.",
+        per_group(&|x| x.elections.leadership_acquisitions as f64),
+    );
     family(
         "lance_wal_retained_records",
         "gauge",

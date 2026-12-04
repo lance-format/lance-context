@@ -363,6 +363,7 @@ struct Shared {
 #[derive(Clone, Debug)]
 pub struct Observation {
     pub status: Status,
+    pub elections: super::ElectionObservation,
     /// Persisted image boundary; local scheduling data, not a quorum result.
     pub checkpoint_index: u64,
     /// First retained durable log entry, sampled with the checkpoint boundary.
@@ -788,6 +789,7 @@ impl Runtime {
                 retirement: Default::default(),
                 retirement_at: None,
                 status,
+                elections: node.groups[&group].elections,
                 checkpoint_index,
                 first_retained_index,
                 retention,
@@ -1200,6 +1202,7 @@ impl Worker {
                 let mut observation = self.observation.lock().unwrap();
                 observation.retention = retention;
                 observation.status = status;
+                observation.elections = self.node.groups[&self.group].elections;
                 observation.checkpoint_index = checkpoint_index;
                 observation.first_retained_index = first_retained_index;
                 observation.persistence = self.node.persistence_observation(self.group);

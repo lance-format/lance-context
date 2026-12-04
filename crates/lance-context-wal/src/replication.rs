@@ -361,8 +361,20 @@ pub struct Page {
     pub through: u64,
 }
 
+/// Process-local observations for this node and Raft group.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct ElectionObservation {
+    /// Raft's election timer expired on a non-leader and triggered a campaign attempt.
+    pub timeouts: u64,
+    /// This replica entered Leader state.
+    pub leadership_acquisitions: u64,
+    pub last_timeout_unix_ms: Option<u64>,
+    pub last_leadership_acquired_unix_ms: Option<u64>,
+}
+
 struct Group {
     raw: RawNode<LogView>,
+    elections: ElectionObservation,
     #[cfg(feature = "runtime")]
     persistence: Option<async_persist::Persistence>,
     #[cfg(feature = "runtime")]
@@ -376,6 +388,29 @@ struct Group {
     reads: query::Tracker,
     image: Option<Arc<checkpoint::Image>>,
     incoming: Option<PreparedCheckpoint>,
+}
+
+impl Group {
+    fn raft_role_and_term(&self) -> (StateRole, u64) {
+        (self.raw.raft.state, self.raw.raft.term)
+    }
+
+    fn record_leadership_acquired(&mut self, before: (StateRole, u64)) {
+        let after = self.raft_role_and_term();
+        if after.0 == StateRole::Leader && before != after {
+            self.elections.leadership_acquisitions += 1;
+            self.elections.last_leadership_acquired_unix_ms = election_timestamp();
+        }
+    }
+}
+
+fn election_timestamp() -> Option<u64> {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
 }
 
 /// Owns all Raft groups in one shared physical engine. Do not call concurrently
@@ -541,6 +576,7 @@ impl Node {
                 *group,
                 Group {
                     raw,
+                    elections: ElectionObservation::default(),
                     #[cfg(feature = "runtime")]
                     persistence: None,
                     #[cfg(feature = "runtime")]
@@ -634,7 +670,13 @@ impl Node {
             if !group.accepts_async(&[])? && group.raw.raft.state != StateRole::Leader {
                 continue;
             }
-            group.raw.tick();
+            let before = group.raft_role_and_term();
+            let ticked = group.raw.tick();
+            if before.0 != StateRole::Leader && ticked {
+                group.elections.timeouts += 1;
+                group.elections.last_timeout_unix_ms = election_timestamp();
+            }
+            group.record_leadership_acquired(before);
         }
         Ok(())
     }
@@ -649,11 +691,10 @@ impl Node {
                 .accepts_async(&[])?,
             ProposalRejection::PendingCapacity
         );
-        self.groups
-            .get_mut(&group)
-            .context("unhosted group")?
-            .raw
-            .campaign()?;
+        let group = self.groups.get_mut(&group).context("unhosted group")?;
+        let before = group.raft_role_and_term();
+        group.raw.campaign()?;
+        group.record_leadership_acquired(before);
         Ok(())
     }
 
@@ -1125,7 +1166,9 @@ impl Node {
         for entry in &message.entries {
             state::validate_entry(&self.layout, packet.group, &self.limits, entry, true)?;
         }
+        let before = group.raft_role_and_term();
         group.raw.step(message)?;
+        group.record_leadership_acquired(before);
         if let Some(reservation) = reservation {
             // Keep queued entries charged across sibling-group admission until
             // poll persists them or Raft discards them. No peer ACK precedes it.
