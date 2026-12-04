@@ -11,6 +11,7 @@ members = [
     "crates/lance-context-master",
     "crates/lance-context-client",
     "crates/lance-context-query",
+    "crates/lance-context-tpch",
     "python",
 ]
 resolver = "2"
