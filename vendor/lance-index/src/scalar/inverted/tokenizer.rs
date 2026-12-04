@@ -1137,6 +1137,14 @@ impl InvertedIndexParams {
         Ok(())
     }
 
+    /// Longest token (bytes) handed to identifier splitting. Splitting copies
+    /// the source token once per emitted part, so this bounds the per-token
+    /// working set to roughly limit^2 bytes (16 MiB at the 4 KiB default).
+    fn pre_split_limit(&self) -> usize {
+        const PRE_SPLIT_LIMIT: usize = 4096;
+        PRE_SPLIT_LIMIT.max(self.max_token_length.unwrap_or(0))
+    }
+
     fn build_base_tokenizer(&self) -> Result<TextAnalyzerBuilder> {
         match self.base_tokenizer.as_str() {
             "simple" => Ok(TextAnalyzer::builder(SimpleTokenizer::default()).dynamic()),
@@ -1146,6 +1154,16 @@ impl InvertedIndexParams {
                 let mut builder =
                     TextAnalyzer::builder(CodeLexTokenizer::new(self.index_operators)).dynamic();
                 if self.split_identifiers {
+                    // WordDelimiterFilter clones the whole source token for every
+                    // part it emits (keeping the source capacity), so one long
+                    // identifier run (e.g. an embedded base64/hex blob) costs
+                    // parts x token_length bytes, quadratic in the token size.
+                    // A single such document drove FTS training to >55 GB.
+                    // Drop oversized tokens before splitting; their parts are
+                    // not useful search terms and the original was already
+                    // removed by max_token_length after splitting.
+                    builder =
+                        builder.filter_dynamic(RemoveLongFilter::limit(self.pre_split_limit()));
                     builder = builder.filter_dynamic(WordDelimiterFilter::new(
                         self.preserve_original,
                         self.split_on_numerics,
