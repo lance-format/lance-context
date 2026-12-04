@@ -16,12 +16,15 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
+use super::handle::ExecutionCounters;
+use super::streaming::{self, TaskPlacements};
 use crate::engine::{PreparedQuery, WorkEstimate};
 use crate::error::{ErrorCode, QueryError};
 use crate::sql::StatementKind;
@@ -86,6 +89,7 @@ pub struct PlannedExecution {
     plan: Arc<dyn ExecutionPlan>,
     task_ctx: Arc<TaskContext>,
     distribution: Option<DistributionInfo>,
+    placements: Option<Arc<TaskPlacements>>,
 }
 
 impl PlannedExecution {
@@ -98,6 +102,40 @@ impl PlannedExecution {
             plan,
             task_ctx,
             distribution,
+            placements: None,
+        }
+    }
+
+    /// Record where the plan's distributed tasks are placed.
+    pub(crate) fn with_placements(mut self, placements: Arc<TaskPlacements>) -> Self {
+        self.placements = Some(placements);
+        self
+    }
+
+    /// Where the tasks ran and, once every task's metrics arrived (waiting
+    /// at most `wait` for them), what they exchanged. Call after the plan's
+    /// stream ended.
+    pub(crate) async fn counters(&self, wait: Duration) -> ExecutionCounters {
+        match &self.placements {
+            None => ExecutionCounters::local(),
+            Some(placements) => {
+                let mut counters = placements.counters();
+                if let Some((shuffle_bytes, stages)) = streaming::exchanged(&self.plan, wait).await
+                {
+                    counters.shuffle_bytes = Some(shuffle_bytes);
+                    counters.stages = stages;
+                }
+                counters
+            }
+        }
+    }
+
+    /// Where the tasks ran, without waiting for task metrics (for queries
+    /// that did not complete).
+    pub(crate) fn placement_counters(&self) -> ExecutionCounters {
+        match &self.placements {
+            None => ExecutionCounters::local(),
+            Some(placements) => placements.counters(),
         }
     }
 

@@ -191,7 +191,18 @@ example `"distribution": {"distributed": true, "ready_workers": 2, "stages":
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered` or
 `discarded`. `stats` reports planning, queueing, time to first batch and
-execution time in milliseconds, and the rows produced and delivered.
+execution time in milliseconds, the rows produced and delivered, and where
+the query ran:
+
+| Field | Meaning |
+| --- | --- |
+| `execution_tasks` | Distributed tasks the query ran, on any pool member. `0` for a query that ran on its owner alone. |
+| `remote_execution_tasks` | Those tasks that ran on members other than the owner. |
+| `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted). `0` for a query that ran on its owner alone; absent while a distributed query runs, and when some task's metrics never arrived. |
+| `stages` | For a completed distributed query, per stage: `stage`, `tasks`, the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew) and its `shuffle_bytes`. |
+
+A stage of one task runs on the owner. A larger stage places its tasks
+round-robin over the ready members, starting one member further for each stage.
 
 ### Results
 

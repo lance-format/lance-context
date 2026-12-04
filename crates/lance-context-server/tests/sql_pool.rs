@@ -183,6 +183,32 @@ async fn run(client: &reqwest::Client, node: &Node, sql: &str, execution: &str) 
     (submitted, result)
 }
 
+/// A query that ran on its owner alone reports no tasks and no exchange.
+fn assert_ran_locally(result: &Value) {
+    let stats = &result["stats"];
+    assert_eq!(stats["execution_tasks"], 0, "{stats}");
+    assert_eq!(stats["remote_execution_tasks"], 0, "{stats}");
+    assert_eq!(stats["shuffle_bytes"], 0, "{stats}");
+    assert!(stats.get("stages").is_none(), "{stats}");
+}
+
+/// A distributed query placed tasks on the other process and read their
+/// output over the network.
+fn assert_ran_distributed(result: &Value) {
+    let stats = &result["stats"];
+    let tasks = stats["execution_tasks"].as_u64().unwrap();
+    let remote = stats["remote_execution_tasks"].as_u64().unwrap();
+    assert!(remote > 0 && remote < tasks, "{stats}");
+    let stages = stats["stages"].as_array().unwrap();
+    assert!(!stages.is_empty(), "{stats}");
+    let per_stage: u64 = stages
+        .iter()
+        .map(|stage| stage["shuffle_bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(stats["shuffle_bytes"].as_u64(), Some(per_stage), "{stats}");
+    assert!(per_stage > 0, "{stats}");
+}
+
 async fn tasks_admitted(client: &reqwest::Client, node: &Node) -> u64 {
     pool_status(client, node).await["worker"]["tasks_admitted"]
         .as_u64()
@@ -284,13 +310,18 @@ async fn two_processes_share_distributed_queries() {
         let before = tasks_admitted(&client, other).await;
         for sql in QUERIES {
             let (_, expected) = run(&client, origin, sql, "single").await;
+            assert_ran_locally(&expected);
             let (submitted, actual) = run(&client, origin, sql, "auto").await;
             let execution = &submitted["execution"];
             assert_eq!(execution["mode"], "streaming", "{sql}: {submitted}");
             if execution["distribution"]["distributed"] == true {
                 distributed += 1;
+                assert_ran_distributed(&actual);
             }
-            eprintln!("{} {sql:?}: {}", origin.id, execution["distribution"]);
+            eprintln!(
+                "{} {sql:?}: {} {}",
+                origin.id, execution["distribution"], actual["stats"]
+            );
             assert_eq!(actual["rows"], expected["rows"], "{} {sql}", origin.id);
             assert_eq!(actual["row_count"], expected["row_count"]);
             assert!(!actual["rows"].as_array().unwrap().is_empty(), "{sql}");
@@ -354,6 +385,7 @@ async fn two_processes_share_distributed_queries() {
     wait_until_ready(&client, &[&nodes[0]], 1).await;
     let (submitted, actual) = run(&client, &nodes[0], QUERIES[0], "auto").await;
     assert_eq!(submitted["execution"]["mode"], "single", "{submitted}");
+    assert_ran_locally(&actual);
     let (_, expected) = run(&client, &nodes[0], QUERIES[0], "single").await;
     assert_eq!(actual["rows"], expected["rows"]);
 }
