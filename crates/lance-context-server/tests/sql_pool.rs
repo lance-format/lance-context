@@ -1,0 +1,359 @@
+//! Two `lance-context-server` processes form a SQL query pool over a shared
+//! data directory. Each process originates distributed queries whose tasks run
+//! in both processes; results match single-node execution, requests for a
+//! query reach its owner through either process, and losing a process is
+//! explicit.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use lance_context_api::{
+    AddRowsRequest, ColumnSpec, ColumnType, CreateGenericStoreRequest, SchemaSpec, ID_COLUMN,
+};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+const SECRET: &str = "two-process-pool-secret";
+const STORE: &str = "events";
+const BATCHES: usize = 4;
+const ROWS_PER_BATCH: usize = 500;
+const GROUPS: [&str; 3] = ["a", "b", "c"];
+
+/// Queries both nodes originate; ordered, so results compare as rows.
+const QUERIES: &[&str] = &[
+    "SELECT count(*), sum(v), min(id), max(id) FROM events",
+    "SELECT k % 7 AS g, count(*), sum(v), min(id) FROM events GROUP BY 1 ORDER BY 1",
+    "SELECT a.k % 5 AS g, count(*), sum(b.v) FROM events a JOIN events b ON a.k = b.k \
+     GROUP BY 1 ORDER BY 1",
+    "SELECT id, k, v FROM events WHERE k % 97 = 0 ORDER BY id",
+    "SELECT grp, count(DISTINCT k), max(v) FROM events GROUP BY grp ORDER BY grp",
+    "SELECT id, row_number() OVER (PARTITION BY grp ORDER BY k, id) AS n FROM events \
+     ORDER BY id LIMIT 40",
+];
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct Node {
+    id: String,
+    base: String,
+    log: PathBuf,
+    child: Option<Child>,
+}
+
+impl Node {
+    fn spawn(id: &str, data_dir: &Path, http_port: u16, worker_port: u16, pool: &str) -> Self {
+        let log = data_dir.parent().unwrap().join(format!("{id}.log"));
+        let output = std::fs::File::create(&log).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_lance-context-server"))
+            .args(["--host", "127.0.0.1", "--port", &http_port.to_string()])
+            .arg("--data-dir")
+            .arg(data_dir)
+            .env("INSTANCE_ID", id)
+            .env("SQL_ENABLED", "true")
+            .env("SQL_NODE_ID", id)
+            .env("SQL_THREADS", "2")
+            .env("SQL_POOL", pool)
+            .env("SQL_WORKER_LISTEN", format!("127.0.0.1:{worker_port}"))
+            .env("SQL_POOL_SECRET", SECRET)
+            // Every fragment asks for its own task, so scans spread over
+            // both processes.
+            .env("SQL_SCAN_BYTES_PER_TASK", "1")
+            // Every query but metadata is "large" for auto.
+            .env("SQL_SINGLE_MAX_ESTIMATED_SECONDS", "0.000000001")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap();
+        Self {
+            id: id.to_string(),
+            base: format!("http://127.0.0.1:{http_port}"),
+            log,
+            child: Some(child),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn log_tail(&self) -> String {
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    async fn wait_healthy(&mut self, client: &reqwest::Client) {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!("{} exited with {status}:\n{}", self.id, self.log_tail());
+            }
+            if let Ok(response) = client.get(self.url("/api/v1/health")).send().await {
+                if response.status().is_success() {
+                    return;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{} did not become healthy:\n{}",
+                self.id,
+                self.log_tail()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+async fn send(request: reqwest::RequestBuilder) -> (reqwest::StatusCode, Value) {
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&body).unwrap_or(Value::String(body)),
+    )
+}
+
+async fn pool_status(client: &reqwest::Client, node: &Node) -> Value {
+    let (status, body) = send(client.get(node.url("/api/v1/sql/pool"))).await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+async fn wait_until_ready(client: &reqwest::Client, nodes: &[&Node], ready: usize) {
+    let start = Instant::now();
+    for node in nodes {
+        loop {
+            let body = pool_status(client, node).await;
+            let count = body["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|member| member["state"] == "ready")
+                .count();
+            if count == ready {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{} sees {count} ready members, not {ready}: {body}",
+                node.id
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// Submit through `node` and read the JSON result; returns the submit
+/// response and the result.
+async fn run(client: &reqwest::Client, node: &Node, sql: &str, execution: &str) -> (Value, Value) {
+    let (status, submitted) = send(
+        client
+            .post(node.url("/api/v1/sql"))
+            .json(&json!({"sql": sql, "execution": execution})),
+    )
+    .await;
+    assert_eq!(status, 202, "{} {sql}: {submitted}", node.id);
+    let (status, result) =
+        send(client.get(node.url(submitted["results_url"].as_str().unwrap()))).await;
+    assert_eq!(status, 200, "{} {sql}: {result}", node.id);
+    (submitted, result)
+}
+
+async fn tasks_admitted(client: &reqwest::Client, node: &Node) -> u64 {
+    pool_status(client, node).await["worker"]["tasks_admitted"]
+        .as_u64()
+        .unwrap()
+}
+
+/// Create the store through `node` with `BATCHES` merged appends, so its
+/// dataset has several fragments.
+async fn create_store(client: &reqwest::Client, node: &Node) {
+    let schema = SchemaSpec::new(vec![
+        (
+            ID_COLUMN.to_string(),
+            ColumnSpec::required(ColumnType::String { large: false }),
+        ),
+        ("k".to_string(), ColumnSpec::new(ColumnType::Int64)),
+        ("v".to_string(), ColumnSpec::new(ColumnType::Int64)),
+        (
+            "grp".to_string(),
+            ColumnSpec::new(ColumnType::String { large: false }),
+        ),
+    ]);
+    let request = CreateGenericStoreRequest {
+        name: STORE.to_string(),
+        schema,
+        storage_options: None,
+        seal_on_add: true,
+    };
+    let (status, body) = send(client.post(node.url("/api/v1/generic")).json(&request)).await;
+    assert!(status.is_success(), "{body}");
+    for batch in 0..BATCHES {
+        let rows = (0..ROWS_PER_BATCH)
+            .map(|i| {
+                let n = batch * ROWS_PER_BATCH + i;
+                json!({
+                    "id": format!("r{n:06}"),
+                    "k": (n * 7919) % 1000,
+                    "v": n as i64 - 300,
+                    "grp": GROUPS[n % 3],
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            })
+            .collect();
+        let (status, body) = send(
+            client
+                .post(node.url(&format!("/api/v1/generic/{STORE}/rows")))
+                .json(&AddRowsRequest { rows }),
+        )
+        .await;
+        assert!(status.is_success(), "{body}");
+        // The merge protocol is resolved in the background at startup.
+        let start = Instant::now();
+        loop {
+            let (status, body) =
+                send(client.post(node.url(&format!("/api/v1/generic/{STORE}/merge-wal")))).await;
+            if status.is_success() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{status} {body}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_processes_share_distributed_queries() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let pool = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            format!("node-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let client = reqwest::Client::new();
+    let mut nodes: Vec<Node> = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            Node::spawn(&format!("node-{i}"), &data_dir, *http, *worker, &pool)
+        })
+        .collect();
+    for node in &mut nodes {
+        node.wait_healthy(&client).await;
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    create_store(&client, &nodes[0]).await;
+
+    // Each process originates every query; the other process runs part of
+    // it, and the rows equal single-node execution.
+    let mut distributed = 0;
+    for (origin, other) in [(0, 1), (1, 0)] {
+        let (origin, other) = (&nodes[origin], &nodes[other]);
+        let before = tasks_admitted(&client, other).await;
+        for sql in QUERIES {
+            let (_, expected) = run(&client, origin, sql, "single").await;
+            let (submitted, actual) = run(&client, origin, sql, "auto").await;
+            let execution = &submitted["execution"];
+            assert_eq!(execution["mode"], "streaming", "{sql}: {submitted}");
+            if execution["distribution"]["distributed"] == true {
+                distributed += 1;
+            }
+            eprintln!("{} {sql:?}: {}", origin.id, execution["distribution"]);
+            assert_eq!(actual["rows"], expected["rows"], "{} {sql}", origin.id);
+            assert_eq!(actual["row_count"], expected["row_count"]);
+            assert!(!actual["rows"].as_array().unwrap().is_empty(), "{sql}");
+        }
+        let after = tasks_admitted(&client, other).await;
+        assert!(
+            after > before,
+            "{} ran no task for {}'s queries",
+            other.id,
+            origin.id
+        );
+    }
+    // Four fragments and two ready members: every plan spreads its scans.
+    assert_eq!(distributed, 2 * QUERIES.len());
+
+    // The data is what was written.
+    let (_, total) = run(
+        &client,
+        &nodes[1],
+        "SELECT count(*) FROM events",
+        "streaming",
+    )
+    .await;
+    assert_eq!(
+        total["rows"],
+        json!([[(BATCHES * ROWS_PER_BATCH).to_string()]])
+    );
+
+    // Requests for a query reach its owner through the other process.
+    let (status, submitted) = send(
+        client
+            .post(nodes[0].url("/api/v1/sql"))
+            .json(&json!({"sql": QUERIES[1], "execution": "streaming"})),
+    )
+    .await;
+    assert_eq!(status, 202, "{submitted}");
+    let status_path = submitted["status_url"].as_str().unwrap();
+    let response = client.get(nodes[1].url(status_path)).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-lance-query-owner"], "node-0");
+    let results_path = submitted["results_url"].as_str().unwrap();
+    let (status, forwarded) = send(client.get(nodes[1].url(results_path))).await;
+    assert_eq!(status, 200, "{forwarded}");
+    let (_, expected) = run(&client, &nodes[0], QUERIES[1], "single").await;
+    assert_eq!(forwarded["rows"], expected["rows"]);
+
+    // Losing a process: its queries' requests fail explicitly, and the
+    // survivor stops placing tasks on it and keeps answering.
+    let (status, owned_by_1) = send(
+        client
+            .post(nodes[1].url("/api/v1/sql"))
+            .json(&json!({"sql": "SELECT 1", "execution": "single"})),
+    )
+    .await;
+    assert_eq!(status, 202, "{owned_by_1}");
+    nodes[1].kill();
+    let (status, body) =
+        send(client.get(nodes[0].url(owned_by_1["status_url"].as_str().unwrap()))).await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["error"]["code"], "owner_unreachable", "{body}");
+    wait_until_ready(&client, &[&nodes[0]], 1).await;
+    let (submitted, actual) = run(&client, &nodes[0], QUERIES[0], "auto").await;
+    assert_eq!(submitted["execution"]["mode"], "single", "{submitted}");
+    let (_, expected) = run(&client, &nodes[0], QUERIES[0], "single").await;
+    assert_eq!(actual["rows"], expected["rows"]);
+}
