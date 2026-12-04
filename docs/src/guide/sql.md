@@ -37,6 +37,66 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 
 Every setting is also a `--sql-...` flag.
 
+## Query pools
+
+Several servers that read the same storage (the same `--data-dir`, so the same
+stores and registries) can form a query pool. Every member lists the same
+members, itself included, and runs the same build:
+
+```bash
+SQL_ENABLED=true \
+SQL_NODE_ID=node-a \
+SQL_POOL='node-a=http://10.0.0.1:3000,http://10.0.0.1:7070;node-b=http://10.0.0.2:3000,http://10.0.0.2:7070' \
+SQL_POOL_SECRET=... \
+lance-context-server --data-dir s3://bucket/lance-context
+```
+
+Each member keeps serving the API on its HTTP port and also serves a worker
+endpoint (gRPC) that runs distributed tasks for every member's queries.
+Queries are submitted to any member; that member owns the query, plans it,
+coordinates its tasks across the ready members, and holds its results.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `SQL_POOL` | unset | `;`-separated members, each `<node_id>=<http_url>,<worker_url>`. Unset: queries run on the receiving node only. |
+| `SQL_WORKER_LISTEN` | `0.0.0.0:<port of this node's worker URL>` | Address of this node's worker endpoint. |
+| `SQL_POOL_SECRET` | unset | Secret every worker call between members carries (16 or more printable ASCII characters); calls without it are refused. |
+| `SQL_WORKER_MAX_TASKS` | `256` | Distributed tasks this node runs at once for all members' queries. More are rejected (the query fails with `resources_exhausted`), never queued. |
+| `SQL_STAGE_MAX_TASKS` | `0` | Tasks one stage of a query may use; `0` means one per ready member. |
+| `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
+| `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
+| `SQL_SINGLE_MAX_ESTIMATED_SECONDS` | `600` | `auto` runs a query on its owner alone when its estimated time on one reference node is below this. |
+| `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | Above this, a query would suit staged execution (`scales`, not available yet); such queries stream, and the routing reason says so. |
+| `SQL_REFERENCE_SCAN_BYTES_PER_SECOND` / `SQL_REFERENCE_ROWS_PER_SECOND` | 1 GiB/s / 100 M rows/s | Throughput of the reference node the estimates assume: stored bytes scanned, and rows through each join, aggregation, sort or window. |
+
+A task can read anything the member's storage settings can open, so the worker
+endpoint must only be reachable from the pool's network (for example, a
+Kubernetes NetworkPolicy that admits only pool members to the worker port).
+Set `SQL_POOL_SECRET` as well; without it the endpoint accepts tasks from every
+client that can reach it, and the server logs a warning at startup.
+
+Members probe each other's worker endpoints every few seconds. A member that
+does not answer, answers with another build, or refuses this node's secret is
+not ready, and new queries place no tasks on it until it answers again.
+`GET /api/v1/sql/pool` reports each member's state and this node's worker
+activity (running, admitted and rejected tasks, refused calls).
+
+**Routing.** `auto` estimates how long a query would take on one reference
+node from its scanned bytes and rows and its joins, aggregations, sorts and
+windows. It runs the query on its owner alone when the estimate is below
+`SQL_SINGLE_MAX_ESTIMATED_SECONDS`, when fewer than two members are ready, or
+for metadata statements, and otherwise streams it across the ready members.
+`streaming` always distributes (on a node with a pool). The response's
+`execution` reports the decision, its reason, the estimate and, for streaming,
+the stages and their task counts.
+
+**Failures.** A distributed query whose member fails or becomes unreachable
+fails with an explicit error; it is not retried or re-run elsewhere. Status,
+results and cancel requests sent to a member that does not own the query are
+forwarded once to the owner, which answers (the response carries
+`x-lance-query-owner`); when the owner cannot be reached they fail with
+`owner_unreachable`, and when it restarted, with `owner_lost`.
+
 ## Tables
 
 Each store registry is a SQL schema, and each registered store is a table:
@@ -98,7 +158,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `sql` | The statement. |
 | `parameters` | Typed values for `$1, $2, ...` (an array) or `$name` (an object), each `{"type": ..., "value": ...}`. Types are SQL names (`BIGINT`, `DOUBLE`, `VARCHAR`, `DATE`, `TIMESTAMP`, `DECIMAL(p, s)`, `BOOLEAN`, `BYTEA`) or the Arrow type names results report. Values convert exactly or fail: 64-bit integers may be strings, decimals and temporal values are strings, binary values are base64, `null` is a typed NULL. |
 | `format` | `json` (default) or `ndjson`: the results format when the results request does not choose. |
-| `execution` | `auto` (default), `single` or `streaming`. `single` runs on the receiving node. A mode the node cannot run fails with `unsupported_mode`; it is never replaced by another mode. `scales` is not implemented yet. |
+| `execution` | `auto` (default), `single` or `streaming`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `auto` chooses. A mode the node cannot run (`streaming` without a pool) fails with `unsupported_mode`; it is never replaced by another mode. `scales` is not implemented yet. |
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
 | `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |
@@ -111,7 +171,10 @@ The response describes the query:
   "state": "queued",
   "results": "pending",
   "statement": "query",
-  "execution": {"requested": "auto", "mode": "single", "reason": "..."},
+  "execution": {"requested": "auto", "mode": "single",
+                "reason": "auto: estimated 0.000 s on one node, below the 600 s single threshold",
+                "estimate": {"single_node_seconds": 1.55e-5, "scan_bytes": 5938, "scan_rows": 500,
+                             "heavy_operators": 2, "basis": "..."}},
   "schema": {"fields": [{"name": "category", "type": "Utf8", "nullable": true, "encoding": "string"},
                         {"name": "n", "type": "Int64", "nullable": false, "encoding": "int-string"}]},
   "bindings": [{"catalog": "lance", "schema": "generic", "table": "events", "version": 3, "pinned": false}],
@@ -120,6 +183,10 @@ The response describes the query:
   "results_url": "/api/v1/queries/node-a.e3a45f833702.6c3ceb7ada0d4a76b94ca62c74d3d618/results"
 }
 ```
+
+A query that streams across a pool also reports its plan's stages, for
+example `"distribution": {"distributed": true, "ready_workers": 2, "stages":
+[{"stage": 1, "tasks": 2}, {"stage": 2, "tasks": 2}]}`.
 
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered` or
@@ -206,7 +273,7 @@ Errors are `{"error": {"code": "...", "message": "..."}}`:
 | `result_too_large` | 422 | The result exceeds the JSON bounds; read it as NDJSON. |
 | `owner_unreachable` | 502 | The query's owner node cannot be reached. |
 | `catalog_unavailable` | 503 | A store registry cannot be read. |
-| `resources_exhausted` | 503 | The query exceeded the memory or spill budget. |
+| `resources_exhausted` | 503 | The query exceeded the memory or spill budget, or a pool member had no task slot left, or no pool member was ready. |
 | `overloaded`, `shutting_down` | 503 | Admission limits reached, or the node is stopping; retry later (`Retry-After`). |
 | `deadline_exceeded` | 504 | The query's deadline passed. |
 | `execution_failed`, `internal` | 500 | Execution failed. |
@@ -215,8 +282,9 @@ Errors are `{"error": {"code": "...", "message": "..."}}`:
 
 A query id names the node and process that own the query
 (`<node>.<instance>.<token>`). Status, results and cancellation must reach
-that process; a request for a query owned by a process that has since
-restarted fails with `owner_lost` rather than re-running anything.
+that process; pool members forward them to it. A request for a query owned by
+a process that has since restarted fails with `owner_lost` rather than
+re-running anything.
 
 A query ends when its results have been delivered, or when it fails, is
 cancelled, passes its deadline, or its results go unread for

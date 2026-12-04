@@ -4,9 +4,9 @@
 //!
 //! Covers: automatic routing (small queries stay local, large ones are
 //! distributed whichever node receives them), forced modes, results equal to
-//! the in-memory reference, tasks on every node, worker failures and loss,
-//! the per-node task limit, task cleanup after cancellation, and the pool
-//! secret.
+//! the in-memory reference, tasks on every node, forwarding of status,
+//! results and cancellation to the owner, owner loss, worker failures and
+//! loss, the per-node task limit, and task cleanup after cancellation.
 
 mod common;
 
@@ -38,6 +38,8 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tonic::codegen::{http, Context, Poll, Service};
+
+const ENDLESS: &str = "SELECT value FROM generate_series(1, 1000000000000)";
 
 /// Counts the dataset versions a node opens to scan: one per executed,
 /// non-empty scan partition. Can be told to refuse every open, or to delay
@@ -162,9 +164,9 @@ impl Drop for Node {
 struct Pool {
     nodes: Vec<Node>,
     members: Vec<PoolMember>,
+    options: PoolOptions,
     client: reqwest::Client,
-    /// Keeps the tables alive.
-    _fixture: Fixture,
+    fixture: Fixture,
 }
 
 fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
@@ -275,8 +277,9 @@ impl Pool {
         Self {
             nodes,
             members,
+            options,
             client: reqwest::Client::new(),
-            _fixture: fixture,
+            fixture,
         }
     }
 
@@ -513,6 +516,189 @@ fn error_code(body: &str) -> String {
         .as_str()
         .unwrap_or_default()
         .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_results_and_cancel_are_forwarded_to_the_owner() {
+    let pool = Pool::start(PoolOptions::default()).await;
+    let sql = "SELECT id, s FROM t WHERE k < 20";
+    let info = pool
+        .node("node-0")
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    let id = info.query_id.clone();
+    assert!(id.starts_with("node-0."));
+
+    // Status through the other node.
+    let (status, headers, body) = pool.get("node-1", &format!("/api/v1/queries/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-lance-query-owner"], "node-0");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["query_id"], json!(id));
+    assert_eq!(body["owner"]["node"], json!("node-0"));
+
+    // NDJSON results through the other node, streamed from the owner.
+    let (status, headers, body) = pool
+        .get(
+            "node-1",
+            &format!("/api/v1/queries/{id}/results?format=ndjson"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/x-ndjson");
+    let records: Vec<Value> = body
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], json!("complete"), "{last}");
+    let rows: usize = records
+        .iter()
+        .filter(|record| record["type"] == json!("rows"))
+        .map(|record| record["rows"].as_array().unwrap().len())
+        .sum();
+    let expected = reference(sql)
+        .await
+        .iter()
+        .map(|b| b.num_rows())
+        .sum::<usize>();
+    assert_eq!(rows, expected);
+    assert_eq!(last["row_count"], json!(expected));
+    // Consumed once, wherever the second request arrives.
+    let (status, _, body) = pool
+        .get("node-0", &format!("/api/v1/queries/{id}/results"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&body), "results_consumed");
+
+    // Cancel through the other node.
+    let running = pool
+        .node("node-0")
+        .service
+        .submit(request(ENDLESS, ExecutionMode::Auto))
+        .await
+        .unwrap();
+    let response = pool
+        .client
+        .delete(pool.url("node-1", &format!("/api/v1/queries/{}", running.query_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["state"], json!("cancelled"), "{body}");
+    assert_eq!(
+        pool.node("node-0")
+            .service
+            .status(&running.query_id)
+            .unwrap()
+            .error
+            .unwrap()
+            .code,
+        ErrorCode::Cancelled
+    );
+
+    // A request forwarded once is never forwarded again.
+    let response = pool
+        .client
+        .get(pool.url("node-1", &format!("/api/v1/queries/{id}")))
+        .header("x-lance-query-forwarded-by", "node-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        error_code(&response.text().await.unwrap()),
+        "owner_unreachable"
+    );
+    // Owners outside the pool are not contacted.
+    let (status, _, body) = pool
+        .get(
+            "node-1",
+            "/api/v1/queries/node-7.000000000000.00000000000000000000000000000000",
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code(&body), "owner_unreachable");
+
+    // Pool diagnostics.
+    let (status, _, body) = pool.get("node-1", "/api/v1/sql/pool").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["node_id"], json!("node-1"));
+    let members = body["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(members
+        .iter()
+        .all(|member| member["state"] == json!("ready")));
+    assert!(members
+        .iter()
+        .any(|member| member["this_node"] == json!(true)));
+    let worker = &body["worker"];
+    assert!(worker["running_tasks"].is_u64(), "{body}");
+    assert!(worker["tasks_admitted"].is_u64(), "{body}");
+    assert_eq!(worker["tasks_rejected"], json!(0));
+    assert_eq!(worker["calls_refused"], json!(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owner_loss_is_explicit() {
+    let mut pool = Pool::start(PoolOptions::default()).await;
+    let info = pool.nodes[0]
+        .service
+        .submit(request("SELECT count(*) FROM t", ExecutionMode::Single))
+        .await
+        .unwrap();
+    let path = format!("/api/v1/queries/{}", info.query_id);
+
+    // The owner stops: its queries cannot be reached through other nodes.
+    let lost = pool.nodes.remove(0);
+    let http_addr = lost.base.trim_start_matches("http://").to_string();
+    lost.service.shutdown();
+    drop(lost);
+    let (status, _, body) = pool.get("node-1", &path).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(error_code(&body), "owner_unreachable");
+    assert!(body.contains("cannot be reached"), "{body}");
+
+    // The owner restarts as a new process instance at the same address: the
+    // old query is gone and is not re-executed.
+    let start = Instant::now();
+    let http = loop {
+        match tokio::net::TcpListener::bind(&http_addr).await {
+            Ok(listener) => break listener,
+            Err(error) => {
+                assert!(start.elapsed() < Duration::from_secs(10), "{error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let worker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut members = pool.members.clone();
+    members[0].worker_url = format!("http://{}", worker.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let restarted = start_node(&pool.fixture, &members, 0, http, worker, &pool.options).await;
+    pool.nodes.push(restarted);
+    for (status_path, method) in [
+        (path.clone(), "GET"),
+        (format!("{path}/results"), "GET"),
+        (path.clone(), "DELETE"),
+    ] {
+        let request = match method {
+            "GET" => pool.client.get(pool.url("node-1", &status_path)),
+            _ => pool.client.delete(pool.url("node-1", &status_path)),
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::GONE,
+            "{method} {status_path}"
+        );
+        assert_eq!(error_code(&response.text().await.unwrap()), "owner_lost");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

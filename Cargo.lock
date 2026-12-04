@@ -4480,6 +4480,7 @@ dependencies = [
  "lru 0.12.5",
  "metrics",
  "metrics-util",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",

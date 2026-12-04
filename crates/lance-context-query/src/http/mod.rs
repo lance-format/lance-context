@@ -6,6 +6,14 @@
 //! | `GET /api/v1/queries/{id}` | Status, structured error and statistics. |
 //! | `GET /api/v1/queries/{id}/results` | The results, once: bounded JSON by default, or NDJSON with `format=ndjson`. |
 //! | `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
+//! | `GET /api/v1/sql/pool` | Diagnostics: this node and the state of every query pool member. |
+//!
+//! Every node accepts every request. A status, results or cancel request for
+//! a query owned by another pool member is forwarded to that member's HTTP
+//! API and its response streamed back unchanged (forwarded once; only to
+//! configured members). An owner that cannot be reached fails the request
+//! with `502 owner_unreachable`; an owner process that restarted answers
+//! `410 owner_lost`.
 //!
 //! Errors are `{"error": {"code": "...", "message": "..."}}` with an HTTP
 //! status derived from the code. Values use the lossless encodings documented
@@ -22,37 +30,160 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{OriginalUri, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use tokio::sync::mpsc;
+use url::Url;
 
 use crate::engine::{QueryRequest, VersionPin};
 use crate::error::{ErrorCode, QueryError};
+use crate::pool::MemberStatus;
 use crate::result::{RowEncoder, SchemaInfo};
 use crate::service::{
-    ErrorInfo, ExecutionMode, QueryInfo, QueryService, ResultFormat, ResultStream, StreamEvent,
-    SubmitRequest,
+    ErrorInfo, ExecutionMode, Owner, QueryInfo, QueryService, ResultFormat, ResultStream,
+    StreamEvent, SubmitRequest,
 };
 use crate::sql::QueryParams;
+use crate::worker::WorkerStats;
 
 /// Path prefix of every route.
 pub const API_PREFIX: &str = "/api/v1";
 
 const NDJSON: &str = "application/x-ndjson";
 
+/// Marks a request forwarded to a query's owner, naming the forwarding node.
+pub const FORWARDED_BY: &str = "x-lance-query-forwarded-by";
+/// Names the node that answered a forwarded request.
+pub const ANSWERED_BY: &str = "x-lance-query-owner";
+
+/// Bound on forwarded status and cancel requests. Result requests are bounded
+/// by the query's deadline at the owner instead.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The SQL routes, to merge into a node's router.
 pub fn router<S>(service: QueryService) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
+    let forwarder = Forwarder::new(service.node_id());
     Router::new()
         .route("/api/v1/sql", post(submit))
+        .route("/api/v1/sql/pool", get(pool))
         .route("/api/v1/queries/{id}", get(status).delete(cancel))
         .route("/api/v1/queries/{id}/results", get(results))
-        .with_state(service)
+        .with_state(Api { service, forwarder })
+}
+
+#[derive(Clone)]
+struct Api {
+    service: QueryService,
+    forwarder: Forwarder,
+}
+
+/// Forwards requests to the pool member that owns a query.
+#[derive(Clone)]
+struct Forwarder {
+    client: reqwest::Client,
+    node_id: String,
+}
+
+impl Forwarder {
+    fn new(node_id: &str) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .tcp_keepalive(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Self {
+            client,
+            node_id: node_id.to_string(),
+        }
+    }
+
+    /// Send the request to `owner` and stream its response back.
+    async fn forward(
+        &self,
+        node: &str,
+        http_url: &Url,
+        method: Method,
+        path_and_query: &str,
+        bounded: bool,
+    ) -> Result<Response, QueryError> {
+        let url = format!(
+            "{}{}",
+            http_url.as_str().trim_end_matches('/'),
+            path_and_query
+        );
+        let mut request = self
+            .client
+            .request(method, &url)
+            .header(FORWARDED_BY, &self.node_id);
+        if bounded {
+            request = request.timeout(FORWARD_TIMEOUT);
+        }
+        let response = request.send().await.map_err(|error| {
+            QueryError::new(
+                ErrorCode::OwnerUnreachable,
+                format!("the query's owner node {node:?} cannot be reached at {url}: {error}"),
+            )
+        })?;
+        let mut forwarded = Response::builder().status(response.status().as_u16());
+        for name in [header::CONTENT_TYPE, header::LOCATION, header::RETRY_AFTER] {
+            if let Some(value) = response.headers().get(name.as_str()) {
+                if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
+                    forwarded = forwarded.header(name, value);
+                }
+            }
+        }
+        if let Ok(value) = HeaderValue::from_str(node) {
+            forwarded = forwarded.header(HeaderName::from_static(ANSWERED_BY), value);
+        }
+        forwarded
+            .body(Body::from_stream(response.bytes_stream()))
+            .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))
+    }
+}
+
+impl Api {
+    /// The owner's response when another node owns query `id`; `None` when
+    /// this node does.
+    async fn route_to_owner(
+        &self,
+        id: &str,
+        method: Method,
+        uri: &OriginalUri,
+        headers: &HeaderMap,
+        bounded: bool,
+    ) -> Result<Option<Response>, QueryError> {
+        let (node, http_url) = match self.service.owner(id)? {
+            Owner::Local => return Ok(None),
+            Owner::Remote { node, http_url } => (node, http_url),
+        };
+        if let Some(from) = headers.get(FORWARDED_BY) {
+            // Membership differs between the two nodes; never forward twice.
+            return Err(QueryError::new(
+                ErrorCode::OwnerUnreachable,
+                format!(
+                    "query {id} is owned by node {node:?}, but this request was forwarded here \
+                     by {:?}; it is not forwarded again",
+                    from.to_str().unwrap_or("?")
+                ),
+            ));
+        }
+        let path_and_query = uri
+            .0
+            .path_and_query()
+            .map(|path| path.as_str())
+            .unwrap_or_else(|| uri.0.path());
+        self.forwarder
+            .forward(&node, &http_url, method, path_and_query, bounded)
+            .await
+            .map(Some)
+    }
 }
 
 /// `POST /api/v1/sql` request body.
@@ -197,7 +328,7 @@ fn is_json(headers: &HeaderMap) -> bool {
 }
 
 async fn submit(
-    State(service): State<QueryService>,
+    State(Api { service, .. }): State<Api>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -226,27 +357,77 @@ async fn submit(
     Ok(query_response(StatusCode::ACCEPTED, &info))
 }
 
+/// `GET /api/v1/sql/pool` response.
+#[derive(serde::Serialize)]
+struct PoolResponse {
+    node_id: String,
+    instance: String,
+    /// This node's worker endpoint: tasks it runs for any member's queries.
+    worker: WorkerStats,
+    members: Vec<MemberStatus>,
+}
+
+async fn pool(State(Api { service, .. }): State<Api>) -> Response {
+    let body = PoolResponse {
+        node_id: service.node_id().to_string(),
+        instance: service.instance_id().to_string(),
+        worker: service.worker_stats().unwrap_or_default(),
+        members: service.pool_status(),
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&body).unwrap_or_default(),
+    )
+        .into_response()
+}
+
 async fn status(
-    State(service): State<QueryService>,
+    State(api): State<Api>,
     Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let info = service.status(&id)?;
+    if let Some(response) = api
+        .route_to_owner(&id, Method::GET, &uri, &headers, true)
+        .await?
+    {
+        return Ok(response);
+    }
+    let info = api.service.status(&id)?;
     Ok(query_response(StatusCode::OK, &info))
 }
 
 async fn cancel(
-    State(service): State<QueryService>,
+    State(api): State<Api>,
     Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let info = service.cancel(&id)?;
+    if let Some(response) = api
+        .route_to_owner(&id, Method::DELETE, &uri, &headers, true)
+        .await?
+    {
+        return Ok(response);
+    }
+    let info = api.service.cancel(&id)?;
     Ok(query_response(StatusCode::OK, &info))
 }
 
 async fn results(
-    State(service): State<QueryService>,
+    State(api): State<Api>,
     Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
     params: Result<Query<ResultsParams>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, ApiError> {
+    if let Some(response) = api
+        .route_to_owner(&id, Method::GET, &uri, &headers, false)
+        .await?
+    {
+        return Ok(response);
+    }
+    let service = api.service;
     let Query(params) = params.map_err(|error| {
         QueryError::invalid_request(format!(
             "invalid query string: {}; use format=json or format=ndjson",
