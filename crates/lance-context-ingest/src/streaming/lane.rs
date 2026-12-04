@@ -13,6 +13,13 @@ use lance_context_wal::replication::runtime::client::payload_memory::Reservation
 
 use super::{encode, Commit, LaneSlot, Shared, BACKOFF_MAX, BACKOFF_MIN};
 
+impl Shared {
+    /// Whether the WAL capacity gate is closed (lanes waiting).
+    pub(super) fn capacity_gated(&self) -> bool {
+        self.capacity.closed()
+    }
+}
+
 pub(super) async fn run(
     shared: Arc<Shared>,
     slot: Arc<LaneSlot>,
@@ -249,7 +256,7 @@ async fn commit(
     let started = Instant::now();
     let _in_flight = shared.metrics.in_flight(slot.index, slot.shard.bucket);
     let mut body = Some(body);
-    let reply = retry(shared, || {
+    let reply = retry_lane(shared, Some(slot.index), || {
         let body = body.take();
         async move {
             match body {
@@ -297,45 +304,96 @@ async fn commit(
 }
 
 /// Retry transient network ambiguity with bounded exponential backoff.
-pub(super) async fn retry<T, F, Fut>(shared: &Shared, mut attempt: F) -> Result<T>
+pub(super) async fn retry<T, F, Fut>(shared: &Shared, attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    retry_lane(shared, None, attempt).await
+}
+
+/// Like [`retry`]; a commit lane (`lane = Some`) also passes the shared WAL
+/// capacity gate before every attempt, so a capacity refusal on one lane
+/// pauses all lanes instead of each lane hot-retrying into the same full
+/// group.
+pub(super) async fn retry_lane<T, F, Fut>(
+    shared: &Shared,
+    lane: Option<usize>,
+    mut attempt: F,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
     let mut delay = BACKOFF_MIN;
     loop {
+        if let Some(lane) = lane {
+            let (_, waited) = shared.capacity.admit(lane).await;
+            if !waited.is_zero() {
+                shared.metrics.capacity_wait(waited);
+            }
+        }
         let result = attempt().await;
         if let Err(error) = &result {
             shared.metrics.append_error(error);
         }
         match result {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                if lane.is_some() {
+                    shared.capacity.passed();
+                }
+                return Ok(value);
+            }
             // A draining owner closed admission for good: its incarnation will
             // never answer again, so a 503 `draining` is terminal, not network
             // ambiguity. Retrying it forever wedges `fence()` (and so the
             // host's shutdown) after the owner host began stopping. The staged
             // intent stays in the journal; a successor resumes it.
-            Err(error) if owner_draining(&error) => return Err(error),
-            // WAL capacity refusal (retained payload limit, pending/disk
-            // budget, committed capacity): never fatal and never a row drop.
-            // The exact intent stays staged in the journal and is resent; the
-            // lane holds its one record, so the shared buffer fills, spills to
-            // the PVC and finally backpressures the reader.
+            Err(error) if owner_draining(&error) => {
+                if lane.is_some() {
+                    shared.capacity.passed();
+                }
+                return Err(error);
+            }
+            // WAL capacity refusal (retained records at max_records, retained
+            // payload limit, pending/disk budget): never fatal and never a row
+            // drop. The exact intent stays staged in the journal and is
+            // resent; the lane holds its one record, so the shared buffer
+            // fills, spills to the PVC and finally backpressures the reader.
             Err(error)
                 if wal_backpressure(&error).is_some() && !shared.stop.load(Ordering::Acquire) =>
             {
                 let code = wal_backpressure(&error).unwrap_or_default();
+                shared.metrics.capacity_rejection();
                 shared.metrics.retry();
-                warn_backpressure(&code, delay);
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(BACKOFF_MAX);
+                if lane.is_some() {
+                    // The gate holds every lane; the next loop iteration waits.
+                    let wait = shared.capacity.refused();
+                    warn_backpressure(&code, wait);
+                } else {
+                    // Applied waits are not appends; keep their own backoff,
+                    // but never shorter than the commit gate's first step.
+                    warn_backpressure(&code, delay);
+                    let started = Instant::now();
+                    tokio::time::sleep(delay).await;
+                    shared.metrics.capacity_wait(started.elapsed());
+                    delay = (delay * 2).min(super::capacity::MAX_WAIT);
+                }
             }
             Err(error) if (shared.transient)(&error) && !shared.stop.load(Ordering::Acquire) => {
+                if lane.is_some() {
+                    shared.capacity.passed();
+                }
                 shared.metrics.retry();
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(BACKOFF_MAX);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if lane.is_some() {
+                    shared.capacity.passed();
+                }
+                return Err(error);
+            }
         }
     }
 }
@@ -345,10 +403,19 @@ const WAL_BACKPRESSURE: [&str; 3] = ["request_capacity", "wal_disk_capacity", "w
 
 fn wal_backpressure(error: &anyhow::Error) -> Option<String> {
     error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<crate::http::journal::AppendResponseError>()
-            .filter(|e| e.status == 503 && WAL_BACKPRESSURE.contains(&e.code.as_str()))
-            .map(|e| e.code.clone())
+        if let Some(e) = cause.downcast_ref::<crate::http::journal::AppendResponseError>() {
+            return (e.status == 503 && WAL_BACKPRESSURE.contains(&e.code.as_str()))
+                .then(|| e.code.clone());
+        }
+        // In-process journal client: the same refusals as typed failures.
+        match cause.downcast_ref::<crate::AppendFailure>()? {
+            crate::AppendFailure::Capacity => Some("wal_capacity".to_owned()),
+            crate::AppendFailure::PendingCapacityNotSubmitted => {
+                Some("request_capacity".to_owned())
+            }
+            crate::AppendFailure::DiskBudgetNotSubmitted => Some("wal_disk_capacity".to_owned()),
+            _ => None,
+        }
     })
 }
 

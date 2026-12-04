@@ -286,6 +286,10 @@ pub(crate) enum ProposalRejection {
     /// Unretired accepted payload would exceed `max_retained_payload_bytes`.
     /// Refused before proposal, so the append was never submitted.
     RetainedPayload,
+    /// Accepted (unretired) records plus in-flight data proposals already
+    /// reach `max_records`: the entry would only commit `Applied::Capacity`.
+    /// Refused before proposal, so it costs no Raft entry and no sequence.
+    RetainedRecords,
 }
 impl std::fmt::Display for ProposalRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -293,6 +297,7 @@ impl std::fmt::Display for ProposalRejection {
             Self::NotLeader => "not leader",
             Self::PendingCapacity => "pending proposal capacity",
             Self::RetainedPayload => "retained WAL payload limit",
+            Self::RetainedRecords => "retained WAL record limit",
         })
     }
 }
@@ -329,6 +334,9 @@ pub struct Status {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Retention {
     pub accepted_payload_bytes: u64,
+    /// Unretired accepted records; appends are refused at `max_records`.
+    pub accepted_records: u64,
+    pub max_records: u64,
     pub retained_payload_limit: Option<u64>,
     pub installed_state_bytes: u64,
     pub installed_pack_bytes: u64,
@@ -682,6 +690,8 @@ impl Node {
         Ok(Retention {
             accepted_payload_bytes: g.state.accepted_payload_bytes,
             retained_payload_limit: self.limits.retained_payload_limit(),
+            accepted_records: g.state.accepted.len() as u64,
+            max_records: self.limits.max_records,
             installed_state_bytes: image.map_or(0, |i| i.bytes(checkpoint::Part::Metadata)),
             installed_pack_bytes: image.map_or(0, |i| i.bytes(checkpoint::Part::Payload)),
         })
@@ -906,6 +916,31 @@ impl Node {
             ProposalRejection::PendingCapacity
         );
         if batch.meta.kind == crate::record::RecordKind::Data {
+            // Early record-count backpressure. Without it every append past
+            // the cap is proposed, replicated, fsynced and committed only to
+            // apply as `Applied::Capacity` (state.rs), burning log/checkpoint
+            // space while producers retry. This is a leader-local pre-check
+            // against applied state; apply still enforces the exact cap, so
+            // replay and voters stay deterministic. An exact duplicate of the
+            // lane's latest receipt is still proposed so it resolves to its
+            // original `Accepted` index.
+            let inflight_records = g
+                .pending
+                .values()
+                .filter(|(_, meta, _)| meta.kind == crate::record::RecordKind::Data)
+                .count() as u64;
+            let duplicate = g
+                .state
+                .producers
+                .get(&(batch.meta.stream, batch.meta.bucket, batch.meta.producer))
+                .is_some_and(|(old, _)| *old == batch.meta);
+            if !duplicate
+                && (g.state.accepted.len() as u64).saturating_add(inflight_records)
+                    >= self.limits.max_records
+            {
+                retire_metrics::refused_records(group, batch.meta.stream);
+                return Err(ProposalRejection::RetainedRecords.into());
+            }
             if let Some(limit) = self.limits.retained_payload_limit() {
                 // Applied unretired payload plus proposals not yet applied.
                 let inflight = g

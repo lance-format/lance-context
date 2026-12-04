@@ -33,11 +33,12 @@ enum Kind {
     NotLeader,
     PendingCapacity,
     RetainedPayload,
+    RetainedRecords,
     ExecutionOther,
     Cancelled,
     UnexpectedReply,
 }
-const LABELS: [&str; 18] = [
+const LABELS: [&str; 19] = [
     "started",
     "accepted",
     "redirect",
@@ -53,6 +54,7 @@ const LABELS: [&str; 18] = [
     "not_leader",
     "pending_capacity",
     "retained_payload",
+    "retained_records",
     "execution_other",
     "cancelled",
     "unexpected_reply",
@@ -140,6 +142,7 @@ fn classify(error: &anyhow::Error) -> Kind {
             ProposalRejection::NotLeader => Kind::NotLeader,
             ProposalRejection::PendingCapacity => Kind::PendingCapacity,
             ProposalRejection::RetainedPayload => Kind::RetainedPayload,
+            ProposalRejection::RetainedRecords => Kind::RetainedRecords,
         }
     } else {
         Kind::ExecutionOther

@@ -621,6 +621,7 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(
                         super::super::ProposalRejection::PendingCapacity
                             | super::super::ProposalRejection::RetainedPayload
+                            | super::super::ProposalRejection::RetainedRecords
                     )
                 ) =>
         {

@@ -57,6 +57,8 @@ pub struct Metrics {
     send_calls: AtomicU64,
     backpressure_max_nanos: AtomicU64,
     capacity_refusals: AtomicU64,
+    capacity_rejections: AtomicU64,
+    capacity_wait_nanos: AtomicU64,
     disk_refusals: AtomicU64,
     commit_failures: AtomicU64,
     /// lane index -> (bucket, in-flight records, oldest in-flight start).
@@ -105,6 +107,8 @@ impl Default for Metrics {
             send_calls: AtomicU64::new(0),
             backpressure_max_nanos: AtomicU64::new(0),
             capacity_refusals: AtomicU64::new(0),
+            capacity_rejections: AtomicU64::new(0),
+            capacity_wait_nanos: AtomicU64::new(0),
             disk_refusals: AtomicU64::new(0),
             commit_failures: AtomicU64::new(0),
             lanes: Default::default(),
@@ -172,6 +176,13 @@ pub struct MetricsSnapshot {
     pub committed_capacity_refusals: u64,
     /// Not submitted: WAL disk budget exhausted.
     pub disk_budget_refusals: u64,
+    /// Every WAL capacity refusal of an append or applied wait
+    /// (`wal_capacity`, `request_capacity`, `wal_disk_capacity`).
+    pub capacity_rejections: u64,
+    /// Summed over lanes: time spent waiting at the WAL capacity gate.
+    pub capacity_wait_seconds: f64,
+    /// The capacity gate is closed right now (lanes backing off).
+    pub capacity_gated: bool,
     /// Appends that failed terminally (lane poisoned).
     pub commit_failures: u64,
     /// Lanes with a record in flight right now.
@@ -291,6 +302,12 @@ impl Metrics {
             }
         }
     }
+    pub(super) fn capacity_rejection(&self) {
+        self.capacity_rejections.fetch_add(1, Relaxed);
+    }
+    pub(super) fn capacity_wait(&self, d: std::time::Duration) {
+        self.capacity_wait_nanos.fetch_add(nanos(d), Relaxed);
+    }
     pub(super) fn commit_failed(&self) {
         self.commit_failures.fetch_add(1, Relaxed);
     }
@@ -391,6 +408,9 @@ impl Metrics {
             append_latency_mean_seconds: per(&self.commit_nanos) / 1e9,
             committed_capacity_refusals: self.capacity_refusals.load(Relaxed),
             disk_budget_refusals: self.disk_refusals.load(Relaxed),
+            capacity_rejections: self.capacity_rejections.load(Relaxed),
+            capacity_wait_seconds: secs(&self.capacity_wait_nanos),
+            capacity_gated: false,
             commit_failures: self.commit_failures.load(Relaxed),
             lanes_in_flight: 0,
             lanes: Vec::new(),

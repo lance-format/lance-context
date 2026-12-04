@@ -52,6 +52,9 @@ fn opening() -> Opening {
 struct GroupRetention {
     /// Accepted payload not yet retired by source closure (replicated state).
     accepted_payload_bytes: u64,
+    /// Unretired accepted records and the `max_records` cap they count against.
+    accepted_records: u64,
+    max_records: u64,
     /// Configured `max_retained_payload_bytes`; None = unlimited.
     retained_payload_limit: Option<u64>,
     installed_pack_bytes: u64,
@@ -137,6 +140,8 @@ impl State {
                     append: o.append,
                     retention: GroupRetention {
                         accepted_payload_bytes: o.retention.accepted_payload_bytes,
+                        accepted_records: o.retention.accepted_records,
+                        max_records: o.retention.max_records,
                         retained_payload_limit: o.retention.retained_payload_limit,
                         installed_pack_bytes: o.retention.installed_pack_bytes,
                         installed_state_bytes: o.retention.installed_state_bytes,
@@ -212,6 +217,10 @@ async fn respond(
                     .unwrap_or_default(),
                 ),
             ),
+            "/metrics" if state.started.get().is_some() => match state.view() {
+                Ok(view) => (StatusCode::OK, Bytes::from(prometheus_text(&view))),
+                Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Bytes::new()),
+            },
             "/health/ready" | "/status" => match state.view() {
                 Ok(view) => (
                     if view.ready {
@@ -226,11 +235,142 @@ async fn respond(
             _ => (StatusCode::NOT_FOUND, Bytes::new()),
         }
     };
+    let content_type = if request.uri().path() == "/metrics" {
+        "text/plain; version=0.0.4"
+    } else {
+        "application/json"
+    };
     Ok(Response::builder()
         .status(code)
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .body(Full::new(body))
         .expect("fixed HTTP response"))
+}
+/// Prometheus text exposition of WAL retention, per group and per source
+/// table. Derived from the same observation as `/status` (refreshed at most
+/// once per second by each group worker); nothing here touches apply state.
+fn prometheus_text(view: &View) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mut family = |name: &str, kind: &str, help: &str, rows: Vec<(String, f64)>| {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for (labels, value) in rows {
+            let _ = writeln!(out, "{name}{{{labels}}} {value}");
+        }
+    };
+    let node = view.node;
+    let g = |group: &u64| format!("node=\"{node}\",group=\"{group}\"");
+    let t = |group: &u64, table: &uuid::Uuid| {
+        format!("node=\"{node}\",group=\"{group}\",table=\"{table}\"")
+    };
+    let groups = &view.groups;
+    let per_group = |f: &dyn Fn(&Group) -> f64| -> Vec<(String, f64)> {
+        groups.iter().map(|(id, x)| (g(id), f(x))).collect()
+    };
+    let per_table = |f: &dyn Fn(&crate::replication::retire_metrics::SourceView) -> Option<f64>| {
+        groups
+            .iter()
+            .flat_map(|(id, x)| {
+                x.sources
+                    .iter()
+                    .filter_map(move |(table, s)| f(s).map(|v| (t(id, table), v)))
+            })
+            .collect::<Vec<_>>()
+    };
+    family(
+        "lance_wal_retained_records",
+        "gauge",
+        "Unretired accepted data records held by the group (counts against max_records).",
+        per_group(&|x| x.retirement.accepted_records as f64),
+    );
+    family(
+        "lance_wal_max_records",
+        "gauge",
+        "Configured max_records cap per group.",
+        per_group(&|x| x.retirement.max_records as f64),
+    );
+    family(
+        "lance_wal_retained_bytes",
+        "gauge",
+        "Unretired accepted payload bytes held by the group.",
+        per_group(&|x| x.retirement.accepted_bytes as f64),
+    );
+    family(
+        "lance_wal_oldest_retained_age_seconds",
+        "gauge",
+        "Local apply age of the group's oldest unretired record (lower bound if it predates the process).",
+        per_group(&|x| x.retirement.oldest_unretired_age_ms.unwrap_or(0) as f64 / 1e3),
+    );
+    family(
+        "lance_wal_refused_at_record_cap_total",
+        "counter",
+        "Data appends refused before proposal because retained records reached max_records.",
+        per_group(&|x| x.retirement.counters.refused_at_record_cap as f64),
+    );
+    family(
+        "lance_wal_table_retained_records",
+        "gauge",
+        "Unretired accepted data records per source table.",
+        per_table(&|s| Some(s.unretired_records as f64)),
+    );
+    family(
+        "lance_wal_table_retained_bytes",
+        "gauge",
+        "Unretired accepted payload bytes per source table.",
+        per_table(&|s| Some(s.unretired_bytes as f64)),
+    );
+    family(
+        "lance_wal_table_oldest_retained_index",
+        "gauge",
+        "Oldest unretired accepted log index per source table.",
+        per_table(&|s| s.oldest_unretired_index.map(|i| i as f64)),
+    );
+    family(
+        "lance_wal_table_oldest_retained_age_seconds",
+        "gauge",
+        "Local apply age of the oldest unretired record per source table.",
+        per_table(&|s| s.oldest_unretired_age_ms.map(|a| a as f64 / 1e3)),
+    );
+    family(
+        "lance_wal_table_retire_lag_index",
+        "gauge",
+        "Committed index minus the table's last closure `through` (0 when nothing is retained).",
+        per_table(&|s| Some(s.retire_lag_index as f64)),
+    );
+    family(
+        "lance_wal_table_pinned",
+        "gauge",
+        "1 when the table holds a source pin awaiting closure.",
+        per_table(&|s| Some(if s.pinned { 1.0 } else { 0.0 })),
+    );
+    family(
+        "lance_wal_table_last_closure_index",
+        "gauge",
+        "Log index of the table's last applied source closure.",
+        per_table(&|s| s.last_closure.as_ref().map(|c| c.index as f64)),
+    );
+    family(
+        "lance_wal_table_retired_records_total",
+        "counter",
+        "Records retired by source closure since process start, per table.",
+        per_table(&|s| Some(s.retired.retired_records as f64)),
+    );
+    family(
+        "lance_wal_table_refused_at_record_cap_total",
+        "counter",
+        "Data appends of this table refused before proposal at max_records.",
+        per_table(&|s| Some(s.retired.refused_at_record_cap as f64)),
+    );
+    family(
+        "lance_wal_appends_total",
+        "counter",
+        "Append outcomes on this node by kind.",
+        view.appends
+            .iter()
+            .map(|(k, v)| (format!("node=\"{node}\",outcome=\"{k}\""), *v as f64))
+            .collect(),
+    );
+    out
 }
 /// Bound even slow header readers independently of the WAL's data/control pools.
 pub(super) async fn serve(

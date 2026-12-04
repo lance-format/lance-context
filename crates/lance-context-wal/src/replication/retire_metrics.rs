@@ -17,6 +17,9 @@ const MAX_SAMPLES: usize = 4096;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TableCounters {
+    /// Data appends this leader refused before proposal because the group's
+    /// unretired records reached `max_records` (early record backpressure).
+    pub refused_at_record_cap: u64,
     pub retired_records: u64,
     pub retired_bytes: u64,
     pub retire_events: u64,
@@ -41,6 +44,8 @@ pub struct Counters {
     /// recover_pinless.closed, recover.duplicate, recover.rejected_*,
     /// pin.pinned, pin.duplicate, pin.gap_admitted, pin.rejected_*.
     pub outcomes: BTreeMap<&'static str, u64>,
+    /// Data appends refused before proposal at `max_records` (all tables).
+    pub refused_at_record_cap: u64,
 }
 
 #[derive(Default)]
@@ -106,6 +111,14 @@ pub(super) fn applied(group: u64, index: u64) {
     });
 }
 
+/// A data append was refused before proposal at the record cap.
+pub(super) fn refused_records(group: u64, table: Uuid) {
+    with(group, |g| {
+        g.counters.refused_at_record_cap += 1;
+        g.tables.entry(table).or_default().refused_at_record_cap += 1;
+    });
+}
+
 pub(super) fn outcome(group: u64, name: &'static str) {
     with(group, |g| *g.counters.outcomes.entry(name).or_default() += 1);
 }
@@ -166,6 +179,12 @@ pub struct PinView {
 pub struct SourceView {
     pub unretired_records: u64,
     pub unretired_bytes: u64,
+    /// unretired_records / group max_records, 0..=1.
+    pub share_of_record_cap: f64,
+    /// Newest unretired accepted index of this table.
+    pub newest_unretired_index: Option<u64>,
+    /// committed - oldest unretired index of this table.
+    pub oldest_unretired_index_distance: Option<u64>,
     pub oldest_unretired_index: Option<u64>,
     pub oldest_unretired_age_ms: Option<u64>,
     pub last_closure: Option<ClosureView>,
@@ -183,6 +202,14 @@ pub struct GroupView {
     pub applied: u64,
     pub accepted_records: u64,
     pub accepted_bytes: u64,
+    /// `Limits::max_records`; data appends are refused once
+    /// `accepted_records` (+ in-flight) reaches it.
+    pub max_records: u64,
+    /// accepted_records / max_records, 0..=1.
+    pub record_fill: f64,
+    /// Table holding the most unretired records, and how many.
+    pub top_source: Option<Uuid>,
+    pub top_source_records: u64,
     pub oldest_unretired_index: Option<u64>,
     /// committed - oldest unretired accepted index.
     pub oldest_unretired_index_distance: Option<u64>,
@@ -238,6 +265,7 @@ impl Node {
             s.unretired_records += 1;
             s.unretired_bytes = s.unretired_bytes.saturating_add(meta.body_bytes);
             s.oldest_unretired_index.get_or_insert(index);
+            s.newest_unretired_index = Some(index);
         }
         if let Some(oldest) = view.oldest_unretired_index {
             view.oldest_unretired_index_distance = Some(committed.saturating_sub(oldest));
@@ -271,12 +299,23 @@ impl Node {
         }
         if let Some(m) = metrics {
             for (table, counters) in &m.tables {
-                if let Some(s) = sources.get_mut(table) {
-                    s.retired = counters.clone();
-                }
+                sources.entry(*table).or_default().retired = counters.clone();
+            }
+        }
+        view.max_records = self.limits.max_records;
+        let cap = self.limits.max_records.max(1) as f64;
+        view.record_fill = view.accepted_records as f64 / cap;
+        for (table, s) in &sources {
+            if s.unretired_records > view.top_source_records {
+                view.top_source = Some(*table);
+                view.top_source_records = s.unretired_records;
             }
         }
         for s in sources.values_mut() {
+            s.share_of_record_cap = s.unretired_records as f64 / cap;
+            s.oldest_unretired_index_distance = s
+                .oldest_unretired_index
+                .map(|i| committed.saturating_sub(i));
             s.pinned = s.pin.is_some();
             s.retire_lag_index =
                 committed.saturating_sub(s.last_closure.as_ref().map_or(0, |c| c.through));

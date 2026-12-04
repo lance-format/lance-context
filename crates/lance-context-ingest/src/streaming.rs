@@ -56,6 +56,7 @@ use crate::{
 };
 
 mod buffer;
+mod capacity;
 pub mod key_cache;
 mod lane;
 mod metrics;
@@ -218,6 +219,8 @@ struct Shared {
     key_columns: Vec<String>,
     /// Fence epoch: incremented after each successful fence; tags pending keys.
     epoch: std::sync::atomic::AtomicU64,
+    /// Group-wide WAL capacity gate shared by all lanes.
+    capacity: capacity::Gate,
 }
 
 pub struct StreamingProducer {
@@ -315,6 +318,7 @@ impl StreamingProducer {
             key_cache: config.key_cache,
             key_columns,
             epoch: std::sync::atomic::AtomicU64::new(0),
+            capacity: capacity::Gate::default(),
         });
         let mut lanes = Vec::new();
         let mut tasks = Vec::new();
@@ -357,6 +361,7 @@ impl StreamingProducer {
 
     pub fn metrics(&self) -> MetricsSnapshot {
         let mut snapshot = self.shared.metrics.snapshot();
+        snapshot.capacity_gated = self.shared.capacity_gated();
         if let Some(cache) = &self.shared.key_cache {
             let p = cache.pending_snapshot();
             snapshot.pending_entries = p.pending_entries;
