@@ -37,6 +37,7 @@ use lance_context_query::error::{ErrorCode, QueryError};
 use lance_context_query::scales::{
     specialize_for_task, written_objects, AttemptId, CommittedTask, ExchangeKind, MaterializeExec,
     MaterializedReadExec, ObjectCompression, ScalesRuntime, StageManifest, TaskOutputSpec,
+    TaskVariantsExec,
 };
 use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
 
@@ -444,8 +445,8 @@ async fn coalesced_stage_outputs_reach_one_consumer_task_each() {
     }
 }
 
-#[test]
-fn tasks_run_their_own_scan_assignment() {
+#[tokio::test]
+async fn tasks_run_their_own_scan_assignment() {
     let fixed = |start: i64| -> Arc<dyn ExecutionPlan> {
         let batch = RecordBatch::try_new(
             schema(),
@@ -466,8 +467,44 @@ fn tasks_run_their_own_scan_assignment() {
             "task {task}"
         );
     }
-    // The stage's task count must match the leaf's assignments.
-    assert!(specialize_for_task(plan, 0, 2).is_err());
+    assert!(specialize_for_task(Arc::clone(&plan), 3, 3).is_err());
+
+    // A leaf whose task count is not its stage's (under a union that
+    // isolates its children) keeps its variants and chooses one when it
+    // runs, from the task context the union gives it.
+    let specialized = specialize_for_task(Arc::clone(&plan), 0, 2).unwrap();
+    let chooser = specialized.children()[0]
+        .downcast_ref::<TaskVariantsExec>()
+        .unwrap();
+    assert_eq!(chooser.variants().len(), 3);
+    let runtime = runtime();
+    for (task, start) in [(0, 0), (1, 10), (2, 20)] {
+        let batches = collect(Arc::clone(&specialized), task_context(&runtime, task, 3))
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&batches),
+            vec![start, start + 1, start + 2],
+            "task {task}"
+        );
+    }
+    // In a child of one task, the original plan runs.
+    let batches = collect(Arc::clone(&specialized), task_context(&runtime, 0, 1))
+        .await
+        .unwrap();
+    assert_eq!(ids(&batches), vec![-1, 0, 1]);
+    // It travels to workers with its variants.
+    let codec = LanceQueryCodec::new(opener()).with_scales(Arc::clone(&runtime));
+    let node = Arc::clone(specialized.children()[0]);
+    let mut buf = Vec::new();
+    codec.try_encode(Arc::clone(&node), &mut buf).unwrap();
+    let inputs: Vec<Arc<dyn ExecutionPlan>> = node.children().into_iter().cloned().collect();
+    let context = SessionContext::new().task_ctx();
+    let decoded = codec.try_decode(&buf, &inputs, &context).unwrap();
+    let decoded = decoded.downcast_ref::<TaskVariantsExec>().unwrap();
+    assert!(Arc::ptr_eq(decoded.original(), chooser.original()));
+    assert_eq!(decoded.variants().len(), 3);
+    assert!(codec.try_decode(&buf, &inputs[..3], &context).is_err());
 }
 
 #[tokio::test]

@@ -24,9 +24,10 @@ use datafusion_proto::physical_plan::{
 use datafusion_proto::protobuf;
 use prost::Message;
 
+use crate::error::{wire_error, ErrorCode, QueryError};
 use crate::scales::{
     ExchangeKind, MaterializeExec, MaterializedReadExec, ScalesRuntime, StageManifest,
-    TaskOutputSpec,
+    TaskOutputSpec, TaskVariantsExec,
 };
 use crate::source::{DatasetOpener, LanceScanExec, LanceScanSpec, ScanOptions, VersionRef};
 
@@ -39,7 +40,7 @@ pub const PLAN_FORMAT_VERSION: u32 = 1;
 pub struct QueryPlanNodeProto {
     #[prost(uint32, tag = "1")]
     pub format_version: u32,
-    #[prost(oneof = "query_plan_node_proto::Node", tags = "2, 3, 4")]
+    #[prost(oneof = "query_plan_node_proto::Node", tags = "2, 3, 4, 5")]
     pub node: Option<query_plan_node_proto::Node>,
 }
 
@@ -52,7 +53,17 @@ pub mod query_plan_node_proto {
         Materialize(super::MaterializeProto),
         #[prost(message, tag = "4")]
         MaterializedRead(super::MaterializedReadProto),
+        #[prost(message, tag = "5")]
+        TaskVariants(super::TaskVariantsProto),
     }
+}
+
+/// Wire form of [`TaskVariantsExec`]: its inputs are the original plan and
+/// then the variants.
+#[derive(Clone, PartialEq, Message)]
+pub struct TaskVariantsProto {
+    #[prost(uint32, tag = "1")]
+    pub variants: u32,
 }
 
 /// Wire form of [`MaterializeExec`].
@@ -143,10 +154,14 @@ impl LanceQueryCodec {
     }
 
     fn scales_runtime(&self) -> Result<Arc<ScalesRuntime>> {
+        // A pool misconfiguration, not the query's fault: the code travels
+        // with the error to the query's owner.
         self.scales.clone().ok_or_else(|| {
-            DataFusionError::Plan(
-                "this node has no intermediate storage for staged (scales) execution".into(),
-            )
+            wire_error(QueryError::new(
+                ErrorCode::Internal,
+                "this member has no intermediate storage for staged (scales) execution; every \
+                 pool member must configure the same intermediate storage",
+            ))
         })
     }
 
@@ -298,6 +313,19 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                     self.scales_runtime()?,
                 )))
             }
+            Some(query_plan_node_proto::Node::TaskVariants(variants)) => {
+                if inputs.len() != variants.variants as usize + 1 {
+                    return internal_err!(
+                        "TaskVariantsExec has {} variants and its original plan, got {} inputs",
+                        variants.variants,
+                        inputs.len()
+                    );
+                }
+                Ok(Arc::new(TaskVariantsExec::try_new(
+                    Arc::clone(&inputs[0]),
+                    inputs[1..].to_vec(),
+                )?))
+            }
             None => internal_err!("lance-context-query plan node is empty"),
         }
     }
@@ -311,6 +339,10 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
             query_plan_node_proto::Node::Materialize(MaterializeProto {
                 spec: to_json(materialize.spec())?,
                 plan: materialize.plan_bytes().clone(),
+            })
+        } else if let Some(variants) = node.downcast_ref::<TaskVariantsExec>() {
+            query_plan_node_proto::Node::TaskVariants(TaskVariantsProto {
+                variants: variants.variants().len() as u32,
             })
         } else if let Some(read) = node.downcast_ref::<MaterializedReadExec>() {
             let codec = DefaultPhysicalExtensionCodec {};

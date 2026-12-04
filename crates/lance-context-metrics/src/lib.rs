@@ -484,7 +484,7 @@ fn describe_metrics() {
     // state, error code, task placement and admission outcome.
     describe_counter!(
         "sql_queries_total",
-        "SQL queries that finished executing on this node, their owner. Labels: mode (single | streaming), state (succeeded | failed | cancelled | expired)."
+        "SQL queries that finished executing on this node, their owner. Labels: mode (single | streaming | scales), state (succeeded | failed | cancelled | expired)."
     );
     describe_histogram!(
         "sql_query_duration_seconds",
@@ -506,7 +506,11 @@ fn describe_metrics() {
     describe_counter!(
         "sql_shuffle_bytes_total",
         Unit::Bytes,
-        "Bytes the stages of the SQL queries this node owns read from each other over the network."
+        "Bytes the stages of the SQL queries this node owns read from each other over the network, or in staged (scales) execution wrote to intermediate storage."
+    );
+    describe_counter!(
+        "sql_task_retries_total",
+        "Staged (scales) SQL task attempts of the queries this node owns that failed and ran again."
     );
     describe_counter!(
         "sql_worker_tasks_total",

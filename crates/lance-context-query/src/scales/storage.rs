@@ -407,7 +407,7 @@ impl ScalesStorage {
     pub async fn sweep(
         &self,
         retention: Duration,
-        active: &dyn Fn(&str) -> bool,
+        active: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Vec<String>, QueryError> {
         let listing = self
             .store

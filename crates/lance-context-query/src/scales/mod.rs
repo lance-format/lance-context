@@ -9,14 +9,20 @@
 //! partitions to the intermediate storage ([`ScalesStorage`]); a task that
 //! fails can run again without touching the outputs already committed, and
 //! the stages above read the committed outputs through
-//! [`MaterializedReadExec`] leaves.
+//! [`MaterializedReadExec`] leaves. [`ScalesExec`] coordinates a staged
+//! query on its owner.
 
+mod coordinator;
 mod exec;
 mod storage;
 
+pub use coordinator::{
+    ProgressSnapshot, ScalesConfig, ScalesExec, ScalesProgress, StageSummary, TaskPlacement,
+    LATE_WRITE_GRACE,
+};
 pub use exec::{
     objects_for, specialize_for_task, written_objects, written_schema, ExchangeKind,
-    MaterializeExec, MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
+    MaterializeExec, MaterializedReadExec, ScalesRuntime, TaskOutputSpec, TaskVariantsExec,
 };
 pub use storage::{
     AttemptId, CommittedTask, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,

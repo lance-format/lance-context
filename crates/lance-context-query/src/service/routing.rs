@@ -10,9 +10,10 @@
 //! `single_max_estimated_seconds` (600 s by default) the query runs locally,
 //! otherwise it is distributed with streaming exchanges. The thresholds are
 //! starting heuristics to calibrate, not measured crossover points. A third
-//! threshold (`streaming_max_estimated_seconds`, 3600 s) will select staged
-//! `scales` execution once that mode is implemented and validated; until then
-//! auto uses streaming above it and says so.
+//! threshold (`streaming_max_estimated_seconds`, 3600 s) will make auto
+//! select staged `scales` execution once that mode is validated at scale;
+//! until then auto uses streaming above it and says so, and `scales` runs
+//! only when a request asks for it.
 
 use std::fmt;
 use std::sync::Arc;
@@ -23,10 +24,11 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
-use super::handle::ExecutionCounters;
+use super::handle::{ExecutionCounters, StageStats};
 use super::streaming::{self, TaskPlacements};
 use crate::engine::{PreparedQuery, WorkEstimate};
 use crate::error::{ErrorCode, QueryError};
+use crate::scales::ScalesProgress;
 use crate::sql::StatementKind;
 
 /// The execution mode a request asks for.
@@ -90,6 +92,7 @@ pub struct PlannedExecution {
     task_ctx: Arc<TaskContext>,
     distribution: Option<DistributionInfo>,
     placements: Option<Arc<TaskPlacements>>,
+    staged: Option<Arc<ScalesProgress>>,
 }
 
 impl PlannedExecution {
@@ -103,6 +106,7 @@ impl PlannedExecution {
             task_ctx,
             distribution,
             placements: None,
+            staged: None,
         }
     }
 
@@ -112,10 +116,19 @@ impl PlannedExecution {
         self
     }
 
+    /// Record the progress of a staged plan's tasks and stages.
+    pub(crate) fn with_scales_progress(mut self, progress: Arc<ScalesProgress>) -> Self {
+        self.staged = Some(progress);
+        self
+    }
+
     /// Where the tasks ran and, once every task's metrics arrived (waiting
     /// at most `wait` for them), what they exchanged. Call after the plan's
     /// stream ended.
     pub(crate) async fn counters(&self, wait: Duration) -> ExecutionCounters {
+        if let Some(progress) = &self.staged {
+            return staged_counters(progress);
+        }
         match &self.placements {
             None => ExecutionCounters::local(),
             Some(placements) => {
@@ -133,6 +146,9 @@ impl PlannedExecution {
     /// Where the tasks ran, without waiting for task metrics (for queries
     /// that did not complete).
     pub(crate) fn placement_counters(&self) -> ExecutionCounters {
+        if let Some(progress) = &self.staged {
+            return staged_counters(progress);
+        }
         match &self.placements {
             None => ExecutionCounters::local(),
             Some(placements) => placements.counters(),
@@ -157,6 +173,31 @@ impl PlannedExecution {
     /// Start executing, streaming batches in the plan's output order.
     pub fn execute(&self) -> Result<SendableRecordBatchStream, QueryError> {
         execute_stream(Arc::clone(&self.plan), Arc::clone(&self.task_ctx)).map_err(QueryError::from)
+    }
+}
+
+/// What a staged query's tasks did: every attempt, and the stages committed
+/// so far with the bytes they wrote to the intermediate storage.
+fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
+    let progress = progress.snapshot();
+    let stages: Vec<StageStats> = progress
+        .stages
+        .iter()
+        .map(|stage| StageStats {
+            stage: stage.stage,
+            tasks: stage.tasks,
+            output_rows: stage.rows,
+            min_task_rows: stage.min_task_rows,
+            max_task_rows: stage.max_task_rows,
+            shuffle_bytes: stage.bytes,
+        })
+        .collect();
+    ExecutionCounters {
+        execution_tasks: progress.attempts,
+        remote_execution_tasks: progress.remote_attempts,
+        task_retries: progress.retries,
+        shuffle_bytes: Some(stages.iter().map(|stage| stage.shuffle_bytes).sum()),
+        stages,
     }
 }
 
@@ -351,6 +392,8 @@ pub struct RoutingDecision {
 pub struct Capacity {
     /// Whether this node has a streaming backend.
     pub streaming: bool,
+    /// Whether this node has a staged (`scales`) backend.
+    pub scales: bool,
     /// Pool members, this node included, ready to run tasks.
     pub ready_workers: usize,
 }
@@ -399,9 +442,18 @@ pub fn route(
             Backend::Streaming,
             "streaming execution was requested".to_string(),
         )),
-        ExecutionMode::Scales => Err(QueryError::new(
+        ExecutionMode::Scales if !capacity.scales => Err(QueryError::new(
             ErrorCode::UnsupportedMode,
-            "scales execution is not implemented yet",
+            "scales execution is not available: this node has no query pool with intermediate \
+             storage configured",
+        )),
+        ExecutionMode::Scales if estimate.is_none() => Err(QueryError::new(
+            ErrorCode::UnsupportedMode,
+            "scales execution applies to queries and EXPLAIN ANALYZE, not metadata statements",
+        )),
+        ExecutionMode::Scales => Ok(decision(
+            Backend::Scales,
+            "scales execution was requested".to_string(),
         )),
         ExecutionMode::Auto => {
             let Some(found) = &estimate else {

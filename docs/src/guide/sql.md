@@ -66,8 +66,13 @@ coordinates its tasks across the ready members, and holds its results.
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
 | `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
 | `SQL_SINGLE_MAX_ESTIMATED_SECONDS` | `600` | `auto` runs a query on its owner alone when its estimated time on one reference node is below this. |
-| `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | Above this, a query would suit staged execution (`scales`, not available yet); such queries stream, and the routing reason says so. |
+| `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | Above this, a query would suit staged execution (`scales`); `auto` does not select staged execution yet, so such queries stream, and the routing reason says so. |
 | `SQL_REFERENCE_SCAN_BYTES_PER_SECOND` / `SQL_REFERENCE_ROWS_PER_SECOND` | 1 GiB/s / 100 M rows/s | Throughput of the reference node the estimates assume: stored bytes scanned, and rows through each join, aggregation, sort or window. |
+| `SQL_SCALES_STORAGE` | unset | Intermediate storage of staged (`scales`) execution: an object store URI (`s3://bucket/prefix`, ...) or a directory every member reads and writes, the same on every member, opened with the member's storage credentials from its environment. Unset: `scales` is unavailable on this node. |
+| `SQL_SCALES_COMPRESSION` | `lz4` | Compression of intermediate outputs: `lz4`, `zstd` or `none`. |
+| `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
+| `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member. |
+| `SQL_SCALES_RETENTION_SECONDS` | `86400` | Intermediate outputs a staged query left behind (its owner stopped before removing them) are removed once this old; must exceed `SQL_MAX_TIMEOUT_MS`. |
 
 A task can read anything the member's storage settings can open, so the worker
 endpoint must only be reachable from the pool's network (for example, a
@@ -90,18 +95,42 @@ for metadata statements, and otherwise streams it across the ready members.
 `execution` reports the decision, its reason, the estimate and, for streaming,
 the stages and their task counts.
 
+**Staged execution.** `scales` plans a query exactly as `streaming` does (the
+same stages, tasks and scan assignments) but runs the stages one after
+another instead of all at once: every task of a stage writes its output to the
+intermediate storage, the owner commits the stage once all its tasks
+succeeded, and the stages above read the committed outputs. The owner runs
+at most `SQL_SCALES_MAX_RUNNING_TASKS` tasks of a query at once, each a
+distributed task on a ready member. A task that fails for a reason another
+attempt may avoid (the intermediate storage failed, the member had no task
+slot or memory, the member stopped or could not be reached) runs again, on
+another member when there is one, up to `SQL_SCALES_TASK_ATTEMPTS` attempts;
+other failures, such as an invalid computation, fail the query at once, and
+retries never extend its deadline. Outputs of attempts that were not
+committed are never read. When the query ends, however it ends, its
+intermediate outputs are removed, and every member removes those older than
+`SQL_SCALES_RETENTION_SECONDS` that a stopped owner left behind. Stages run
+to completion before the next starts, so a staged query is slower than a
+streaming one, in exchange for surviving the loss of a member or a failed
+task. `auto` never selects `scales` yet.
+
 **EXPLAIN.** `EXPLAIN` reads no data and runs on the node that receives it,
 but it is routed as the statement it explains would be (with the request's
 `execution` mode), and its `execution` and `estimate` are that statement's.
 Its output ends with a `routing` row (mode, reason, estimate and, for
 streaming, the stages and their tasks) and, when the statement would be
 distributed, a `distributed_plan` row showing each stage, its tasks and the
-fragments each task scans. `EXPLAIN ANALYZE` runs the statement in the chosen
-mode; when it streams, its plan includes the metrics of every stage, and its
-output ends with the `routing` row.
+fragments each task scans (for `scales`, under a `ScalesExec` line with the
+intermediate storage). `EXPLAIN ANALYZE` runs the statement in the chosen
+mode; when it streams, its plan includes the metrics of every stage, when it
+is staged, its `ScalesExec` line reports the attempts, retries and every
+stage's tasks, rows and bytes written, followed by the owner's stage reading
+the committed outputs with its metrics; its output ends with the `routing`
+row.
 
-**Failures.** A distributed query whose member fails or becomes unreachable
-fails with an explicit error; it is not retried or re-run elsewhere. Status,
+**Failures.** A streaming query whose member fails or becomes unreachable
+fails with an explicit error; it is not retried or re-run elsewhere (a staged
+query retries the failed task as described above). Status,
 results and cancel requests sent to a member that does not own the query are
 forwarded once to the owner, which answers (the response carries
 `x-lance-query-owner`); when the owner cannot be reached they fail with
@@ -168,7 +197,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `sql` | The statement. |
 | `parameters` | Typed values for `$1, $2, ...` (an array) or `$name` (an object), each `{"type": ..., "value": ...}`. Types are SQL names (`BIGINT`, `DOUBLE`, `VARCHAR`, `DATE`, `TIMESTAMP`, `DECIMAL(p, s)`, `BOOLEAN`, `BYTEA`) or the Arrow type names results report. Values convert exactly or fail: 64-bit integers may be strings, decimals and temporal values are strings, binary values are base64, `null` is a typed NULL. |
 | `format` | `json` (default) or `ndjson`: the results format when the results request does not choose. |
-| `execution` | `auto` (default), `single` or `streaming`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `auto` chooses. A mode the node cannot run (`streaming` without a pool) fails with `unsupported_mode`; it is never replaced by another mode. `scales` is not implemented yet. |
+| `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#query-pools)); `auto` chooses between `single` and `streaming`. A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements) fails with `unsupported_mode`; it is never replaced by another mode. |
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
 | `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |
@@ -194,9 +223,10 @@ The response describes the query:
 }
 ```
 
-A query that streams across a pool also reports its plan's stages, for
-example `"distribution": {"distributed": true, "ready_workers": 2, "stages":
-[{"stage": 1, "tasks": 2}, {"stage": 2, "tasks": 2}]}`.
+A query distributed across a pool (streaming or staged) also reports its
+plan's stages, for example `"distribution": {"distributed": true,
+"ready_workers": 2, "stages": [{"stage": 1, "tasks": 2}, {"stage": 2,
+"tasks": 2}]}`.
 
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered` or
@@ -206,13 +236,16 @@ the query ran:
 
 | Field | Meaning |
 | --- | --- |
-| `execution_tasks` | Distributed tasks the query ran, on any pool member. `0` for a query that ran on its owner alone. |
+| `execution_tasks` | Distributed tasks the query ran, on any pool member (for a staged query, every attempt). `0` for a query that ran on its owner alone. |
 | `remote_execution_tasks` | Those tasks that ran on members other than the owner. |
-| `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted). `0` for a query that ran on its owner alone; absent while a distributed query runs, and when some task's metrics never arrived. |
-| `stages` | For a completed distributed query, per stage: `stage`, `tasks`, the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew) and its `shuffle_bytes`. |
+| `task_retries` | Staged task attempts that failed and ran again; `0` for other modes. |
+| `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. `0` for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived. |
+| `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks`, the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew) and its `shuffle_bytes`. |
 
-A stage of one task runs on the owner. A larger stage places its tasks
-round-robin over the ready members, starting one member further for each stage.
+A streaming stage of one task runs on the owner. A larger stage places its
+tasks round-robin over the ready members, starting one member further for each
+stage. Staged tasks are placed round-robin over the ready members, the owner
+included, and a retried task avoids the members it failed on.
 
 ### Results
 
@@ -324,12 +357,13 @@ stages and their rows is in each query's `stats`, not in labels.
 
 | Series | Type | Meaning |
 | --- | --- | --- |
-| `sql_queries_total{mode, state}` | counter | Queries that finished executing on this node, their owner. `state` is `succeeded`, `failed`, `cancelled` or `expired`. |
+| `sql_queries_total{mode, state}` | counter | Queries that finished executing on this node, their owner. `mode` is `single`, `streaming` or `scales`; `state` is `succeeded`, `failed`, `cancelled` or `expired`. |
 | `sql_query_duration_seconds{mode}` | histogram | Submission-to-completion time of queries that succeeded (10 ms to 1 h buckets). |
 | `sql_rejected_total{code}` | counter | Submissions that created no query, by error code (`invalid_sql`, `overloaded`, ...). |
 | `sql_running_queries` | gauge | Queries executing on this node now. |
 | `sql_execution_tasks_total{placement}` | counter | Distributed tasks of the queries this node owns: `owner` (run here) or `remote`. |
-| `sql_shuffle_bytes_total` | counter | Bytes the stages of the queries this node owns read from each other over the network. |
+| `sql_shuffle_bytes_total` | counter | Bytes the stages of the queries this node owns read from each other over the network, or in staged (`scales`) execution wrote to the intermediate storage. |
+| `sql_task_retries_total` | counter | Staged task attempts of the queries this node owns that failed and ran again. |
 | `sql_worker_tasks_total{outcome}` | counter | Tasks this node's worker was asked to run for any member's queries: `admitted` or `rejected` at `SQL_WORKER_MAX_TASKS`. |
 | `sql_worker_running_tasks` | gauge | Tasks this node's worker runs now. |
 | `sql_worker_refused_calls_total` | counter | Worker calls refused for lacking the pool secret. |

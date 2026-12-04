@@ -16,8 +16,8 @@ use crate::service::handle::ExecutionCounters;
 use crate::service::{Backend, QueryState};
 
 /// Queries that finished executing on this node, their owner. Labels:
-/// `mode` (`single` | `streaming`), `state` (`succeeded` | `failed` |
-/// `cancelled` | `expired`).
+/// `mode` (`single` | `streaming` | `scales`), `state` (`succeeded` |
+/// `failed` | `cancelled` | `expired`).
 pub const QUERIES: &str = "sql_queries_total";
 /// Submission-to-completion time of the queries that succeeded. Label:
 /// `mode`. Failures are counted by [`QUERIES`], not timed.
@@ -31,8 +31,11 @@ pub const RUNNING_QUERIES: &str = "sql_running_queries";
 /// `owner` (run by this node) | `remote` (run by another member).
 pub const EXECUTION_TASKS: &str = "sql_execution_tasks_total";
 /// Bytes the stages of the queries this node owns read from each other over
-/// the network.
+/// the network, or in staged execution wrote to the intermediate storage.
 pub const SHUFFLE_BYTES: &str = "sql_shuffle_bytes_total";
+/// Staged task attempts of the queries this node owns that failed and ran
+/// again.
+pub const TASK_RETRIES: &str = "sql_task_retries_total";
 /// Distributed tasks this node's worker was asked to run, for any member's
 /// queries. Label `outcome`: `admitted` | `rejected` (at the task limit).
 pub const WORKER_TASKS: &str = "sql_worker_tasks_total";
@@ -68,6 +71,9 @@ pub(crate) fn query_finished(
         }
         if let Some(bytes) = counters.shuffle_bytes.filter(|bytes| *bytes > 0) {
             metrics::counter!(SHUFFLE_BYTES).increment(bytes);
+        }
+        if counters.task_retries > 0 {
+            metrics::counter!(TASK_RETRIES).increment(counters.task_retries);
         }
     }
 }
@@ -215,6 +221,7 @@ mod tests {
             let distributed = ExecutionCounters {
                 execution_tasks: 6,
                 remote_execution_tasks: 3,
+                task_retries: 2,
                 shuffle_bytes: Some(17_931),
                 stages: Vec::new(),
             };
@@ -266,6 +273,7 @@ mod tests {
             counter(SHUFFLE_BYTES, &[]),
             Some(&DebugValue::Counter(17_931))
         );
+        assert_eq!(counter(TASK_RETRIES, &[]), Some(&DebugValue::Counter(2)));
         assert_eq!(
             counter(REJECTED, &["code=invalid_sql"]),
             Some(&DebugValue::Counter(1))
