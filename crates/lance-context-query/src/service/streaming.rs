@@ -8,22 +8,35 @@
 //! ready members; the owner coordinates and reads its own tasks' output in
 //! process. A plan whose every stage fits one task runs as one task on the
 //! owner, and the decision reports that.
+//!
+//! The backend places tasks itself and records where each one ran: a stage
+//! of one task runs on the owner (as DFD's default routing does), larger
+//! stages go round-robin over the ready members, starting one member further
+//! for every stage. Once a query completes, its tasks' metrics give the bytes
+//! each stage's consumers read over the network and the rows each task
+//! produced.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
-    CompressionType, DistributedExec, DistributedExt, NetworkBoundaryExt, SessionStateBuilderExt,
+    rewrite_distributed_plan_with_metrics, CompressionType, DistributedExec, DistributedExt,
+    DistributedMetricsFormat, NetworkBoundaryExt, RouteTasksEvent, RouteTasksEventResponse,
+    SessionStateBuilderExt, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
 };
 use url::Url;
 
+use super::handle::{ExecutionCounters, StageStats};
 use super::routing::{Backend, DistributionInfo, ExecutionBackend, PlannedExecution, StageInfo};
 use crate::codec::LanceQueryCodec;
 use crate::distributed::{
@@ -107,6 +120,71 @@ impl QueryPlanner for FixedPlanner {
     }
 }
 
+/// Where one query's distributed tasks were placed.
+#[derive(Debug)]
+pub(crate) struct TaskPlacements {
+    /// The owner's worker URL.
+    owner: Url,
+    /// One URL per placed task, in placement order.
+    urls: Mutex<Vec<Url>>,
+}
+
+impl TaskPlacements {
+    fn new(owner: Url) -> Self {
+        Self {
+            owner,
+            urls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn urls(&self) -> MutexGuard<'_, Vec<Url>> {
+        self.urls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The tasks placed so far and how many of them run on other members.
+    /// The bytes exchanged are not known from placements alone.
+    pub(crate) fn counters(&self) -> ExecutionCounters {
+        let urls = self.urls();
+        ExecutionCounters {
+            execution_tasks: urls.len() as u64,
+            remote_execution_tasks: urls.iter().filter(|url| **url != self.owner).count() as u64,
+            shuffle_bytes: None,
+            stages: Vec::new(),
+        }
+    }
+}
+
+/// Choose a member for each of a stage's `task_count` tasks and record the
+/// choice. `next` rotates the first member from stage to stage.
+fn place_tasks(
+    pool: &NodePool,
+    next: &AtomicUsize,
+    placements: &TaskPlacements,
+    task_count: usize,
+) -> datafusion::common::Result<RouteTasksEventResponse> {
+    let urls = if task_count == 1 {
+        // The owner reads a single task's output in process.
+        vec![placements.owner.clone()]
+    } else {
+        let workers = pool.ready_workers();
+        if workers.is_empty() {
+            return Err(QueryError::new(
+                ErrorCode::ResourcesExhausted,
+                "no query pool member is ready to execute tasks",
+            )
+            .into_datafusion());
+        }
+        let start = next.fetch_add(1, Ordering::Relaxed);
+        (0..task_count)
+            .map(|task| workers[start.wrapping_add(task) % workers.len()].clone())
+            .collect()
+    };
+    placements.urls().extend(urls.iter().cloned());
+    Ok(RouteTasksEventResponse::new(urls))
+}
+
 /// Distributed execution across the pool's ready members.
 pub struct StreamingBackend {
     pool: Arc<NodePool>,
@@ -114,6 +192,8 @@ pub struct StreamingBackend {
     self_url: Url,
     codec: Arc<LanceQueryCodec>,
     config: StreamingConfig,
+    /// Rotates the member that receives a stage's first task.
+    next_worker: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for StreamingBackend {
@@ -141,10 +221,16 @@ impl StreamingBackend {
             self_url,
             codec,
             config,
+            next_worker: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    fn state(&self, prepared: &PreparedQuery, query_id: &str) -> Result<SessionState, QueryError> {
+    fn state(
+        &self,
+        prepared: &PreparedQuery,
+        query_id: &str,
+        placements: &Arc<TaskPlacements>,
+    ) -> Result<SessionState, QueryError> {
         let base = prepared.session().state();
         let options = base.config().options();
         let session = LanceSessionOptions {
@@ -170,6 +256,14 @@ impl StreamingBackend {
             .with_distributed_desired_task_count_handler(lance_desired_task_count)
             .with_distributed_scale_up_leaf_node_handler(lance_scale_up_leaf_node)
             .with_distributed_local_worker_context(self.worker.local_context(self.self_url.clone()))
+            .with_distributed_route_tasks_handler({
+                let pool = Arc::clone(&self.pool);
+                let next = Arc::clone(&self.next_worker);
+                let placements = Arc::clone(placements);
+                move |event: RouteTasksEvent<'_>| {
+                    Some(place_tasks(&pool, &next, &placements, event.task_count))
+                }
+            })
             .with_distributed_option_extension(session)
             .with_distributed_max_tasks_per_stage(self.config.max_tasks_per_stage)?
             .with_distributed_compression(compression)?
@@ -201,7 +295,8 @@ impl ExecutionBackend for StreamingBackend {
         query_id: &str,
     ) -> Result<PlannedExecution, QueryError> {
         let ready_workers = self.pool.ready_workers().len();
-        let state = self.state(prepared, query_id)?;
+        let placements = Arc::new(TaskPlacements::new(self.self_url.clone()));
+        let state = self.state(prepared, query_id, &placements)?;
         let plan = state
             .query_planner()
             .create_physical_plan(prepared.logical_plan(), &state)
@@ -218,11 +313,10 @@ impl ExecutionBackend for StreamingBackend {
                 }
             })?;
         let distribution = describe(&plan, ready_workers);
-        Ok(PlannedExecution::new(
-            plan,
-            state.task_ctx(),
-            Some(distribution),
-        ))
+        Ok(
+            PlannedExecution::new(plan, state.task_ctx(), Some(distribution))
+                .with_placements(placements),
+        )
     }
 }
 
@@ -256,4 +350,174 @@ fn plan_is_distributed(plan: &Arc<dyn ExecutionPlan>) -> bool {
         Ok(TreeNodeRecursion::Continue)
     });
     found
+}
+
+/// The `DistributedExec` that coordinates a plan, if the plan is distributed.
+fn coordinator_of(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    let mut found = None;
+    let _ = plan.apply(|node| {
+        if node.downcast_ref::<DistributedExec>().is_some() {
+            found = Some(Arc::clone(node));
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+/// What the stages of an executed plan exchanged, read from its tasks'
+/// metrics: the bytes their consumers read over the network, in total and
+/// per stage, and the rows each stage's tasks produced. A plan that is not
+/// distributed exchanged nothing.
+///
+/// Workers report a task's metrics once the coordinator lets go of the task,
+/// so this is called after the plan's stream was dropped. `None` when some
+/// task's metrics did not arrive within `wait` (a task that never started
+/// reports nothing).
+pub(crate) async fn exchanged(
+    plan: &Arc<dyn ExecutionPlan>,
+    wait: Duration,
+) -> Option<(u64, Vec<StageStats>)> {
+    let Some(coordinator) = coordinator_of(plan) else {
+        return Some((0, Vec::new()));
+    };
+    let annotated = tokio::time::timeout(
+        wait,
+        rewrite_distributed_plan_with_metrics(coordinator, DistributedMetricsFormat::PerTask),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut stages = BTreeMap::<usize, StageStats>::new();
+    let _ = annotated.apply(|node| {
+        let Some(boundary) = node.as_network_boundary() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let stage = boundary.input_stage();
+        let read = node.metrics().unwrap_or_default();
+        let bytes: u64 = per_task(&read, bytes_transferred).values().sum();
+        let stats = stages.entry(stage.num()).or_insert_with(|| {
+            let mut rows = node
+                .children()
+                .first()
+                .map(|head| produced_rows(head))
+                .unwrap_or_default();
+            for task in 0..stage.task_count() {
+                rows.entry(task.to_string()).or_insert(0);
+            }
+            StageStats {
+                stage: stage.num(),
+                tasks: stage.task_count(),
+                output_rows: rows.values().sum(),
+                min_task_rows: rows.values().copied().min().unwrap_or(0),
+                max_task_rows: rows.values().copied().max().unwrap_or(0),
+                shuffle_bytes: 0,
+            }
+        });
+        stats.shuffle_bytes += bytes;
+        Ok(TreeNodeRecursion::Continue)
+    });
+    let total = stages.values().map(|stats| stats.shuffle_bytes).sum();
+    Some((total, stages.into_values().collect()))
+}
+
+/// The rows each task of a stage produced: the output rows of the topmost
+/// node of the stage's plan that counts them (wrappers such as
+/// `CooperativeExec` count none and pass every row through).
+fn produced_rows(head: &Arc<dyn ExecutionPlan>) -> BTreeMap<String, u64> {
+    let mut node = Arc::clone(head);
+    loop {
+        let rows = per_task(&node.metrics().unwrap_or_default(), output_rows);
+        let children = node.children();
+        if !rows.is_empty() || children.len() != 1 || node.is_network_boundary() {
+            return rows;
+        }
+        let child = Arc::clone(children[0]);
+        node = child;
+    }
+}
+
+/// Bytes a network boundary's reader received.
+fn bytes_transferred(value: &MetricValue) -> Option<u64> {
+    (value.name() == "bytes_transferred").then(|| value.as_usize() as u64)
+}
+
+fn output_rows(value: &MetricValue) -> Option<u64> {
+    match value {
+        MetricValue::OutputRows(count) => Some(count.value() as u64),
+        _ => None,
+    }
+}
+
+/// The sum of the values `pick` selects, per task. Only metrics reported by
+/// tasks (which carry the task label) count, so values a node measured on
+/// the coordinator are never counted twice.
+fn per_task(
+    metrics: &MetricsSet,
+    pick: impl Fn(&MetricValue) -> Option<u64>,
+) -> BTreeMap<String, u64> {
+    let mut values = BTreeMap::new();
+    for metric in metrics.iter() {
+        let Some(value) = pick(metric.value()) else {
+            continue;
+        };
+        if let Some(task) = task_label(metric) {
+            *values.entry(task.to_string()).or_default() += value;
+        }
+    }
+    values
+}
+
+/// The task a metric was reported by. The coordinator appends the label
+/// when it collects a task's metrics, so the last one is authoritative.
+fn task_label(metric: &Metric) -> Option<&str> {
+    metric
+        .labels()
+        .iter()
+        .rev()
+        .find(|label| label.name() == DISTRIBUTED_DATAFUSION_TASK_ID_LABEL)
+        .map(|label| label.value())
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::physical_plan::metrics::{Count, Label};
+
+    use super::*;
+
+    fn metric(value: MetricValue, labels: &[&str]) -> Arc<Metric> {
+        let labels = labels
+            .iter()
+            .map(|task| Label::new(DISTRIBUTED_DATAFUSION_TASK_ID_LABEL, task.to_string()))
+            .collect();
+        Arc::new(Metric::new_with_labels(value, Some(0), labels))
+    }
+
+    fn rows(count: usize) -> MetricValue {
+        let counter = Count::new();
+        counter.add(count);
+        MetricValue::OutputRows(counter)
+    }
+
+    #[test]
+    fn only_metrics_reported_by_tasks_count() {
+        let mut metrics = MetricsSet::new();
+        // Measured on the coordinator itself: not counted.
+        metrics.push(metric(rows(1000), &[]));
+        metrics.push(metric(rows(3), &["0"]));
+        metrics.push(metric(rows(4), &["0"]));
+        metrics.push(metric(rows(5), &["1"]));
+        // A label the worker set is superseded by the coordinator's.
+        metrics.push(metric(rows(6), &["0", "2"]));
+        let by_task = per_task(&metrics, output_rows);
+        assert_eq!(
+            by_task,
+            BTreeMap::from([
+                ("0".to_string(), 7),
+                ("1".to_string(), 5),
+                ("2".to_string(), 6),
+            ])
+        );
+        assert!(per_task(&metrics, bytes_transferred).is_empty());
+    }
 }

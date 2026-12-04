@@ -35,7 +35,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub use handle::{
     BindingInfo, DeliveryState, ErrorInfo, OwnerInfo, QueryInfo, QueryState, QueryStats,
-    ResultFormat, ResultStream, StreamEvent,
+    ResultFormat, ResultStream, StageStats, StreamEvent,
 };
 pub use id::{new_instance_id, validate_node_id, QueryId};
 pub use routing::{
@@ -803,6 +803,10 @@ async fn maintain(inner: Weak<Inner>, interval: Duration) {
     }
 }
 
+/// How long a completed distributed query waits for its tasks' metrics
+/// before reporting its statistics without the exchanged bytes.
+const TASK_METRICS_WAIT: Duration = Duration::from_secs(2);
+
 /// Execute a query and feed its batches to the result channel.
 async fn produce(
     handle: Arc<QueryHandle>,
@@ -813,6 +817,19 @@ async fn produce(
     admitted: OwnedSemaphorePermit,
 ) {
     let result = execute(&handle, &planned, &tx, slots).await;
+    // The plan's stream is gone, which makes the workers report the tasks'
+    // metrics. The statistics are final before the outcome is published.
+    let counters = if result.is_ok() {
+        let left = handle.deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => planned.placement_counters(),
+            counters = planned.counters(TASK_METRICS_WAIT.min(left)) => counters,
+        }
+    } else {
+        planned.placement_counters()
+    };
+    handle.record_counters(counters);
     // Record the outcome before closing the channel: a reader that sees the
     // channel closed reads the outcome next.
     handle.finish_execution(result);

@@ -27,8 +27,8 @@ use lance_context_query::pool::{
     MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
 };
 use lance_context_query::service::{
-    Backend, ExecutionMode, PoolSetup, QueryInfo, QueryRuntime, QueryService, ServiceConfig,
-    StreamingConfig, SubmitRequest,
+    Backend, ExecutionMode, PoolSetup, QueryInfo, QueryRuntime, QueryService, QueryState,
+    ServiceConfig, StreamingConfig, SubmitRequest,
 };
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
@@ -359,7 +359,58 @@ async fn run(
         .await?;
     // The decision is fixed at submission.
     assert_eq!(done.execution, info.execution);
-    Ok((info, batches))
+    assert_eq!(done.state, QueryState::Succeeded);
+    Ok((done, batches))
+}
+
+/// A query that ran on its owner alone reports no tasks and no exchange.
+fn assert_ran_locally(info: &QueryInfo) {
+    let stats = &info.stats;
+    assert_eq!(stats.execution_tasks, 0, "{stats:?}");
+    assert_eq!(stats.remote_execution_tasks, 0, "{stats:?}");
+    assert_eq!(stats.shuffle_bytes, Some(0), "{stats:?}");
+    assert!(stats.stages.is_empty(), "{stats:?}");
+}
+
+/// A distributed query's statistics agree with its plan: every stage it
+/// planned reports its tasks, and the stages' exchanged bytes add up.
+fn assert_ran_distributed(info: &QueryInfo) {
+    let stats = &info.stats;
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    let planned: Vec<(usize, usize)> = distribution
+        .stages
+        .iter()
+        .map(|stage| (stage.stage, stage.tasks))
+        .collect();
+    let reported: Vec<(usize, usize)> = stats
+        .stages
+        .iter()
+        .map(|stage| (stage.stage, stage.tasks))
+        .collect();
+    assert_eq!(reported, planned, "{stats:?}");
+    // Every planned task ran once. Stages of one task run on the owner; the
+    // others place a task on every member.
+    let tasks: usize = planned.iter().map(|(_, tasks)| tasks).sum();
+    assert_eq!(stats.execution_tasks, tasks as u64, "{stats:?}");
+    assert!(stats.remote_execution_tasks > 0, "{stats:?}");
+    assert!(
+        stats.remote_execution_tasks < stats.execution_tasks,
+        "{stats:?}"
+    );
+    let shuffle_bytes = stats.shuffle_bytes.expect("the task metrics arrived");
+    assert!(shuffle_bytes > 0, "{stats:?}");
+    assert_eq!(
+        stats
+            .stages
+            .iter()
+            .map(|stage| stage.shuffle_bytes)
+            .sum::<u64>(),
+        shuffle_bytes
+    );
+    for stage in &stats.stages {
+        assert!(stage.min_task_rows <= stage.max_task_rows, "{stage:?}");
+        assert!(stage.max_task_rows <= stage.output_rows, "{stage:?}");
+    }
 }
 
 async fn reference(sql: &str) -> Vec<arrow_array::RecordBatch> {
@@ -388,6 +439,7 @@ async fn small_queries_stay_local_and_large_ones_distribute_from_any_node() {
         let (info, actual) = run(receiver, small, ExecutionMode::Auto).await.unwrap();
         assert_eq!(info.execution.mode, Backend::Single, "{:?}", info.execution);
         assert!(info.execution.distribution.is_none());
+        assert_ran_locally(&info);
         let seconds = info
             .execution
             .estimate
@@ -430,6 +482,12 @@ async fn small_queries_stay_local_and_large_ones_distribute_from_any_node() {
             distribution.stages.iter().any(|stage| stage.tasks == 2),
             "{distribution:?}"
         );
+        assert_ran_distributed(&info);
+        // Every stage (scans with partial aggregates, then final aggregates)
+        // produced rows on each of its tasks.
+        for stage in &info.stats.stages {
+            assert!(stage.min_task_rows > 0, "{stage:?}");
+        }
         assert_eq!(
             common::row_multiset(&actual),
             common::row_multiset(&reference(large).await)
@@ -458,6 +516,7 @@ async fn forced_streaming_matches_single_and_the_reference() {
         let expected = common::row_multiset(&reference(sql).await);
         let (info, single) = run(receiver, sql, ExecutionMode::Single).await.unwrap();
         assert_eq!(info.execution.mode, Backend::Single);
+        assert_ran_locally(&info);
         assert_eq!(common::row_multiset(&single), expected, "single: {sql}");
         let (info, streaming) = run(receiver, sql, ExecutionMode::Streaming)
             .await
@@ -466,6 +525,15 @@ async fn forced_streaming_matches_single_and_the_reference() {
         assert_eq!(info.execution.reason, "streaming execution was requested");
         if info.execution.distribution.as_ref().unwrap().distributed {
             distributed += 1;
+            assert_ran_distributed(&info);
+            if *sql == "SELECT * FROM t" {
+                // One scan stage, whose rows are the result.
+                let stages = &info.stats.stages;
+                assert_eq!(stages.len(), 1, "{stages:?}");
+                assert_eq!(stages[0].output_rows, info.stats.rows, "{stages:?}");
+            }
+        } else {
+            assert_ran_locally(&info);
         }
         assert_eq!(
             common::row_multiset(&streaming),

@@ -99,6 +99,50 @@ pub struct QueryStats {
     pub bytes: u64,
     /// Rows handed to a results request.
     pub rows_delivered: u64,
+    /// Distributed tasks the query ran, on any pool member.
+    pub execution_tasks: u64,
+    /// Those of them that ran on members other than the query's owner.
+    pub remote_execution_tasks: u64,
+    /// Bytes the query's tasks exchanged over the network. Absent until a
+    /// distributed query's task metrics arrive, and when some never do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shuffle_bytes: Option<u64>,
+    /// The stages of a distributed query, once its task metrics arrived.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageStats>,
+}
+
+/// What the tasks of one stage of a distributed query did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StageStats {
+    pub stage: usize,
+    pub tasks: usize,
+    /// Rows the stage's tasks produced, in total and for the tasks that
+    /// produced the fewest and the most.
+    pub output_rows: u64,
+    pub min_task_rows: u64,
+    pub max_task_rows: u64,
+    /// Bytes the stage's consumers read from it over the network.
+    pub shuffle_bytes: u64,
+}
+
+/// Where a query's tasks ran and what they exchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutionCounters {
+    pub execution_tasks: u64,
+    pub remote_execution_tasks: u64,
+    pub shuffle_bytes: Option<u64>,
+    pub stages: Vec<StageStats>,
+}
+
+impl ExecutionCounters {
+    /// A query that runs on its owner alone.
+    pub fn local() -> Self {
+        Self {
+            shuffle_bytes: Some(0),
+            ..Default::default()
+        }
+    }
 }
 
 /// A table version a query is bound to.
@@ -201,6 +245,7 @@ struct Progress {
     batches: u64,
     bytes: u64,
     rows_delivered: u64,
+    counters: ExecutionCounters,
     /// The node's open-query slot, released as soon as the query no longer
     /// holds results.
     open_slot: Option<OwnedSemaphorePermit>,
@@ -266,6 +311,16 @@ impl QueryHandle {
         open_slot: OwnedSemaphorePermit,
     ) -> Self {
         let deadline = submitted + meta.timeout;
+        let distributed = meta
+            .routing
+            .distribution
+            .as_ref()
+            .is_some_and(|distribution| distribution.distributed);
+        let counters = if distributed {
+            ExecutionCounters::default()
+        } else {
+            ExecutionCounters::local()
+        };
         Self {
             meta,
             deadline,
@@ -283,6 +338,7 @@ impl QueryHandle {
                 batches: 0,
                 bytes: 0,
                 rows_delivered: 0,
+                counters,
                 open_slot: Some(open_slot),
             }),
             results: Arc::new(tokio::sync::Mutex::new(Some(reader))),
@@ -313,6 +369,10 @@ impl QueryHandle {
             batches: progress.batches,
             bytes: progress.bytes,
             rows_delivered: progress.rows_delivered,
+            execution_tasks: progress.counters.execution_tasks,
+            remote_execution_tasks: progress.counters.remote_execution_tasks,
+            shuffle_bytes: progress.counters.shuffle_bytes,
+            stages: progress.counters.stages.clone(),
         };
         QueryInfo {
             query_id: self.meta.id.to_string(),
@@ -373,6 +433,11 @@ impl QueryHandle {
         progress.state = QueryState::Running;
         progress.started = Some(Instant::now());
         true
+    }
+
+    /// Record where the query's tasks ran and what they exchanged.
+    pub fn record_counters(&self, counters: ExecutionCounters) {
+        self.progress().counters = counters;
     }
 
     pub fn record_batch(&self, batch: &RecordBatch) {
