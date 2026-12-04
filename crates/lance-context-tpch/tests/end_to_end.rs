@@ -21,7 +21,7 @@ use lance_context_core::RolloutRegistry;
 use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::pool::{MemberState, NodePool, PoolConfig, PoolMember, PROTOCOL_VERSION};
-use lance_context_query::scales::ScalesConfig;
+use lance_context_query::scales::{FaultInjector, FaultRates, ScalesConfig, SeededFaults};
 use lance_context_query::service::{
     PoolSetup, QueryRuntime, QueryService, ServiceConfig, StreamingConfig,
 };
@@ -99,8 +99,14 @@ impl Drop for Node {
 }
 
 /// `nodes` in-process nodes over `manifest`'s tables, in one pool when
-/// there are several, staging intermediate outputs in `intermediate`.
-async fn start_nodes(manifest: &Manifest, nodes: usize, intermediate: Option<&Path>) -> Vec<Node> {
+/// there are several, staging intermediate outputs in `intermediate` and
+/// injecting `faults` into staged execution.
+async fn start_nodes(
+    manifest: &Manifest,
+    nodes: usize,
+    intermediate: Option<&Path>,
+    faults: Option<&Arc<SeededFaults>>,
+) -> Vec<Node> {
     let mut listeners = Vec::new();
     let mut members = Vec::new();
     for index in 0..nodes {
@@ -134,8 +140,10 @@ async fn start_nodes(manifest: &Manifest, nodes: usize, intermediate: Option<&Pa
                 pool: NodePool::new(&id, PROTOCOL_VERSION, pool).unwrap(),
                 worker: WorkerConfig::default(),
                 streaming,
-                scales: intermediate
-                    .map(|dir| ScalesConfig::new(dir.to_str().unwrap().to_string())),
+                scales: intermediate.map(|dir| ScalesConfig {
+                    faults: faults.map(|faults| Arc::clone(faults) as Arc<dyn FaultInjector>),
+                    ..ScalesConfig::new(dir.to_str().unwrap().to_string())
+                }),
                 listener: worker,
             };
             QueryService::with_pool(engine(manifest), runtime, config, setup).unwrap()
@@ -312,7 +320,7 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     assert!(answers.values().all(|answer| !answer.rows.is_empty()));
 
     // One node: single mode (and auto, which stays single without a pool).
-    let nodes = start_nodes(&manifest, 1, None).await;
+    let nodes = start_nodes(&manifest, 1, None, None).await;
     let sink = Arc::new(Collect::default());
     let samples = run::run(
         &run_options(
@@ -347,7 +355,7 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     // queries; every result is still the reference's.
     let intermediate = dir.path().join("intermediate");
     std::fs::create_dir_all(&intermediate).unwrap();
-    let nodes = start_nodes(&manifest, 2, Some(&intermediate)).await;
+    let nodes = start_nodes(&manifest, 2, Some(&intermediate), None).await;
     let options = run_options(
         &nodes,
         &["streaming", "scales"],
@@ -415,6 +423,51 @@ async fn every_query_matches_the_reference_single_and_distributed() {
         assert!(summary.sum_of_medians_ms.is_some());
         assert_eq!(summary.queries.len(), 22);
     }
+    drop(nodes);
+
+    // Staged execution recovers from faults at every point (failed and
+    // duplicated attempts, failed reads, lost committed outputs) with the
+    // reference's results. The members make the same seeded choices.
+    let faults = Arc::new(SeededFaults::new(
+        23,
+        FaultRates {
+            before_task: 0.1,
+            while_writing: 0.1,
+            after_write: 0.1,
+            before_read: 0.1,
+            lose: 0.2,
+            duplicate: 0.1,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let nodes = start_nodes(&manifest, 2, Some(&intermediate), Some(&faults)).await;
+    let samples = run::run(
+        &run_options(&nodes, &["scales"], Verify::Answers(Arc::clone(&answers))),
+        &manifest,
+        Arc::new(Collect::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(samples.len(), 22);
+    assert_all_right(&samples);
+    let count = |sample: &Sample, stat: &str| sample.run.stats[stat].as_u64().unwrap_or(0);
+    let recovered = samples
+        .iter()
+        .filter(|sample| count(sample, "task_retries") + count(sample, "recomputed_tasks") > 0)
+        .count();
+    let injected = faults.injected();
+    assert!(
+        injected.before_task > 0
+            && injected.while_writing > 0
+            && injected.after_write > 0
+            && injected.before_read > 0
+            && injected.lost > 0
+            && injected.duplicates > 0,
+        "{injected:?}"
+    );
+    assert!(recovered >= 10, "only {recovered} queries recovered");
+    println!("TPC-H under faults: {injected:?}; {recovered} of 22 queries recovered");
 }
 
 /// The official answers at scale factor 1, on one node. Generates about
@@ -426,7 +479,7 @@ async fn official_answers_at_sf1() {
     let mut options = options(dir.path(), 1.0);
     options.rows_per_fragment = 1 << 20;
     let manifest = fixture::generate(&options).await.unwrap();
-    let nodes = start_nodes(&manifest, 1, None).await;
+    let nodes = start_nodes(&manifest, 1, None, None).await;
     let samples = run::run(
         &run_options(&nodes, &["single"], Verify::Official),
         &manifest,

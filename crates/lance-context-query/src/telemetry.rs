@@ -36,6 +36,9 @@ pub const SHUFFLE_BYTES: &str = "sql_shuffle_bytes_total";
 /// Staged task attempts of the queries this node owns that failed and ran
 /// again.
 pub const TASK_RETRIES: &str = "sql_task_retries_total";
+/// Staged tasks of the queries this node owns that ran again because
+/// committed intermediate outputs were lost.
+pub const TASK_RECOMPUTES: &str = "sql_task_recomputes_total";
 /// Distributed tasks this node's worker was asked to run, for any member's
 /// queries. Label `outcome`: `admitted` | `rejected` (at the task limit).
 pub const WORKER_TASKS: &str = "sql_worker_tasks_total";
@@ -74,6 +77,9 @@ pub(crate) fn query_finished(
         }
         if counters.task_retries > 0 {
             metrics::counter!(TASK_RETRIES).increment(counters.task_retries);
+        }
+        if counters.recomputed_tasks > 0 {
+            metrics::counter!(TASK_RECOMPUTES).increment(counters.recomputed_tasks);
         }
     }
 }
@@ -222,6 +228,7 @@ mod tests {
                 execution_tasks: 6,
                 remote_execution_tasks: 3,
                 task_retries: 2,
+                recomputed_tasks: 3,
                 shuffle_bytes: Some(17_931),
                 stages: Vec::new(),
             };
@@ -274,6 +281,7 @@ mod tests {
             Some(&DebugValue::Counter(17_931))
         );
         assert_eq!(counter(TASK_RETRIES, &[]), Some(&DebugValue::Counter(2)));
+        assert_eq!(counter(TASK_RECOMPUTES, &[]), Some(&DebugValue::Counter(3)));
         assert_eq!(
             counter(REJECTED, &["code=invalid_sql"]),
             Some(&DebugValue::Counter(1))

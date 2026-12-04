@@ -28,7 +28,9 @@ use lance_context_query::error::{ErrorCode, SourceError};
 use lance_context_query::pool::{
     MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
 };
-use lance_context_query::scales::{ScalesConfig, LATE_WRITE_GRACE};
+use lance_context_query::scales::{
+    FaultInjector, FaultRates, ScalesConfig, SeededFaults, LATE_WRITE_GRACE,
+};
 use lance_context_query::service::{
     Backend, ExecutionMode, PoolSetup, QueryInfo, QueryRuntime, QueryService, QueryState,
     ServiceConfig, StreamingConfig, SubmitRequest,
@@ -1283,7 +1285,7 @@ fn assert_ran_staged(info: &QueryInfo) {
     let tasks: usize = planned.iter().map(|(_, tasks)| tasks).sum();
     assert_eq!(
         stats.execution_tasks,
-        tasks as u64 + stats.task_retries,
+        tasks as u64 + stats.task_retries + stats.recomputed_tasks,
         "{stats:?}"
     );
     assert!(stats.remote_execution_tasks > 0, "{stats:?}");
@@ -1595,6 +1597,143 @@ async fn members_without_intermediate_storage_fail_staged_tasks_explicitly() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::UnsupportedMode, "{error:?}");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Staged execution whose members inject `faults`.
+fn faulty_scales_config(dir: &std::path::Path, faults: &Arc<SeededFaults>) -> ScalesConfig {
+    ScalesConfig {
+        faults: Some(Arc::clone(faults) as Arc<dyn FaultInjector>),
+        ..scales_config(dir)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_intermediate_outputs_are_recomputed() {
+    let intermediate = tempfile::tempdir().unwrap();
+    // Once committed, every task of every stage loses an output.
+    let faults = Arc::new(SeededFaults::new(
+        1,
+        FaultRates {
+            lose: 1.0,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let pool = Pool::start(PoolOptions {
+        scales: Some(faulty_scales_config(intermediate.path(), &faults)),
+        ..Default::default()
+    })
+    .await;
+    let planned_tasks = |info: &QueryInfo| -> u64 {
+        let distribution = info.execution.distribution.as_ref().unwrap();
+        distribution
+            .stages
+            .iter()
+            .map(|stage| stage.tasks as u64)
+            .sum()
+    };
+
+    // Reproducible stages: consumer tasks keep what they already read, so
+    // exactly the tasks that lost outputs run again.
+    let sql = "SELECT k, count(*), min(v), max(id) FROM t GROUP BY k";
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(sql).await)
+    );
+    assert_ran_staged(&info);
+    assert_eq!(
+        info.stats.recomputed_tasks,
+        planned_tasks(&info),
+        "{:?}",
+        info.stats
+    );
+
+    // A volatile filter makes the scan stage not reproducible: consumer
+    // tasks that read its old outputs run again too.
+    let sql = "SELECT k, count(*), max(id) FROM t WHERE random() < 2 GROUP BY k";
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(sql).await)
+    );
+    assert_ran_staged(&info);
+    assert!(
+        info.stats.recomputed_tasks > planned_tasks(&info),
+        "{:?}",
+        info.execution.distribution
+    );
+    println!(
+        "volatile: {} planned tasks, {} recomputed",
+        planned_tasks(&info),
+        info.stats.recomputed_tasks
+    );
+    assert!(faults.injected().lost > 0, "{:?}", faults.injected());
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_queries_survive_faults_at_every_point() {
+    let intermediate = tempfile::tempdir().unwrap();
+    // The members share one injector: the same seeded choices everywhere.
+    let faults = Arc::new(SeededFaults::new(
+        11,
+        FaultRates {
+            before_task: 0.15,
+            while_writing: 0.15,
+            after_write: 0.15,
+            before_read: 0.15,
+            lose: 0.25,
+            duplicate: 0.15,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let pool = Pool::start(PoolOptions {
+        scales: Some(faulty_scales_config(intermediate.path(), &faults)),
+        ..Default::default()
+    })
+    .await;
+    let mut recovered = 0;
+    for sql in common::UNORDERED.iter().chain(common::JOINS) {
+        let expected = common::row_multiset(&reference(sql).await);
+        let (info, rows) = run(&pool.nodes[1], sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(common::row_multiset(&rows), expected, "{sql}");
+        if info.stats.task_retries + info.stats.recomputed_tasks > 0 {
+            recovered += 1;
+        }
+    }
+    for sql in common::ORDERED {
+        let expected = common::rendered_rows(&reference(sql).await);
+        let (_, rows) = run(&pool.nodes[1], sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(common::rendered_rows(&rows), expected, "ordered: {sql}");
+    }
+    let injected = faults.injected();
+    assert!(
+        injected.before_task > 0
+            && injected.while_writing > 0
+            && injected.after_write > 0
+            && injected.before_read > 0
+            && injected.lost > 0
+            && injected.duplicates > 0,
+        "{injected:?}"
+    );
+    assert!(
+        recovered >= 10,
+        "only {recovered} queries recovered from faults"
+    );
+    println!("injected faults: {injected:?}; {recovered} queries recovered");
     wait_until_removed(intermediate.path()).await;
     pool.wait_until_idle().await;
 }

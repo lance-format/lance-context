@@ -10,10 +10,13 @@
 //! fails can run again without touching the outputs already committed, and
 //! the stages above read the committed outputs through
 //! [`MaterializedReadExec`] leaves. [`ScalesExec`] coordinates a staged
-//! query on its owner.
+//! query on its owner, and recomputes committed outputs that were lost from
+//! their lineage. A [`FaultInjector`] injects faults at every point where
+//! staged execution must recover, for tests and fault drills.
 
 mod coordinator;
 mod exec;
+mod faults;
 mod storage;
 
 pub use coordinator::{
@@ -21,9 +24,11 @@ pub use coordinator::{
     LATE_WRITE_GRACE,
 };
 pub use exec::{
-    objects_for, specialize_for_task, written_objects, written_schema, ExchangeKind,
-    MaterializeExec, MaterializedReadExec, ScalesRuntime, TaskOutputSpec, TaskVariantsExec,
+    objects_for, producer_tasks_read, specialize_for_task, written_objects, written_schema,
+    ExchangeKind, MaterializeExec, MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
+    TaskVariantsExec, OBJECT_READ_ATTEMPTS,
 };
+pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
 pub use storage::{
     AttemptId, CommittedTask, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
     READ_CHUNK_BYTES, WRITE_CHUNK_BYTES,

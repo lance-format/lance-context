@@ -14,6 +14,9 @@ path = "src/main.rs"
 
 [features]
 lance-io-metrics = ["lance-context-core/lance-io-metrics"]
+# SQL_SCALES_FAULTS: inject faults into staged SQL execution, for fault
+# drills and tests. Never enable it in production builds.
+sql-fault-injection = []
 
 [dependencies]
 lance-context-merge = { version = "0.1.0", path = "../lance-context-merge" }

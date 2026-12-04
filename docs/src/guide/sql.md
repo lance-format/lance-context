@@ -73,6 +73,7 @@ coordinates its tasks across the ready members, and holds its results.
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
 | `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member. |
 | `SQL_SCALES_RETENTION_SECONDS` | `86400` | Intermediate outputs a staged query left behind (its owner stopped before removing them) are removed once this old; must exceed `SQL_MAX_TIMEOUT_MS`. |
+| `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed output is deleted) and `duplicate` (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
 A task can read anything the member's storage settings can open, so the worker
 endpoint must only be reachable from the pool's network (for example, a
@@ -107,12 +108,32 @@ slot or memory, the member stopped or could not be reached) runs again, on
 another member when there is one, up to `SQL_SCALES_TASK_ATTEMPTS` attempts;
 other failures, such as an invalid computation, fail the query at once, and
 retries never extend its deadline. Outputs of attempts that were not
-committed are never read. When the query ends, however it ends, its
-intermediate outputs are removed, and every member removes those older than
-`SQL_SCALES_RETENTION_SECONDS` that a stopped owner left behind. Stages run
-to completion before the next starts, so a staged query is slower than a
-streaming one, in exchange for surviving the loss of a member or a failed
-task. `auto` never selects `scales` yet.
+committed are never read, and a read of a committed output that fails for a
+passing reason (a storage timeout, say) is tried again where it stopped.
+
+When a committed output is lost or damaged (`intermediate_missing`: it was
+deleted, or no longer decodes), the owner recomputes it from its lineage: it
+finds the producer tasks whose committed outputs are gone, runs them again
+(and the tasks below them whose outputs are gone too), commits the
+producer stage's next generation, and runs the failed consumer tasks again.
+Consumer tasks that already read a recomputed task's old output keep their
+results only when the producer stage is reproducible, that is, running its
+tasks again writes the same rows to the same partitions: no volatile
+functions (`random()`, ...), limits, windows or order-dependent aggregates
+in it or below it (floating-point sums count as order-dependent). Otherwise
+they run again too, so no consumer combines two runs of one task. The owner's
+last stage verifies what it reads before it starts and can start again only
+before it returned rows; an output lost after that fails the query with
+`intermediate_missing`. Recomputations count against
+`SQL_SCALES_TASK_ATTEMPTS` like retries, and never extend the deadline.
+
+When the query ends, however it ends, its intermediate outputs are removed
+(and once more a few seconds later, for attempts that were still running),
+and every member removes those older than `SQL_SCALES_RETENTION_SECONDS`
+that a stopped owner left behind. Stages run to completion before the next
+starts, so a staged query is slower than a streaming one, in exchange for
+surviving the loss of a member, a failed task or lost intermediate outputs.
+`auto` never selects `scales` yet.
 
 **EXPLAIN.** `EXPLAIN` reads no data and runs on the node that receives it,
 but it is routed as the statement it explains would be (with the request's
@@ -123,8 +144,8 @@ distributed, a `distributed_plan` row showing each stage, its tasks and the
 fragments each task scans (for `scales`, under a `ScalesExec` line with the
 intermediate storage). `EXPLAIN ANALYZE` runs the statement in the chosen
 mode; when it streams, its plan includes the metrics of every stage, when it
-is staged, its `ScalesExec` line reports the attempts, retries and every
-stage's tasks, rows and bytes written, followed by the owner's stage reading
+is staged, its `ScalesExec` line reports the attempts, retries,
+recomputations and every stage's tasks, rows and bytes written, followed by the owner's stage reading
 the committed outputs with its metrics; its output ends with the `routing`
 row.
 
@@ -239,6 +260,7 @@ the query ran:
 | `execution_tasks` | Distributed tasks the query ran, on any pool member (for a staged query, every attempt). `0` for a query that ran on its owner alone. |
 | `remote_execution_tasks` | Those tasks that ran on members other than the owner. |
 | `task_retries` | Staged task attempts that failed and ran again; `0` for other modes. |
+| `recomputed_tasks` | Staged tasks that ran again because committed intermediate outputs were lost: the tasks that wrote them, and consumer tasks whose inputs changed; `0` for other modes. |
 | `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. `0` for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived. |
 | `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks`, the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew) and its `shuffle_bytes`. |
 
@@ -364,6 +386,7 @@ stages and their rows is in each query's `stats`, not in labels.
 | `sql_execution_tasks_total{placement}` | counter | Distributed tasks of the queries this node owns: `owner` (run here) or `remote`. |
 | `sql_shuffle_bytes_total` | counter | Bytes the stages of the queries this node owns read from each other over the network, or in staged (`scales`) execution wrote to the intermediate storage. |
 | `sql_task_retries_total` | counter | Staged task attempts of the queries this node owns that failed and ran again. |
+| `sql_task_recomputes_total` | counter | Staged tasks of the queries this node owns that ran again because committed intermediate outputs were lost. |
 | `sql_worker_tasks_total{outcome}` | counter | Tasks this node's worker was asked to run for any member's queries: `admitted` or `rejected` at `SQL_WORKER_MAX_TASKS`. |
 | `sql_worker_running_tasks` | gauge | Tasks this node's worker runs now. |
 | `sql_worker_refused_calls_total` | counter | Worker calls refused for lacking the pool secret. |

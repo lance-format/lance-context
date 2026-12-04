@@ -513,6 +513,10 @@ fn describe_metrics() {
         "Staged (scales) SQL task attempts of the queries this node owns that failed and ran again."
     );
     describe_counter!(
+        "sql_task_recomputes_total",
+        "Staged (scales) SQL tasks of the queries this node owns that ran again because committed intermediate outputs were lost."
+    );
+    describe_counter!(
         "sql_worker_tasks_total",
         "Distributed SQL tasks this node's worker was asked to run, for any pool member's queries. Label: outcome (admitted | rejected at the task limit)."
     );
