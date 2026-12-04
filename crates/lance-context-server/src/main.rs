@@ -8,6 +8,7 @@ mod error;
 mod legacy_merge;
 mod merge_execution;
 mod routes;
+mod sql;
 mod state;
 mod store_timing;
 mod sweeper;
@@ -31,6 +32,8 @@ async fn main() {
         .init();
 
     let config = ServerConfig::parse();
+    let sql_args = config.sql.clone();
+    let instance_id = config.resolved_instance_id();
     let body_idle_timeout = std::time::Duration::from_secs(config.request_body_idle_timeout_secs);
     let response_idle = std::time::Duration::from_secs(config.http_shutdown_response_idle_secs);
     let addr = format!("{}:{}", config.host, config.port);
@@ -48,6 +51,15 @@ async fn main() {
         Ok(state) => Arc::new(state),
         Err(e) => {
             tracing::error!("Failed to initialize server state: {:?}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // Opt-in SQL service; `None` (and no SQL routes) unless SQL_ENABLED.
+    let sql_service = match sql::start(&sql_args, &state, instance_id) {
+        Ok(service) => service,
+        Err(e) => {
+            tracing::error!("Failed to start the SQL service: {e}");
             std::process::exit(1);
         }
     };
@@ -85,24 +97,32 @@ async fn main() {
     #[cfg(feature = "lance-io-metrics")]
     lance_context_core::metrics::describe_lance_io_metrics();
 
-    let app = routes::router()
-        .with_state(state.clone())
-        .merge(lance_context_metrics::metrics_router(metrics_handle))
-        .layer(axum::middleware::from_fn_with_state(
-            body_idle_timeout,
-            body_timeout::guard_request_body,
-        ))
-        .layer(axum::middleware::from_fn(
-            lance_context_metrics::http_metrics_layer,
-        ))
-        .layer(TraceLayer::new_for_http());
+    let app = sql::mount(
+        routes::router().with_state(state.clone()),
+        sql_service.as_ref(),
+    )
+    .merge(lance_context_metrics::metrics_router(metrics_handle))
+    .layer(axum::middleware::from_fn_with_state(
+        body_idle_timeout,
+        body_timeout::guard_request_body,
+    ))
+    .layer(axum::middleware::from_fn(
+        lance_context_metrics::http_metrics_layer,
+    ))
+    .layer(TraceLayer::new_for_http());
 
     tracing::info!("Starting lance-context-server on {}", addr);
 
     let listener = TcpListener::bind(&addr).await.unwrap();
     let shutdown_state = state.clone();
+    let shutdown_sql = sql_service.clone();
     let result = drain::serve(listener, app, response_idle, async move {
         wait_for_shutdown_signal().await;
+        // Queries end with an explicit `shutting_down` error, so their result
+        // streams finish before the HTTP drain deadline.
+        if let Some(service) = &shutdown_sql {
+            service.shutdown();
+        }
         shutdown_state.merge_executions.begin_shutdown().await;
     })
     .await;

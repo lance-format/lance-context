@@ -268,6 +268,10 @@ pub struct ServerConfig {
     /// Which backend the store registries (rollout, generic, datagen) live in.
     #[command(flatten)]
     pub registry: lance_context_core::etcd::RegistryConfig,
+
+    /// Read-only SQL over the registered stores; off unless `SQL_ENABLED`.
+    #[command(flatten)]
+    pub sql: crate::sql::SqlArgs,
 }
 
 impl ServerConfig {
@@ -376,6 +380,39 @@ mod tests {
         assert_eq!(config.rollout_merge_memory_bytes, 3 * 1024 * 1024 * 1024);
         assert_eq!(config.rollout_flush_interval_secs, 30);
         assert_eq!(config.rollout_cleanup_interval_secs, 0);
+        assert!(!config.sql.sql_enabled, "SQL is opt-in");
+    }
+
+    #[test]
+    fn sql_flags_and_env_bindings() {
+        let command = ServerConfig::command();
+        let env = |id: &str| {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .and_then(|arg| arg.get_env())
+                .map(|env| env.to_string_lossy().to_string())
+        };
+        assert_eq!(env("sql_enabled").as_deref(), Some("SQL_ENABLED"));
+        assert_eq!(env("sql_node_id").as_deref(), Some("SQL_NODE_ID"));
+        assert_eq!(
+            env("sql_max_open_queries").as_deref(),
+            Some("SQL_MAX_OPEN_QUERIES")
+        );
+        let config = ServerConfig::try_parse_from([
+            "lance-context-server",
+            "--sql-enabled",
+            "--sql-node-id",
+            "node-a",
+            "--sql-json-max-rows",
+            "10",
+        ])
+        .unwrap();
+        assert!(config.sql.sql_enabled);
+        assert_eq!(config.sql.sql_node_id.as_deref(), Some("node-a"));
+        assert_eq!(config.sql.sql_json_max_rows, 10);
+        assert_eq!(config.sql.sql_catalog, "lance");
+        assert_eq!(config.sql.sql_default_schema, "generic");
     }
 
     #[test]
