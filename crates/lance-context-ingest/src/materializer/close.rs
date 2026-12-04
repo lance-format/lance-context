@@ -212,7 +212,47 @@ impl Publisher {
             },
             "previous": previous,
         });
-        let result = commit(&self.ingress.client, Command::RecoverClose(permit)).await;
+        let mut result = commit(&self.ingress.client, Command::RecoverClose(permit.clone())).await;
+        if matches!(
+            result,
+            Ok(Applied::Source(source::Reply::Rejected(source::Rejection::Pending)))
+        ) {
+            // The source pin was lost with the closure (or never landed): pin
+            // the exact catalog selection again (the WAL admits a forward gap
+            // after its last closure), then retry the recovery once.
+            let pinned: Result<()> = async {
+                let query::Value::Pin(Some(pin)) = query(
+                    &self.ingress,
+                    self.authority.group,
+                    query::Query::Pin {
+                        table: expected.table,
+                        transaction: expected.transaction,
+                        plan_index: expected.plan_index,
+                        source_group: expected.group,
+                    },
+                )
+                .await?
+                else {
+                    bail!("source pin authorization unavailable");
+                };
+                self.pin_source(*pin).await
+            }
+            .await;
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "operation": "source_closure_repin",
+                    "level": "WARN",
+                    "table": expected.table.to_string(),
+                    "group": expected.group,
+                    "plan_index": expected.plan_index,
+                    "result": match &pinned { Ok(()) => "pinned".to_string(), Err(e) => format!("error: {e:#}") },
+                })
+            );
+            if pinned.is_ok() {
+                result = commit(&self.ingress.client, Command::RecoverClose(permit)).await;
+            }
+        }
         eprintln!(
             "{}",
             serde_json::json!({

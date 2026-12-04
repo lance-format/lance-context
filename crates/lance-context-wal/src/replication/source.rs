@@ -259,12 +259,22 @@ pub enum Reply {
 }
 
 fn complete_prefix(state: &State, selection: &Selection, index: u64) -> bool {
+    selected_prefix(state, selection, index, false)
+}
+/// Like [`complete_prefix`], but also admits a forward gap after the last WAL
+/// closure (catalog checkpoint ahead of the WAL, e.g. a lost closure). Such a
+/// pin can only be closed through `closure::recover`, which logs the gap.
+fn gap_prefix(state: &State, selection: &Selection, index: u64) -> bool {
+    selected_prefix(state, selection, index, true)
+}
+fn selected_prefix(state: &State, selection: &Selection, index: u64, gap: bool) -> bool {
     let range = &selection.range;
     let previous = state
         .closed
         .get(&selection.table)
         .map(|c| c.permit.closure());
-    range.after == previous.map_or(0, |c| c.through)
+    let floor = previous.map_or(0, |c| c.through);
+    (range.after == floor || (gap && previous.is_some() && range.after > floor))
         && previous.is_none_or(|c| {
             selection.plan_index > c.plan_index && selection.read_version >= c.version
         })
@@ -308,7 +318,25 @@ fn pin(state: &mut State, permit: Permit, index: u64, limits: &Limits) -> Reply 
         };
     }
     if !complete_prefix(state, selection, index) {
-        return Reply::Rejected(Rejection::Prefix);
+        if !gap_prefix(state, selection, index) {
+            return Reply::Rejected(Rejection::Prefix);
+        }
+        let previous = state.closed.get(&selection.table).map(|c| c.permit.closure());
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "operation": "source_pin_gap_admitted",
+                "level": "WARN",
+                "table": selection.table.to_string(),
+                "group": selection.group,
+                "index": index,
+                "plan_index": selection.plan_index,
+                "after": selection.range.after,
+                "through": selection.range.through,
+                "previous_through": previous.map(|c| c.through),
+                "previous_plan_index": previous.map(|c| c.plan_index),
+            })
+        );
     }
     if state.pins.len() as u64 >= limits.max_tables.min(limits.max_active_plans) {
         return Reply::Rejected(Rejection::Capacity);
@@ -336,7 +364,7 @@ pub(super) fn validate_state(
             *table == pin.permit.selection.table
                 && pin.index > 0
                 && pin.index <= cut
-                && complete_prefix(state, pin.permit.selection(), pin.index),
+                && gap_prefix(state, pin.permit.selection(), pin.index),
             "invalid checkpoint source pin or prefix"
         );
     }
