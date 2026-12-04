@@ -4495,6 +4495,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "lance-context-tpch"
+version = "0.6.7"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "arrow-select",
+ "axum",
+ "chrono",
+ "clap",
+ "datafusion",
+ "futures",
+ "lance",
+ "lance-context-core",
+ "lance-context-query",
+ "lance-file",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tpchgen",
+]
+
+[[package]]
 name = "lance-context-wal"
 version = "0.6.7"
 dependencies = [
@@ -8729,6 +8754,12 @@ name = "tower-service"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
+
+[[package]]
+name = "tpchgen"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc60dc766636c350180e7df4f430673b6ebd95ad4bc2ce298315e6f9eac73bcc"
 
 [[package]]
 name = "tracing"
