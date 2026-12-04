@@ -79,16 +79,25 @@ impl Scope {
 
 /// Key of one row's primary-key values within a scope digest.
 pub fn key(scope: &[u8; 16], values: &[&str]) -> Key {
-    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    hasher.update(scope);
+    let mut buf = Vec::new();
+    key_into(&mut buf, scope, values)
+}
+
+/// `key` over a caller-owned scratch buffer. Hashes the same byte sequence
+/// with one-shot `xxh3_128`, which equals the streaming digest (XXH3 spec)
+/// but skips the 576-byte streaming state init per row and takes the
+/// short-input fast paths; the buffer is reused across a batch's rows.
+fn key_into(buf: &mut Vec<u8>, scope: &[u8; 16], values: &[&str]) -> Key {
+    buf.clear();
+    buf.extend_from_slice(scope);
     // Length-prefix each value: separator joins are ambiguous
     // (["a\0b","c"] vs ["a","b\0c"]).
-    hasher.update(&(values.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(values.len() as u64).to_le_bytes());
     for value in values {
-        hasher.update(&(value.len() as u64).to_le_bytes());
-        hasher.update(value.as_bytes());
+        buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        buf.extend_from_slice(value.as_bytes());
     }
-    hasher.digest128()
+    xxhash_rust::xxh3::xxh3_128(buf)
 }
 
 /// Keys in the requested row order, from the named UTF8 key columns.
@@ -110,11 +119,12 @@ fn batch_keys(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut values = Vec::with_capacity(arrays.len());
+    let mut buf = Vec::with_capacity(256);
     Ok(rows
         .map(|row| {
             values.clear();
             values.extend(arrays.iter().map(|array| array.value(row)));
-            key(scope, &values)
+            key_into(&mut buf, scope, &values)
         })
         .collect())
 }
