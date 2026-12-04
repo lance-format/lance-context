@@ -16,7 +16,11 @@ use lance_context_core::annotation_staging::{
 };
 use lance_context_wal::replication::publication::lance::ManagedManifest;
 use lance_context_wal::replication::source_read;
-use std::{collections::VecDeque, future::Future, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    sync::{Mutex, OnceLock},
+};
 use tokio::sync::watch;
 
 mod accepted;
@@ -95,6 +99,7 @@ pub enum ApplyBackpressure {
 const OWNER_FENCE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Shared {
+    published_fragment_observer: OnceLock<Box<dyn Fn(PublishedFragment) + Send + Sync>>,
     /// Last successful owner fence (quorum PublisherBinding check) and the
     /// single in-flight check for the commit-acknowledged append path.
     owner_fence: tokio::sync::Mutex<Option<std::time::Instant>>,
@@ -154,6 +159,16 @@ pub struct Service {
     body_lookup_parallelism: Option<crate::turn_ingestion::TurnLookupParallelism>,
     /// Maximum speculative full-body windows queued after the foreground.
     body_lookup_depth: usize,
+}
+
+/// One new data fragment in a confirmed native publication.
+#[derive(Clone, Copy, Debug)]
+pub struct PublishedFragment {
+    /// False for ordinary append publication. Index-only publications add no fragments.
+    pub maintenance: bool,
+    /// Sum of the data-file byte lengths recorded in the selected manifest.
+    /// Missing sizes, empty file lists and overflow are represented as None.
+    pub data_file_bytes: Option<u64>,
 }
 
 /// Default speculative full-body lookup windows per owner.
@@ -650,6 +665,7 @@ impl Service {
             body_lookup_parallelism: None,
             body_lookup_depth: DEFAULT_BODY_LOOKUP_DEPTH,
             shared: Arc::new(Shared {
+                published_fragment_observer: OnceLock::new(),
                 owner_fence: tokio::sync::Mutex::new(None),
                 owner_heartbeat: std::sync::atomic::AtomicBool::new(false),
                 narrow: storage.clone(),
@@ -1189,6 +1205,16 @@ impl Service {
     ) -> (lance_context_core::annotation_staging::Observation, bool) {
         let state = self.shared.staging.observation_with_manifest().await;
         (state, self.apply_backpressure().is_some())
+    }
+
+    /// Attach one best-effort observer to this owner. It runs after confirmation
+    /// for new publications and never replays loaded or recovered manifests.
+    /// The callback must be nonblocking.
+    pub fn observe_published_fragments(
+        &self,
+        observer: impl Fn(PublishedFragment) + Send + Sync + 'static,
+    ) {
+        let _ = self.shared.published_fragment_observer.set(Box::new(observer));
     }
 
     /// Explicit native index metadata inspection on a protected installed base.

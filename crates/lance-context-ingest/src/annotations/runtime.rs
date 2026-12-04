@@ -973,7 +973,8 @@ impl Publisher {
             .manifests
             .as_ref()
             .context("annotation manifests unavailable")?;
-        if !manifests.versions.contains_key(&target) {
+        let already_selected = manifests.versions.contains_key(&target);
+        if !already_selected {
             let predecessor = manifests
                 .versions
                 .get(&pending.plan.read_version)
@@ -1097,6 +1098,32 @@ impl Publisher {
                 }),
             )
             .await?;
+        if let Some(observe) = self
+            .service
+            .shared
+            .published_fragment_observer
+            .get()
+            .filter(|_| !already_selected)
+        {
+            // Lance append and compaction allocate IDs above the predecessor's
+            // maximum. A rewrite can reduce inventory while still adding files.
+            let previous_max = base.manifest().max_fragment_id.map(u64::from).or_else(|| {
+                base.manifest().fragments.iter().map(|fragment| fragment.id).max()
+            });
+            for fragment in selected.manifest().fragments.iter().filter(|fragment| {
+                previous_max.is_none_or(|previous| fragment.id > previous)
+            }) {
+                let data_file_bytes = (!fragment.files.is_empty()).then_some(()).and_then(|()| {
+                    fragment.files.iter().try_fold(0u64, |sum, file| {
+                        sum.checked_add(file.file_size_bytes.get()?.get())
+                    })
+                });
+                observe(PublishedFragment {
+                    maintenance: pending.plan.is_maintenance(),
+                    data_file_bytes,
+                });
+            }
+        }
         Ok(selected)
     }
 }
