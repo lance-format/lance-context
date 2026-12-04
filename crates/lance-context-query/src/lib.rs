@@ -19,8 +19,9 @@
 //! - [`sql`]: read-only statement validation and typed parameters.
 //! - [`engine`]: per-query sessions, planning and local execution.
 //! - [`service`]: the in-process `QueryService`: submission, admission,
-//!   execution backends and routing, deadlines, cancellation and
-//!   single-consumption results, on a dedicated query runtime.
+//!   routing between the `single` and `streaming` backends, deadlines,
+//!   cancellation and single-consumption results, on a dedicated query
+//!   runtime.
 //! - [`result`]: lossless JSON encoding of results.
 //! - [`resources`]: the node's shared query memory pool and spill budget.
 //! - [`http`]: the REST adapter (`/api/v1/sql`, `/api/v1/queries/...`).
