@@ -343,19 +343,44 @@ pub(super) fn recover(
     if old.is_none() && state.closed.len() as u64 >= limits.max_tables {
         return Ok(Reply::Rejected(Rejection::Capacity));
     }
-    let pin = state.pins.get(&c.table).cloned();
-    // Checkpoint validation requires through < pin_index < index.
-    let pin_index = match &pin {
-        Some(pin) if pin.index > c.through && pin.index < index => pin.index,
-        _ if c.through.saturating_add(1) < index => c.through + 1,
-        _ => return Ok(Reply::Rejected(Rejection::Prefix)),
+    // The pending source pin must be exactly this plan's selection: it is
+    // the only proof of which metadata in after..through may be retired.
+    let Some(pin) = state.pins.get(&c.table).cloned() else {
+        return Ok(Reply::Rejected(Rejection::Pending));
     };
-    let records: Vec<_> = state
+    let selection = pin.permit.selection();
+    if c.selection_digest != selection_digest(selection)?
+        || c.transaction != selection.transaction
+        || c.plan_index != selection.plan_index
+        || c.group != selection.group
+        || c.after != selection.range.after
+        || c.through != selection.range.through
+        || c.version != selection.read_version + 1
+        || !(pin.index > c.through && pin.index < index)
+    {
+        return Ok(Reply::Rejected(Rejection::Prefix));
+    }
+    let pin = Some(pin);
+    let pin_index = pin.as_ref().expect("pin").index;
+    // Gap (old.through, after]: the catalog selected `after` as this group's
+    // checkpoint, which it sets only from a prior AdvancePublication carrying a
+    // verified quorum ClosedProof through `after`. So that range was durably
+    // published and closed once; the WAL lost the closure, not the data's
+    // publication. Retire it, plus exactly the pinned records.
+    let floor = old.as_ref().map_or(0, |o| o.through);
+    let mut records: Vec<_> = state
         .accepted
-        .range(..=c.through)
+        .range(floor + 1..=c.after)
         .filter(|(_, meta)| meta.stream == c.table)
         .map(|(i, meta)| (*i, meta.clone()))
         .collect();
+    for (i, meta) in &selection.range.records {
+        ensure!(
+            state.accepted.get(i) == Some(meta),
+            "pinned source payload metadata missing"
+        );
+    }
+    records.extend(selection.range.records.iter().cloned());
     let in_range = records.iter().filter(|(i, _)| *i > c.after).count();
     let dropped_gap = records.len() - in_range;
     let selected = pin
@@ -391,8 +416,8 @@ pub(super) fn recover(
                 })
             }),
             "wal_records_retired": records.len(),
-            "wal_records_in_published_range": in_range,
-            "wal_records_dropped_unpublished": dropped_gap,
+            "wal_records_pinned": in_range,
+            "wal_records_gap_catalog_checkpointed": dropped_gap,
             "pin_selected_records": selected,
             "index_span_possibly_reapplied": reapplied,
         })
