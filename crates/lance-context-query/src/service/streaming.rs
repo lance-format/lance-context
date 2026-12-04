@@ -1,0 +1,259 @@
+//! Distributed execution with streaming exchanges (DataFusion Distributed).
+//!
+//! The backend distributes the ordinary physical plan the routing decision
+//! was made on: that plan is handed to DFD's planner as its input, DFD splits
+//! it into stages at shuffle and merge points, sizes each stage (Lance scans
+//! ask for tasks in proportion to their estimated bytes), and splits Lance
+//! leaves into per-task fragment assignments. Tasks are placed on the pool's
+//! ready members; the owner coordinates and reads its own tasks' output in
+//! process. A plan whose every stage fits one task runs as one task on the
+//! owner, and the decision reports that.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::execution::context::QueryPlanner;
+use datafusion::execution::{SessionState, SessionStateBuilder};
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion_distributed::{
+    CompressionType, DistributedExec, DistributedExt, NetworkBoundaryExt, SessionStateBuilderExt,
+};
+use url::Url;
+
+use super::routing::{Backend, DistributionInfo, ExecutionBackend, PlannedExecution, StageInfo};
+use crate::codec::LanceQueryCodec;
+use crate::distributed::{
+    lance_desired_task_count, lance_scale_up_leaf_node, LanceDistributedConfig, LanceSessionOptions,
+};
+use crate::engine::PreparedQuery;
+use crate::error::{ErrorCode, QueryError};
+use crate::pool::NodePool;
+use crate::worker::NodeWorker;
+
+/// Exchange compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Compression {
+    #[default]
+    Lz4,
+    Zstd,
+    None,
+}
+
+impl std::str::FromStr for Compression {
+    type Err = QueryError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "lz4" => Ok(Self::Lz4),
+            "zstd" => Ok(Self::Zstd),
+            "none" => Ok(Self::None),
+            other => Err(QueryError::invalid_request(format!(
+                "unknown exchange compression {other:?}; use lz4, zstd or none"
+            ))),
+        }
+    }
+}
+
+/// Settings of distributed streaming plans.
+#[derive(Debug, Clone)]
+pub struct StreamingConfig {
+    /// Tasks one stage may use; 0 means the number of ready pool members.
+    pub max_tasks_per_stage: usize,
+    /// Sizing of distributed Lance scans.
+    pub scan: LanceDistributedConfig,
+    pub compression: Compression,
+    /// Bytes a worker connection buffers before it stops pulling more
+    /// (a soft limit: one message larger than the budget is still admitted).
+    pub connection_buffer_bytes: usize,
+    /// Send the build side of small hash joins to every probe task instead
+    /// of shuffling both sides.
+    pub broadcast_joins: bool,
+}
+
+impl Default for StreamingConfig {
+    fn default() -> Self {
+        Self {
+            max_tasks_per_stage: 0,
+            scan: LanceDistributedConfig::default(),
+            compression: Compression::default(),
+            connection_buffer_bytes: 64 * 1024 * 1024,
+            broadcast_joins: true,
+        }
+    }
+}
+
+/// Returns the plan it was created with, so DFD distributes exactly the plan
+/// that was routed instead of planning the query again.
+struct FixedPlanner(Arc<dyn ExecutionPlan>);
+
+impl fmt::Debug for FixedPlanner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FixedPlanner")
+    }
+}
+
+#[async_trait]
+impl QueryPlanner for FixedPlanner {
+    async fn create_physical_plan(
+        &self,
+        _logical_plan: &LogicalPlan,
+        _session_state: &SessionState,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::clone(&self.0))
+    }
+}
+
+/// Distributed execution across the pool's ready members.
+pub struct StreamingBackend {
+    pool: Arc<NodePool>,
+    worker: NodeWorker,
+    self_url: Url,
+    codec: Arc<LanceQueryCodec>,
+    config: StreamingConfig,
+}
+
+impl fmt::Debug for StreamingBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingBackend")
+            .field("node", &self.pool.self_id())
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamingBackend {
+    /// `worker` is this node's worker, reachable by the other members at
+    /// `self_url`; the owner reads its own tasks' output from it in process.
+    pub fn new(
+        pool: Arc<NodePool>,
+        worker: NodeWorker,
+        self_url: Url,
+        codec: Arc<LanceQueryCodec>,
+        config: StreamingConfig,
+    ) -> Self {
+        Self {
+            pool,
+            worker,
+            self_url,
+            codec,
+            config,
+        }
+    }
+
+    fn state(&self, prepared: &PreparedQuery, query_id: &str) -> Result<SessionState, QueryError> {
+        let base = prepared.session().state();
+        let options = base.config().options();
+        let session = LanceSessionOptions {
+            time_zone: options
+                .execution
+                .time_zone
+                .clone()
+                .unwrap_or_else(|| LanceSessionOptions::default().time_zone),
+            query_id: query_id.to_string(),
+        };
+        let batch_size = options.execution.batch_size;
+        let compression = match self.config.compression {
+            Compression::Lz4 => Some(CompressionType::LZ4_FRAME),
+            Compression::Zstd => Some(CompressionType::ZSTD),
+            Compression::None => None,
+        };
+        let mut builder = SessionStateBuilder::new_from_existing(base)
+            .with_query_planner(Arc::new(FixedPlanner(Arc::clone(prepared.physical_plan()))))
+            .with_distributed_planner()
+            .with_distributed_worker_resolver(self.pool.resolver())
+            .with_distributed_channel_resolver(self.pool.channels())
+            .with_distributed_user_codec_arc(Arc::clone(&self.codec) as _)
+            .with_distributed_desired_task_count_handler(lance_desired_task_count)
+            .with_distributed_scale_up_leaf_node_handler(lance_scale_up_leaf_node)
+            .with_distributed_local_worker_context(self.worker.local_context(self.self_url.clone()))
+            .with_distributed_option_extension(session)
+            .with_distributed_max_tasks_per_stage(self.config.max_tasks_per_stage)?
+            .with_distributed_compression(compression)?
+            .with_distributed_worker_connection_buffer_budget_bytes(
+                self.config.connection_buffer_bytes,
+            )?
+            .with_distributed_broadcast_joins(self.config.broadcast_joins)?
+            // Worker stages produce batches of the coordinator's size.
+            .with_distributed_shuffle_batch_size(batch_size)?;
+        builder
+            .config()
+            .get_or_insert_default()
+            .options_mut()
+            .extensions
+            .insert(self.config.scan.clone());
+        Ok(builder.build())
+    }
+}
+
+#[async_trait]
+impl ExecutionBackend for StreamingBackend {
+    fn backend(&self) -> Backend {
+        Backend::Streaming
+    }
+
+    async fn plan(
+        &self,
+        prepared: &PreparedQuery,
+        query_id: &str,
+    ) -> Result<PlannedExecution, QueryError> {
+        let ready_workers = self.pool.ready_workers().len();
+        let state = self.state(prepared, query_id)?;
+        let plan = state
+            .query_planner()
+            .create_physical_plan(prepared.logical_plan(), &state)
+            .await
+            .map_err(|error| {
+                let error = QueryError::from(error);
+                if error.code == ErrorCode::Internal || error.code == ErrorCode::ExecutionFailed {
+                    QueryError::new(
+                        error.code,
+                        format!("distributed planning failed: {}", error.message),
+                    )
+                } else {
+                    error
+                }
+            })?;
+        let distribution = describe(&plan, ready_workers);
+        Ok(PlannedExecution::new(
+            plan,
+            state.task_ctx(),
+            Some(distribution),
+        ))
+    }
+}
+
+/// The stages and task counts of a distributed plan.
+pub fn describe(plan: &Arc<dyn ExecutionPlan>, ready_workers: usize) -> DistributionInfo {
+    let mut stages = BTreeMap::new();
+    let _ = plan.apply(|node| {
+        if let Some(boundary) = node.as_network_boundary() {
+            let stage = boundary.input_stage();
+            stages.insert(stage.num(), stage.task_count());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    DistributionInfo {
+        distributed: plan_is_distributed(plan),
+        stages: stages
+            .into_iter()
+            .map(|(stage, tasks)| StageInfo { stage, tasks })
+            .collect(),
+        ready_workers,
+    }
+}
+
+fn plan_is_distributed(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut found = false;
+    let _ = plan.apply(|node| {
+        if node.downcast_ref::<DistributedExec>().is_some() {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}

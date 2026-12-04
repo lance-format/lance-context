@@ -352,6 +352,13 @@ impl QueryEngine {
             .with_target_partitions(self.config.target_partitions)
             .with_batch_size(self.config.batch_size);
         config.options_mut().execution.time_zone = Some(self.config.time_zone.clone());
+        // Plan uncorrelated scalar subqueries as joins, as DataFusion
+        // Distributed requires, so the plan that is routed is also the plan a
+        // distributed backend can run.
+        config
+            .options_mut()
+            .optimizer
+            .enable_physical_uncorrelated_scalar_subquery = false;
         let catalogs = MemoryCatalogProviderList::new();
         catalogs.register_catalog(self.config.catalog.clone(), catalog);
         let mut state = SessionStateBuilder::new()

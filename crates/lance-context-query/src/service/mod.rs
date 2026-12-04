@@ -21,6 +21,7 @@ pub mod handle;
 pub mod id;
 pub mod routing;
 pub mod runtime;
+pub mod streaming;
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -38,13 +39,20 @@ pub use handle::{
 };
 pub use id::{new_instance_id, validate_node_id, QueryId};
 pub use routing::{
-    route, Backend, ExecutionBackend, ExecutionMode, RoutingDecision, SingleBackend,
+    route, Backend, Capacity, DistributionInfo, ExecutionBackend, ExecutionMode, PlannedExecution,
+    ReferenceBudget, RoutingDecision, RoutingEstimate, RoutingPolicy, SingleBackend, StageInfo,
 };
 pub use runtime::{AbortOnDrop, QueryRuntime};
+pub use streaming::{Compression, StreamingBackend, StreamingConfig};
 
+use crate::codec::LanceQueryCodec;
 use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
+use crate::pool::{MemberStatus, NodePool};
+use crate::worker::{NodeWorker, WorkerConfig, WorkerStats};
 use handle::{QueryHandle, QueryMeta, ResultReader};
+use tokio_util::sync::CancellationToken;
+use url::Url;
 
 pub(crate) use handle::BoundedRead;
 
@@ -81,6 +89,8 @@ pub struct ServiceConfig {
     pub finished_ttl: Duration,
     /// How often deadlines and idle timeouts are enforced.
     pub maintenance_interval: Duration,
+    /// How `auto` chooses a mode.
+    pub routing: RoutingPolicy,
 }
 
 impl ServiceConfig {
@@ -102,10 +112,12 @@ impl ServiceConfig {
             finished_capacity: 10_000,
             finished_ttl: Duration::from_secs(3600),
             maintenance_interval: Duration::from_millis(500),
+            routing: RoutingPolicy::default(),
         }
     }
 
-    fn validate(&self) -> Result<(), QueryError> {
+    /// Check the settings; services also check them when they start.
+    pub fn validate(&self) -> Result<(), QueryError> {
         validate_node_id(&self.node_id)?;
         let positive = [
             ("max_running_queries", self.max_running_queries),
@@ -134,8 +146,37 @@ impl ServiceConfig {
                 "result_idle_timeout and maintenance_interval must be positive",
             ));
         }
-        Ok(())
+        self.routing.validate()
     }
+}
+
+/// Makes a service a member of a query pool: it serves a worker endpoint for
+/// every member's distributed tasks and can run its own queries in streaming
+/// mode across the ready members.
+pub struct PoolSetup {
+    pub pool: Arc<NodePool>,
+    pub worker: WorkerConfig,
+    pub streaming: StreamingConfig,
+    /// The bound listener of this node's worker endpoint (the address of its
+    /// pool member entry).
+    pub listener: std::net::TcpListener,
+}
+
+/// Where a query's owner is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    /// This node.
+    Local,
+    /// Another pool member, reachable at its HTTP API.
+    Remote { node: String, http_url: Url },
+}
+
+struct Distribution {
+    pool: Arc<NodePool>,
+    worker: NodeWorker,
+    streaming: Arc<dyn ExecutionBackend>,
+    stop_worker: CancellationToken,
+    _tasks: Vec<AbortOnDrop<()>>,
 }
 
 /// A query to submit.
@@ -165,7 +206,7 @@ struct Inner {
     config: ServiceConfig,
     instance: String,
     single: Arc<dyn ExecutionBackend>,
-    streaming: Option<Arc<dyn ExecutionBackend>>,
+    distribution: Option<Distribution>,
     registry: Mutex<Registry>,
     open: Arc<Semaphore>,
     admission: Arc<Semaphore>,
@@ -204,17 +245,31 @@ impl QueryService {
         runtime: QueryRuntime,
         config: ServiceConfig,
     ) -> Result<Self, QueryError> {
-        Self::with_backends(engine, runtime, config, None)
+        Self::build(engine, runtime, config, None)
     }
 
-    /// Create the service with a distributed streaming backend.
-    pub fn with_backends(
+    /// Create the service as a member of a query pool. The worker endpoint
+    /// and the probe of the other members run on the query runtime.
+    pub fn with_pool(
         engine: QueryEngine,
         runtime: QueryRuntime,
         config: ServiceConfig,
-        streaming: Option<Arc<dyn ExecutionBackend>>,
+        setup: PoolSetup,
+    ) -> Result<Self, QueryError> {
+        Self::build(engine, runtime, config, Some(setup))
+    }
+
+    fn build(
+        engine: QueryEngine,
+        runtime: QueryRuntime,
+        config: ServiceConfig,
+        setup: Option<PoolSetup>,
     ) -> Result<Self, QueryError> {
         config.validate()?;
+        let distribution = match setup {
+            None => None,
+            Some(setup) => Some(start_distribution(&engine, &runtime, &config, setup)?),
+        };
         let finished = lru::LruCache::new(
             NonZeroUsize::new(config.finished_capacity).unwrap_or(NonZeroUsize::MIN),
         );
@@ -222,7 +277,7 @@ impl QueryService {
             engine,
             instance: new_instance_id(),
             single: Arc::new(SingleBackend),
-            streaming,
+            distribution,
             registry: Mutex::new(Registry {
                 live: HashMap::new(),
                 finished,
@@ -263,6 +318,53 @@ impl QueryService {
     /// This process instance's id; it changes on every start.
     pub fn instance_id(&self) -> &str {
         &self.inner.instance
+    }
+
+    /// The query pool, when this node is a member of one.
+    pub fn pool(&self) -> Option<&Arc<NodePool>> {
+        self.inner.distribution.as_ref().map(|d| &d.pool)
+    }
+
+    /// Every pool member's last probe; empty without a pool.
+    pub fn pool_status(&self) -> Vec<MemberStatus> {
+        self.pool().map(|pool| pool.status()).unwrap_or_default()
+    }
+
+    /// Distributed tasks this node is running for any member's queries.
+    pub fn running_tasks(&self) -> usize {
+        self.inner
+            .distribution
+            .as_ref()
+            .map_or(0, |d| d.worker.running_tasks())
+    }
+
+    /// This node's worker endpoint activity; `None` without a pool.
+    pub fn worker_stats(&self) -> Option<WorkerStats> {
+        self.inner.distribution.as_ref().map(|d| d.worker.stats())
+    }
+
+    /// Which node owns query `id`. Fails for malformed ids and for nodes that
+    /// are not members of this node's pool.
+    pub fn owner(&self, id: &str) -> Result<Owner, QueryError> {
+        let id = QueryId::parse(id)?;
+        if id.node() == self.inner.config.node_id {
+            return Ok(Owner::Local);
+        }
+        match self.pool().and_then(|pool| pool.member(id.node())) {
+            Some(member) => Ok(Owner::Remote {
+                node: member.node_id.clone(),
+                http_url: member.http_url.clone(),
+            }),
+            None => Err(QueryError::new(
+                ErrorCode::OwnerUnreachable,
+                format!(
+                    "query {id} is owned by node {:?}, which is not a member of this node's \
+                     ({:?}) query pool",
+                    id.node(),
+                    self.inner.config.node_id
+                ),
+            )),
+        }
     }
 
     /// Validate, bind, plan and start a query.
@@ -326,14 +428,18 @@ impl QueryService {
             QueryError::new(ErrorCode::Internal, format!("planning failed: {error}"))
         })??;
         drop(planning);
-        let planning_time = submitted.elapsed();
 
-        let routing = route(request.execution, &prepared, inner.streaming.is_some())?;
+        let capacity = Capacity {
+            streaming: inner.distribution.is_some(),
+            ready_workers: self.pool().map_or(0, |pool| pool.ready_workers().len()),
+        };
+        let mut routing = route(request.execution, &prepared, capacity, &config.routing)?;
         let backend = match routing.mode {
             Backend::Single => Arc::clone(&inner.single),
             Backend::Streaming => inner
-                .streaming
-                .clone()
+                .distribution
+                .as_ref()
+                .map(|d| Arc::clone(&d.streaming))
                 .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no streaming backend"))?,
             Backend::Scales => {
                 return Err(QueryError::new(
@@ -342,6 +448,12 @@ impl QueryService {
                 ))
             }
         };
+        let id = QueryId::new(&config.node_id, &inner.instance);
+        let planned = tokio::time::timeout_at(deadline, backend.plan(&prepared, &id.to_string()))
+            .await
+            .map_err(|_| deadline_error())??;
+        routing.distribution = planned.distribution().cloned();
+        let planning_time = submitted.elapsed();
         let admitted = Arc::clone(&inner.admission)
             .try_acquire_owned()
             .map_err(|_| {
@@ -357,7 +469,7 @@ impl QueryService {
 
         let (tx, rx) = mpsc::channel(config.result_buffer_batches);
         let meta = QueryMeta {
-            id: QueryId::new(&config.node_id, &inner.instance),
+            id,
             kind: prepared.kind(),
             schema: prepared.schema(),
             bindings: prepared.bindings().to_vec(),
@@ -386,7 +498,7 @@ impl QueryService {
         inner.runtime.spawn(produce(
             handle,
             prepared,
-            backend,
+            planned,
             tx,
             Arc::clone(&inner.slots),
             admitted,
@@ -491,6 +603,12 @@ impl QueryService {
         }
         inner.slots.close();
         inner.planning.close();
+        // The worker endpoint stops accepting connections and tasks; tasks
+        // already running for other members' queries continue until the
+        // process exits.
+        if let Some(distribution) = &inner.distribution {
+            distribution.stop_worker.cancel();
+        }
     }
 
     /// Run deadline and idle-timeout enforcement and reclamation now.
@@ -514,6 +632,72 @@ impl QueryService {
 
 fn shutting_down() -> QueryError {
     QueryError::new(ErrorCode::ShuttingDown, "the node is shutting down")
+}
+
+/// Start this node's worker endpoint and the probe of the pool members.
+fn start_distribution(
+    engine: &QueryEngine,
+    runtime: &QueryRuntime,
+    config: &ServiceConfig,
+    setup: PoolSetup,
+) -> Result<Distribution, QueryError> {
+    let PoolSetup {
+        pool,
+        worker,
+        streaming,
+        listener,
+    } = setup;
+    if pool.self_id() != config.node_id {
+        return Err(QueryError::invalid_request(format!(
+            "the pool is configured for node {:?}, this service is node {:?}",
+            pool.self_id(),
+            config.node_id
+        )));
+    }
+    let self_url = pool.self_member().worker_url.clone();
+    let worker = NodeWorker::new(engine, Some(pool.channels()), worker)?;
+    listener.set_nonblocking(true).map_err(|error| {
+        QueryError::new(
+            ErrorCode::Internal,
+            format!("cannot use the worker listener: {error}"),
+        )
+    })?;
+    let stop_worker = CancellationToken::new();
+    let serve = {
+        let worker = worker.clone();
+        let stop = stop_worker.clone();
+        async move {
+            let listener = match tokio::net::TcpListener::from_std(listener) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    tracing::error!(%error, "cannot serve the query worker endpoint");
+                    return;
+                }
+            };
+            if let Err(error) = worker.serve(listener, stop.cancelled_owned()).await {
+                tracing::error!(error = %error.message, "the query worker endpoint stopped");
+            }
+        }
+    };
+    let tasks = vec![
+        runtime.spawn_scoped(serve),
+        runtime.spawn_scoped(pool.probe_forever()),
+    ];
+    let codec = Arc::new(LanceQueryCodec::new(Arc::clone(engine.opener())));
+    let streaming = Arc::new(StreamingBackend::new(
+        Arc::clone(&pool),
+        worker.clone(),
+        self_url,
+        codec,
+        streaming,
+    ));
+    Ok(Distribution {
+        pool,
+        worker,
+        streaming,
+        stop_worker,
+        _tasks: tasks,
+    })
 }
 
 /// The error a results request gets for a query that already finished.
@@ -623,24 +807,24 @@ async fn maintain(inner: Weak<Inner>, interval: Duration) {
 async fn produce(
     handle: Arc<QueryHandle>,
     prepared: PreparedQuery,
-    backend: Arc<dyn ExecutionBackend>,
+    planned: PlannedExecution,
     tx: mpsc::Sender<RecordBatch>,
     slots: Arc<Semaphore>,
     admitted: OwnedSemaphorePermit,
 ) {
-    let result = execute(&handle, &prepared, backend.as_ref(), &tx, slots).await;
+    let result = execute(&handle, &planned, &tx, slots).await;
     // Record the outcome before closing the channel: a reader that sees the
     // channel closed reads the outcome next.
     handle.finish_execution(result);
     drop(tx);
+    drop(planned);
     drop(prepared);
     drop(admitted);
 }
 
 async fn execute(
     handle: &QueryHandle,
-    prepared: &PreparedQuery,
-    backend: &dyn ExecutionBackend,
+    planned: &PlannedExecution,
     tx: &mpsc::Sender<RecordBatch>,
     slots: Arc<Semaphore>,
 ) -> Result<(), QueryError> {
@@ -656,7 +840,7 @@ async fn execute(
     }
     // The stream is declared after the slot, so it is dropped (stopping every
     // scan and exchange) before the slot is released.
-    let mut stream = backend.execute(prepared)?;
+    let mut stream = planned.execute()?;
     loop {
         let next = tokio::select! {
             biased;
