@@ -142,13 +142,15 @@ pub enum Command {
     Pin(source::Permit),
     Close(source::ClosurePermit),
     Producer(producer::Command),
+    /// Forced catalog-authorized closure; see `source::closure::recover`.
+    RecoverClose(source::ClosurePermit),
 }
 impl Command {
     fn group(&self, catalog: u64) -> u64 {
         match self {
             Self::Append { group, .. } => *group,
             Self::Pin(p) => p.selection().group,
-            Self::Close(p) => p.closure().group,
+            Self::Close(p) | Self::RecoverClose(p) => p.closure().group,
             Self::Producer(p) => p.group,
             _ => catalog,
         }
@@ -167,6 +169,7 @@ impl Command {
             Self::Pin(p) => node.pin_source(token, p),
             Self::Close(p) => node.close_source(token, p),
             Self::Producer(p) => node.producer_command(token, p),
+            Self::RecoverClose(p) => node.recover_source_closure(token, p),
         }
     }
 }

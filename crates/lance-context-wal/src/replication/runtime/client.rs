@@ -212,6 +212,7 @@ impl WireRequest {
                     Command::Pin(_) => "pin",
                     Command::Close(_) => "close",
                     Command::Producer(_) => "producer",
+                    Command::RecoverClose(_) => "recover_close",
                 },
             ),
             Self::Query { group, query } => (

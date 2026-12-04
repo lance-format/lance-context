@@ -13,7 +13,7 @@ runtime = ["replication", "dep:tokio", "tokio/sync", "tokio/rt"]
 # Real Lance materialization/recovery qualification; normal WAL replicas do not link Lance.
 lance-integration = ["replication", "ipc", "arrow-contract", "dep:lance", "dep:lance-index", "dep:lance-table", "dep:lance-io", "dep:object_store", "dep:async-trait", "dep:futures", "dep:serde_json", "dep:prost"]
 client-journal = ["dep:anyhow", "dep:raft-engine", "raft-engine/internals", "dep:bytes", "dep:serde", "dep:serde_json", "dep:tokio", "tokio/sync"]
-replication = ["raft-log", "record", "contract", "dep:bincode", "dep:slog", "dep:ring", "uuid/v4", "serde/rc"]
+replication = ["raft-log", "record", "contract", "dep:bincode", "dep:slog", "dep:ring", "dep:serde_json", "uuid/v4", "serde/rc"]
 raft-log = ["placement", "admission", "dep:raft", "dep:raft-engine", "raft-engine/internals", "dep:raft-proto", "dep:protobuf"]
 vectored-io = ["dep:bytes", "dep:tokio"]
 runner = ["dep:anyhow", "dep:clap", "dep:libc", "dep:serde", "dep:serde_json", "dep:sha2"]

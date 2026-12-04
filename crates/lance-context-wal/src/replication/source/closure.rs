@@ -186,6 +186,20 @@ impl ClosurePermit {
         batch.meta.kind = RecordKind::Source;
         Ok(batch)
     }
+    /// Same catalog-signed permit, submitted as a forced closure. See [`recover`].
+    pub(in crate::replication) fn recover_batch(self, layout: &Layout, limits: &Limits) -> Result<Batch> {
+        self.verify(layout, limits, self.closure.group)?;
+        let c = &self.closure;
+        let mut batch = Batch::new(
+            c.table,
+            0,
+            c.transaction,
+            c.plan_index,
+            Bytes::from(codec(MAX_BYTES).serialize(&Command::Recover(self))?),
+        );
+        batch.meta.kind = RecordKind::Source;
+        Ok(batch)
+    }
 }
 
 /// Bounded by registered tables, not active pin slots. The signed statement is
@@ -255,7 +269,14 @@ pub(super) fn apply(
         }),
     );
     let pin = state.pins.remove(&table).expect("verified source pin");
-    for (i, meta) in &pin.permit.selection().range.records {
+    let retire: Vec<_> = pin.permit.selection().range.records.clone();
+    retire_records(state, retire);
+    // Latest producer receipts survive even if their payload has been retired.
+    Ok(Reply::Closed { index })
+}
+
+fn retire_records(state: &mut State, records: Vec<(u64, BatchMeta)>) {
+    for (i, meta) in &records {
         state.retired.insert(
             (meta.stream, meta.bucket, meta.producer),
             state::Retired {
@@ -283,7 +304,109 @@ pub(super) fn apply(
         state.producers.remove(&key);
         state.retired.remove(&key);
     }
-    // Latest producer receipts survive even if their payload has been retired.
+}
+
+/// Last-resort closure for a catalog-confirmed publication whose exact
+/// closure keeps failing the prefix checks in [`apply`]. The permit is the
+/// same catalog-signed statement (verified on decode and here): the catalog
+/// has durably published `after..through` at `version`. It is accepted
+/// without prefix continuity, version monotonicity, incarnation equality or
+/// an exact matching pin, so the owner can advance with the unchanged
+/// `AdvancePublication` and stop stalling.
+///
+/// Effects: any pin for the table is dropped; every accepted record of this
+/// table with index <= `through` is retired. Records in the gap between the
+/// previous WAL closure and `after` (if the catalog is ahead of the WAL) are
+/// dropped without publication; if the catalog is behind, the overlap was
+/// already published once and is re-applied (history dedup drops it). Every
+/// call logs a WARN line with the counts so the ranges can be repaired.
+///
+/// Determinism: only reads replicated state; the log line is a side effect.
+/// Still rejected: stale plans (`Closed`), and the impossible
+/// `pin_index` slot (`Prefix`, retried with a later index).
+pub(super) fn recover(
+    state: &mut State,
+    permit: ClosurePermit,
+    index: u64,
+    limits: &Limits,
+) -> Result<Reply> {
+    let c = permit.closure.clone();
+    let old = state.closed.get(&c.table).map(|o| o.permit.closure.clone());
+    if let Some(old) = &old {
+        if old == &c {
+            return Ok(Reply::Closed { index: state.closed[&c.table].index });
+        }
+        if c.plan_index <= old.plan_index {
+            return Ok(Reply::Rejected(Rejection::Closed));
+        }
+    }
+    if old.is_none() && state.closed.len() as u64 >= limits.max_tables {
+        return Ok(Reply::Rejected(Rejection::Capacity));
+    }
+    let pin = state.pins.get(&c.table).cloned();
+    // Checkpoint validation requires through < pin_index < index.
+    let pin_index = match &pin {
+        Some(pin) if pin.index > c.through && pin.index < index => pin.index,
+        _ if c.through.saturating_add(1) < index => c.through + 1,
+        _ => return Ok(Reply::Rejected(Rejection::Prefix)),
+    };
+    let records: Vec<_> = state
+        .accepted
+        .range(..=c.through)
+        .filter(|(_, meta)| meta.stream == c.table)
+        .map(|(i, meta)| (*i, meta.clone()))
+        .collect();
+    let in_range = records.iter().filter(|(i, _)| *i > c.after).count();
+    let dropped_gap = records.len() - in_range;
+    let selected = pin
+        .as_ref()
+        .map(|p| p.permit.selection().range.records.len());
+    let reapplied = old.as_ref().map_or(0, |o| o.through.saturating_sub(c.after).min(c.through - c.after));
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "operation": "source_closure_recovered",
+            "level": "WARN",
+            "table": c.table.to_string(),
+            "group": c.group,
+            "index": index,
+            "expected": {
+                "plan_index": c.plan_index, "transaction": c.transaction.to_string(),
+                "after": c.after, "through": c.through, "version": c.version,
+                "incarnation": c.incarnation.to_string(),
+                "published_index": c.published_index,
+            },
+            "previous": old.as_ref().map(|o| serde_json::json!({
+                "plan_index": o.plan_index, "transaction": o.transaction.to_string(),
+                "after": o.after, "through": o.through, "version": o.version,
+                "incarnation": o.incarnation.to_string(),
+                "published_index": o.published_index,
+            })),
+            "pin": pin.as_ref().map(|p| {
+                let s = p.permit.selection();
+                serde_json::json!({
+                    "index": p.index, "plan_index": s.plan_index,
+                    "after": s.range.after, "through": s.range.through,
+                    "read_version": s.read_version, "records": s.range.records.len(),
+                })
+            }),
+            "wal_records_retired": records.len(),
+            "wal_records_in_published_range": in_range,
+            "wal_records_dropped_unpublished": dropped_gap,
+            "pin_selected_records": selected,
+            "index_span_possibly_reapplied": reapplied,
+        })
+    );
+    state.pins.remove(&c.table);
+    state.closed.insert(
+        c.table,
+        Arc::new(Closed {
+            index,
+            pin_index,
+            permit,
+        }),
+    );
+    retire_records(state, records);
     Ok(Reply::Closed { index })
 }
 

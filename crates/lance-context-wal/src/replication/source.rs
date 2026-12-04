@@ -195,6 +195,9 @@ impl Permit {
 pub(super) enum Command {
     Pin(Permit),
     Close(ClosurePermit),
+    /// Appended variant: old binaries cannot decode it, so every voter of a
+    /// group must run this binary before an owner may submit it.
+    Recover(ClosurePermit),
 }
 pub(super) fn decode(bytes: &[u8]) -> Result<Command> {
     ensure!(bytes.len() <= MAX_BYTES, "oversized source pin command");
@@ -219,7 +222,7 @@ pub(super) fn validate_record(
             let s = permit.selection();
             (s.table, s.transaction, s.plan_index)
         }
-        Command::Close(permit) => {
+        Command::Close(permit) | Command::Recover(permit) => {
             permit.verify(layout, limits, group)?;
             let c = permit.closure();
             (c.table, c.transaction, c.plan_index)
@@ -285,6 +288,7 @@ pub(super) fn apply(
     match command {
         Command::Pin(permit) => Ok(pin(state, permit, index, limits)),
         Command::Close(permit) => closure::apply(state, permit, index, limits),
+        Command::Recover(permit) => closure::recover(state, permit, index, limits),
     }
 }
 fn pin(state: &mut State, permit: Permit, index: u64, limits: &Limits) -> Reply {

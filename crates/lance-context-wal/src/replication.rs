@@ -797,6 +797,18 @@ impl Node {
         self.propose(group, request, batch)
     }
 
+    /// Forced closure of a catalog-confirmed publication whose exact closure
+    /// is repeatedly rejected as `Prefix`. Logs every recovery as WARN.
+    pub fn recover_source_closure(
+        &mut self,
+        request: u64,
+        permit: source::ClosurePermit,
+    ) -> Result<()> {
+        let group = permit.closure().group;
+        let batch = permit.recover_batch(&self.layout, &self.limits)?;
+        self.propose(group, request, batch)
+    }
+
     /// Local applied view, not a quorum read or proof that an owner is current.
     pub fn publisher(&self, table: Uuid) -> Result<Option<&publication::Table>> {
         self.healthy()?;
