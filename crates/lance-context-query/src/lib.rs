@@ -17,6 +17,8 @@
 //! - [`catalog`]: the SQL catalog over the store registries, with
 //!   query-scoped version bindings.
 //! - [`sql`]: read-only statement validation and typed parameters.
+//! - [`cost`]: estimates of what plan nodes produce, which the optimizer
+//!   chooses join build sides from.
 //! - [`engine`]: per-query sessions, planning and local execution.
 //! - [`service`]: the in-process `QueryService`: submission, admission,
 //!   routing between the `single` and `streaming` backends, deadlines,
@@ -30,6 +32,7 @@
 
 pub mod catalog;
 pub mod codec;
+pub mod cost;
 pub mod distributed;
 pub mod engine;
 pub mod error;

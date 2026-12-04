@@ -44,6 +44,10 @@ pub struct EngineConfig {
     /// Maximum parser recursion depth.
     pub sql_recursion_limit: usize,
     pub scan: ScanConfig,
+    /// Give DataFusion's optimizer the estimates of [`crate::cost`] for
+    /// every plan node, so it builds hash tables on the smaller side of a
+    /// join; otherwise only Lance scans report statistics.
+    pub cost_based_joins: bool,
 }
 
 impl Default for EngineConfig {
@@ -59,6 +63,7 @@ impl Default for EngineConfig {
             sql_dialect: "generic".to_string(),
             sql_recursion_limit: 50,
             scan: ScanConfig::default(),
+            cost_based_joins: true,
         }
     }
 }
@@ -391,14 +396,20 @@ impl QueryEngine {
             .options_mut()
             .optimizer
             .enable_physical_uncorrelated_scalar_subquery = false;
+        if self.config.cost_based_joins {
+            config.options_mut().optimizer.use_statistics_registry = true;
+        }
         let catalogs = MemoryCatalogProviderList::new();
         catalogs.register_catalog(self.config.catalog.clone(), catalog);
-        let mut state = SessionStateBuilder::new()
+        let mut builder = SessionStateBuilder::new()
             .with_config(config)
             .with_runtime_env(Arc::clone(&self.runtime))
             .with_catalog_list(Arc::new(catalogs))
-            .with_default_features()
-            .build();
+            .with_default_features();
+        if self.config.cost_based_joins {
+            builder = builder.with_statistics_registry(crate::cost::statistics_registry());
+        }
+        let mut state = builder.build();
         // Fix the query start time so `now()` and related functions fold to
         // one constant during planning, as `SessionContext::state` would.
         state.mark_start_execution();

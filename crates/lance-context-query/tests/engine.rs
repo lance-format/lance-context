@@ -624,3 +624,94 @@ async fn the_session_time_zone_is_configured() {
         vec![r#"Timestamp(ns, "+08:00")"#]
     );
 }
+
+/// The side of the semi join below `plan` that DataFusion builds its hash
+/// table on (a hash join's left input): `"aggregate"` when it is the
+/// grouped subquery, `"join"` when it is the other join's output.
+fn semi_join_build_side(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> &'static str {
+    use datafusion::common::JoinType;
+    use datafusion::physical_plan::aggregates::AggregateExec;
+    use datafusion::physical_plan::joins::HashJoinExec;
+    let mut side = "none";
+    plan.apply(|node| {
+        let Some(join) = node.downcast_ref::<HashJoinExec>() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        if !matches!(join.join_type(), JoinType::LeftSemi | JoinType::RightSemi) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        let mut contains_join = false;
+        let mut contains_aggregate = false;
+        join.left().apply(|below| {
+            contains_join |= below.downcast_ref::<HashJoinExec>().is_some();
+            contains_aggregate |= below.downcast_ref::<AggregateExec>().is_some();
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        side = match (contains_join, contains_aggregate) {
+            (true, false) => "join",
+            (false, true) => "aggregate",
+            _ => "mixed",
+        };
+        Ok(TreeNodeRecursion::Stop)
+    })
+    .unwrap();
+    side
+}
+
+/// The optimizer builds hash tables on the side of a join estimated to be
+/// smaller, also when that side is another join or an aggregation (which
+/// report no statistics of their own), and the results stay the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joins_build_on_the_side_estimated_smaller() {
+    let fixture = Fixture::new().await;
+    let reference = common::reference_context("t");
+    // A join's output semi-joined to a small grouped subquery (the shape of
+    // TPC-H Q18).
+    let sql = "SELECT t.k, count(*) AS n FROM t JOIN dim ON t.k = dim.k \
+               WHERE t.id IN (SELECT id FROM t GROUP BY id HAVING max(v) > 700) \
+               GROUP BY t.k";
+    let expected =
+        common::row_multiset(&reference.sql(sql).await.unwrap().collect().await.unwrap());
+
+    let estimated = fixture.engine_with(EngineConfig::default(), false);
+    let prepared = estimated.prepare(&request(sql)).await.unwrap();
+    println!(
+        "with estimates:\n{}",
+        datafusion::physical_plan::displayable(prepared.physical_plan().as_ref()).indent(true)
+    );
+    assert_eq!(semi_join_build_side(prepared.physical_plan()), "aggregate");
+    let mut actual = common::rendered_rows(&collect(&prepared).await.unwrap());
+    actual.sort();
+    assert_eq!(actual, expected);
+
+    let plain = fixture.engine_with(
+        EngineConfig {
+            cost_based_joins: false,
+            ..Default::default()
+        },
+        false,
+    );
+    let prepared = plain.prepare(&request(sql)).await.unwrap();
+    println!(
+        "without estimates:\n{}",
+        datafusion::physical_plan::displayable(prepared.physical_plan().as_ref()).indent(true)
+    );
+    assert_eq!(semi_join_build_side(prepared.physical_plan()), "join");
+    let mut actual = common::rendered_rows(&collect(&prepared).await.unwrap());
+    actual.sort();
+    assert_eq!(actual, expected);
+
+    // The estimates themselves: scans are exact, the rest is marked guessed.
+    let estimates = lance_context_query::cost::estimate_plan(prepared.physical_plan());
+    for (node, estimate) in &estimates {
+        if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+            if scan.spec().filter.is_none() {
+                assert!(estimate.basis.is_exact(), "{estimate:?}");
+                assert_eq!(estimate.sigma, 0.0);
+            }
+        }
+    }
+    let (_, root) = &estimates[0];
+    assert!(!root.basis.is_exact(), "{root:?}");
+    assert!(root.rows >= 1.0, "{root:?}");
+}
