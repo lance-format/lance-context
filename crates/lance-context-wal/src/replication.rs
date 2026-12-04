@@ -98,6 +98,21 @@ pub struct Limits {
     /// the historical default (100,000).
     #[serde(default)]
     pub bound_max_records: Option<u64>,
+    /// Early backpressure: refuse NEW producer data proposals for a group once
+    /// its accepted-but-unretired payload (bytes held by the WAL until source
+    /// closure retires them) plus the incoming body would exceed this value.
+    /// `None` or `Some(0)` means unlimited (historical behavior).
+    ///
+    /// Not part of the persisted policy identity: `identity()` serializes an
+    /// explicit field list that never includes it, and it is skipped when
+    /// `None`, so existing logs, checkpoint bindings and signed permits keep
+    /// their policy hash. The check runs only on the leader BEFORE proposal
+    /// (`Node::propose`), against its applied replicated state; it never
+    /// changes how a committed entry applies, so replay and voters with a
+    /// different value stay deterministic. Source pin/close/recover, producer
+    /// and publication control records are never refused by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retained_payload_bytes: Option<u64>,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -117,13 +132,20 @@ impl Default for Limits {
             producer_slots: 0,
             bound_max_plan_source_bytes: None,
             bound_max_records: None,
+            max_retained_payload_bytes: None,
         }
     }
 }
+/// Default for `max_retained_payload_bytes` when a service config omits it.
+pub const DEFAULT_MAX_RETAINED_PAYLOAD_BYTES: u64 = 32 << 30;
 /// Historical values of the capacity limits that existing logs were bound with.
 const LEGACY_PLAN_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const LEGACY_MAX_RECORDS: u64 = 100_000;
 impl Limits {
+    /// Effective early-backpressure bound; zero disables it.
+    pub fn retained_payload_limit(&self) -> Option<u64> {
+        self.max_retained_payload_bytes.filter(|&n| n > 0)
+    }
     /// Capacity values serialized into the persisted identity/policy hash.
     /// The live values may be raised above these without changing identity,
     /// so existing logs, checkpoint bindings, pins, proofs and closures keep
@@ -259,12 +281,16 @@ pub enum Outcome {
 pub(crate) enum ProposalRejection {
     NotLeader,
     PendingCapacity,
+    /// Unretired accepted payload would exceed `max_retained_payload_bytes`.
+    /// Refused before proposal, so the append was never submitted.
+    RetainedPayload,
 }
 impl std::fmt::Display for ProposalRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NotLeader => "not leader",
             Self::PendingCapacity => "pending proposal capacity",
+            Self::RetainedPayload => "retained WAL payload limit",
         })
     }
 }
@@ -295,6 +321,15 @@ pub struct Status {
     pub producers: usize,
     pub pending: usize,
     pub pending_reads: usize,
+}
+
+/// Local per-group retention sizes; observation only.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Retention {
+    pub accepted_payload_bytes: u64,
+    pub retained_payload_limit: Option<u64>,
+    pub installed_state_bytes: u64,
+    pub installed_pack_bytes: u64,
 }
 
 /// A bounded local view captured together with its next cursor. Preserve the
@@ -636,6 +671,20 @@ impl Node {
         })
     }
 
+    /// Local retention sizes: unretired accepted payload in applied state and
+    /// the installed checkpoint image's file lengths.
+    pub fn retention(&self, group: u64) -> Result<Retention> {
+        self.healthy()?;
+        let g = self.groups.get(&group).context("unhosted group")?;
+        let image = g.image.as_ref();
+        Ok(Retention {
+            accepted_payload_bytes: g.state.accepted_payload_bytes,
+            retained_payload_limit: self.limits.retained_payload_limit(),
+            installed_state_bytes: image.map_or(0, |i| i.bytes(checkpoint::Part::Metadata)),
+            installed_pack_bytes: image.map_or(0, |i| i.bytes(checkpoint::Part::Payload)),
+        })
+    }
+
     pub(crate) fn checkpoint_index(&self, group: u64) -> Result<u64> {
         self.healthy()?;
         self.groups
@@ -854,6 +903,24 @@ impl Node {
             g.pending.len() + g.reads.len() < self.limits.max_pending as usize,
             ProposalRejection::PendingCapacity
         );
+        if batch.meta.kind == crate::record::RecordKind::Data {
+            if let Some(limit) = self.limits.retained_payload_limit() {
+                // Applied unretired payload plus proposals not yet applied.
+                let inflight = g
+                    .pending
+                    .values()
+                    .filter(|(_, meta, _)| meta.kind == crate::record::RecordKind::Data)
+                    .fold(0u64, |n, (_, meta, _)| n.saturating_add(meta.body_bytes));
+                ensure!(
+                    g.state
+                        .accepted_payload_bytes
+                        .saturating_add(inflight)
+                        .saturating_add(batch.body.len() as u64)
+                        <= limit,
+                    ProposalRejection::RetainedPayload
+                );
+            }
+        }
         let index = g.raw.raft.raft_log.last_index() + 1;
         let term = g.raw.raft.term;
         let reservation = g

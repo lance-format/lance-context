@@ -648,6 +648,11 @@ pub(super) fn build(
     })
 }
 
+/// Process-wide progress of checkpoint pack verification during open/install.
+/// Observation only: totals accumulate across every pack verified.
+pub static REOPEN_READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static REOPEN_TOTAL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(super) fn load(
     directory: &Path,
     snapshot: &Snapshot,
@@ -689,6 +694,7 @@ pub(super) fn load(
             index > previous,
             "unordered or duplicate accepted image index"
         );
+        state.accepted_payload_bytes = state.accepted_payload_bytes.saturating_add(meta.body_bytes);
         state.accepted.insert(index, meta);
         previous = index;
     }
@@ -770,6 +776,7 @@ pub(super) fn load(
         "image record lengths disagree with pack"
     );
     let mut pack = Reader::new(&paths[1], payload_bytes)?;
+    REOPEN_TOTAL_BYTES.fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
     let mut scratch = [0; 64 * 1024];
     for location in locations.values() {
         let mut remaining = location.bytes;
@@ -778,6 +785,7 @@ pub(super) fn load(
             let n = remaining.min(scratch.len());
             pack.read_exact(&mut scratch[..n])?;
             hash.update(&scratch[..n]);
+            REOPEN_READ_BYTES.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             remaining -= n;
         }
         ensure!(

@@ -130,7 +130,10 @@ impl Options {
 /// This scheduling enum is not a network or persisted wire format.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
-    Append { group: u64, batch: Batch },
+    Append {
+        group: u64,
+        batch: Batch,
+    },
     Acquire(p::Acquire),
     Plan(p::PlanRequest),
     Prepare(p::PrepareRequest),
@@ -366,6 +369,8 @@ pub struct Observation {
     /// A snapshot needs a suffix starting at its index plus one; a later first
     /// index means that suffix is no longer available from this local store.
     pub first_retained_index: u64,
+    /// Unretired payload and installed image sizes, sampled with status.
+    pub retention: super::Retention,
     pub observed_at: Instant,
     pub polling: bool,
     pub stopped: bool,
@@ -758,12 +763,20 @@ impl Runtime {
                 let checkpoint_index = node.checkpoint_index(group)?;
                 let first_retained_index =
                     raft::Storage::first_index(node.groups[&group].raw.store())?;
-                Ok((node, group, status, checkpoint_index, first_retained_index))
+                let retention = node.retention(group)?;
+                Ok((
+                    node,
+                    group,
+                    status,
+                    checkpoint_index,
+                    first_retained_index,
+                    retention,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut routes = BTreeMap::new();
         let mut workers: Vec<JoinHandle<Result<()>>> = Vec::new();
-        for (node, group, status, checkpoint_index, first_retained_index) in nodes {
+        for (node, group, status, checkpoint_index, first_retained_index, retention) in nodes {
             let observation = Arc::new(Mutex::new(Observation {
                 fetch: FetchObservation::default(),
                 durable_poll: PollObservation::default(),
@@ -772,6 +785,7 @@ impl Runtime {
                 status,
                 checkpoint_index,
                 first_retained_index,
+                retention,
                 observed_at: Instant::now(),
                 polling: false,
                 stopped: false,
@@ -1170,7 +1184,9 @@ impl Worker {
                 let checkpoint_index = self.node.checkpoint_index(self.group)?;
                 let first_retained_index =
                     raft::Storage::first_index(self.node.groups[&self.group].raw.store())?;
+                let retention = self.node.retention(self.group)?;
                 let mut observation = self.observation.lock().unwrap();
+                observation.retention = retention;
                 observation.status = status;
                 observation.checkpoint_index = checkpoint_index;
                 observation.first_retained_index = first_retained_index;

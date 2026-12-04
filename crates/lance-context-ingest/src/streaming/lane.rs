@@ -55,7 +55,9 @@ pub(super) async fn run(
         let parts = match prepared {
             Ok(parts) => parts,
             Err(error) => {
-                shared.buffer.fail(error.context("streaming lane prepare failed"));
+                shared
+                    .buffer
+                    .fail(error.context("streaming lane prepare failed"));
                 shared.buffer.done(min_seq);
                 return;
             }
@@ -77,7 +79,9 @@ pub(super) async fn run(
                     true
                 }
                 Err(error) => {
-                    shared2.buffer.fail(error.context("streaming lane commit failed"));
+                    shared2
+                        .buffer
+                        .fail(error.context("streaming lane commit failed"));
                     shared2.buffer.done(min_seq);
                     false
                 }
@@ -127,9 +131,7 @@ fn prepare(
         };
         let keys = match &encoded {
             Ok(_) => match &shared.key_cache {
-                Some(cache) => {
-                    cache.batch_keys(slot.shard.bucket, &part, &shared.key_columns)
-                }
+                Some(cache) => cache.batch_keys(slot.shard.bucket, &part, &shared.key_columns),
                 None => Ok(Vec::new()),
             },
             Err(_) => Ok(Vec::new()),
@@ -269,14 +271,19 @@ async fn commit(
     if let Some(cache) = shared.key_cache.clone() {
         if !keys.is_empty() {
             let committed = keys.clone();
-            tokio::task::spawn_blocking(move || cache.insert(&committed, super::key_cache::Reason::Commit))
-                .await
-                .map_err(|e| anyhow::anyhow!("commit cache insert task: {e}"))??;
+            tokio::task::spawn_blocking(move || {
+                cache.insert(&committed, super::key_cache::Reason::Commit)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("commit cache insert task: {e}"))??;
         }
     }
     let mut pending = slot.pending.lock().unwrap();
     if let Some(last) = pending.back() {
-        anyhow::ensure!(reply.index >= last.reply.index, "lane commit index regressed");
+        anyhow::ensure!(
+            reply.index >= last.reply.index,
+            "lane commit index regressed"
+        );
     }
     pending.push_back(Commit {
         seq,
@@ -303,6 +310,20 @@ where
             // host's shutdown) after the owner host began stopping. The staged
             // intent stays in the journal; a successor resumes it.
             Err(error) if owner_draining(&error) => return Err(error),
+            // WAL capacity refusal (retained payload limit, pending/disk
+            // budget, committed capacity): never fatal and never a row drop.
+            // The exact intent stays staged in the journal and is resent; the
+            // lane holds its one record, so the shared buffer fills, spills to
+            // the PVC and finally backpressures the reader.
+            Err(error)
+                if wal_backpressure(&error).is_some() && !shared.stop.load(Ordering::Acquire) =>
+            {
+                let code = wal_backpressure(&error).unwrap_or_default();
+                shared.metrics.retry();
+                warn_backpressure(&code, delay);
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(BACKOFF_MAX);
+            }
             Err(error) if (shared.transient)(&error) && !shared.stop.load(Ordering::Acquire) => {
                 shared.metrics.retry();
                 tokio::time::sleep(delay).await;
@@ -311,6 +332,42 @@ where
             Err(error) => return Err(error),
         }
     }
+}
+
+/// 503 codes the owner returns when the WAL refuses an append for capacity.
+const WAL_BACKPRESSURE: [&str; 3] = ["request_capacity", "wal_disk_capacity", "wal_capacity"];
+
+fn wal_backpressure(error: &anyhow::Error) -> Option<String> {
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<crate::http::journal::AppendResponseError>()
+            .filter(|e| e.status == 503 && WAL_BACKPRESSURE.contains(&e.code.as_str()))
+            .map(|e| e.code.clone())
+    })
+}
+
+/// At most one WARN per 10 s per process; the retry counter counts all.
+fn warn_backpressure(code: &str, delay: std::time::Duration) {
+    use std::sync::atomic::AtomicU64;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last.saturating_add(10)
+        || LAST
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+    {
+        SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    eprintln!(
+        "WARN streaming producer backpressured by WAL: code={code} retry_in_ms={} suppressed_since_last={}",
+        delay.as_millis(),
+        SUPPRESSED.swap(0, Ordering::Relaxed)
+    );
 }
 
 /// The owner answered 503 `draining`: its HTTP gate is closed permanently.

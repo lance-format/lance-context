@@ -80,6 +80,12 @@ impl Config {
                 *path = base.join(&*path);
             }
         }
+        // Early WAL backpressure defaults on for service configs. It is not
+        // part of the policy identity; set 0 explicitly to disable it.
+        if config.limits.max_retained_payload_bytes.is_none() {
+            config.limits.max_retained_payload_bytes =
+                Some(crate::replication::DEFAULT_MAX_RETAINED_PAYLOAD_BYTES);
+        }
         resolve(base, &mut config.directory);
         for path in [
             &mut config.tls.certificate,
