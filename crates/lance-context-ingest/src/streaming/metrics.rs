@@ -36,6 +36,7 @@ pub struct Metrics {
     retries: AtomicU64,
     oversize_turns: AtomicU64,
     oversize_slices: AtomicU64,
+    dropped_rows: AtomicU64,
     applied_waits: AtomicU64,
     applied_wait_failures: AtomicU64,
     applied_wait_nanos: AtomicU64,
@@ -77,6 +78,7 @@ impl Default for Metrics {
             retries: AtomicU64::new(0),
             oversize_turns: AtomicU64::new(0),
             oversize_slices: AtomicU64::new(0),
+            dropped_rows: AtomicU64::new(0),
             applied_waits: AtomicU64::new(0),
             applied_wait_failures: AtomicU64::new(0),
             applied_wait_nanos: AtomicU64::new(0),
@@ -120,6 +122,8 @@ pub struct MetricsSnapshot {
     pub retries: u64,
     pub oversize_turns: u64,
     pub oversize_slices: u64,
+    /// Rows that could not become a WAL record and were dropped.
+    pub dropped_rows: u64,
     pub applied_waits: u64,
     pub applied_wait_failures: u64,
     pub applied_wait_seconds: f64,
@@ -218,6 +222,9 @@ impl Metrics {
     pub(super) fn oversize_slice(&self) {
         self.oversize_slices.fetch_add(1, Relaxed);
     }
+    pub(super) fn dropped_row(&self) {
+        self.dropped_rows.fetch_add(1, Relaxed);
+    }
     pub(super) fn applied_wait(&self, d: Duration, ok: bool) {
         self.applied_waits.fetch_add(1, Relaxed);
         self.applied_wait_failures
@@ -277,6 +284,7 @@ impl Metrics {
             retries: self.retries.load(Relaxed),
             oversize_turns: self.oversize_turns.load(Relaxed),
             oversize_slices: self.oversize_slices.load(Relaxed),
+            dropped_rows: self.dropped_rows.load(Relaxed),
             applied_waits: self.applied_waits.load(Relaxed),
             applied_wait_failures: self.applied_wait_failures.load(Relaxed),
             applied_wait_seconds: secs(&self.applied_wait_nanos),

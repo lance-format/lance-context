@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
 use lance_context_wal::replication::runtime::client::payload_memory::Reservation;
 
-use super::{encode, Commit, LaneSlot, RowExceedsRecord, Shared, BACKOFF_MAX, BACKOFF_MIN};
+use super::{encode, Commit, LaneSlot, Shared, BACKOFF_MAX, BACKOFF_MIN};
 
 pub(super) async fn run(
     shared: Arc<Shared>,
@@ -91,6 +91,12 @@ type Part = (bytes::Bytes, usize, Vec<super::key_cache::Key>);
 /// Concatenate, encode and key one pulled record, halving any part whose
 /// encoded size exceeds the record cap (encoded-size oversize split).
 /// Parts are returned in commit order.
+///
+/// A single row that still cannot become one WAL record (it encodes above
+/// the cap, or fails to encode/key) is DROPPED with a WARN and a metric
+/// instead of failing the lane: failing poisons the producer and the caller
+/// replays the same input forever, so the whole source stops. A multi-row
+/// part that fails to encode is halved to isolate the bad row.
 fn prepare(
     shared: &Shared,
     slot: &LaneSlot,
@@ -98,40 +104,135 @@ fn prepare(
     rows: usize,
 ) -> Result<Vec<Part>> {
     let schema = shared.spec.body_schema().clone();
-    let body = if batches.len() == 1 {
-        batches.into_iter().next().unwrap()
+    let mut parts = if batches.len() == 1 {
+        batches
     } else {
-        arrow_select::concat::concat_batches(&schema, &batches)?
+        match arrow_select::concat::concat_batches(&schema, &batches) {
+            Ok(body) => vec![body],
+            // Keep going per pulled batch; each is isolated below.
+            Err(_) => batches,
+        }
     };
-    debug_assert_eq!(body.num_rows(), rows);
+    debug_assert_eq!(parts.iter().map(RecordBatch::num_rows).sum::<usize>(), rows);
+    parts.reverse();
     let mut out = Vec::new();
-    let mut parts = vec![body];
     while let Some(part) = parts.pop() {
-        let encoded = encode(shared, slot.shard, &part)?;
-        if encoded.len() > shared.max_bytes {
-            if part.num_rows() == 1 {
-                return Err(RowExceedsRecord {
-                    shard: slot.shard.bucket,
-                    encoded_bytes: encoded.len(),
-                    max_record_bytes: shared.max_bytes,
-                }
-                .into());
-            }
-            drop(encoded);
-            shared.metrics.oversize_slice();
-            let half = part.num_rows() / 2;
-            // Push the tail first so the head commits first.
-            parts.push(part.slice(half, part.num_rows() - half));
-            parts.push(part.slice(0, half));
+        if part.num_rows() == 0 {
             continue;
         }
-        let keys = match &shared.key_cache {
-            Some(cache) => cache.batch_keys(slot.shard.bucket, &part, &shared.key_columns)?,
-            None => Vec::new(),
+        let encoded = match encode(shared, slot.shard, &part) {
+            Ok(encoded) if encoded.len() <= shared.max_bytes => Ok(encoded),
+            Ok(encoded) => Err(Some(encoded.len())),
+            Err(_) => Err(None),
         };
-        out.push((encoded, part.num_rows(), keys));
+        let keys = match &encoded {
+            Ok(_) => match &shared.key_cache {
+                Some(cache) => {
+                    cache.batch_keys(slot.shard.bucket, &part, &shared.key_columns)
+                }
+                None => Ok(Vec::new()),
+            },
+            Err(_) => Ok(Vec::new()),
+        };
+        match (encoded, keys) {
+            (Ok(encoded), Ok(keys)) => out.push((encoded, part.num_rows(), keys)),
+            (encoded, _) if part.num_rows() > 1 => {
+                drop(encoded);
+                shared.metrics.oversize_slice();
+                let half = part.num_rows() / 2;
+                // Push the tail first so the head commits first.
+                parts.push(part.slice(half, part.num_rows() - half));
+                parts.push(part.slice(0, half));
+            }
+            (encoded, keys) => {
+                let reason = match (&encoded, &keys) {
+                    (Err(Some(_)), _) => "exceeds_max_record_bytes",
+                    (Err(None), _) => "encode_failed",
+                    (Ok(_), _) => "key_failed",
+                };
+                let encoded_bytes = match &encoded {
+                    Err(Some(bytes)) => Some(*bytes),
+                    Ok(bytes) => Some(bytes.len()),
+                    Err(None) => None,
+                };
+                drop(encoded);
+                drop_row(shared, slot, &part, reason, encoded_bytes);
+            }
+        }
     }
     Ok(out)
+}
+
+/// Drop one row that cannot become a WAL record, so the lane keeps going
+/// instead of poisoning the producer (which would replay the same input
+/// forever). Logs one structured WARN with the row's key and sizes, counts it
+/// in `dropped_rows`, and saves the original row as Arrow IPC (fsynced) under
+/// the durable quarantine dir so it can be re-ingested or repaired later.
+fn drop_row(
+    shared: &Shared,
+    slot: &LaneSlot,
+    row: &RecordBatch,
+    reason: &str,
+    encoded_bytes: Option<usize>,
+) {
+    shared.metrics.dropped_row();
+    let key: Vec<String> = shared
+        .key_columns
+        .iter()
+        .map(|name| {
+            row.column_by_name(name)
+                .and_then(|array| {
+                    array
+                        .as_any()
+                        .downcast_ref::<arrow_array::StringArray>()
+                        .map(|array| array.value(0).to_owned())
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let saved = (|| -> Result<std::path::PathBuf> {
+        let dir = shared.buffer.quarantine_dir();
+        std::fs::create_dir_all(&dir)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let path = dir.join(format!(
+            "{}-shard{}-{stamp}.arrow",
+            shared.table, slot.shard.bucket
+        ));
+        let file = std::fs::File::create(&path)?;
+        let mut writer = arrow_ipc::writer::FileWriter::try_new(
+            std::io::BufWriter::new(file),
+            row.schema().as_ref(),
+        )?;
+        writer.write(row)?;
+        writer.finish()?;
+        writer
+            .into_inner()?
+            .into_inner()
+            .map_err(|error| error.into_error())?
+            .sync_all()?;
+        Ok(path)
+    })();
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "operation": "streaming_row_dropped",
+            "level": "WARN",
+            "reason": reason,
+            "tenant": shared.tenant,
+            "table": shared.table,
+            "shard": slot.shard.bucket,
+            "key_columns": shared.key_columns,
+            "key": key,
+            "row_memory_bytes": row.get_array_memory_size(),
+            "encoded_bytes": encoded_bytes,
+            "max_record_bytes": shared.max_bytes,
+            "dropped_rows_total": shared.metrics.snapshot().dropped_rows,
+            "quarantine_path": saved.as_ref().ok().map(|path| path.display().to_string()),
+            "quarantine_error": saved.as_ref().err().map(|error| format!("{error:#}")),
+        })
+    );
 }
 
 async fn commit(

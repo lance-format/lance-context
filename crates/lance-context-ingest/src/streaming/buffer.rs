@@ -336,6 +336,13 @@ impl Buffer {
         self.freed.notify_waiters();
     }
 
+    /// Durable quarantine for rows that could not become a WAL record. Lives
+    /// next to the spill directory (same PVC) but is never cleared on start,
+    /// so dropped rows can be inspected and re-ingested later.
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.dir.join("dropped")
+    }
+
     /// The recorded first failure as a fresh error (fixed label, typed source).
     pub fn failure(&self) -> anyhow::Error {
         match check(&self.state.lock().unwrap()) {

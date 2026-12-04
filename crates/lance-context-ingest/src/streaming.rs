@@ -18,8 +18,11 @@
 //! A turn batch larger than the cap goes through the oversize split path: it is
 //! cut into cap-sized slices before admission, so it is never rejected for its
 //! size and can never wait for buffer space larger than the budget. A single
-//! row that still encodes above `max_record_bytes` cannot be represented as one
-//! WAL record; it fails the lane with [`RowExceedsRecord`].
+//! row that still encodes above `max_record_bytes` (or cannot be encoded) cannot
+//! be one WAL record; it is dropped with a structured WARN
+//! (`streaming_row_dropped`), counted in `dropped_rows`, and saved as Arrow IPC
+//! under `<spill_dir>/dropped/` for later re-ingestion, so one bad row never
+//! stops the producer.
 //!
 //! Neither a commit ACK nor a fence result is a source checkpoint; callers
 //! decide what an Applied cut means for their own cursor.
