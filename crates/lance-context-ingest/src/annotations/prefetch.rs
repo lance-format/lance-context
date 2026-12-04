@@ -162,6 +162,9 @@ impl std::error::Error for PayloadRetired {}
 
 /// Concurrent WAL body fetches per prefetch window step (owner hot path).
 const FETCH_AHEAD: usize = 16;
+/// Bound on WAL body bytes in flight in the collect lookahead (a single
+/// larger record is still admitted alone).
+const FETCH_AHEAD_BYTES: u64 = 256 << 20;
 
 pub(super) async fn fetch(
     service: &Service,
@@ -362,11 +365,17 @@ pub(super) async fn prepare(
         }
         let mut local_end = false;
         let mut keys_only = 0usize;
-        // Bounded fetch lookahead: overlap up to FETCH_AHEAD WAL round trips.
-        // Each result keeps its own admission reservation and is consumed in
-        // page order; unconsumed results are dropped (released) on any stop.
-        let mut fetched: std::collections::VecDeque<(u64, Result<Option<Pending>>)> =
-            std::collections::VecDeque::new();
+        // Pipelined fetch lookahead: a sliding window of up to FETCH_AHEAD
+        // WAL fetches and FETCH_AHEAD_BYTES body bytes in flight. Each pop
+        // immediately tops the window up again (no batch barrier: one slow
+        // voter no longer stalls the other 15). Results are consumed in page
+        // order; each keeps its own admission reservation, and unconsumed
+        // results are dropped (released) on any stop. Fetches go through
+        // `request_routed`, which targets the cached leader first.
+        let mut inflight = futures::stream::FuturesOrdered::<
+            futures::future::BoxFuture<'static, Result<Option<Pending>>>,
+        >::new();
+        let mut inflight_ids = std::collections::VecDeque::<(u64, u64)>::new();
         let stop = loop {
             if key_workspace >= key_limit {
                 // Includes an oversize head: it is applied as a head-only
@@ -403,27 +412,32 @@ pub(super) async fn prepare(
             }
             // Decode workspace is transient and admitted by `fetch`, one
             // record at a time; it is released below if the body is dropped.
-            if fetched.front().is_none_or(|(at, _)| *at != index) {
-                fetched.clear();
-                let mut budget = MAX_BODY_WINDOW_PAYLOAD_BYTES - bytes;
-                let batch: Vec<(u64, BatchMeta)> = page
-                    .entries
-                    .iter()
-                    .take(FETCH_AHEAD)
-                    .take_while(|(_, m)| {
-                        let fits = m.body_bytes <= budget;
-                        budget = budget.saturating_sub(m.body_bytes);
-                        fits
-                    })
-                    .cloned()
-                    .collect();
-                let results = futures::future::join_all(
-                    batch.iter().map(|(i, m)| fetch(service, *i, m.clone())),
-                )
-                .await;
-                fetched.extend(batch.iter().map(|(i, _)| *i).zip(results));
+            if inflight_ids.front().is_none_or(|(at, _)| *at != index) {
+                inflight = futures::stream::FuturesOrdered::new();
+                inflight_ids.clear();
             }
-            let (_, result) = fetched.pop_front().context("missing fetched payload")?;
+            {
+                let window = MAX_BODY_WINDOW_PAYLOAD_BYTES - bytes;
+                let mut queued_bytes: u64 = inflight_ids.iter().map(|(_, b)| *b).sum();
+                for (i, m) in page.entries.iter().skip(inflight_ids.len()) {
+                    if inflight_ids.len() >= FETCH_AHEAD
+                        || queued_bytes.saturating_add(m.body_bytes) > window
+                        || (!inflight_ids.is_empty()
+                            && queued_bytes.saturating_add(m.body_bytes) > FETCH_AHEAD_BYTES)
+                    {
+                        break;
+                    }
+                    queued_bytes += m.body_bytes;
+                    inflight_ids.push_back((*i, m.body_bytes));
+                    let (service, i, m) = (service.clone(), *i, m.clone());
+                    inflight.push_back(Box::pin(async move { fetch(&service, i, m).await }));
+                }
+            }
+            let result = {
+                use futures::StreamExt;
+                inflight.next().await.context("missing fetched payload")?
+            };
+            inflight_ids.pop_front();
             let Some(mut next) = result? else {
                 break PrefetchStop::Admission;
             };
@@ -433,14 +447,18 @@ pub(super) async fn prepare(
                 // Keep the metadata entry; this record starts a later window.
                 break PrefetchStop::KeyBound;
             }
-            // Owner batch mode keeps no bodies at all: survivors are
-            // refetched from the WAL when the write batch is published.
+            // Owner batch mode keeps no bodies in the window: they move to the
+            // owner body store and publication reads survivors from there.
             let retain = !service.owner_batch()
                 && resident.0 < MAX_REQUESTS
                 && next.meta.body_bytes <= MAX_PAYLOAD_BYTES.saturating_sub(resident.1);
             if retain {
                 resident = (resident.0 + 1, resident.1 + next.meta.body_bytes);
             } else {
+                if service.owner_batch() {
+                    // Fetch once: keep the body in the owner body store.
+                    service.stash_body(&next).await;
+                }
                 next.drop_body();
                 // The retained rows are charged to this window's key
                 // workspace (see `Pending::drop_body`); never exceed it.

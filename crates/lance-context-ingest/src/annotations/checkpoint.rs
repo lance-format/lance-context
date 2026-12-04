@@ -791,6 +791,8 @@ impl Service {
                 batch.retire(frozen);
             }
         }
+        // Published sources never need their bodies again.
+        self.body_store_retire(prepared.annotations.through());
         self.shared.results.lock().unwrap().base = prepared.results.clone();
         self.shared
             .apply_progress

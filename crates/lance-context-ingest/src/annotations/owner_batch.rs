@@ -14,7 +14,8 @@
 //!    the surviving `(record, row)` ordinals of each committed request. The
 //!    list spills to a caller directory (e.g. a PVC) when large. Publication
 //!    external-sorts survivor keys by `(session_id, id)` across the whole
-//!    frozen batch, refetches bodies from the WAL in key order, and writes
+//!    frozen batch, reads bodies from the owner body store (fetched once at
+//!    collect; WAL only on a miss) in key order, and writes
 //!    ONE globally ordered fragment per published batch.
 //!
 //! Exactness is unchanged: ordered apply under the staging mutation gate
@@ -537,8 +538,19 @@ pub struct OwnerBatchObservation {
     pub max_rows_per_fragment: u64,
     /// Refetched chunks that were clustered by (session_id, id).
     pub clustered_chunks: u64,
+    /// Survivor records loaded for publication (body store or WAL).
     pub refetched_records: u64,
     pub refetched_bytes: u64,
+    /// Fetch-once invariant: publication/read loads served by the owner body
+    /// store vs. WAL refetches (misses) and their bytes. `body_store_refetch_bytes`
+    /// should stay ~0 outside restarts.
+    pub body_store_hits: u64,
+    pub body_store_misses: u64,
+    pub body_store_spilled_bytes: u64,
+    pub body_store_refetch_bytes: u64,
+    /// Current body store residency.
+    pub body_store_ram_bytes: u64,
+    pub body_store_pvc_bytes: u64,
     /// Current write batch, active plus frozen.
     pub write_batch_rows: u64,
     pub write_batch_ram_bytes: u64,
@@ -681,8 +693,11 @@ impl Service {
         );
         // Drop the previous batch (and its spill directory) first.
         *self.shared.write_batch.lock().unwrap() = None;
+        *self.shared.body_store.lock().unwrap() = None;
         let batch = WriteBatch::open(options, &owner)?;
+        let store = super::body_store::BodyStore::open(batch.dir.as_deref(), self.apply_budget.clone())?;
         *self.shared.write_batch.lock().unwrap() = Some(batch);
+        *self.shared.body_store.lock().unwrap() = Some(Arc::new(store));
         self.shared.batch_metrics.lock().unwrap().observed.enabled = true;
         Ok(())
     }
@@ -696,6 +711,9 @@ impl Service {
         if let Some(batch) = self.shared.write_batch.lock().unwrap().as_ref() {
             metrics.write_batch(batch.rows(), batch.bytes());
         }
+        let (ram, pvc) = self.body_store_bytes();
+        metrics.observed.body_store_ram_bytes = ram;
+        metrics.observed.body_store_pvc_bytes = pvc;
         let mut observed = metrics.snapshot();
         drop(metrics);
         observed.apply_progress = self.apply_progress_observation();
@@ -733,19 +751,15 @@ impl Service {
             .is_some_and(|b| b.active_rows() >= b.options.target_rows)
     }
 
-    /// Fetch one committed body record, returning `None` on admission pressure.
+    /// Load one committed body record (body store, else WAL), returning
+    /// `None` on admission pressure.
     pub(super) async fn try_refetch_bodies(
         &self,
         index: u64,
         meta: BatchMeta,
     ) -> Result<Option<(Vec<RecordBatch>, MergeReservation)>> {
-        let Some(pending) = prefetch::fetch(self, index, meta).await? else {
-            return Ok(None);
-        };
-        let mixed::Decoded::Creates { bodies, .. } = pending.decoded else {
-            bail!("immutable body cannot contain patches");
-        };
-        Ok(Some((bodies, pending._reservation)))
+        // Owner body store first; the WAL is the source only on a miss.
+        self.local_or_wal_bodies(index, meta).await
     }
 
     /// Stream exactly the frozen survivors in the stored full-body schema,
