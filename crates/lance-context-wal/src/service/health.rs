@@ -201,33 +201,6 @@ async fn respond(
     state: Arc<State>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    if request.method() == hyper::Method::POST && request.uri().path() == "/admin/sweep" {
-        let (code, body) = match state.started.get() {
-            None => (StatusCode::SERVICE_UNAVAILABLE, Bytes::from_static(b"opening\n")),
-            Some(started) => {
-                let mut results = Vec::new();
-                for group in &state.groups {
-                    let outcome = match started
-                        .handle
-                        .commit(runtime::Command::SweepSources { group: *group })
-                    {
-                        Ok(pending) => match pending.await {
-                            Ok(outcome) => format!("{outcome:?}"),
-                            Err(error) => format!("error: {error:#}"),
-                        },
-                        Err(error) => format!("error: {error:#}"),
-                    };
-                    results.push(serde_json::json!({"group": group, "outcome": outcome}));
-                }
-                (StatusCode::OK, Bytes::from(serde_json::to_vec(&results).unwrap_or_default()))
-            }
-        };
-        return Ok(Response::builder()
-            .status(code)
-            .header("content-type", "application/json")
-            .body(Full::new(body))
-            .unwrap());
-    }
     let (code, body) = if request.method() != hyper::Method::GET {
         (StatusCode::METHOD_NOT_ALLOWED, Bytes::new())
     } else {
