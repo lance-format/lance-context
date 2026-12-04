@@ -187,7 +187,11 @@ impl ClosurePermit {
         Ok(batch)
     }
     /// Same catalog-signed permit, submitted as a forced closure. See [`recover`].
-    pub(in crate::replication) fn recover_batch(self, layout: &Layout, limits: &Limits) -> Result<Batch> {
+    pub(in crate::replication) fn recover_batch(
+        self,
+        layout: &Layout,
+        limits: &Limits,
+    ) -> Result<Batch> {
         self.verify(layout, limits, self.closure.group)?;
         let c = &self.closure;
         let mut batch = Batch::new(
@@ -284,7 +288,10 @@ fn retire_records(state: &mut State, records: Vec<(u64, BatchMeta)>) {
                 index: *i,
             },
         );
-        state.accepted.remove(i);
+        if let Some(meta) = state.accepted.remove(i) {
+            state.accepted_payload_bytes =
+                state.accepted_payload_bytes.saturating_sub(meta.body_bytes);
+        }
     }
     // Drop receipts of superseded (reopened) slot generations whose exact
     // tail just retired; current generations keep theirs for reuse checks.
@@ -334,7 +341,9 @@ pub(super) fn recover(
     let old = state.closed.get(&c.table).map(|o| o.permit.closure.clone());
     if let Some(old) = &old {
         if old == &c {
-            return Ok(Reply::Closed { index: state.closed[&c.table].index });
+            return Ok(Reply::Closed {
+                index: state.closed[&c.table].index,
+            });
         }
         if c.plan_index <= old.plan_index {
             return Ok(Reply::Rejected(Rejection::Closed));
@@ -391,7 +400,9 @@ pub(super) fn recover(
     let in_range = records.iter().filter(|(i, _)| *i > c.after).count();
     let dropped_gap = records.len() - in_range;
     let selected = selection.range.records.len();
-    let reapplied = old.as_ref().map_or(0, |o| o.through.saturating_sub(c.after).min(c.through - c.after));
+    let reapplied = old.as_ref().map_or(0, |o| {
+        o.through.saturating_sub(c.after).min(c.through - c.after)
+    });
     eprintln!(
         "{}",
         serde_json::json!({

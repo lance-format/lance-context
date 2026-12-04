@@ -159,6 +159,8 @@ pub(super) struct State {
     pub applied: u64,
     pub accepted: BTreeMap<u64, BatchMeta>,
     pub producers: BTreeMap<(Uuid, u32, Uuid), (BatchMeta, u64)>,
+    /// Sum of `accepted` body bytes, maintained with every insert/remove.
+    pub accepted_payload_bytes: u64,
 }
 impl State {
     pub fn bucket_page(&self, table: Uuid, bucket: u32, after: u64, limit: usize) -> Result<Page> {
@@ -365,6 +367,7 @@ impl State {
             return Ok(Some(Applied::Capacity));
         }
         self.producers.insert(key, (meta.clone(), entry.index));
+        self.accepted_payload_bytes = self.accepted_payload_bytes.saturating_add(meta.body_bytes);
         self.accepted.insert(entry.index, meta);
         Ok(Some(Applied::Accepted { index: entry.index }))
     }

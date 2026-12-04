@@ -618,7 +618,10 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
             if append
                 && matches!(
                     error.downcast_ref::<super::super::ProposalRejection>(),
-                    Some(super::super::ProposalRejection::PendingCapacity)
+                    Some(
+                        super::super::ProposalRejection::PendingCapacity
+                            | super::super::ProposalRejection::RetainedPayload
+                    )
                 ) =>
         {
             (Reply::AppendNotSubmittedPendingCapacity, Bytes::new())
@@ -794,7 +797,9 @@ fn unreachable(error: &anyhow::Error) -> bool {
                     | ErrorKind::HostUnreachable
                     | ErrorKind::NetworkUnreachable
                     | ErrorKind::AddrNotAvailable
-            ) || e.to_string().contains("failed to lookup address information")
+            ) || e
+                .to_string()
+                .contains("failed to lookup address information")
         })
     })
 }

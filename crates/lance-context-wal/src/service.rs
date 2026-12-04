@@ -85,10 +85,33 @@ impl Service {
             TcpListener::bind(config.listen.control),
             TcpListener::bind(config.listen.health)
         )?;
+        // Serve /status (opening progress, never ready) and /health/live
+        // while the blocking open verifies checkpoint packs.
+        let (stop, mut shutdown) = watch::channel(false);
+        let state = Arc::new(health::State {
+            node: config.node,
+            groups: config.groups(),
+            draining: std::sync::atomic::AtomicBool::new(false),
+            maintenance: Arc::new(std::sync::Mutex::new(maintenance::Progress::default())),
+            started: std::sync::OnceLock::new(),
+        });
+        let mut health = tokio::spawn(health::serve(
+            health_listener,
+            state.clone(),
+            stop.subscribe(),
+        ));
         let opening = config.clone();
         // No worker starts until credentials, immutable policy and all listeners
         // are validated. A startup failure never silently creates new identity.
-        let (node, identity) = tokio::task::spawn_blocking(move || opening.open()).await??;
+        let opened = tokio::task::spawn_blocking(move || opening.open()).await;
+        let (node, identity) = match opened.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = stop.send(true);
+                let _ = (&mut health).await;
+                return Err(error);
+            }
+        };
         let mut parts = Parts::default();
         let startup: Result<runtime::Handle> = async {
             let (runtime, outbox) = Runtime::spawn(node, config.runtime.clone())?;
@@ -136,6 +159,8 @@ impl Service {
         let handle = match startup {
             Ok(handle) => handle,
             Err(error) => {
+                let _ = stop.send(true);
+                let _ = (&mut health).await;
                 let cleanup = parts.drain().await;
                 return Err(error.context(format!(
                     "startup failed; cleanup: {}",
@@ -143,13 +168,8 @@ impl Service {
                 )));
             }
         };
-        let (stop, mut shutdown) = watch::channel(false);
-        let state = Arc::new(health::State {
-            node: config.node,
+        let _ = state.started.set(health::Started {
             handle: handle.clone(),
-            groups: config.groups(),
-            draining: std::sync::atomic::AtomicBool::new(false),
-            maintenance: Arc::new(std::sync::Mutex::new(maintenance::Progress::default())),
             peers: parts.peers.as_ref().unwrap().statistics().clone(),
             snapshots: parts.images.as_ref().unwrap().statistics().clone(),
         });
@@ -158,11 +178,6 @@ impl Service {
             config.groups(),
             config.maintenance.clone(),
             state.maintenance.clone(),
-            stop.subscribe(),
-        ));
-        let mut health = tokio::spawn(health::serve(
-            health_listener,
-            state.clone(),
             stop.subscribe(),
         ));
         let signal = stop.clone();
@@ -185,7 +200,7 @@ impl Service {
                     break;
                 }
                 for &group in &state.groups {
-                    match state.handle.observation(group) {
+                    match state.handle().observation(group) {
                         Ok(observed) if !observed.stopped && observed.failure.is_none() => {}
                         _ => {
                             error = Some(anyhow::anyhow!("WAL replica worker failed"));

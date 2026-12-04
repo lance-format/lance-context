@@ -9,14 +9,53 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+/// Set once the blocking open finished and every component started. Until
+/// then `/status` reports only open progress and readiness stays false.
+pub(super) struct Started {
+    pub handle: runtime::Handle,
+    pub peers: Arc<peer::Statistics>,
+    pub snapshots: Arc<snapshot::Statistics>,
+}
 pub(super) struct State {
     pub node: u64,
-    pub handle: runtime::Handle,
     pub groups: Vec<u64>,
     pub draining: AtomicBool,
     pub maintenance: maintenance::Shared,
-    pub peers: Arc<peer::Statistics>,
-    pub snapshots: Arc<snapshot::Statistics>,
+    pub started: std::sync::OnceLock<Started>,
+}
+impl State {
+    pub fn handle(&self) -> &runtime::Handle {
+        &self.started.get().expect("WAL service started").handle
+    }
+}
+#[derive(Serialize)]
+struct Opening {
+    /// Checkpoint pack bytes verified so far / to verify (all groups).
+    read_bytes: u64,
+    total_bytes: u64,
+}
+#[derive(Serialize)]
+struct OpeningView {
+    node: u64,
+    ready: bool,
+    opening: Opening,
+}
+fn opening() -> Opening {
+    use crate::replication::checkpoint::{REOPEN_READ_BYTES, REOPEN_TOTAL_BYTES};
+    Opening {
+        read_bytes: REOPEN_READ_BYTES.load(Ordering::Relaxed),
+        total_bytes: REOPEN_TOTAL_BYTES.load(Ordering::Relaxed),
+    }
+}
+/// Local retention sizes for one group (observation only).
+#[derive(Serialize)]
+struct GroupRetention {
+    /// Accepted payload not yet retired by source closure (replicated state).
+    accepted_payload_bytes: u64,
+    /// Configured `max_retained_payload_bytes`; None = unlimited.
+    retained_payload_limit: Option<u64>,
+    installed_pack_bytes: u64,
+    installed_state_bytes: u64,
 }
 #[derive(Serialize)]
 struct Group {
@@ -30,6 +69,7 @@ struct Group {
     durable_poll: runtime::PollObservation,
     persistence: Option<runtime::PersistenceObservation>,
     append: runtime::AppendObservation,
+    retention: GroupRetention,
 }
 #[derive(Serialize)]
 struct View {
@@ -42,6 +82,9 @@ struct View {
     append_execution: runtime::client::timing::Observation,
     append_receive: BTreeMap<&'static str, runtime::client::timing::Observation>,
     disk: Option<crate::admission::Snapshot>,
+    /// Bucketed pack+state file bytes minus those of installed images.
+    orphan_image_bytes: Option<u64>,
+    opening: Opening,
     maintenance: maintenance::Progress,
     native_io_process: native_io::Observation,
     snapshots_sent: u64,
@@ -64,10 +107,15 @@ struct View {
 }
 impl State {
     fn view(&self) -> Result<View> {
+        let started = self.started.get().context("WAL service still opening")?;
         let mut ready = !self.draining.load(Ordering::Acquire);
         let mut groups = BTreeMap::new();
+        let mut installed = 0u64;
         for &group in &self.groups {
-            let o = self.handle.observation(group)?;
+            let o = started.handle.observation(group)?;
+            installed = installed
+                .saturating_add(o.retention.installed_pack_bytes)
+                .saturating_add(o.retention.installed_state_bytes);
             let age = o.observed_at.elapsed();
             ready &= !o.stopped && o.failure.is_none() && age <= Duration::from_secs(15);
             groups.insert(
@@ -83,42 +131,58 @@ impl State {
                     durable_poll: o.durable_poll,
                     persistence: o.persistence,
                     append: o.append,
+                    retention: GroupRetention {
+                        accepted_payload_bytes: o.retention.accepted_payload_bytes,
+                        retained_payload_limit: o.retention.retained_payload_limit,
+                        installed_pack_bytes: o.retention.installed_pack_bytes,
+                        installed_state_bytes: o.retention.installed_state_bytes,
+                    },
                 },
             );
         }
+        let disk = started.handle.disk_budget();
+        let orphan_image_bytes = disk.as_ref().map(|d| {
+            d.files
+                .pack_bytes
+                .saturating_add(d.files.state_bytes)
+                .saturating_sub(installed)
+        });
+        let handle = &started.handle;
         Ok(View {
             node: self.node,
             ready,
             groups,
-            admission: self.handle.admission(),
-            appends: self.handle.append_observation(),
-            last_append_disk_refusal: self.handle.last_append_disk_refusal(),
-            append_execution: self.handle.append_execution_timing(),
-            append_receive: self.handle.append_receive_timings(),
-            disk: self.handle.disk_budget(),
+            admission: handle.admission(),
+            appends: handle.append_observation(),
+            last_append_disk_refusal: handle.last_append_disk_refusal(),
+            append_execution: handle.append_execution_timing(),
+            append_receive: handle.append_receive_timings(),
+            disk,
+            orphan_image_bytes,
+            opening: opening(),
             maintenance: self
                 .maintenance
                 .lock()
                 .map_err(|_| anyhow::anyhow!("maintenance observation unavailable"))?
                 .clone(),
             native_io_process: native_io::observe(),
-            snapshots_sent: self.snapshots.sent.load(Ordering::Relaxed),
-            snapshots_installed: self.snapshots.installed.load(Ordering::Relaxed),
-            snapshots_failed: self.snapshots.failed.load(Ordering::Relaxed),
-            outbound_snapshots: self.snapshots.outbound_observations(),
-            peer_drops: self.handle.peer_drops(),
-            peer_rejections: self.handle.peer_rejections(),
-            peer_sent_frames: self.peers.sent_frames.load(Ordering::Relaxed),
-            peer_received_frames: self.peers.received_frames.load(Ordering::Relaxed),
-            peer_dropped_outbound: self.peers.dropped_outbound.load(Ordering::Relaxed),
-            peer_enqueue_not_ready: self.peers.enqueue_not_ready.load(Ordering::Relaxed),
-            peer_enqueue_byte_capacity: self.peers.enqueue_byte_capacity.load(Ordering::Relaxed),
-            peer_enqueue_queue_full: self.peers.enqueue_queue_full.load(Ordering::Relaxed),
-            peer_enqueue_queue_closed: self.peers.enqueue_queue_closed.load(Ordering::Relaxed),
-            peer_failed_exchanges: self.peers.failed_exchanges.load(Ordering::Relaxed),
-            peer_rejected_connections: self.peers.rejected_connections.load(Ordering::Relaxed),
-            peer_rejected_packets: self.peers.rejected_packets.load(Ordering::Relaxed),
-            peer_destinations: self.peers.destination_observations(),
+            snapshots_sent: started.snapshots.sent.load(Ordering::Relaxed),
+            snapshots_installed: started.snapshots.installed.load(Ordering::Relaxed),
+            snapshots_failed: started.snapshots.failed.load(Ordering::Relaxed),
+            outbound_snapshots: started.snapshots.outbound_observations(),
+            peer_drops: handle.peer_drops(),
+            peer_rejections: handle.peer_rejections(),
+            peer_sent_frames: started.peers.sent_frames.load(Ordering::Relaxed),
+            peer_received_frames: started.peers.received_frames.load(Ordering::Relaxed),
+            peer_dropped_outbound: started.peers.dropped_outbound.load(Ordering::Relaxed),
+            peer_enqueue_not_ready: started.peers.enqueue_not_ready.load(Ordering::Relaxed),
+            peer_enqueue_byte_capacity: started.peers.enqueue_byte_capacity.load(Ordering::Relaxed),
+            peer_enqueue_queue_full: started.peers.enqueue_queue_full.load(Ordering::Relaxed),
+            peer_enqueue_queue_closed: started.peers.enqueue_queue_closed.load(Ordering::Relaxed),
+            peer_failed_exchanges: started.peers.failed_exchanges.load(Ordering::Relaxed),
+            peer_rejected_connections: started.peers.rejected_connections.load(Ordering::Relaxed),
+            peer_rejected_packets: started.peers.rejected_packets.load(Ordering::Relaxed),
+            peer_destinations: started.peers.destination_observations(),
         })
     }
 }
@@ -131,6 +195,17 @@ async fn respond(
     } else {
         match request.uri().path() {
             "/health/live" => (StatusCode::OK, Bytes::from_static(b"{\"live\":true}\n")),
+            "/status" if state.started.get().is_none() => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Bytes::from(
+                    serde_json::to_vec(&OpeningView {
+                        node: state.node,
+                        ready: false,
+                        opening: opening(),
+                    })
+                    .unwrap_or_default(),
+                ),
+            ),
             "/health/ready" | "/status" => match state.view() {
                 Ok(view) => (
                     if view.ready {

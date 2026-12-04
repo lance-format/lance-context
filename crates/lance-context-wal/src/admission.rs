@@ -58,10 +58,28 @@ pub struct Snapshot {
     pub data_limit: u64,
     pub file_limit: u64,
     pub max_log_bytes: u64,
+    /// Measured file bytes by kind at the last directory measurement. Live
+    /// appends since then are only in accounted_disk_bytes.
+    #[serde(default)]
+    pub files: FileBreakdown,
+}
+/// Bytes occupied by direct children of the WAL directory, by suffix.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct FileBreakdown {
+    pub raftlog_bytes: u64,
+    pub raftlog_files: u64,
+    pub rewrite_bytes: u64,
+    /// Checkpoint payload packs (installed and orphaned).
+    pub pack_bytes: u64,
+    pub pack_files: u64,
+    /// Checkpoint metadata files (installed and orphaned).
+    pub state_bytes: u64,
+    pub other_bytes: u64,
 }
 #[derive(Debug)]
 struct Accounting {
     measured: u64,
+    files: FileBreakdown,
     counter_at_measurement: u64,
     pending: u64,
     pending_files: u64,
@@ -105,7 +123,7 @@ impl Budget {
     ) -> Result<Arc<Self>> {
         ensure!(max >= 4 * 1024 * 1024, "log budget must be at least 4 MiB");
         let counter = written.load(Ordering::Acquire);
-        let measured = retained_disk_bytes(directory)?;
+        let (measured, files) = retained_disk_bytes(directory)?;
         // Reserve 25%, up to 256 MiB, from new producer proposals. It remains
         // available for publisher/control records and previously accepted Raft
         // traffic. This is explicitly not a guarantee against a full filesystem.
@@ -121,6 +139,7 @@ impl Budget {
             failed: AtomicBool::new(false),
             accounting: Mutex::new(Accounting {
                 measured,
+                files,
                 counter_at_measurement: counter,
                 pending: 0,
                 pending_files: 0,
@@ -276,8 +295,9 @@ impl Budget {
     /// overlap this measurement or its accounting update. Engine appends can.
     pub(crate) fn refresh_exclusive(&self) -> Result<()> {
         let counter = self.written.load(Ordering::Acquire);
-        let measured = retained_disk_bytes(&self.directory)?;
+        let (measured, files) = retained_disk_bytes(&self.directory)?;
         let mut state = self.accounting.lock().unwrap();
+        state.files = files;
         if counter >= state.counter_at_measurement {
             state.measured = measured;
             state.counter_at_measurement = counter;
@@ -295,6 +315,7 @@ impl Budget {
             data_limit: self.data_limit.load(Ordering::Acquire),
             file_limit: self.file_limit.load(Ordering::Acquire),
             max_log_bytes: self.max,
+            files: state.files,
         }
     }
 }
@@ -337,8 +358,9 @@ impl Drop for Reservation {
     }
 }
 
-fn retained_disk_bytes(directory: &Path) -> Result<u64> {
+fn retained_disk_bytes(directory: &Path) -> Result<(u64, FileBreakdown)> {
     let mut bytes = 0u64;
+    let mut files = FileBreakdown::default();
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         ensure!(
@@ -358,8 +380,24 @@ fn retained_disk_bytes(directory: &Path) -> Result<u64> {
         bytes = bytes
             .checked_add(occupied)
             .ok_or_else(|| anyhow::anyhow!("disk usage overflow"))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let add = |n: &mut u64| *n = n.saturating_add(occupied);
+        if name.ends_with(".raftlog") {
+            add(&mut files.raftlog_bytes);
+            files.raftlog_files += 1;
+        } else if name.ends_with(".rewrite") {
+            add(&mut files.rewrite_bytes);
+        } else if name.ends_with(".pack") {
+            add(&mut files.pack_bytes);
+            files.pack_files += 1;
+        } else if name.ends_with(".state") {
+            add(&mut files.state_bytes);
+        } else {
+            add(&mut files.other_bytes);
+        }
     }
-    Ok(bytes)
+    Ok((bytes, files))
 }
 
 #[cfg(test)]
