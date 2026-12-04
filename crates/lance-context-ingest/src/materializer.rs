@@ -15,6 +15,8 @@ mod close;
 pub(crate) mod compaction;
 mod confirm;
 pub mod observation;
+pub mod pipeline_metrics;
+use pipeline_metrics::{measure as stage_measure, Stage};
 mod pin;
 mod pipeline;
 mod plan;
@@ -416,7 +418,9 @@ impl Publisher {
                     self.plan_attempt = self.maintenance_plan(&view).await?;
                 }
                 if self.plan_attempt.is_none() {
-                    self.plan_attempt = self.select(&view).await?;
+                    let table = self.authority.table;
+                    self.plan_attempt =
+                        stage_measure(table, Stage::Plan, self.select(&view)).await?;
                 }
                 if self.plan_attempt.is_none() && self.source_scan_idle {
                     self.plan_attempt = self.maintenance_plan(&view).await?;
@@ -425,7 +429,7 @@ impl Publisher {
             let Some(plan) = self.plan_attempt.clone() else {
                 return Ok(None);
             };
-            self.record_plan(plan).await?;
+            stage_measure(self.authority.table, Stage::Plan, self.record_plan(plan)).await?;
             view = self.state().await?;
         }
         self.plan_attempt = None;
@@ -453,8 +457,10 @@ impl Publisher {
             self.prepared_attempt = None;
         }
         if self.prepared_attempt.is_none() {
-            self.pin(&pending).await?;
-            let descriptors = self.materialize(&pending).await?;
+            let table = self.authority.table;
+            stage_measure(table, Stage::Pin, self.pin(&pending)).await?;
+            let descriptors =
+                stage_measure(table, Stage::Prepare, self.materialize(&pending)).await?;
             descriptors.validate(self.ingress.client.max_descriptor_bytes())?;
             self.prepared_attempt = Some(p::PrepareRequest {
                 authority: self.authority.clone(),
@@ -463,8 +469,12 @@ impl Publisher {
                 descriptors,
             });
         }
-        self.record_preparation(self.prepared_attempt.as_ref().unwrap().clone())
-            .await?;
+        stage_measure(
+            self.authority.table,
+            Stage::Apply,
+            self.record_preparation(self.prepared_attempt.as_ref().unwrap().clone()),
+        )
+        .await?;
         Ok(self.state().await?.progress.prepared)
     }
     fn maintenance_group(&self) -> Result<u64> {
@@ -630,7 +640,12 @@ impl Publisher {
                 .get(&pending.plan.read_version)
                 .context("publication predecessor unavailable")?;
             let base = self.read_dataset(Some(pending.plan.read_version)).await?;
-            stage::publish(self, &pending, &prepared, predecessor, base).await?;
+            stage_measure(
+                self.authority.table,
+                Stage::Commit,
+                stage::publish(self, &pending, &prepared, predecessor, base),
+            )
+            .await?;
         }
         // A lost commit reply is reconciled by this quorum-selected record;
         // absence on a local replica is never treated as a failed publication.
@@ -650,7 +665,7 @@ impl Publisher {
                 && selected.descriptor_digest == prepared.descriptors.digest,
             "fixed target belongs to another publication"
         );
-        let published = self
+        let published = stage_measure(self.authority.table, Stage::Install, self
             .confirm_publication(p::ConfirmPublication {
                 authority: self.authority.clone(),
                 incarnation: self.ingress.scope.incarnation,
@@ -660,7 +675,7 @@ impl Publisher {
                 descriptor_digest: prepared.descriptors.digest,
                 target,
                 manifest_identity: selected.identity,
-            })
+            }))
             .await?;
         Ok(Some(published))
     }
@@ -706,7 +721,12 @@ impl Publisher {
                         bail!("source closure authorization unavailable");
                     };
                     let expected = permit.closure().clone();
-                    let proof = self.close_source(*permit).await?;
+                    let proof = stage_measure(
+                        self.authority.table,
+                        Stage::Close,
+                        self.close_source(*permit),
+                    )
+                    .await?;
                     ensure!(
                         proof.closed().permit.closure() == &expected
                             && expected.published_index == published.index
@@ -719,13 +739,26 @@ impl Publisher {
         .buffer_unordered(self.options.fetch_parallelism)
         .try_collect::<BTreeMap<_, _>>()
         .await?;
-        let advanced = self
-            .record_advance(p::AdvancePublication {
+        let advanced = stage_measure(
+            self.authority.table,
+            Stage::Advance,
+            self.record_advance(p::AdvancePublication {
                 authority: self.authority.clone(),
                 published_index: published.index,
                 proofs,
-            })
-            .await?;
+            }),
+        )
+        .await?;
+        pipeline_metrics::published(
+            self.authority.table,
+            pending
+                .plan
+                .sources
+                .values()
+                .map(|s| s.records.len() as u64)
+                .sum(),
+            pending.plan.source_bytes().unwrap_or(0),
+        );
         Ok(Some(advanced))
     }
     pub async fn run_once(&mut self) -> Result<Option<Arc<p::Advanced>>> {

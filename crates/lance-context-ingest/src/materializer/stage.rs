@@ -40,13 +40,19 @@ pub(crate) async fn materialize_inputs(
     tokio::spawn(async move {
         let _reservation = reservation.clone();
         if options.pipeline_preparation {
-            return super::pipeline::materialize(
-                ingress,
-                options,
-                inputs,
-                dataset,
-                reservation,
-                phases,
+            // Streaming path: fetch overlaps the writers; time them as one.
+            let table = ingress.scope.table;
+            return super::pipeline_metrics::measure(
+                table,
+                super::pipeline_metrics::Stage::BlobWrite,
+                super::pipeline::materialize(
+                    ingress,
+                    options,
+                    inputs,
+                    dataset,
+                    reservation,
+                    phases,
+                ),
             )
             .await;
         }
@@ -72,14 +78,17 @@ pub(crate) async fn materialize_inputs(
             partitions[i % writers].extend(batches);
         }
         let dataset = Arc::new(dataset);
+        let table = ingress.scope.table;
         let tasks = partitions.into_iter().map(|batches| {
             let dataset = dataset.clone();
             let phases = phases.clone();
             let reservation = reservation.clone();
             async move {
                 let _reservation = reservation;
-                let staged = phases
-                    .measure(
+                let staged = super::pipeline_metrics::measure(
+                    table,
+                    super::pipeline_metrics::Stage::BlobWrite,
+                    phases.measure(
                         Phase::BlobWrite,
                         InsertBuilder::new(dataset)
                             .with_params(&WriteParams {
@@ -87,8 +96,9 @@ pub(crate) async fn materialize_inputs(
                                 ..Default::default()
                             })
                             .execute_uncommitted(batches),
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 let Operation::Append { fragments } = staged.operation else {
                     bail!("materialization did not produce append fragments");
                 };
@@ -120,7 +130,8 @@ pub(super) async fn fetch(
     phases: Arc<PhaseCounters>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Vec<RecordBatch>> {
-    let response = phases
+    let table = ingress.scope.table;
+    let response = super::pipeline_metrics::measure(table, super::pipeline_metrics::Stage::Fetch, phases
         .measure(Phase::Fetch, async {
             let mut fetched = None;
             for node in policy.candidates(&ingress.layout.groups[&group], group, index) {
@@ -140,7 +151,7 @@ pub(super) async fn fetch(
                 }
             }
             fetched.context("pinned source unavailable on every voter")
-        })
+        }))
         .await?;
     tokio::task::spawn_blocking(move || {
         let _reservation = reservation;
@@ -159,6 +170,10 @@ pub(super) async fn fetch(
                 &ingress.layout,
                 meta.bucket,
             )?;
+            super::pipeline_metrics::rows_fetched(
+                ingress.scope.table,
+                batches.iter().map(RecordBatch::num_rows).sum(),
+            );
             Ok(batches)
         })
     })

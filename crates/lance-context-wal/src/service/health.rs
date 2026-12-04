@@ -70,6 +70,10 @@ struct Group {
     persistence: Option<runtime::PersistenceObservation>,
     append: runtime::AppendObservation,
     retention: GroupRetention,
+    /// WAL payload retirement (accepted/unretired, closure outcomes, lag).
+    retirement: crate::replication::retire_metrics::GroupView,
+    /// Per source table closure/pin/unretired view.
+    sources: BTreeMap<uuid::Uuid, crate::replication::retire_metrics::SourceView>,
 }
 #[derive(Serialize)]
 struct View {
@@ -137,6 +141,8 @@ impl State {
                         installed_pack_bytes: o.retention.installed_pack_bytes,
                         installed_state_bytes: o.retention.installed_state_bytes,
                     },
+                    retirement: o.retirement.retirement,
+                    sources: o.retirement.sources,
                 },
             );
         }

@@ -55,6 +55,12 @@ pub struct Metrics {
     send_admit_nanos: AtomicU64,
     send_pending_nanos: AtomicU64,
     send_calls: AtomicU64,
+    backpressure_max_nanos: AtomicU64,
+    capacity_refusals: AtomicU64,
+    disk_refusals: AtomicU64,
+    commit_failures: AtomicU64,
+    /// lane index -> (bucket, in-flight records, oldest in-flight start).
+    lanes: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, u64, Option<Instant>)>>,
 }
 
 impl Default for Metrics {
@@ -97,6 +103,11 @@ impl Default for Metrics {
             send_admit_nanos: AtomicU64::new(0),
             send_pending_nanos: AtomicU64::new(0),
             send_calls: AtomicU64::new(0),
+            backpressure_max_nanos: AtomicU64::new(0),
+            capacity_refusals: AtomicU64::new(0),
+            disk_refusals: AtomicU64::new(0),
+            commit_failures: AtomicU64::new(0),
+            lanes: Default::default(),
         }
     }
 }
@@ -153,15 +164,50 @@ pub struct MetricsSnapshot {
     pub pending_entries: u64,
     pub promoted_keys: u64,
     pub cleared_keys: u64,
+    pub backpressure_max_seconds: f64,
+    /// Mean WAL append (commit-ack) latency, including retries.
+    pub append_latency_mean_seconds: f64,
+    /// Owner refused the append because the WAL group is full
+    /// (`Applied::Capacity` / committed_capacity). Usually means retirement stalled.
+    pub committed_capacity_refusals: u64,
+    /// Not submitted: WAL disk budget exhausted.
+    pub disk_budget_refusals: u64,
+    /// Appends that failed terminally (lane poisoned).
+    pub commit_failures: u64,
+    /// Lanes with a record in flight right now.
+    pub lanes_in_flight: u64,
+    pub lanes: Vec<LaneSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LaneSnapshot {
+    pub lane: usize,
+    pub bucket: u32,
+    pub in_flight: u64,
+    /// Age of the in-flight append, if any.
+    pub in_flight_seconds: f64,
+}
+
+pub(super) struct InFlight<'a>(&'a Metrics, usize);
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut lanes = self.0.lanes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(l) = lanes.get_mut(&self.1) {
+            l.1 = l.1.saturating_sub(1);
+            if l.1 == 0 {
+                l.2 = None;
+            }
+        }
+    }
 }
 
 pub(super) struct Backpressure<'a>(&'a Metrics, Instant);
 
 impl Drop for Backpressure<'_> {
     fn drop(&mut self) {
-        self.0
-            .backpressure_nanos
-            .fetch_add(nanos(self.1.elapsed()), Relaxed);
+        let n = nanos(self.1.elapsed());
+        self.0.backpressure_nanos.fetch_add(n, Relaxed);
+        self.0.backpressure_max_nanos.fetch_max(n, Relaxed);
     }
 }
 
@@ -212,6 +258,41 @@ impl Metrics {
         self.record_rows.fetch_add(rows as u64, Relaxed);
         self.commit_nanos.fetch_add(nanos(d), Relaxed);
         self.commit_max_nanos.fetch_max(nanos(d), Relaxed);
+    }
+    pub(super) fn in_flight(&self, lane: usize, bucket: u32) -> InFlight<'_> {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
+        let l = lanes.entry(lane).or_insert((bucket, 0, None));
+        l.0 = bucket;
+        l.1 += 1;
+        l.2.get_or_insert_with(Instant::now);
+        InFlight(self, lane)
+    }
+    /// Classify a failed append attempt (metrics only).
+    pub(super) fn append_error(&self, error: &anyhow::Error) {
+        match error
+            .chain()
+            .find_map(|c| c.downcast_ref::<crate::AppendFailure>())
+        {
+            Some(crate::AppendFailure::Capacity) => {
+                self.capacity_refusals.fetch_add(1, Relaxed);
+            }
+            Some(crate::AppendFailure::DiskBudgetNotSubmitted) => {
+                self.disk_refusals.fetch_add(1, Relaxed);
+            }
+            Some(_) => {}
+            None => {
+                // HTTP owner path: the refusal arrives as a coded response.
+                let text = format!("{error:#}");
+                if text.contains("committed_capacity") || text.contains("wal_capacity") {
+                    self.capacity_refusals.fetch_add(1, Relaxed);
+                } else if text.contains("wal_disk_capacity") {
+                    self.disk_refusals.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+    pub(super) fn commit_failed(&self) {
+        self.commit_failures.fetch_add(1, Relaxed);
     }
     pub(super) fn retry(&self) {
         self.retries.fetch_add(1, Relaxed);
@@ -306,6 +387,31 @@ impl Metrics {
             pending_entries: 0,
             promoted_keys: 0,
             cleared_keys: 0,
+            backpressure_max_seconds: secs(&self.backpressure_max_nanos),
+            append_latency_mean_seconds: per(&self.commit_nanos) / 1e9,
+            committed_capacity_refusals: self.capacity_refusals.load(Relaxed),
+            disk_budget_refusals: self.disk_refusals.load(Relaxed),
+            commit_failures: self.commit_failures.load(Relaxed),
+            lanes_in_flight: 0,
+            lanes: Vec::new(),
         }
+        .with_lanes(self)
+    }
+}
+
+impl MetricsSnapshot {
+    fn with_lanes(mut self, m: &Metrics) -> Self {
+        let lanes = m.lanes.lock().unwrap_or_else(|p| p.into_inner());
+        self.lanes = lanes
+            .iter()
+            .map(|(&lane, &(bucket, in_flight, since))| LaneSnapshot {
+                lane,
+                bucket,
+                in_flight,
+                in_flight_seconds: since.map_or(0.0, |t| t.elapsed().as_secs_f64()),
+            })
+            .collect();
+        self.lanes_in_flight = self.lanes.iter().filter(|l| l.in_flight > 0).count() as u64;
+        self
     }
 }

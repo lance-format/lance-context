@@ -263,6 +263,7 @@ pub(super) fn apply(
         );
     }
     let table = c.table;
+    let c_group = c.group;
     let pin_index = pin.index;
     state.closed.insert(
         table,
@@ -274,12 +275,14 @@ pub(super) fn apply(
     );
     let pin = state.pins.remove(&table).expect("verified source pin");
     let retire: Vec<_> = pin.permit.selection().range.records.clone();
-    retire_records(state, retire);
+    retire_records(state, c_group, table, retire);
     // Latest producer receipts survive even if their payload has been retired.
     Ok(Reply::Closed { index })
 }
 
-fn retire_records(state: &mut State, records: Vec<(u64, BatchMeta)>) {
+fn retire_records(state: &mut State, group: u64, table: Uuid, records: Vec<(u64, BatchMeta)>) {
+    // Metrics only; does not affect replicated state.
+    super::super::retire_metrics::retired(group, table, &records);
     for (i, meta) in &records {
         state.retired.insert(
             (meta.stream, meta.bucket, meta.producer),
@@ -444,7 +447,7 @@ pub(super) fn recover(
             permit,
         }),
     );
-    retire_records(state, records);
+    retire_records(state, c.group, c.table, records);
     Ok(Reply::Closed { index })
 }
 
@@ -504,7 +507,7 @@ fn recover_pinless(
             permit,
         }),
     );
-    retire_records(state, records);
+    retire_records(state, c.group, c.table, records);
     Ok(Reply::Closed { index })
 }
 
