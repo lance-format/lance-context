@@ -10,6 +10,7 @@ members = [
     "crates/lance-context-server",
     "crates/lance-context-master",
     "crates/lance-context-client",
+    "crates/lance-context-query",
     "python",
 ]
 resolver = "2"

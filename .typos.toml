@@ -5,3 +5,7 @@ extend-exclude = ["vendor/**"]
 [default.extend-words]
 # Generalized advantage estimation in the rollout schema.
 GAE = "GAE"
+
+[default.extend-identifiers]
+# DataFusion's trait name (datafusion_proto::bytes::Serializeable).
+Serializeable = "Serializeable"
