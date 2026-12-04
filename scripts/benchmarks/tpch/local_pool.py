@@ -5,7 +5,9 @@ Starts NODES server processes on one host over one data directory (a query
 pool when NODES > 1), waits until every node is healthy and sees every member
 ready, runs COMMAND with each `{endpoints}` argument replaced by
 `--endpoint URL` for every node, then records each node's CPU time and peak
-resident memory and stops the nodes.
+resident memory and stops the nodes. While the command runs it samples every
+node's counters, so that each query's resources can be read per node
+(`query_resources.py`).
 
 Local processes share the host's CPUs, memory, disk and network: a local pool
 exercises distribution; it does not measure multiple machines.
@@ -18,8 +20,12 @@ exercises distribution; it does not measure multiple machines.
 Writes to --out: node-<i>.log (each node's output), nodes.json (per node:
 endpoint, pid, CPU seconds, peak RSS, exit status; for the host: its CPUs,
 the CPUs the affinity mask and cgroup quota allow, and the cgroup memory
-limit) and command.json (the command, its exit status and duration). Exits
-with the command's status.
+limit), command.json (the command, its exit status and duration) and
+resources.jsonl: every --resource-interval seconds, the Unix time and each
+node's CPU seconds, resident memory and bytes read from and written to
+storage (`/proc/<pid>/io`; reads served by the page cache are not counted),
+with the cgroup's CPU seconds and anonymous and page-cache memory, which
+include every other process in the cgroup. Exits with the command's status.
 """
 
 import argparse
@@ -30,6 +36,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -59,6 +66,82 @@ def proc_usage(pid):
             if line.startswith("VmHWM:"):
                 peak_rss = int(line.split()[1]) * 1024
     return cpu_seconds, peak_rss
+
+
+def read_keyed(path, separator=None):
+    """`key value` lines (`key: value` with separator ':') as integers."""
+    values = {}
+    try:
+        with open(path) as source:
+            for line in source:
+                key, _, value = line.partition(separator) if separator else line.partition(" ")
+                try:
+                    values[key.strip()] = int(value.split()[0])
+                except (IndexError, ValueError):
+                    pass
+    except OSError:
+        pass
+    return values
+
+
+def node_counters(pid):
+    """A live process's CPU seconds, resident memory and storage bytes."""
+    ticks = os.sysconf("SC_CLK_TCK")
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            fields = stat.read().rsplit(")", 1)[1].split()
+    except OSError:
+        return None
+    status = read_keyed(f"/proc/{pid}/status", ":")
+    io = read_keyed(f"/proc/{pid}/io", ":")
+    return {
+        "cpu_seconds": (int(fields[11]) + int(fields[12])) / ticks,
+        "rss_bytes": status.get("VmRSS", 0) * 1024,
+        "read_bytes": io.get("read_bytes"),
+        "write_bytes": io.get("write_bytes"),
+    }
+
+
+def cgroup_counters():
+    """The cgroup's CPU seconds and memory, shared with every process in it."""
+    cpu = read_keyed("/sys/fs/cgroup/cpu.stat")
+    memory = read_keyed("/sys/fs/cgroup/memory.stat")
+    return {
+        "cpu_seconds": cpu["usage_usec"] / 1e6 if "usage_usec" in cpu else None,
+        "anon_bytes": memory.get("anon"),
+        "file_bytes": memory.get("file"),
+    }
+
+
+class ResourceSampler(threading.Thread):
+    """Writes every node's and the cgroup's counters every interval."""
+
+    def __init__(self, nodes, path, interval):
+        super().__init__(daemon=True)
+        self.nodes = nodes
+        self.path = path
+        self.interval = interval
+        self.done = threading.Event()
+
+    def snapshot(self):
+        return {
+            "time": time.time(),
+            "nodes": {node["node"]: node_counters(node["process"].pid) for node in self.nodes},
+            "cgroup": cgroup_counters(),
+        }
+
+    def run(self):
+        with open(self.path, "w") as out:
+            while True:
+                out.write(json.dumps(self.snapshot()) + "\n")
+                out.flush()
+                if self.done.wait(self.interval):
+                    break
+            out.write(json.dumps(self.snapshot()) + "\n")
+
+    def stop(self):
+        self.done.set()
+        self.join()
 
 
 def host_limits():
@@ -101,6 +184,8 @@ def main():
     parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                         help="extra environment for every node; repeatable")
     parser.add_argument("--ready-timeout", type=float, default=120.0)
+    parser.add_argument("--resource-interval", type=float, default=0.5,
+                        help="seconds between resource samples (0: none)")
     parser.add_argument("command", nargs=argparse.REMAINDER,
                         help="-- COMMAND ARGS..., with {endpoints} placeholders")
     args = parser.parse_args()
@@ -175,8 +260,17 @@ def main():
                 expanded.extend(endpoint_args)
             else:
                 expanded.append(arg)
+        sampler = None
+        if args.resource_interval > 0:
+            sampler = ResourceSampler(nodes, os.path.join(args.out, "resources.jsonl"),
+                                      args.resource_interval)
+            sampler.start()
         started = time.monotonic()
-        status = subprocess.call(expanded)
+        try:
+            status = subprocess.call(expanded)
+        finally:
+            if sampler is not None:
+                sampler.stop()
         elapsed = time.monotonic() - started
         with open(os.path.join(args.out, "command.json"), "w") as out:
             json.dump({"command": expanded, "exit_status": status, "seconds": elapsed}, out,
