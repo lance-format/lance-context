@@ -368,8 +368,7 @@ pub(super) fn recover(
     {
         return Ok(Reply::Rejected(Rejection::Prefix));
     }
-    let pin = Some(pin);
-    let pin_index = pin.as_ref().expect("pin").index;
+    let pin_index = pin.index;
     // Gap (old.through, after]: the catalog selected `after` as this group's
     // checkpoint, which it sets only from a prior AdvancePublication carrying a
     // verified quorum ClosedProof through `after`. So that range was durably
@@ -391,9 +390,7 @@ pub(super) fn recover(
     records.extend(selection.range.records.iter().cloned());
     let in_range = records.iter().filter(|(i, _)| *i > c.after).count();
     let dropped_gap = records.len() - in_range;
-    let selected = pin
-        .as_ref()
-        .map(|p| p.permit.selection().range.records.len());
+    let selected = selection.range.records.len();
     let reapplied = old.as_ref().map_or(0, |o| o.through.saturating_sub(c.after).min(c.through - c.after));
     eprintln!(
         "{}",
@@ -415,13 +412,10 @@ pub(super) fn recover(
                 "incarnation": o.incarnation.to_string(),
                 "published_index": o.published_index,
             })),
-            "pin": pin.as_ref().map(|p| {
-                let s = p.permit.selection();
-                serde_json::json!({
-                    "index": p.index, "plan_index": s.plan_index,
-                    "after": s.range.after, "through": s.range.through,
-                    "read_version": s.read_version, "records": s.range.records.len(),
-                })
+            "pin": serde_json::json!({
+                "index": pin_index, "plan_index": selection.plan_index,
+                "after": selection.range.after, "through": selection.range.through,
+                "read_version": selection.read_version, "records": selection.range.records.len(),
             }),
             "wal_records_retired": records.len(),
             "wal_records_pinned": in_range,
