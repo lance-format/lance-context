@@ -34,8 +34,48 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_RESULT_IDLE_TIMEOUT_MS` | 5 min | A query whose results nobody reads or polls for this long expires. |
 | `SQL_JSON_MAX_ROWS` / `SQL_JSON_MAX_BYTES` | 100 000 / 64 MiB | Bounds of JSON results. |
 | `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
+| `SQL_COST_BASED_JOINS` | `true` | Choose hash join build sides from estimates of what every plan node produces (see [Join planning](#join-planning)); `false` leaves DataFusion with the statistics of the Lance scans alone. |
 
 Every setting is also a `--sql-...` flag.
+
+**Memory.** The pool bounds what DataFusion accounts for, not everything a
+query allocates: a hash join copies its build side into one batch after
+collecting it, so for a moment it holds about twice what it reserved, and Lance
+scans, caches and the allocator need room besides. That is why the default
+pool is a quarter of the memory limit. A hash join's build side cannot spill:
+a query whose build sides together exceed the pool fails with
+`resources_exhausted`, while aggregations and sorts spill to `SQL_SPILL_DIR`.
+
+### Join planning
+
+DataFusion builds each hash join's table from one input and streams the other
+through it, choosing the smaller input as the build side, and collects a small
+build side into one partition instead of repartitioning both sides, when it
+knows how large the inputs are. Lance scans know their rows exactly (fragment
+metadata, less deleted rows), but joins and aggregations above them report
+nothing without column statistics, which Lance does not keep. With
+`SQL_COST_BASED_JOINS` (the default), every plan node reports an estimate
+instead, from these documented heuristics:
+
+- a filter keeps a fraction of its input per condition: `=` 1/10, a range
+  1/3 (bounds on both sides of one column 1/4), `LIKE` 1/4, `IN` with n values
+  n/10 (at most 1/2), `IS NULL` 1/20, anything else 1/2, combined as
+  probabilities for `AND`, `OR` and `NOT`;
+- an equi-join is taken to join a foreign key to a key: the input whose
+  largest table has fewer rows holds the key, and the join keeps the rows of
+  the other input whose key survived the key side's filters; semi and anti
+  joins keep that fraction of their input or its complement, outer joins at
+  least their preserved inputs, and other joins a tenth of the Cartesian
+  product;
+- an aggregation produces one row without `GROUP BY`, and otherwise the
+  product of each key's guessed distinct values (2 for a boolean, 2,500 for a
+  date, 1,000 for a string, every row for numbers), at most its input.
+
+Each estimate records how uncertain it is. The estimates only decide how a
+query is planned, never its result. At TPC-H scale factor 100, they let Q7,
+Q18 and Q21 run within the default memory pool on one node, where DataFusion
+alone built hash tables over hundreds of millions of lineitem rows and failed
+with `resources_exhausted`.
 
 ## Query pools
 

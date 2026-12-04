@@ -184,6 +184,15 @@ pub struct SqlArgs {
         default_value_t = 256
     )]
     pub sql_max_tables_per_query: usize,
+    /// Choose hash join build sides from estimates of every plan node (see
+    /// docs/src/guide/sql.md); `false` keeps DataFusion's statistics.
+    #[arg(
+        long = "sql-cost-based-joins",
+        env = "SQL_COST_BASED_JOINS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_cost_based_joins: bool,
     /// The query pool this node belongs to: `;`-separated members, each
     /// `<node_id>=<http_url>,<worker_url>`, this node (`SQL_NODE_ID`)
     /// included. Every member lists the same pool. Unset: queries run on this
@@ -425,6 +434,7 @@ pub fn start(
         },
         batch_size: args.sql_batch_size,
         max_tables_per_query: args.sql_max_tables_per_query,
+        cost_based_joins: args.sql_cost_based_joins,
         ..Default::default()
     };
     let resources = ResourceConfig {
