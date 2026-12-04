@@ -665,6 +665,12 @@ impl Service {
     }
 
     async fn freeze_ordered(&self, transaction: Uuid) -> Result<Option<FrozenCheckpoint>> {
+        // Never cut inside an oversized row split across records: replay
+        // from a cut must start at or before part 0 of every open row, and
+        // no part of an open row may be retired.
+        if !self.shared.row_parts.lock().unwrap().is_empty() {
+            return Ok(None);
+        }
         let through = self.shared.progress.borrow().through;
         ensure!(
             self.shared

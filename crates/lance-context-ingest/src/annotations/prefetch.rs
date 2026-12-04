@@ -235,6 +235,9 @@ pub(super) async fn fetch(
             return Ok(None);
         }
     }
+    if single_body::is_schema(&ingress.schema) && row_parts::is_part(&body) {
+        return row_parts::fetch(service, index, meta, body, reservation).await;
+    }
     let input_allocation = capacity.map(|capacity| (body.as_ptr() as usize, capacity));
     let schema = ingress.schema.clone();
     let max_rows = ingress.scope.contract.max_rows;
@@ -265,6 +268,7 @@ pub(super) async fn fetch(
                         input_allocation,
                         _reservation: reservation,
                         keys_only: false,
+                        part: None,
                     })
                 })
                 .await?

@@ -12,6 +12,7 @@ use arrow_array::RecordBatch;
 use lance_context_wal::replication::runtime::client::payload_memory::Reservation;
 
 use super::{encode, Commit, LaneSlot, Shared, BACKOFF_MAX, BACKOFF_MIN};
+use crate::annotations::row_parts;
 
 pub(super) async fn run(
     shared: Arc<Shared>,
@@ -62,13 +63,25 @@ pub(super) async fn run(
         };
         let (shared2, slot2) = (shared.clone(), slot.clone());
         inflight = Some(tokio::spawn(async move {
-            let mut result = Ok(());
+            let mut result: Result<u64> = Ok(0);
+            // WAL indices of the committed earlier parts of a split row.
+            let mut earlier = Vec::new();
             for (encoded, rows, keys) in parts {
+                let position = row_parts::position(&encoded);
+                let encoded = match position {
+                    Some((index, total)) if index + 1 == total => {
+                        row_parts::with_indices(&encoded, &earlier)
+                    }
+                    _ => encoded,
+                };
                 result = commit(&shared2, &slot2, min_seq, encoded, rows, keys).await;
-                if result.is_err() {
-                    break;
+                match (&result, position) {
+                    (Ok(index), Some((part, total))) if part + 1 < total => earlier.push(*index),
+                    (Ok(_), _) => earlier.clear(),
+                    (Err(_), _) => break,
                 }
             }
+            let result = result.map(|_| ());
             // `done` runs here, not in the loop, so a lane blocked in `pull`
             // never delays the fence's view of this record.
             match result {
@@ -92,8 +105,10 @@ type Part = (bytes::Bytes, usize, Vec<super::key_cache::Key>);
 /// encoded size exceeds the record cap (encoded-size oversize split).
 /// Parts are returned in commit order.
 ///
-/// A single row that still cannot become one WAL record (it encodes above
-/// the cap, or fails to encode/key) is DROPPED with a WARN and a metric
+/// A single row that encodes above the cap is cut into consecutive row-part
+/// records (`annotations::row_parts`) that the owner reassembles; its key
+/// rides on the final part only. A row that still cannot become WAL records
+/// (more than `row_parts::MAX_PARTS` parts, or fails to encode/key) is DROPPED with a WARN and a metric
 /// instead of failing the lane: failing poisons the producer and the caller
 /// replays the same input forever, so the whole source stops. A multi-row
 /// part that fails to encode is halved to isolate the bad row.
@@ -122,17 +137,18 @@ fn prepare(
         }
         let encoded = match encode(shared, slot.shard, &part) {
             Ok(encoded) if encoded.len() <= shared.max_bytes => Ok(encoded),
-            Ok(encoded) => Err(Some(encoded.len())),
+            // Over the cap: kept, a single row is split into row parts.
+            Ok(encoded) => Err(Some(encoded)),
             Err(_) => Err(None),
         };
         let keys = match &encoded {
-            Ok(_) => match &shared.key_cache {
+            Err(None) => Ok(Vec::new()),
+            _ => match &shared.key_cache {
                 Some(cache) => {
                     cache.batch_keys(slot.shard.bucket, &part, &shared.key_columns)
                 }
                 None => Ok(Vec::new()),
             },
-            Err(_) => Ok(Vec::new()),
         };
         match (encoded, keys) {
             (Ok(encoded), Ok(keys)) => out.push((encoded, part.num_rows(), keys)),
@@ -144,15 +160,38 @@ fn prepare(
                 parts.push(part.slice(half, part.num_rows() - half));
                 parts.push(part.slice(0, half));
             }
+            (Err(Some(encoded)), Ok(keys)) => {
+                let pieces = row_hash(shared, &part)
+                    .ok()
+                    .and_then(|row| row_parts::split(&encoded, row, shared.max_bytes));
+                match pieces {
+                    Some(pieces) => {
+                        shared.metrics.row_parts(pieces.len());
+                        let last = pieces.len() - 1;
+                        let mut keys = Some(keys);
+                        for (index, piece) in pieces.into_iter().enumerate() {
+                            if index == last {
+                                out.push((piece, 1, keys.take().unwrap_or_default()));
+                            } else {
+                                out.push((piece, 0, Vec::new()));
+                            }
+                        }
+                    }
+                    None => {
+                        let bytes = encoded.len();
+                        drop(encoded);
+                        drop_row(shared, slot, &part, "exceeds_max_row_parts", Some(bytes));
+                    }
+                }
+            }
             (encoded, keys) => {
                 let reason = match (&encoded, &keys) {
-                    (Err(Some(_)), _) => "exceeds_max_record_bytes",
+                    (_, Err(_)) => "key_failed",
                     (Err(None), _) => "encode_failed",
-                    (Ok(_), _) => "key_failed",
+                    _ => "exceeds_max_record_bytes",
                 };
                 let encoded_bytes = match &encoded {
-                    Err(Some(bytes)) => Some(*bytes),
-                    Ok(bytes) => Some(bytes.len()),
+                    Ok(bytes) | Err(Some(bytes)) => Some(bytes.len()),
                     Err(None) => None,
                 };
                 drop(encoded);
@@ -235,6 +274,26 @@ fn drop_row(
     );
 }
 
+/// xxh3-128 of a row's key columns (no cache scope): identifies the row
+/// across its part records.
+fn row_hash(shared: &Shared, row: &RecordBatch) -> Result<[u8; 16]> {
+    let values = shared
+        .key_columns
+        .iter()
+        .map(|name| {
+            Ok(row
+                .column_by_name(name)
+                .with_context(|| format!("key column {name} absent"))?
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .with_context(|| format!("key column {name} is not UTF8"))?
+                .value(0))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(super::key_cache::key(&[0; 16], &values).to_le_bytes())
+}
+
+/// Returns the committed WAL index.
 async fn commit(
     shared: &Shared,
     slot: &LaneSlot,
@@ -242,7 +301,7 @@ async fn commit(
     body: bytes::Bytes,
     rows: usize,
     keys: Vec<super::key_cache::Key>,
-) -> Result<()> {
+) -> Result<u64> {
     let bytes = body.len();
     let started = Instant::now();
     let mut body = Some(body);
@@ -278,13 +337,14 @@ async fn commit(
     if let Some(last) = pending.back() {
         anyhow::ensure!(reply.index >= last.reply.index, "lane commit index regressed");
     }
+    let index = reply.index;
     pending.push_back(Commit {
         seq,
         reply,
         rows,
         keys,
     });
-    Ok(())
+    Ok(index)
 }
 
 /// Retry transient network ambiguity with bounded exponential backoff.
