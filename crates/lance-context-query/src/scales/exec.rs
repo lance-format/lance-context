@@ -1,0 +1,819 @@
+//! Plan nodes of staged (`scales`) execution.
+//!
+//! A staged task runs its stage's plan under a [`MaterializeExec`]: the head
+//! executes every output partition of the stage as one task of the stage,
+//! writes each partition to intermediate storage and returns what it wrote.
+//! A stage reads the committed outputs of the stages below it through
+//! [`MaterializedReadExec`] leaves, which take the place of DataFusion
+//! Distributed's network boundaries and map consumer partitions to producer
+//! outputs exactly as those boundaries do, so a staged plan has the same
+//! stages, tasks and partitions as the streaming plan it came from.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use datafusion::arrow::array::{ArrayRef, StringArray, UInt64Array};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::runtime::SpawnedTask;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{internal_err, Result};
+use datafusion::error::DataFusionError;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+};
+use datafusion_distributed::{
+    DistributedCodec, DistributedLeafExec, DistributedTaskContext, NetworkBoundaryExt,
+};
+use datafusion_proto::physical_plan::{AsExecutionPlan, PhysicalExtensionCodec};
+use datafusion_proto::protobuf::PhysicalPlanNode;
+use futures::{StreamExt, TryStreamExt};
+use lance::io::ObjectStoreRegistry;
+use prost::Message;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use super::storage::{AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest};
+use crate::error::{wire_error, ErrorCode, QueryError};
+
+/// What a node needs to run staged plans: its own storage options for the
+/// intermediate storage, and the stores it has opened. Plans name the
+/// storage by URI only.
+pub struct ScalesRuntime {
+    registry: Arc<ObjectStoreRegistry>,
+    storage_options: Option<HashMap<String, String>>,
+    stores: tokio::sync::Mutex<HashMap<String, ScalesStorage>>,
+}
+
+impl fmt::Debug for ScalesRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScalesRuntime")
+            .field("has_storage_options", &self.storage_options.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScalesRuntime {
+    pub fn new(
+        registry: Arc<ObjectStoreRegistry>,
+        storage_options: Option<HashMap<String, String>>,
+    ) -> Self {
+        Self {
+            registry,
+            storage_options,
+            stores: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The intermediate storage at `uri`, opened once per node.
+    pub async fn storage(&self, uri: &str) -> Result<ScalesStorage, QueryError> {
+        let mut stores = self.stores.lock().await;
+        if let Some(storage) = stores.get(uri) {
+            return Ok(storage.clone());
+        }
+        let storage = ScalesStorage::open(
+            Arc::clone(&self.registry),
+            uri,
+            self.storage_options.as_ref(),
+        )
+        .await?;
+        stores.insert(uri.to_string(), storage.clone());
+        Ok(storage)
+    }
+}
+
+/// How a consumer stage reads a producer stage's outputs: the network
+/// boundaries of DataFusion Distributed, with their partition mappings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeKind {
+    /// Hash partitioned: each producer task wrote `partitions × consumer
+    /// tasks` partitions, and partition `i` of consumer task `c` is
+    /// partition `c × partitions + i` of every producer task.
+    Shuffle,
+    /// Every consumer task reads every producer task's output: partition
+    /// `i` of consumer task `c` is partition `(c × partitions + i) mod n` of
+    /// every producer task that wrote `n` partitions.
+    Broadcast,
+    /// The producer tasks are divided among the consumer tasks in contiguous
+    /// groups, and each consumer partition is one partition of one producer
+    /// task of its group.
+    Coalesce,
+}
+
+/// The contiguous group of producer tasks a coalescing consumer task reads,
+/// as DataFusion Distributed's `NetworkCoalesceExec` assigns them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TaskGroup {
+    start: usize,
+    len: usize,
+}
+
+fn task_group(input_tasks: usize, task: usize, tasks: usize) -> TaskGroup {
+    if tasks == 0 {
+        return TaskGroup { start: 0, len: 0 };
+    }
+    let base = input_tasks / tasks;
+    let extra = input_tasks % tasks;
+    TaskGroup {
+        start: task * base + task.min(extra),
+        len: base + usize::from(task < extra),
+    }
+}
+
+/// The committed objects that partition `partition` (of `partitions`) of
+/// consumer task `task` (of `tasks`) reads from `input`.
+pub fn objects_for(
+    kind: ExchangeKind,
+    input: &StageManifest,
+    partitions: usize,
+    task: usize,
+    tasks: usize,
+    partition: usize,
+) -> Result<Vec<PartitionObject>, QueryError> {
+    let damaged = |detail: String| {
+        QueryError::new(
+            ErrorCode::Internal,
+            format!(
+                "stage {} cannot feed partition {partition} of task {task} of {tasks}: {detail}",
+                input.stage
+            ),
+        )
+    };
+    if task >= tasks || partition >= partitions {
+        return Err(damaged(format!("{partitions} partitions per task")));
+    }
+    let producers = &input.tasks;
+    match kind {
+        ExchangeKind::Shuffle => {
+            let index = partitions * task + partition;
+            producers
+                .iter()
+                .map(|producer| {
+                    producer.partitions.get(index).cloned().ok_or_else(|| {
+                        damaged(format!(
+                            "task {} wrote {} partitions",
+                            producer.task,
+                            producer.partitions.len()
+                        ))
+                    })
+                })
+                .collect()
+        }
+        ExchangeKind::Broadcast => producers
+            .iter()
+            .map(|producer| {
+                let written = producer.partitions.len();
+                if written == 0 {
+                    return Err(damaged(format!(
+                        "task {} wrote no partitions",
+                        producer.task
+                    )));
+                }
+                Ok(producer.partitions[(partitions * task + partition) % written].clone())
+            })
+            .collect(),
+        ExchangeKind::Coalesce => {
+            let input_tasks = producers.len();
+            let per_task = partitions / input_tasks.div_ceil(tasks).max(1);
+            if per_task == 0 {
+                return Err(damaged(format!("{input_tasks} producer tasks")));
+            }
+            let group = task_group(input_tasks, task, tasks);
+            let offset = partition / per_task;
+            if offset >= group.len {
+                // Groups are sized for the largest one; the others pad with
+                // empty partitions.
+                return Ok(Vec::new());
+            }
+            let producer = &producers[group.start + offset];
+            producer
+                .partitions
+                .get(partition % per_task)
+                .cloned()
+                .map(|object| vec![object])
+                .ok_or_else(|| {
+                    damaged(format!(
+                        "task {} wrote {} partitions",
+                        producer.task,
+                        producer.partitions.len()
+                    ))
+                })
+        }
+    }
+}
+
+/// Reads the committed outputs of a producer stage, in place of the network
+/// boundary that fed the consumer stage in the streaming plan.
+pub struct MaterializedReadExec {
+    kind: ExchangeKind,
+    storage_uri: String,
+    input: Arc<StageManifest>,
+    properties: Arc<PlanProperties>,
+    runtime: Arc<ScalesRuntime>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl fmt::Debug for MaterializedReadExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MaterializedReadExec")
+            .field("kind", &self.kind)
+            .field("stage", &self.input.stage)
+            .field("input_tasks", &self.input.tasks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MaterializedReadExec {
+    /// `properties` are those of the boundary this node replaces.
+    pub fn new(
+        kind: ExchangeKind,
+        storage_uri: String,
+        input: Arc<StageManifest>,
+        properties: Arc<PlanProperties>,
+        runtime: Arc<ScalesRuntime>,
+    ) -> Self {
+        Self {
+            kind,
+            storage_uri,
+            input,
+            properties,
+            runtime,
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
+    /// A node decoded on another member: the boundary's schema and
+    /// partitioning, without orderings (as DataFusion Distributed decodes
+    /// its boundaries).
+    pub fn decoded(
+        kind: ExchangeKind,
+        storage_uri: String,
+        input: Arc<StageManifest>,
+        schema: SchemaRef,
+        partitioning: Partitioning,
+        runtime: Arc<ScalesRuntime>,
+    ) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema),
+            partitioning,
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Self::new(kind, storage_uri, input, properties, runtime)
+    }
+
+    pub fn kind(&self) -> ExchangeKind {
+        self.kind
+    }
+
+    pub fn storage_uri(&self) -> &str {
+        &self.storage_uri
+    }
+
+    pub fn input(&self) -> &StageManifest {
+        &self.input
+    }
+}
+
+impl DisplayAs for MaterializedReadExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[Stage {}] => MaterializedReadExec: kind={:?}, output_partitions={}, input_tasks={}, \
+             rows={}, bytes={}",
+            self.input.stage,
+            self.kind,
+            self.properties.partitioning.partition_count(),
+            self.input.tasks.len(),
+            self.input.rows(),
+            self.input.bytes()
+        )
+    }
+}
+
+impl ExecutionPlan for MaterializedReadExec {
+    fn name(&self) -> &str {
+        "MaterializedReadExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return internal_err!("MaterializedReadExec has no children");
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let task = DistributedTaskContext::from_ctx(&context);
+        let objects = objects_for(
+            self.kind,
+            &self.input,
+            self.properties.partitioning.partition_count(),
+            task.task_index,
+            task.task_count,
+            partition,
+        )
+        .map_err(wire_error)?;
+        MetricBuilder::new(&self.metrics)
+            .counter("objects_read", partition)
+            .add(objects.len());
+        MetricBuilder::new(&self.metrics)
+            .counter("bytes_read", partition)
+            .add(objects.iter().map(|object| object.bytes as usize).sum());
+        let runtime = Arc::clone(&self.runtime);
+        let uri = self.storage_uri.clone();
+        let schema = self.schema();
+        let stream = futures::stream::once(async move {
+            let storage = runtime.storage(&uri).await.map_err(wire_error)?;
+            let reads = futures::stream::iter(objects)
+                .map(move |object| storage.read_partition(&object, Arc::clone(&schema)))
+                .flatten();
+            Ok::<_, DataFusionError>(reads)
+        })
+        .try_flatten();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+}
+
+/// Where and as what a staged task writes its output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOutputSpec {
+    pub storage_uri: String,
+    pub attempt: AttemptId,
+    /// Tasks of the stage; the task's index is `attempt.task`.
+    pub task_count: usize,
+    pub compression: ObjectCompression,
+}
+
+/// The schema of what [`MaterializeExec`] returns: one row per output
+/// partition it wrote.
+pub fn written_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("partition", DataType::UInt64, false),
+        Field::new("path", DataType::Utf8, false),
+        Field::new("bytes", DataType::UInt64, false),
+        Field::new("rows", DataType::UInt64, false),
+        Field::new("batches", DataType::UInt64, false),
+    ]))
+}
+
+/// The objects a [`MaterializeExec`] reported writing, by partition. Every
+/// partition from 0 must be reported exactly once.
+pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, QueryError> {
+    let malformed = |detail: &str| {
+        QueryError::new(
+            ErrorCode::Internal,
+            format!("a staged task reported its output malformed: {detail}"),
+        )
+    };
+    let mut objects: Vec<(u64, PartitionObject)> = Vec::new();
+    for batch in batches {
+        let column = |index: usize| batch.column(index).as_ref();
+        let (Some(partition), Some(path), Some(bytes), Some(rows), Some(count)) = (
+            column(0).as_any().downcast_ref::<UInt64Array>(),
+            column(1).as_any().downcast_ref::<StringArray>(),
+            column(2).as_any().downcast_ref::<UInt64Array>(),
+            column(3).as_any().downcast_ref::<UInt64Array>(),
+            column(4).as_any().downcast_ref::<UInt64Array>(),
+        ) else {
+            return Err(malformed("unexpected column types"));
+        };
+        for row in 0..batch.num_rows() {
+            objects.push((
+                partition.value(row),
+                PartitionObject {
+                    path: path.value(row).to_string(),
+                    bytes: bytes.value(row),
+                    rows: rows.value(row),
+                    batches: count.value(row),
+                },
+            ));
+        }
+    }
+    objects.sort_by_key(|(partition, _)| *partition);
+    for (index, (partition, _)) in objects.iter().enumerate() {
+        if *partition != index as u64 {
+            return Err(malformed("partitions missing or repeated"));
+        }
+    }
+    Ok(objects.into_iter().map(|(_, object)| object).collect())
+}
+
+/// The head of a staged task: runs the task's plan as task `attempt.task`
+/// of `task_count` of its stage, writes every output partition of the plan
+/// to intermediate storage and returns what it wrote, one row per partition
+/// ([`written_schema`]).
+///
+/// The task's plan travels encoded (with DataFusion Distributed's codec and
+/// the node's own), not as a child. DataFusion Distributed specializes the
+/// plans it sends for the task it runs them as, and this node is sent as the
+/// only task of a stage of its own, while the plan inside must run as its
+/// task of its real stage: the scan assignment and union branches of that
+/// task. The plan is decoded where it runs, with that node's codecs.
+pub struct MaterializeExec {
+    plan: Bytes,
+    spec: TaskOutputSpec,
+    /// The member the task is routed to (not sent with the task).
+    worker: Option<Url>,
+    runtime: Arc<ScalesRuntime>,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl fmt::Debug for MaterializeExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MaterializeExec")
+            .field("spec", &self.spec)
+            .field("plan_bytes", &self.plan.len())
+            .field("worker", &self.worker)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MaterializeExec {
+    /// A head for `plan`, the task's plan, already specialized for its task
+    /// (see [`specialize_for_task`]); `codec` encodes it.
+    pub fn try_new(
+        plan: Arc<dyn ExecutionPlan>,
+        codec: &dyn PhysicalExtensionCodec,
+        spec: TaskOutputSpec,
+        runtime: Arc<ScalesRuntime>,
+    ) -> Result<Self> {
+        let plan = PhysicalPlanNode::try_from_physical_plan(plan, codec)?.encode_to_vec();
+        Ok(Self::encoded(Bytes::from(plan), spec, runtime))
+    }
+
+    /// A head for a task plan that is already encoded.
+    pub fn encoded(plan: Bytes, spec: TaskOutputSpec, runtime: Arc<ScalesRuntime>) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(written_schema()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        Self {
+            plan,
+            spec,
+            worker: None,
+            runtime,
+            properties,
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
+    /// Route the task to `worker`.
+    pub fn with_worker(mut self, worker: Url) -> Self {
+        self.worker = Some(worker);
+        self
+    }
+
+    pub fn spec(&self) -> &TaskOutputSpec {
+        &self.spec
+    }
+
+    pub fn worker(&self) -> Option<&Url> {
+        self.worker.as_ref()
+    }
+
+    /// The task's plan, encoded.
+    pub fn plan_bytes(&self) -> &Bytes {
+        &self.plan
+    }
+
+    /// Decode the task's plan with the codecs of `context`'s session.
+    pub fn decode_plan(&self, context: &TaskContext) -> Result<Arc<dyn ExecutionPlan>> {
+        let codec = DistributedCodec::new_combined_with_user(context.session_config());
+        PhysicalPlanNode::try_decode(&self.plan)?.try_into_physical_plan(context, &codec)
+    }
+}
+
+impl DisplayAs for MaterializeExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MaterializeExec: stage={}, task={}/{}, attempt={}, plan_bytes={}",
+            self.spec.attempt.stage,
+            self.spec.attempt.task,
+            self.spec.task_count,
+            self.spec.attempt.attempt,
+            self.plan.len()
+        )?;
+        if let Some(worker) = &self.worker {
+            write!(f, ", worker={worker}")?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for MaterializeExec {
+    fn name(&self) -> &str {
+        "MaterializeExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return internal_err!("MaterializeExec has no children");
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return internal_err!("MaterializeExec has one partition, not {partition}");
+        }
+        let input = self.decode_plan(&context)?;
+        // Nodes of the stage (scan assignments, readers, union isolation)
+        // see the task's place in its stage.
+        let task_context = Arc::new(with_task(
+            &context,
+            DistributedTaskContext {
+                task_index: self.spec.attempt.task,
+                task_count: self.spec.task_count,
+            },
+        ));
+        let spec = self.spec.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let written_rows = MetricBuilder::new(&self.metrics).output_rows(0);
+        let written_bytes = MetricBuilder::new(&self.metrics).counter("bytes_written", 0);
+        let stream = futures::stream::once(async move {
+            let storage = runtime
+                .storage(&spec.storage_uri)
+                .await
+                .map_err(wire_error)?;
+            let schema = input.schema();
+            let partitions = input.output_partitioning().partition_count();
+            // Every partition is written by a task of its own, as DataFusion
+            // drives the partitions of a plan, so a slow partition does not
+            // hold back the others (a repartitioning head needs all of its
+            // outputs consumed at once).
+            let mut writers = Vec::with_capacity(partitions);
+            for partition in 0..partitions {
+                let stream = input.execute(partition, Arc::clone(&task_context))?;
+                let storage = storage.clone();
+                let path = storage.partition_path(&spec.attempt, partition);
+                let schema = Arc::clone(&schema);
+                let compression = spec.compression;
+                writers.push(SpawnedTask::spawn(async move {
+                    storage
+                        .write_partition(&path, schema, stream, compression)
+                        .await
+                }));
+            }
+            let mut objects = Vec::with_capacity(partitions);
+            for writer in writers {
+                let object = writer
+                    .join_unwind()
+                    .await
+                    .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
+                written_rows.add(object.rows as usize);
+                written_bytes.add(object.bytes as usize);
+                objects.push(object);
+            }
+            written_batch(&objects)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            written_schema(),
+            stream,
+        )))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+}
+
+/// A stage's plan as task `task` of `task_count` runs it: each distributed
+/// leaf replaced by the variant (scan assignment) of that task. The rest of
+/// the plan, union isolation included, follows the task context
+/// [`MaterializeExec`] sets.
+pub fn specialize_for_task(
+    plan: Arc<dyn ExecutionPlan>,
+    task: usize,
+    task_count: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_down(|node| {
+        if node.is_network_boundary() {
+            // The stages below are other stages, with tasks of their own.
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
+        let Some(leaf) = node.downcast_ref::<DistributedLeafExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let variants = leaf.variants();
+        if variants.len() != task_count {
+            return internal_err!(
+                "a distributed leaf has {} task variants, its stage {task_count} tasks",
+                variants.len()
+            );
+        }
+        Ok(Transformed::new(
+            Arc::clone(&variants[task]),
+            true,
+            TreeNodeRecursion::Jump,
+        ))
+    })
+    .map(|transformed| transformed.data)
+}
+
+fn written_batch(objects: &[PartitionObject]) -> Result<RecordBatch> {
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from_iter_values(0..objects.len() as u64)),
+        Arc::new(StringArray::from_iter_values(
+            objects.iter().map(|object| object.path.as_str()),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            objects.iter().map(|object| object.bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            objects.iter().map(|object| object.rows),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            objects.iter().map(|object| object.batches),
+        )),
+    ];
+    Ok(RecordBatch::try_new(written_schema(), columns)?)
+}
+
+/// A copy of `context` that tells the plan which task of its stage it runs.
+fn with_task(context: &TaskContext, task: DistributedTaskContext) -> TaskContext {
+    TaskContext::new(
+        context.task_id(),
+        context.session_id(),
+        context
+            .session_config()
+            .clone()
+            .with_extension(Arc::new(task)),
+        context.scalar_functions().clone(),
+        context.higher_order_functions().clone(),
+        context.aggregate_functions().clone(),
+        context.window_functions().clone(),
+        context.runtime_env(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scales::storage::CommittedTask;
+
+    fn manifest(tasks: usize, partitions: usize) -> StageManifest {
+        StageManifest {
+            query: "q".into(),
+            stage: 3,
+            tasks: (0..tasks)
+                .map(|task| CommittedTask {
+                    task,
+                    attempt: 0,
+                    worker: "w".into(),
+                    partitions: (0..partitions)
+                        .map(|partition| PartitionObject {
+                            path: format!("t{task}/p{partition}"),
+                            bytes: 1,
+                            rows: 1,
+                            batches: 1,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn paths(objects: Vec<PartitionObject>) -> Vec<String> {
+        objects.into_iter().map(|object| object.path).collect()
+    }
+
+    #[test]
+    fn shuffles_read_one_partition_of_every_producer() {
+        // 3 producer tasks wrote 2 partitions × 2 consumer tasks each.
+        let input = manifest(3, 4);
+        let read = |task, partition| {
+            paths(objects_for(ExchangeKind::Shuffle, &input, 2, task, 2, partition).unwrap())
+        };
+        assert_eq!(read(0, 0), ["t0/p0", "t1/p0", "t2/p0"]);
+        assert_eq!(read(0, 1), ["t0/p1", "t1/p1", "t2/p1"]);
+        assert_eq!(read(1, 0), ["t0/p2", "t1/p2", "t2/p2"]);
+        assert_eq!(read(1, 1), ["t0/p3", "t1/p3", "t2/p3"]);
+        // Every producer partition is read exactly once.
+        let mut all: Vec<String> = (0..2)
+            .flat_map(|t| (0..2).flat_map(move |p| read(t, p)))
+            .collect();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 12);
+        assert!(objects_for(ExchangeKind::Shuffle, &input, 3, 1, 2, 2).is_err());
+        assert!(objects_for(ExchangeKind::Shuffle, &input, 2, 2, 2, 0).is_err());
+    }
+
+    #[test]
+    fn broadcasts_give_every_consumer_task_everything() {
+        // 2 producer tasks wrote 3 partitions each; 3 consumer partitions.
+        let input = manifest(2, 3);
+        for task in 0..4 {
+            let mut all: Vec<String> = (0..3)
+                .flat_map(|partition| {
+                    paths(
+                        objects_for(ExchangeKind::Broadcast, &input, 3, task, 4, partition)
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            all.sort();
+            assert_eq!(all, ["t0/p0", "t0/p1", "t0/p2", "t1/p0", "t1/p1", "t1/p2"]);
+        }
+    }
+
+    #[test]
+    fn coalesces_divide_producers_into_contiguous_groups() {
+        // 5 producer tasks of 2 partitions each into 2 consumer tasks: groups
+        // of 3 and 2 tasks; partitions sized for the larger group.
+        let input = manifest(5, 2);
+        let read = |task, partition| {
+            paths(objects_for(ExchangeKind::Coalesce, &input, 6, task, 2, partition).unwrap())
+        };
+        let first: Vec<_> = (0..6).flat_map(|p| read(0, p)).collect();
+        assert_eq!(
+            first,
+            ["t0/p0", "t0/p1", "t1/p0", "t1/p1", "t2/p0", "t2/p1"]
+        );
+        let second: Vec<_> = (0..6).flat_map(|p| read(1, p)).collect();
+        assert_eq!(second, ["t3/p0", "t3/p1", "t4/p0", "t4/p1"]);
+        // One consumer task reads everything.
+        let one: Vec<_> = (0..10)
+            .flat_map(|p| paths(objects_for(ExchangeKind::Coalesce, &input, 10, 0, 1, p).unwrap()))
+            .collect();
+        assert_eq!(one.len(), 10);
+        assert_eq!(task_group(5, 0, 2), TaskGroup { start: 0, len: 3 });
+        assert_eq!(task_group(5, 1, 2), TaskGroup { start: 3, len: 2 });
+        assert_eq!(task_group(4, 3, 4), TaskGroup { start: 3, len: 1 });
+    }
+
+    #[test]
+    fn written_objects_round_trip() {
+        let objects = vec![
+            PartitionObject {
+                path: "a".into(),
+                bytes: 10,
+                rows: 2,
+                batches: 1,
+            },
+            PartitionObject {
+                path: "b".into(),
+                bytes: 0,
+                rows: 0,
+                batches: 0,
+            },
+        ];
+        let batch = written_batch(&objects).unwrap();
+        assert_eq!(
+            written_objects(std::slice::from_ref(&batch)).unwrap(),
+            objects
+        );
+        // A partition reported twice is rejected.
+        assert!(written_objects(&[batch.clone(), batch]).is_err());
+    }
+}

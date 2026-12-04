@@ -2,7 +2,8 @@
 //!
 //! The codec is registered on every node, coordinators and workers alike, at
 //! the same position in DataFusion Distributed's codec list. Plans reference
-//! data by URI and version only; each node opens datasets with its own storage
+//! data by URI and version only; each node opens datasets (and the
+//! intermediate storage of staged execution) with its own storage
 //! configuration.
 
 use std::sync::Arc;
@@ -14,10 +15,19 @@ use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::bytes::Serializeable;
-use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+use datafusion_proto::physical_plan::from_proto::parse_protobuf_partitioning;
+use datafusion_proto::physical_plan::to_proto::serialize_partitioning;
+use datafusion_proto::physical_plan::{
+    DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
+    PhysicalPlanDecodeContext,
+};
 use datafusion_proto::protobuf;
 use prost::Message;
 
+use crate::scales::{
+    ExchangeKind, MaterializeExec, MaterializedReadExec, ScalesRuntime, StageManifest,
+    TaskOutputSpec,
+};
 use crate::source::{DatasetOpener, LanceScanExec, LanceScanSpec, ScanOptions, VersionRef};
 
 /// Version of the encoded plan-node format. A node rejects any other version
@@ -29,7 +39,7 @@ pub const PLAN_FORMAT_VERSION: u32 = 1;
 pub struct QueryPlanNodeProto {
     #[prost(uint32, tag = "1")]
     pub format_version: u32,
-    #[prost(oneof = "query_plan_node_proto::Node", tags = "2")]
+    #[prost(oneof = "query_plan_node_proto::Node", tags = "2, 3, 4")]
     pub node: Option<query_plan_node_proto::Node>,
 }
 
@@ -38,7 +48,39 @@ pub mod query_plan_node_proto {
     pub enum Node {
         #[prost(message, tag = "2")]
         LanceScan(super::LanceScanProto),
+        #[prost(message, tag = "3")]
+        Materialize(super::MaterializeProto),
+        #[prost(message, tag = "4")]
+        MaterializedRead(super::MaterializedReadProto),
     }
+}
+
+/// Wire form of [`MaterializeExec`].
+#[derive(Clone, PartialEq, Message)]
+pub struct MaterializeProto {
+    /// [`TaskOutputSpec`] as JSON.
+    #[prost(string, tag = "1")]
+    pub spec: String,
+    /// The task's plan, encoded: decoded where the task runs.
+    #[prost(bytes = "bytes", tag = "2")]
+    pub plan: bytes::Bytes,
+}
+
+/// Wire form of [`MaterializedReadExec`].
+#[derive(Clone, PartialEq, Message)]
+pub struct MaterializedReadProto {
+    /// [`ExchangeKind`] as JSON.
+    #[prost(string, tag = "1")]
+    pub kind: String,
+    #[prost(string, tag = "2")]
+    pub storage_uri: String,
+    /// The committed [`StageManifest`] it reads, as JSON.
+    #[prost(string, tag = "3")]
+    pub input: String,
+    #[prost(message, optional, tag = "4")]
+    pub schema: Option<protobuf::Schema>,
+    #[prost(message, optional, tag = "5")]
+    pub partitioning: Option<protobuf::Partitioning>,
 }
 
 /// Wire form of [`LanceScanSpec`].
@@ -82,12 +124,30 @@ pub struct FragmentGroupProto {
 #[derive(Debug, Clone)]
 pub struct LanceQueryCodec {
     opener: Arc<dyn DatasetOpener>,
+    scales: Option<Arc<ScalesRuntime>>,
 }
 
 impl LanceQueryCodec {
     /// `opener` opens datasets on the decoding node.
     pub fn new(opener: Arc<dyn DatasetOpener>) -> Self {
-        Self { opener }
+        Self {
+            opener,
+            scales: None,
+        }
+    }
+
+    /// Decode staged-execution nodes to run with this node's `runtime`.
+    pub fn with_scales(mut self, runtime: Arc<ScalesRuntime>) -> Self {
+        self.scales = Some(runtime);
+        self
+    }
+
+    fn scales_runtime(&self) -> Result<Arc<ScalesRuntime>> {
+        self.scales.clone().ok_or_else(|| {
+            DataFusionError::Plan(
+                "this node has no intermediate storage for staged (scales) execution".into(),
+            )
+        })
     }
 
     pub fn encode_scan(spec: &LanceScanSpec) -> Result<LanceScanProto> {
@@ -187,6 +247,57 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                     None,
                 )?))
             }
+            Some(query_plan_node_proto::Node::Materialize(materialize)) => {
+                if !inputs.is_empty() {
+                    return internal_err!("MaterializeExec has no inputs, got {}", inputs.len());
+                }
+                let spec: TaskOutputSpec = from_json(&materialize.spec, "MaterializeExec")?;
+                Ok(Arc::new(MaterializeExec::encoded(
+                    materialize.plan,
+                    spec,
+                    self.scales_runtime()?,
+                )))
+            }
+            Some(query_plan_node_proto::Node::MaterializedRead(read)) => {
+                if !inputs.is_empty() {
+                    return internal_err!(
+                        "MaterializedReadExec has no inputs, got {}",
+                        inputs.len()
+                    );
+                }
+                let kind: ExchangeKind = from_json(&read.kind, "MaterializedReadExec")?;
+                let input: StageManifest = from_json(&read.input, "MaterializedReadExec")?;
+                let schema: Schema = read
+                    .schema
+                    .as_ref()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "MaterializedReadExec is missing its schema".into(),
+                        )
+                    })?
+                    .try_into()?;
+                let codec = DefaultPhysicalExtensionCodec {};
+                let decode = PhysicalPlanDecodeContext::new(ctx, &codec);
+                let partitioning = parse_protobuf_partitioning(
+                    read.partitioning.as_ref(),
+                    &decode,
+                    &schema,
+                    &DefaultPhysicalProtoConverter {},
+                )?
+                .ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "MaterializedReadExec is missing its partitioning".into(),
+                    )
+                })?;
+                Ok(Arc::new(MaterializedReadExec::decoded(
+                    kind,
+                    read.storage_uri,
+                    Arc::new(input),
+                    Arc::new(schema),
+                    partitioning,
+                    self.scales_runtime()?,
+                )))
+            }
             None => internal_err!("lance-context-query plan node is empty"),
         }
     }
@@ -194,7 +305,27 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
     fn try_encode(&self, node: Arc<dyn ExecutionPlan>, buf: &mut Vec<u8>) -> Result<()> {
         // Only write to `buf` for our own nodes: a composed codec reuses the
         // buffer when it falls through to the next codec.
-        let Some(scan) = node.downcast_ref::<LanceScanExec>() else {
+        let node = if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+            query_plan_node_proto::Node::LanceScan(Self::encode_scan(scan.spec())?)
+        } else if let Some(materialize) = node.downcast_ref::<MaterializeExec>() {
+            query_plan_node_proto::Node::Materialize(MaterializeProto {
+                spec: to_json(materialize.spec())?,
+                plan: materialize.plan_bytes().clone(),
+            })
+        } else if let Some(read) = node.downcast_ref::<MaterializedReadExec>() {
+            let codec = DefaultPhysicalExtensionCodec {};
+            query_plan_node_proto::Node::MaterializedRead(MaterializedReadProto {
+                kind: to_json(&read.kind())?,
+                storage_uri: read.storage_uri().to_string(),
+                input: to_json(read.input())?,
+                schema: Some(read.schema().as_ref().try_into()?),
+                partitioning: Some(serialize_partitioning(
+                    read.properties().output_partitioning(),
+                    &codec,
+                    &DefaultPhysicalProtoConverter {},
+                )?),
+            })
+        } else {
             return Err(DataFusionError::NotImplemented(format!(
                 "LanceQueryCodec does not encode {}",
                 node.name()
@@ -202,12 +333,20 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
         };
         let envelope = QueryPlanNodeProto {
             format_version: PLAN_FORMAT_VERSION,
-            node: Some(query_plan_node_proto::Node::LanceScan(Self::encode_scan(
-                scan.spec(),
-            )?)),
+            node: Some(node),
         };
-        envelope
-            .encode(buf)
-            .map_err(|e| DataFusionError::Internal(format!("cannot encode LanceScanExec: {e}")))
+        envelope.encode(buf).map_err(|e| {
+            DataFusionError::Internal(format!("cannot encode a lance-context-query node: {e}"))
+        })
     }
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value)
+        .map_err(|error| DataFusionError::Internal(format!("cannot encode a plan node: {error}")))
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(text: &str, node: &str) -> Result<T> {
+    serde_json::from_str(text)
+        .map_err(|error| DataFusionError::Internal(format!("cannot decode {node}: {error}")))
 }

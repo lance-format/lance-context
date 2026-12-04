@@ -1,0 +1,554 @@
+//! Staged (`scales`) execution building blocks: every task of a stage writes
+//! its output partitions to intermediate storage under a `MaterializeExec`
+//! (which carries the task's plan encoded and decodes it where it runs), and
+//! `MaterializedReadExec` leaves read them back with the partition mapping
+//! of the network boundary they replace (shuffle, broadcast, coalesce),
+//! compared with executing the stage directly. Also per-task specialization
+//! and the codec round trip of both nodes.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion::common::{exec_err, Result};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::col;
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion::physical_plan::common;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    collect, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_distributed::{
+    DistributedCodec, DistributedExt, DistributedLeafExec, DistributedTaskContext,
+};
+use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+use lance::io::ObjectStoreRegistry;
+use lance_context_query::codec::LanceQueryCodec;
+use lance_context_query::error::{ErrorCode, QueryError};
+use lance_context_query::scales::{
+    specialize_for_task, written_objects, AttemptId, CommittedTask, ExchangeKind, MaterializeExec,
+    MaterializedReadExec, ObjectCompression, ScalesRuntime, StageManifest, TaskOutputSpec,
+};
+use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
+
+const QUERY: &str = "node-0.abc.q7";
+/// Partitions of the test leaf, and rows in each.
+const LEAF_PARTITIONS: usize = 3;
+const ROWS: i64 = 40;
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+}
+
+/// A leaf whose rows depend on the task of the stage it runs in, as a
+/// distributed scan's do: task `t` partition `p` yields the ids
+/// `t × 1000 + p × 100 ..` (`ROWS` of them, in two batches).
+#[derive(Debug)]
+struct TaskSliceExec {
+    properties: Arc<PlanProperties>,
+}
+
+impl TaskSliceExec {
+    fn plan() -> Arc<dyn ExecutionPlan> {
+        Arc::new(Self {
+            properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema()),
+                Partitioning::UnknownPartitioning(LEAF_PARTITIONS),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+        })
+    }
+}
+
+impl DisplayAs for TaskSliceExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TaskSliceExec")
+    }
+}
+
+impl ExecutionPlan for TaskSliceExec {
+    fn name(&self) -> &str {
+        "TaskSliceExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let task = DistributedTaskContext::from_ctx(&context);
+        let start = task.task_index as i64 * 1000 + partition as i64 * 100;
+        let batch = RecordBatch::try_new(
+            schema(),
+            vec![Arc::new(Int64Array::from_iter_values(start..start + ROWS))],
+        )?;
+        let batches = [batch.slice(0, 15), batch.slice(15, ROWS as usize - 15)];
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema(),
+            futures::stream::iter(batches.map(Ok)),
+        )))
+    }
+}
+
+/// Encodes the test leaf.
+#[derive(Debug)]
+struct TaskSliceCodec;
+
+impl PhysicalExtensionCodec for TaskSliceCodec {
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        _inputs: &[Arc<dyn ExecutionPlan>],
+        _ctx: &TaskContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if buf != b"task-slice" {
+            return exec_err!("not a TaskSliceExec");
+        }
+        Ok(TaskSliceExec::plan())
+    }
+
+    fn try_encode(&self, node: Arc<dyn ExecutionPlan>, buf: &mut Vec<u8>) -> Result<()> {
+        if node.downcast_ref::<TaskSliceExec>().is_none() {
+            return exec_err!("not a TaskSliceExec");
+        }
+        buf.extend_from_slice(b"task-slice");
+        Ok(())
+    }
+}
+
+fn runtime() -> Arc<ScalesRuntime> {
+    Arc::new(ScalesRuntime::new(
+        Arc::new(ObjectStoreRegistry::default()),
+        None,
+    ))
+}
+
+fn opener() -> Arc<LanceDatasetOpener> {
+    Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default()))
+}
+
+/// A node's session: the engine's codec with intermediate storage, and the
+/// test leaf's.
+fn config(runtime: &Arc<ScalesRuntime>) -> SessionConfig {
+    SessionConfig::new()
+        .with_distributed_user_codec(
+            LanceQueryCodec::new(opener()).with_scales(Arc::clone(runtime)),
+        )
+        .with_distributed_user_codec(TaskSliceCodec)
+}
+
+/// A context that runs plans as task `task` of `tasks` of their stage.
+fn task_context(runtime: &Arc<ScalesRuntime>, task: usize, tasks: usize) -> Arc<TaskContext> {
+    let config = config(runtime).with_extension(Arc::new(DistributedTaskContext {
+        task_index: task,
+        task_count: tasks,
+    }));
+    SessionContext::new_with_config(config).task_ctx()
+}
+
+fn ids(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Builds a stage's plan. Every task runs a plan of its own, as each decodes
+/// its copy: stateful nodes such as `RepartitionExec` run once.
+type StagePlan = fn() -> Arc<dyn ExecutionPlan>;
+
+/// Run every task of a stage under a `MaterializeExec` and commit what they
+/// wrote.
+async fn materialize(
+    runtime: &Arc<ScalesRuntime>,
+    uri: &str,
+    stage: usize,
+    tasks: usize,
+    plan: StagePlan,
+) -> StageManifest {
+    let codec = DistributedCodec::new_combined_with_user(&config(runtime));
+    let mut committed = Vec::new();
+    for task in 0..tasks {
+        let spec = TaskOutputSpec {
+            storage_uri: uri.to_string(),
+            attempt: AttemptId {
+                query: QUERY.into(),
+                stage,
+                task,
+                attempt: 0,
+            },
+            task_count: tasks,
+            compression: ObjectCompression::Lz4,
+        };
+        let head = Arc::new(
+            MaterializeExec::try_new(
+                specialize_for_task(plan(), task, tasks).unwrap(),
+                &codec,
+                spec,
+                Arc::clone(runtime),
+            )
+            .unwrap(),
+        );
+        // The head runs its plan as its own task, whatever the context says:
+        // it is sent as the only task of a stage of its own.
+        let written = collect(head, task_context(runtime, 0, 1)).await.unwrap();
+        let partitions = written_objects(&written).unwrap();
+        assert_eq!(
+            partitions.len(),
+            plan().properties().partitioning.partition_count()
+        );
+        committed.push(CommittedTask {
+            task,
+            attempt: 0,
+            worker: "node-0".into(),
+            partitions,
+        });
+    }
+    let manifest = StageManifest {
+        query: QUERY.into(),
+        stage,
+        tasks: committed,
+    };
+    let storage = runtime.storage(uri).await.unwrap();
+    assert!(storage.commit_manifest(&manifest).await.unwrap());
+    manifest
+}
+
+/// What every (consumer task, partition) of a reader reads.
+async fn read(
+    runtime: &Arc<ScalesRuntime>,
+    reader: &Arc<dyn ExecutionPlan>,
+    tasks: usize,
+) -> BTreeMap<(usize, usize), Vec<i64>> {
+    let mut read = BTreeMap::new();
+    for task in 0..tasks {
+        let context = task_context(runtime, task, tasks);
+        for partition in 0..reader.properties().partitioning.partition_count() {
+            let stream = reader.execute(partition, Arc::clone(&context)).unwrap();
+            read.insert(
+                (task, partition),
+                ids(&common::collect(stream).await.unwrap()),
+            );
+        }
+    }
+    read
+}
+
+/// What every task of a stage produces in each partition, run directly.
+async fn produced(
+    runtime: &Arc<ScalesRuntime>,
+    plan: StagePlan,
+    tasks: usize,
+) -> Vec<Vec<Vec<i64>>> {
+    let mut produced = Vec::new();
+    for task in 0..tasks {
+        let plan = plan();
+        let context = task_context(runtime, task, tasks);
+        let mut partitions = Vec::new();
+        for partition in 0..plan.properties().partitioning.partition_count() {
+            let stream = plan.execute(partition, Arc::clone(&context)).unwrap();
+            partitions.push(ids(&common::collect(stream).await.unwrap()));
+        }
+        produced.push(partitions);
+    }
+    produced
+}
+
+fn reader(
+    kind: ExchangeKind,
+    uri: &str,
+    input: StageManifest,
+    partitioning: Partitioning,
+    runtime: &Arc<ScalesRuntime>,
+) -> Arc<dyn ExecutionPlan> {
+    Arc::new(MaterializedReadExec::decoded(
+        kind,
+        uri.to_string(),
+        Arc::new(input),
+        schema(),
+        partitioning,
+        Arc::clone(runtime),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shuffled_stage_outputs_reach_their_consumer_partitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let runtime = runtime();
+    // 3 producer tasks hash partition for 2 consumer tasks of 2 partitions,
+    // as DataFusion Distributed's shuffle stages do.
+    let (producers, consumers, partitions) = (3, 2, 2);
+    let key = || vec![col("id", &schema()).unwrap()];
+    let plan: StagePlan = || {
+        Arc::new(
+            RepartitionExec::try_new(
+                TaskSliceExec::plan(),
+                Partitioning::Hash(vec![col("id", &schema()).unwrap()], 4),
+            )
+            .unwrap(),
+        )
+    };
+    let manifest = materialize(&runtime, uri, 1, producers, plan).await;
+    assert_eq!(
+        manifest.rows(),
+        (producers * LEAF_PARTITIONS) as u64 * ROWS as u64
+    );
+    let shuffle = reader(
+        ExchangeKind::Shuffle,
+        uri,
+        manifest,
+        Partitioning::Hash(key(), partitions),
+        &runtime,
+    );
+    let read = read(&runtime, &shuffle, consumers).await;
+
+    // Consumer partition i of task c holds partition c × 2 + i of every
+    // producer task.
+    let produced = produced(&runtime, plan, producers).await;
+    for ((task, partition), ids) in &read {
+        let mut expected: Vec<i64> = produced
+            .iter()
+            .flat_map(|outputs| outputs[task * partitions + partition].clone())
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(ids, &expected, "task {task} partition {partition}");
+    }
+    let mut all: Vec<i64> = read.into_values().flatten().collect();
+    all.sort_unstable();
+    let mut expected: Vec<i64> = produced.into_iter().flatten().flatten().collect();
+    expected.sort_unstable();
+    assert_eq!(all, expected);
+
+    // Committed objects that disappeared ask for their producer again.
+    let storage = runtime.storage(uri).await.unwrap();
+    storage
+        .remove_attempt(&AttemptId {
+            query: QUERY.into(),
+            stage: 1,
+            task: 1,
+            attempt: 0,
+        })
+        .await
+        .unwrap();
+    let stream = shuffle
+        .execute(0, task_context(&runtime, 0, consumers))
+        .unwrap();
+    let error = common::collect(stream).await.unwrap_err();
+    assert_eq!(
+        QueryError::from_datafusion(&error).code,
+        ErrorCode::IntermediateMissing,
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broadcast_stage_outputs_reach_every_consumer_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let runtime = runtime();
+    let plan: StagePlan = TaskSliceExec::plan;
+    let manifest = materialize(&runtime, uri, 2, 2, plan).await;
+    let broadcast = reader(
+        ExchangeKind::Broadcast,
+        uri,
+        manifest,
+        Partitioning::UnknownPartitioning(LEAF_PARTITIONS),
+        &runtime,
+    );
+    let mut expected: Vec<i64> = produced(&runtime, plan, 2)
+        .await
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    expected.sort_unstable();
+    let read = read(&runtime, &broadcast, 3).await;
+    for task in 0..3 {
+        let mut all: Vec<i64> = read
+            .range((task, 0)..(task + 1, 0))
+            .flat_map(|(_, ids)| ids.clone())
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, expected, "consumer task {task}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coalesced_stage_outputs_reach_one_consumer_task_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let runtime = runtime();
+    let plan: StagePlan = TaskSliceExec::plan;
+    // 5 producer tasks into 2 consumer tasks: groups of 3 and 2 tasks, and
+    // partitions for the larger group.
+    let manifest = materialize(&runtime, uri, 3, 5, plan).await;
+    let coalesce = reader(
+        ExchangeKind::Coalesce,
+        uri,
+        manifest,
+        Partitioning::UnknownPartitioning(3 * LEAF_PARTITIONS),
+        &runtime,
+    );
+    let produced = produced(&runtime, plan, 5).await;
+    let read = read(&runtime, &coalesce, 2).await;
+    for (task, group) in [(0, 0..3), (1, 3..5)] {
+        for partition in 0..3 * LEAF_PARTITIONS {
+            let producer = group.start + partition / LEAF_PARTITIONS;
+            let expected = if producer < group.end {
+                produced[producer][partition % LEAF_PARTITIONS].clone()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                read[&(task, partition)],
+                expected,
+                "task {task} partition {partition}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tasks_run_their_own_scan_assignment() {
+    let fixed = |start: i64| -> Arc<dyn ExecutionPlan> {
+        let batch = RecordBatch::try_new(
+            schema(),
+            vec![Arc::new(Int64Array::from_iter_values(start..start + 3))],
+        )
+        .unwrap();
+        MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None).unwrap()
+    };
+    let variants = vec![fixed(0), fixed(10), fixed(20)];
+    let leaf: Arc<dyn ExecutionPlan> =
+        Arc::new(DistributedLeafExec::try_new(fixed(-1), variants.clone()).unwrap());
+    let predicate = datafusion::physical_expr::expressions::lit(true);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, leaf).unwrap());
+    for (task, variant) in variants.iter().enumerate() {
+        let specialized = specialize_for_task(Arc::clone(&plan), task, 3).unwrap();
+        assert!(
+            Arc::ptr_eq(specialized.children()[0], variant),
+            "task {task}"
+        );
+    }
+    // The stage's task count must match the leaf's assignments.
+    assert!(specialize_for_task(plan, 0, 2).is_err());
+}
+
+#[tokio::test]
+async fn codec_round_trips_the_staged_nodes() {
+    let runtime = runtime();
+    let codec = LanceQueryCodec::new(opener()).with_scales(Arc::clone(&runtime));
+    let context = SessionContext::new().task_ctx();
+
+    let manifest = StageManifest {
+        query: QUERY.into(),
+        stage: 4,
+        tasks: vec![CommittedTask {
+            task: 0,
+            attempt: 2,
+            worker: "node-1".into(),
+            partitions: Vec::new(),
+        }],
+    };
+    let key = vec![col("id", &schema()).unwrap()];
+    let original = MaterializedReadExec::decoded(
+        ExchangeKind::Shuffle,
+        "s3://bucket/scales".into(),
+        Arc::new(manifest),
+        schema(),
+        Partitioning::Hash(key, 6),
+        Arc::clone(&runtime),
+    );
+    let mut buf = Vec::new();
+    codec.try_encode(Arc::new(original), &mut buf).unwrap();
+    let decoded = codec.try_decode(&buf, &[], &context).unwrap();
+    let decoded = decoded.downcast_ref::<MaterializedReadExec>().unwrap();
+    assert_eq!(decoded.kind(), ExchangeKind::Shuffle);
+    assert_eq!(decoded.storage_uri(), "s3://bucket/scales");
+    assert_eq!(decoded.input().tasks[0].attempt, 2);
+    assert_eq!(decoded.schema(), schema());
+    assert_eq!(
+        format!("{:?}", decoded.properties().partitioning),
+        format!(
+            "{:?}",
+            Partitioning::Hash(vec![col("id", &schema()).unwrap()], 6)
+        )
+    );
+
+    let spec = TaskOutputSpec {
+        storage_uri: "s3://bucket/scales".into(),
+        attempt: AttemptId {
+            query: QUERY.into(),
+            stage: 4,
+            task: 3,
+            attempt: 1,
+        },
+        task_count: 8,
+        compression: ObjectCompression::Zstd,
+    };
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema()));
+    let head = MaterializeExec::try_new(
+        plan,
+        &DistributedCodec::new_combined_with_user(&config(&runtime)),
+        spec.clone(),
+        Arc::clone(&runtime),
+    )
+    .unwrap();
+    let plan_bytes = head.plan_bytes().clone();
+    // The task's plan is not a child: it is not touched by the plans
+    // around it.
+    assert!(head.children().is_empty());
+    let mut buf = Vec::new();
+    codec.try_encode(Arc::new(head), &mut buf).unwrap();
+    let decoded = codec.try_decode(&buf, &[], &context).unwrap();
+    let decoded = decoded.downcast_ref::<MaterializeExec>().unwrap();
+    assert_eq!(decoded.spec(), &spec);
+    assert_eq!(decoded.plan_bytes(), &plan_bytes);
+    let task_plan = decoded.decode_plan(&context).unwrap();
+    assert!(task_plan.downcast_ref::<EmptyExec>().is_some());
+
+    // A node without intermediate storage cannot run staged plans.
+    let error = LanceQueryCodec::new(opener())
+        .try_decode(&buf, &[], &context)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("staged (scales) execution"),
+        "{error}"
+    );
+}

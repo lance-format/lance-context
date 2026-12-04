@@ -16,8 +16,15 @@ metrics = ["dep:metrics"]
 lance = "14.0.3"
 lance-core = "14.0.3"
 lance-table = "14.0.3"
+lance-io = "14.0.3"
+# The object store Lance uses (patched in the workspace), for conditional
+# writes of staged-execution manifests.
+object_store = "0.14.2"
 arrow-array = "58"
 arrow-buffer = "58"
+# Intermediate outputs of staged execution; both codecs are already enabled
+# by DataFusion Distributed's exchanges.
+arrow-ipc = { version = "58", features = ["lz4", "zstd"] }
 arrow-schema = "58"
 # Same DataFusion feature set as the vendored Lance crates, so the unified build
 # gains no new DataFusion features.
@@ -38,6 +45,7 @@ datafusion-distributed = { version = "=3.0.0", default-features = false, feature
 async-trait = "0.1.92"
 axum = "0.8"
 base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
 http-body = "1"
