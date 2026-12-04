@@ -23,6 +23,7 @@ clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 lance = "14.0.3"
 lance-context-core = { version = "0.6.7", path = "../lance-context-core" }
+lance-context-query = { version = "0.6.7", path = "../lance-context-query" }
 lance-file = "14.0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +44,5 @@ datafusion = { version = "54", default-features = false, features = [
     "string_expressions",
     "unicode_expressions",
 ] }
-lance-context-query = { path = "../lance-context-query" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

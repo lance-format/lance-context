@@ -158,3 +158,48 @@ writes it: 0.0001000000 at scale factor 1 (the validation value),
   machine's).
 - **Concurrency.** `--streams 1` measures queries in isolation;
   `--streams N` measures them under load.
+
+## Calibrating routing
+
+`auto` compares each query's estimated time on a reference node with its
+thresholds (see [Running SQL](sql.md#query-pools)). Every query's metadata
+reports where that estimate goes, `execution.estimate.breakdown` (seconds
+of scan, compute, serial work, spill, exchange, stages and output), next to
+the measured `stats.execution_ms`, so runs measure how far the reference
+is from the nodes that ran them:
+
+```text
+lance-context-tpch calibrate runs/sf100/samples.jsonl \
+    --profile profile.json --report calibration.json
+```
+
+`calibrate` takes the median measured execution time of every query in every
+run and mode (successful, verified, measured runs only) and fits one
+multiplier per part of the estimate, so that the scaled parts add up to the
+measured times: it minimizes the squared logarithms of predicted over
+measured time, with a pull of each multiplier toward 1 (`--ridge`, 0.1 by
+default) that keeps parts few queries exercise near the reference.
+Exchanges and stage overheads are fitted separately for streaming (network,
+starting stages) and staged execution (intermediate storage, committing
+stages), from runs in those modes. It prints the multipliers, how well the
+runs' own estimates, the fitted ones, and fits that leave each query out
+predict the measured times (the median and largest factor between predicted
+and measured time, and the share within a factor of two), and every
+query's times.
+
+The profile is the reference node with each throughput divided by its
+part's multiplier, each stage overhead multiplied by its own, and the cores
+scaled by the serial multiplier over the compute one (how much slower one
+core is than all of them); operator weights keep their values, since whole
+query times cannot tell operators apart. `SQL_COST_PROFILE=profile.json`
+makes nodes estimate with it. Pass the profile the runs used as `--base` when
+they did not use the default. Calibrate on the hardware and storage the
+nodes use, with the queries they run: a profile fitted to local disks
+overestimates object storage throughput.
+
+A multiplier also absorbs the estimates' own errors in its part. Far below
+1 for a part that measured runs rarely do, such as spill, it says that the
+estimates expect more of that work than runs do (here, operator state above
+what the queries held), not that the hardware does it that fast; the
+held-out accuracy is the measure of how well the profile predicts queries
+it was not fitted to.

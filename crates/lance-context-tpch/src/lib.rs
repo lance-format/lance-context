@@ -12,8 +12,11 @@
 //! - [`answers`]: the official scale-factor-1 answers and the comparison
 //!   rules.
 //! - [`client`] and [`run`]: timed runs over REST, samples and summaries.
+//! - [`calibrate`]: the routing cost model's reference node fitted to the
+//!   execution times runs measured.
 
 pub mod answers;
+pub mod calibrate;
 pub mod client;
 pub mod fixture;
 pub mod generate;
