@@ -9,7 +9,11 @@
 //! - [`codec`]: the physical extension codec that carries Lance scan leaves to
 //!   remote workers.
 //! - [`distributed`]: DataFusion Distributed (DFD) hooks that size and split
-//!   Lance leaves across tasks.
+//!   Lance leaves across tasks, and the worker-side session of a task.
+//! - [`pool`]: the static pool of homogeneous query nodes, member probing,
+//!   and the worker resolution and connections distributed plans use.
+//! - [`worker`]: the node's worker endpoint, which runs distributed tasks for
+//!   every member's queries.
 //! - [`catalog`]: the SQL catalog over the store registries, with
 //!   query-scoped version bindings.
 //! - [`sql`]: read-only statement validation and typed parameters.
@@ -27,8 +31,10 @@ pub mod distributed;
 pub mod engine;
 pub mod error;
 pub mod http;
+pub mod pool;
 pub mod resources;
 pub mod result;
 pub mod service;
 pub mod source;
 pub mod sql;
+pub mod worker;

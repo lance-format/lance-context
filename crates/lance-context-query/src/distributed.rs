@@ -19,6 +19,7 @@ use datafusion_distributed::{
 };
 
 use crate::codec::LanceQueryCodec;
+use crate::pool::PoolChannels;
 use crate::source::LanceScanExec;
 
 extensions_options! {
@@ -92,16 +93,65 @@ pub fn lance_scale_up_leaf_node(
     Some(result)
 }
 
+extensions_options! {
+    /// Session settings the coordinator fixes for every task of a query. DFD
+    /// worker sessions start from DataFusion's defaults, so settings that
+    /// affect results (the time zone of time functions) travel with each task.
+    pub struct LanceSessionOptions {
+        /// Session time zone, e.g. `+00:00`.
+        pub time_zone: String, default = "+00:00".to_string()
+        /// Id of the query the task belongs to, for diagnostics.
+        pub query_id: String, default = String::new()
+    }
+}
+
+impl ConfigExtension for LanceSessionOptions {
+    const PREFIX: &'static str = "lance_query";
+}
+
+/// Set by the worker endpoint on a task it has no slot for.
+pub const TASK_REJECTED_HEADER: &str = "x-lance-query-task-rejected";
+
 /// Builds the session each worker task runs in: DataFusion defaults plus this
-/// engine's codec, registered at the same codec position as on coordinators.
-#[derive(Debug, Clone)]
+/// engine's codec (registered at the same codec position as on coordinators),
+/// the coordinator's session options and the pool's worker connections. A
+/// task the worker endpoint had no slot for fails here with
+/// `resources_exhausted`, which reaches the coordinator as such.
+#[derive(Clone)]
 pub struct LanceWorkerSessionBuilder {
     codec: Arc<LanceQueryCodec>,
+    channels: Option<PoolChannels>,
+    max_tasks: Option<usize>,
+}
+
+impl std::fmt::Debug for LanceWorkerSessionBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanceWorkerSessionBuilder")
+            .field("channels", &self.channels)
+            .field("max_tasks", &self.max_tasks)
+            .finish()
+    }
 }
 
 impl LanceWorkerSessionBuilder {
     pub fn new(codec: Arc<LanceQueryCodec>) -> Self {
-        Self { codec }
+        Self {
+            codec,
+            channels: None,
+            max_tasks: None,
+        }
+    }
+
+    /// Connect to other workers only through `channels`.
+    pub fn with_channels(mut self, channels: PoolChannels) -> Self {
+        self.channels = Some(channels);
+        self
+    }
+
+    /// The task limit named in rejections.
+    pub fn with_task_limit(mut self, max_tasks: usize) -> Self {
+        self.max_tasks = Some(max_tasks);
+        self
     }
 }
 
@@ -111,9 +161,31 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
         &self,
         ctx: WorkerQueryContext,
     ) -> Result<SessionState, DataFusionError> {
-        Ok(ctx
+        if ctx.headers.contains_key(TASK_REJECTED_HEADER) {
+            let limit = self.max_tasks.map_or_else(
+                || "its maximum number of".to_string(),
+                |max| format!("its maximum of {max}"),
+            );
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "a query pool worker is running {limit} tasks; retry later"
+            )));
+        }
+        let mut builder = ctx
             .builder
             .with_distributed_user_codec_arc(Arc::clone(&self.codec) as _)
-            .build())
+            .with_distributed_option_extension_from_headers::<LanceSessionOptions>(&ctx.headers)?;
+        if let Some(channels) = &self.channels {
+            builder = builder.with_distributed_channel_resolver(channels.clone());
+        }
+        let config = builder.config().get_or_insert_default();
+        let options = config
+            .options()
+            .extensions
+            .get::<LanceSessionOptions>()
+            .cloned()
+            .unwrap_or_default();
+        tracing::debug!(query = %options.query_id, "starting a distributed task");
+        config.options_mut().execution.time_zone = Some(options.time_zone);
+        Ok(builder.build())
     }
 }
