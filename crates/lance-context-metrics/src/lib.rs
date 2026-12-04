@@ -499,6 +499,15 @@ fn describe_metrics() {
         "sql_running_queries",
         "SQL queries executing on this node now."
     );
+    describe_gauge!(
+        "sql_queued_queries",
+        "SQL queries waiting to run on this node, their owner. Label: class (interactive | heavy)."
+    );
+    describe_gauge!(
+        "sql_admitted_memory_bytes",
+        Unit::Bytes,
+        "Estimated state that cannot spill the running SQL queries hold in this node's admission budget."
+    );
     describe_counter!(
         "sql_execution_tasks_total",
         "Distributed tasks of the SQL queries this node owns. Label: placement (owner | remote)."

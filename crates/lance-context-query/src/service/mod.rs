@@ -13,10 +13,12 @@
 //! is then reclaimed into a bounded record of finished queries.
 //!
 //! Resource bounds: open handles (`max_open_queries`), admitted executions
-//! (`max_running_queries` running plus `max_queued_queries` waiting),
+//! (`max_running_queries` running plus `max_queued_queries` waiting, run in
+//! the order and classes of [`admission`], within the node's memory pool),
 //! concurrent planning, per-query deadlines (`max_timeout`), an idle timeout
 //! for results nobody fetches, and the batches buffered per query.
 
+pub mod admission;
 mod explain;
 pub mod handle;
 pub mod id;
@@ -36,6 +38,7 @@ use datafusion::execution::memory_pool::MemoryLimit;
 use futures::StreamExt;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
+pub use admission::{Admission, AdmissionConfig, Admitted, Demand, QueryClass};
 pub use handle::{
     BindingInfo, DeliveryState, ErrorInfo, OwnerInfo, QueryInfo, QueryState, QueryStats,
     ResultFormat, ResultStream, StageStats, StreamEvent,
@@ -100,14 +103,25 @@ pub struct ServiceConfig {
     pub maintenance_interval: Duration,
     /// How `auto` chooses a mode.
     pub routing: RoutingPolicy,
+    /// Running slots heavy queries leave to interactive ones (see
+    /// [`admission`]); at most `max_running_queries - 1` take effect.
+    pub interactive_slots: usize,
+    /// Queries estimated to run within this many seconds, in the mode they
+    /// run in, are interactive.
+    pub interactive_max_estimated_seconds: f64,
+    /// Hold a query until the memory budget (seven eighths of the node's
+    /// memory pool, [`admission::memory_budget`]) can take the state its
+    /// estimate says cannot spill, next to the running queries' estimates.
+    pub memory_admission: bool,
 }
 
 impl ServiceConfig {
     pub fn new(node_id: impl Into<String>) -> Self {
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let running = cpus.clamp(1, 8);
         Self {
             node_id: node_id.into(),
-            max_running_queries: cpus.clamp(1, 8),
+            max_running_queries: running,
             max_queued_queries: 64,
             max_open_queries: 256,
             max_concurrent_planning: cpus.clamp(1, 16),
@@ -122,7 +136,18 @@ impl ServiceConfig {
             finished_ttl: Duration::from_secs(3600),
             maintenance_interval: Duration::from_millis(500),
             routing: RoutingPolicy::default(),
+            interactive_slots: Self::default_interactive_slots(running),
+            interactive_max_estimated_seconds: 10.0,
+            memory_admission: true,
         }
+    }
+
+    /// Slots left to interactive queries by default: a quarter of
+    /// `max_running_queries`, one or two, and none with a single slot.
+    pub fn default_interactive_slots(max_running_queries: usize) -> usize {
+        (max_running_queries / 4)
+            .clamp(1, 2)
+            .min(max_running_queries.saturating_sub(1))
     }
 
     /// Check the settings; services also check them when they start.
@@ -153,6 +178,13 @@ impl ServiceConfig {
         if self.result_idle_timeout.is_zero() || self.maintenance_interval.is_zero() {
             return Err(QueryError::invalid_request(
                 "result_idle_timeout and maintenance_interval must be positive",
+            ));
+        }
+        if !(self.interactive_max_estimated_seconds.is_finite()
+            && self.interactive_max_estimated_seconds >= 0.0)
+        {
+            return Err(QueryError::invalid_request(
+                "interactive_max_estimated_seconds must be at least 0",
             ));
         }
         self.routing.validate()
@@ -232,7 +264,7 @@ struct Inner {
     registry: Mutex<Registry>,
     open: Arc<Semaphore>,
     admission: Arc<Semaphore>,
-    slots: Arc<Semaphore>,
+    queue: Arc<Admission>,
     planning: Arc<Semaphore>,
     shutting_down: AtomicBool,
     // Last, so queries are dropped before their runtime shuts down.
@@ -295,6 +327,17 @@ impl QueryService {
         let finished = lru::LruCache::new(
             NonZeroUsize::new(config.finished_capacity).unwrap_or(NonZeroUsize::MIN),
         );
+        let queue = Admission::new(AdmissionConfig {
+            slots: config.max_running_queries,
+            interactive_slots: config.interactive_slots,
+            interactive_max_estimated_seconds: config.interactive_max_estimated_seconds,
+            memory_bytes: match engine.runtime().memory_pool.memory_limit() {
+                MemoryLimit::Finite(bytes) if config.memory_admission => {
+                    Some(admission::memory_budget(bytes as u64))
+                }
+                _ => None,
+            },
+        });
         let inner = Arc::new(Inner {
             engine,
             instance: new_instance_id(),
@@ -308,7 +351,7 @@ impl QueryService {
             admission: Arc::new(Semaphore::new(
                 config.max_running_queries + config.max_queued_queries,
             )),
-            slots: Arc::new(Semaphore::new(config.max_running_queries)),
+            queue,
             planning: Arc::new(Semaphore::new(config.max_concurrent_planning)),
             shutting_down: AtomicBool::new(false),
             config,
@@ -509,6 +552,22 @@ impl QueryService {
                 .map(|staged| Arc::clone(&staged.backend))
                 .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no scales backend"))?,
         };
+        // The selected mode's estimate decides the query's class and the
+        // memory it holds in the node's budget. EXPLAIN reports the
+        // explained statement's, and itself runs as a small query.
+        let demand = admission_demand(&routing, &inner.queue, &config.routing);
+        routing.admission = Some(Admitted {
+            class: demand.class,
+            memory_bytes: demand.memory_bytes,
+        });
+        let demand = if prepared.explained().is_some() {
+            Demand {
+                class: QueryClass::Interactive,
+                memory_bytes: 0,
+            }
+        } else {
+            demand
+        };
         let id = QueryId::new(&config.node_id, &inner.instance);
         let planned = match prepared.explained() {
             // EXPLAIN reads no data: the chosen backend plans the explained
@@ -565,6 +624,7 @@ impl QueryService {
             submitted_at,
             timeout,
             planning: planning_time,
+            memory: Arc::clone(prepared.memory()),
         };
         let handle = Arc::new(QueryHandle::new(
             meta,
@@ -586,7 +646,8 @@ impl QueryService {
             prepared,
             planned,
             tx,
-            Arc::clone(&inner.slots),
+            Arc::clone(&inner.queue),
+            demand,
             admitted,
         ));
         Ok(info)
@@ -687,7 +748,7 @@ impl QueryService {
         for handle in handles {
             handle.cancel(shutting_down());
         }
-        inner.slots.close();
+        inner.queue.close();
         inner.planning.close();
         // The worker endpoint stops accepting connections and tasks; tasks
         // already running for other members' queries continue until the
@@ -709,10 +770,37 @@ impl QueryService {
 
     /// Queries executing now.
     pub fn running_queries(&self) -> usize {
-        if self.inner.slots.is_closed() {
+        if self.inner.queue.is_closed() {
             return 0;
         }
-        self.inner.config.max_running_queries - self.inner.slots.available_permits()
+        let (running, _) = self.inner.queue.running();
+        running[0] + running[1]
+    }
+
+    /// Queries waiting to run, per class (interactive, heavy).
+    pub fn queued_queries(&self) -> [usize; 2] {
+        self.inner.queue.waiting()
+    }
+}
+
+/// What the query asks of the node's admission: the selected mode's
+/// estimate, at the end of its range the routing policy uses, and its state
+/// per member that cannot spill.
+fn admission_demand(
+    routing: &RoutingDecision,
+    queue: &Admission,
+    policy: &RoutingPolicy,
+) -> Demand {
+    match routing.candidates.iter().find(|c| c.mode == routing.mode) {
+        Some(candidate) => queue.demand(
+            Some(policy.uncertainty.pick(
+                candidate.seconds,
+                candidate.low_seconds,
+                candidate.high_seconds,
+            )),
+            candidate.required_bytes,
+        ),
+        None => queue.demand(None, 0.0),
     }
 }
 
@@ -979,10 +1067,11 @@ async fn produce(
     prepared: PreparedQuery,
     planned: PlannedExecution,
     tx: mpsc::Sender<RecordBatch>,
-    slots: Arc<Semaphore>,
+    queue: Arc<Admission>,
+    demand: Demand,
     admitted: OwnedSemaphorePermit,
 ) {
-    let result = execute(&handle, &planned, &tx, slots).await;
+    let result = execute(&handle, &planned, &tx, queue, demand).await;
     // The plan's stream is gone, which makes the workers report the tasks'
     // metrics. The statistics are final before the outcome is published.
     let counters = if result.is_ok() {
@@ -1016,21 +1105,22 @@ async fn execute(
     handle: &QueryHandle,
     planned: &PlannedExecution,
     tx: &mpsc::Sender<RecordBatch>,
-    slots: Arc<Semaphore>,
+    queue: Arc<Admission>,
+    demand: Demand,
 ) -> Result<(), QueryError> {
     let deadline = tokio::time::Instant::from_std(handle.deadline);
-    let _slot = tokio::select! {
+    let _grant = tokio::select! {
         biased;
         _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
         _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
-        slot = slots.acquire_owned() => slot.map_err(|_| shutting_down())?,
+        grant = queue.admit(demand) => grant.map_err(|_| shutting_down())?,
     };
     if !handle.start_running() {
         return Err(handle.terminal_error());
     }
     let _running = telemetry::Running::start();
-    // The stream is declared after the slot, so it is dropped (stopping every
-    // scan and exchange) before the slot is released.
+    // The stream is declared after the grant, so it is dropped (stopping
+    // every scan and exchange) before the slot and memory are released.
     let mut stream = planned.execute()?;
     loop {
         let next = tokio::select! {

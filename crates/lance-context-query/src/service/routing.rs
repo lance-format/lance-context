@@ -265,7 +265,8 @@ pub enum UncertaintyPolicy {
 }
 
 impl UncertaintyPolicy {
-    fn pick(self, expected: f64, low: f64, high: f64) -> f64 {
+    /// The end of an estimate's range this policy uses.
+    pub(crate) fn pick(self, expected: f64, low: f64, high: f64) -> f64 {
         match self {
             Self::Expected => expected,
             Self::Low => low,
@@ -431,6 +432,10 @@ pub struct RoutingDecision {
     /// The distributed plan's shape, for distributed backends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distribution: Option<DistributionInfo>,
+    /// How the query waits to run on its owner (see
+    /// [`super::admission`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<super::admission::Admitted>,
 }
 
 /// What a node can execute when a query is routed.
@@ -481,6 +486,7 @@ pub fn route(
                 .unwrap_or_default(),
             warnings: Vec::new(),
             distribution: None,
+            admission: None,
         };
         if let Some(costed) = &costed {
             decision.warnings = costed.warnings(mode, policy, remaining);

@@ -956,3 +956,61 @@ async fn typed_values_round_trip_through_json() {
         ]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heavy_queries_leave_slots_to_interactive_ones() {
+    // Endless queries: a series alone, and the series joined to every row of
+    // `t`, estimated far longer. The threshold between the classes is set
+    // between their estimates.
+    const HEAVY: &str =
+        "SELECT t.id, g.value FROM t CROSS JOIN generate_series(1, 1000000000000) g";
+    let estimated = |submitted: &Value| {
+        let execution = &submitted["execution"];
+        execution["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["mode"] == execution["mode"])
+            .unwrap()["seconds"]
+            .as_f64()
+            .unwrap()
+    };
+    let probe = Server::start(config()).await;
+    let mut seconds = Vec::new();
+    for sql in [ENDLESS, HEAVY] {
+        let submitted = probe.submit(json!({"sql": sql})).await;
+        seconds.push(estimated(&submitted));
+        probe
+            .delete(submitted["status_url"].as_str().unwrap())
+            .await;
+    }
+    assert!(seconds[0] < seconds[1], "{seconds:?}");
+    drop(probe);
+
+    let mut config = config();
+    config.max_running_queries = 2;
+    config.interactive_slots = 1;
+    config.interactive_max_estimated_seconds = (seconds[0] * seconds[1]).sqrt();
+    let server = Server::start(config).await;
+    let first = server.submit(json!({"sql": HEAVY})).await;
+    assert_eq!(first["execution"]["admission"]["class"], "heavy", "{first}");
+    server.wait_for(&first, |s| s["state"] == "running").await;
+    // The second slot is left to interactive queries.
+    let second = server.submit(json!({"sql": HEAVY})).await;
+    let quick = server.submit(json!({"sql": ENDLESS})).await;
+    assert_eq!(
+        quick["execution"]["admission"]["class"], "interactive",
+        "{quick}"
+    );
+    server.wait_for(&quick, |s| s["state"] == "running").await;
+    assert_eq!(server.status(&second).await["state"], "queued");
+    assert_eq!(server.service.queued_queries(), [0, 1]);
+    // When the running heavy query ends, the waiting one runs.
+    server.delete(first["status_url"].as_str().unwrap()).await;
+    let status = server.wait_for(&second, |s| s["state"] == "running").await;
+    assert!(status["stats"]["queued_ms"].as_f64().unwrap() > 0.0);
+    assert_eq!(server.service.queued_queries(), [0, 0]);
+    for query in [&second, &quick] {
+        server.delete(query["status_url"].as_str().unwrap()).await;
+    }
+}

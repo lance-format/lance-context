@@ -19,6 +19,7 @@ use crate::catalog::{
     LanceCatalog, ListingScope, QueryBindings, TableBinding, TableDirectory, TableKey,
 };
 use crate::error::QueryError;
+use crate::resources::{query_runtime_env, QueryMemoryPool};
 use crate::source::{DatasetOpener, LanceScanExec, ScanConfig};
 use crate::sql::{parse_read_only, QueryParams, StatementKind, ValidatedStatement};
 
@@ -48,6 +49,9 @@ pub struct EngineConfig {
     /// every plan node, so it builds hash tables on the smaller side of a
     /// join; otherwise only Lance scans report statistics.
     pub cost_based_joins: bool,
+    /// Bytes of the node's memory pool one query may hold; `None` lets a
+    /// query use the whole pool.
+    pub query_memory_limit: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -64,6 +68,7 @@ impl Default for EngineConfig {
             sql_recursion_limit: 50,
             scan: ScanConfig::default(),
             cost_based_joins: true,
+            query_memory_limit: None,
         }
     }
 }
@@ -118,9 +123,17 @@ pub struct PreparedQuery {
     bindings: Vec<TableBinding>,
     /// For `EXPLAIN`, the explained statement, planned as if it ran.
     explained: Option<Box<PreparedQuery>>,
+    /// The query's view of the node's memory pool.
+    memory: Arc<QueryMemoryPool>,
 }
 
 impl PreparedQuery {
+    /// The query's view of the node's memory pool: what it holds, and the
+    /// most it held at once.
+    pub fn memory(&self) -> &Arc<QueryMemoryPool> {
+        &self.memory
+    }
+
     pub fn kind(&self) -> StatementKind {
         self.kind
     }
@@ -271,7 +284,17 @@ impl QueryEngine {
             Arc::clone(&bindings),
             self.config.scan.clone(),
         ));
-        let state = self.session_state(&default_catalog, &default_schema, Arc::clone(&catalog));
+        let memory = Arc::new(QueryMemoryPool::new(
+            Arc::clone(&self.runtime.memory_pool),
+            self.config.query_memory_limit,
+        ));
+        let runtime = query_runtime_env(&self.runtime, Arc::clone(&memory))?;
+        let state = self.session_state(
+            &default_catalog,
+            &default_schema,
+            Arc::clone(&catalog),
+            runtime,
+        );
 
         let scope = listing_scope(&state, &statement, &default_catalog, &default_schema)?;
         if let Some(scope) = &scope {
@@ -333,6 +356,7 @@ impl QueryEngine {
                 physical_plan,
                 bindings: bindings.clone(),
                 explained: None,
+                memory: Arc::clone(&memory),
             })
         });
         Ok(PreparedQuery {
@@ -342,6 +366,7 @@ impl QueryEngine {
             physical_plan,
             bindings,
             explained,
+            memory,
         })
     }
 
@@ -381,6 +406,7 @@ impl QueryEngine {
         default_catalog: &str,
         default_schema: &str,
         catalog: Arc<LanceCatalog>,
+        runtime: Arc<RuntimeEnv>,
     ) -> SessionState {
         let mut config = SessionConfig::new()
             .with_information_schema(true)
@@ -403,7 +429,7 @@ impl QueryEngine {
         catalogs.register_catalog(self.config.catalog.clone(), catalog);
         let mut builder = SessionStateBuilder::new()
             .with_config(config)
-            .with_runtime_env(Arc::clone(&self.runtime))
+            .with_runtime_env(runtime)
             .with_catalog_list(Arc::new(catalogs))
             .with_default_features();
         if self.config.cost_based_joins {
