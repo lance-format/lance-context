@@ -4434,6 +4434,7 @@ dependencies = [
  "datafusion-distributed",
  "datafusion-proto",
  "futures",
+ "http-body 1.0.1",
  "itoa",
  "lance",
  "lance-core",
@@ -4452,6 +4453,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "tracing",
  "url",
  "uuid",
 ]
