@@ -952,3 +952,167 @@ async fn queries_report_and_cap_their_memory() {
         .unwrap();
     assert!(!collect(&prepared).await.unwrap().is_empty());
 }
+
+/// The Lance scans of an executed plan: whether each applied runtime
+/// filters, and the rows it returned.
+fn scans_after_execution(prepared: &PreparedQuery) -> Vec<(String, bool, usize)> {
+    use datafusion::physical_plan::ExecutionPlan as _;
+    let mut scans = Vec::new();
+    prepared
+        .physical_plan()
+        .apply(|node| {
+            if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+                let rows = scan
+                    .metrics()
+                    .and_then(|metrics| metrics.output_rows())
+                    .unwrap_or_default();
+                scans.push((
+                    scan.spec().table.clone(),
+                    !scan.runtime_filters().is_empty(),
+                    rows,
+                ));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    scans
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joins_filter_the_scans_of_their_probe_side_at_runtime() {
+    let fixture = Fixture::new().await;
+    let live = common::live_count();
+    // A build side with few keys (dim rows of weight above 11: keys 46 to 59
+    // but 54), which Lance filters as a list; and one with 188 keys (ids 1
+    // to 199 whose v is not null), whose bounds Lance filters and whose
+    // membership the scan evaluates on its batches.
+    let cases = [
+        "SELECT t.id, dim.label FROM t JOIN dim ON t.k = dim.k WHERE dim.weight > 11",
+        "SELECT a.id, a.v FROM t a JOIN t b ON a.id = b.id WHERE b.v < 100",
+    ];
+    for sql in cases {
+        let with = fixture.engine_with(EngineConfig::default(), false);
+        let without = fixture.engine_with(
+            EngineConfig {
+                runtime_filters: false,
+                ..Default::default()
+            },
+            false,
+        );
+        let filtered = with.prepare(&request(sql)).await.unwrap();
+        let expected = without.prepare(&request(sql)).await.unwrap();
+        let rows = common::row_multiset(&collect(&filtered).await.unwrap());
+        assert!(!rows.is_empty(), "{sql}");
+        assert_eq!(
+            rows,
+            common::row_multiset(&collect(&expected).await.unwrap()),
+            "{sql}"
+        );
+        // Without: every scan of t returns every live row it reads.
+        let unfiltered = scans_after_execution(&expected);
+        assert!(unfiltered.iter().all(|(_, filtered, _)| !filtered), "{sql}");
+        // With: the probe side's scan of t returns a small part of t.
+        let scans = scans_after_execution(&filtered);
+        let probes: Vec<_> = scans.iter().filter(|(_, filtered, _)| *filtered).collect();
+        assert_eq!(probes.len(), 1, "{sql}: {scans:?}");
+        let (table, _, returned) = probes[0];
+        assert_eq!(table, "lance.generic.t", "{sql}");
+        assert!(
+            *returned > 0 && *returned * 5 < live,
+            "{sql}: {returned} of {live}"
+        );
+        let plan = datafusion::physical_plan::displayable(filtered.physical_plan().as_ref())
+            .indent(true)
+            .to_string();
+        assert!(plan.contains("runtime_filters=["), "{plan}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joins_that_need_null_keys_leave_their_scans_unfiltered() {
+    // A join's runtime filter rejects every probe row with a NULL key (`k`
+    // is NULL for ids divisible by 13). Joins that match NULL to NULL need
+    // those rows to match their NULL keys, and the null-aware anti join of
+    // `NOT IN` needs them to return nothing; with the filter, the EXCEPT
+    // returned the NULL that both sides have.
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine_with(EngineConfig::default(), false);
+    let reference = common::reference_context("t");
+    let cases = [
+        "SELECT k FROM t WHERE id < 200 EXCEPT SELECT k FROM t WHERE id > 1000",
+        "SELECT k FROM t WHERE id < 200 INTERSECT SELECT k FROM t WHERE id > 1000",
+        "SELECT a.id, b.id FROM t a JOIN t b ON a.k IS NOT DISTINCT FROM b.k \
+         WHERE a.id < 40 AND b.id > 1450",
+        "SELECT id FROM t WHERE id < 60 AND k NOT IN \
+         (SELECT k FROM t WHERE id > 1000 AND (k < 5 OR k IS NULL))",
+    ];
+    for sql in cases {
+        let prepared = engine.prepare(&request(sql)).await.unwrap();
+        let rows = common::row_multiset(&collect(&prepared).await.unwrap());
+        let expected = reference.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(rows, common::row_multiset(&expected), "{sql}");
+        let scans = scans_after_execution(&prepared);
+        assert!(
+            scans.iter().all(|(_, filtered, _)| !filtered),
+            "{sql}: {scans:?}"
+        );
+    }
+    // A join that does not match NULLs still filters its probe side.
+    let sql = "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k WHERE a.id < 40 AND b.id > 1450";
+    let prepared = engine.prepare(&request(sql)).await.unwrap();
+    let rows = common::row_multiset(&collect(&prepared).await.unwrap());
+    let expected = reference.sql(sql).await.unwrap().collect().await.unwrap();
+    assert_eq!(rows, common::row_multiset(&expected), "{sql}");
+    let scans = scans_after_execution(&prepared);
+    assert!(
+        scans.iter().any(|(_, filtered, _)| *filtered),
+        "{sql}: {scans:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn top_k_sorts_filter_their_scans_as_they_go() {
+    let fixture = Fixture::new().await;
+    // A top-k sort's filter changes while the scan runs: the scan applies
+    // its value on each batch, and results do not change. Nulls sort first
+    // in descending order, so the first case's bound is about nulls.
+    // DataFusion's filters from min/max aggregations stay off: in
+    // DataFusion 54 a partition that has aggregated no value yet resets the
+    // shared min bound, and the filter then drops rows that change the
+    // result (with them, and with scans passing on batches the runtime
+    // filters emptied, the third case's min(id) came out 97 or 485, not 1).
+    let cases = [
+        ("SELECT id, v FROM t ORDER BY v DESC, id LIMIT 3", true),
+        (
+            "SELECT id, v FROM t ORDER BY v NULLS LAST, id DESC LIMIT 5",
+            true,
+        ),
+        ("SELECT min(id), max(v), min(v) FROM t", false),
+    ];
+    for (sql, runtime_filtered) in cases {
+        let with = fixture.engine_with(EngineConfig::default(), false);
+        let without = fixture.engine_with(
+            EngineConfig {
+                runtime_filters: false,
+                ..Default::default()
+            },
+            false,
+        );
+        let filtered = with.prepare(&request(sql)).await.unwrap();
+        let expected = without.prepare(&request(sql)).await.unwrap();
+        let rows = collect(&filtered).await.unwrap();
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&collect(&expected).await.unwrap()),
+            "{sql}"
+        );
+        let scans = scans_after_execution(&filtered);
+        assert_eq!(
+            scans.iter().any(|(_, filtered, _)| *filtered),
+            runtime_filtered,
+            "{sql}: {scans:?}"
+        );
+        let unfiltered = scans_after_execution(&expected);
+        assert!(unfiltered.iter().all(|(_, filtered, _)| !filtered), "{sql}");
+    }
+}

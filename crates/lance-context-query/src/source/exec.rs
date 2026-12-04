@@ -5,13 +5,17 @@ use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::{internal_err, Result, Statistics};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
@@ -25,6 +29,7 @@ use lance::Dataset;
 use lance_table::format::Fragment;
 
 use super::binding::{DatasetOpener, VersionRef};
+use super::runtime_filter::{self, ResidualFilter};
 use super::sample::FilterSample;
 use super::spec::LanceScanSpec;
 use super::split::{split_for_tasks, FragmentWork};
@@ -83,10 +88,16 @@ impl ScanWork {
 /// partitions of all task variants of one scan cover the scanned input exactly
 /// once. The scan reports unknown partitioning and no output ordering: fragment
 /// assignment is not a SQL key partitioning.
+///
+/// A scan also applies the runtime filters operators above it (hash joins,
+/// top-k sorts) push down while the query runs (see
+/// [`super::runtime_filter`]); they belong to the local plan, so they are
+/// not encoded with the scan.
 pub struct LanceScanExec {
     spec: Arc<LanceScanSpec>,
     opener: Arc<dyn DatasetOpener>,
     work: Option<Arc<ScanWork>>,
+    runtime_filters: Vec<Arc<dyn PhysicalExpr>>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -96,6 +107,7 @@ impl fmt::Debug for LanceScanExec {
         f.debug_struct("LanceScanExec")
             .field("spec", &self.spec)
             .field("work", &self.work)
+            .field("runtime_filters", &self.runtime_filters)
             .finish()
     }
 }
@@ -123,7 +135,36 @@ impl LanceScanExec {
             spec: Arc::new(spec),
             opener,
             work: work.map(Arc::new),
+            runtime_filters: Vec::new(),
             properties: Arc::new(properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    /// The runtime filters this scan applies.
+    pub fn runtime_filters(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.runtime_filters
+    }
+
+    /// This scan without the runtime filters `remove` picks, if it picks any.
+    pub(crate) fn without_runtime_filters(
+        &self,
+        remove: impl Fn(&Arc<dyn PhysicalExpr>) -> bool,
+    ) -> Option<Self> {
+        if !self.runtime_filters.iter().any(&remove) {
+            return None;
+        }
+        Some(LanceScanExec {
+            spec: Arc::clone(&self.spec),
+            opener: Arc::clone(&self.opener),
+            work: self.work.clone(),
+            runtime_filters: self
+                .runtime_filters
+                .iter()
+                .filter(|filter| !remove(filter))
+                .cloned()
+                .collect(),
+            properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
         })
     }
@@ -238,6 +279,10 @@ impl DisplayAs for LanceScanExec {
         if let Some(limit) = spec.limit {
             write!(f, ", limit={limit}")?;
         }
+        if !self.runtime_filters.is_empty() {
+            let filters: Vec<String> = self.runtime_filters.iter().map(|f| f.to_string()).collect();
+            write!(f, ", runtime_filters=[{}]", filters.join(", "))?;
+        }
         if matches!(t, DisplayFormatType::Verbose) {
             write!(f, ", uri={}", spec.dataset.uri)?;
             let sizes: Vec<String> = spec
@@ -290,10 +335,16 @@ impl ExecutionPlan for LanceScanExec {
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let fragments_scanned =
             MetricBuilder::new(&self.metrics).counter("fragments_scanned", partition);
+        let runtime_filtered =
+            MetricBuilder::new(&self.metrics).counter("runtime_filtered_rows", partition);
         if fragment_ids.is_empty() {
             baseline.done();
             return Ok(Box::pin(EmptyRecordBatchStream::new(schema)));
         }
+        let runtime_filters = self.runtime_filters.clone();
+        // Set when the scan opens, before its first batch.
+        let residual = Arc::new(std::sync::OnceLock::<std::sync::Mutex<ResidualFilter>>::new());
+        let opened_residual = Arc::clone(&residual);
 
         let spec = Arc::clone(&self.spec);
         let opener = Arc::clone(&self.opener);
@@ -302,6 +353,15 @@ impl ExecutionPlan for LanceScanExec {
             .batch_size
             .unwrap_or_else(|| context.session_config().batch_size());
         let open = async move {
+            // The joins above completed their filters before polling this
+            // scan; an empty build side leaves nothing to read.
+            let runtime = runtime_filter::open(&runtime_filters, &spec.schema)?;
+            if runtime.empty {
+                let empty: SendableRecordBatchStream =
+                    Box::pin(EmptyRecordBatchStream::new(Arc::clone(&spec.schema)));
+                return Ok(empty);
+            }
+            let _ = opened_residual.set(std::sync::Mutex::new(ResidualFilter::new(&runtime)));
             let dataset = opener.open(&spec.table, &spec.dataset).await?;
             let fragments = select_fragments(&spec, &dataset, &fragment_ids)?;
             fragments_scanned.add(fragments.len());
@@ -310,8 +370,12 @@ impl ExecutionPlan for LanceScanExec {
             scanner
                 .project(&spec.columns)
                 .map_err(|e| lance_error(&spec, e))?;
-            if let Some(filter) = &spec.filter {
-                scanner.filter_expr(filter.clone());
+            let filter = match (spec.filter.clone(), runtime.lance) {
+                (Some(filter), Some(runtime)) => Some(filter.and(runtime)),
+                (filter, runtime) => filter.or(runtime),
+            };
+            if let Some(filter) = filter {
+                scanner.filter_expr(filter);
             }
             if let Some(limit) = spec.limit {
                 scanner
@@ -342,17 +406,82 @@ impl ExecutionPlan for LanceScanExec {
         let table = self.spec.table.clone();
         let reference = self.spec.dataset.clone();
         let output_schema = Arc::clone(&schema);
-        let stream = futures::stream::once(open).try_flatten().map(move |batch| {
-            let batch = batch.map_err(|e| classify_scan_error(&table, &reference, e))?;
-            let batch = conform_batch(&table, batch, &output_schema)?;
-            baseline.record_output(batch.num_rows());
-            Ok(batch)
-        });
+        let stream = futures::stream::once(open)
+            .try_flatten()
+            .map(move |batch| -> Result<Option<RecordBatch>> {
+                let batch = batch.map_err(|e| classify_scan_error(&table, &reference, e))?;
+                let batch = conform_batch(&table, batch, &output_schema)?;
+                let Some(filter) = residual.get() else {
+                    baseline.record_output(batch.num_rows());
+                    return Ok(Some(batch));
+                };
+                let (batch, removed) = filter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .apply(batch)?;
+                runtime_filtered.add(removed);
+                // A batch the runtime filters emptied is not passed on.
+                if removed > 0 && batch.num_rows() == 0 {
+                    return Ok(None);
+                }
+                baseline.record_output(batch.num_rows());
+                Ok(Some(batch))
+            })
+            .try_filter_map(|batch| futures::future::ready(Ok(batch)));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    /// Takes the runtime filters operators above push down (see
+    /// [`super::runtime_filter`]); other filters were pushed into the scan
+    /// when it was planned.
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        if !matches!(phase, FilterPushdownPhase::Post) || !runtime_filter::enabled(config) {
+            return Ok(FilterPushdownPropagation::all_unsupported(
+                child_pushdown_result,
+            ));
+        }
+        let mut accepted: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
+        let filters = child_pushdown_result
+            .parent_filters
+            .into_iter()
+            .map(|pushed| {
+                if !runtime_filter::accepts(&pushed.filter, &self.spec.schema) {
+                    return PushedDown::No;
+                }
+                let known = self
+                    .runtime_filters
+                    .iter()
+                    .chain(&accepted)
+                    .any(|filter| Arc::ptr_eq(filter, &pushed.filter));
+                if !known {
+                    accepted.push(pushed.filter);
+                }
+                PushedDown::Yes
+            })
+            .collect();
+        let propagation = FilterPushdownPropagation::with_parent_pushdown_result(filters);
+        if accepted.is_empty() {
+            return Ok(propagation);
+        }
+        let mut scan = LanceScanExec {
+            spec: Arc::clone(&self.spec),
+            opener: Arc::clone(&self.opener),
+            work: self.work.clone(),
+            runtime_filters: self.runtime_filters.clone(),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        };
+        scan.runtime_filters.extend(accepted);
+        Ok(propagation.with_updated_node(Arc::new(scan) as Arc<dyn ExecutionPlan>))
     }
 
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
