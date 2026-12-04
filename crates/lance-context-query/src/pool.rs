@@ -34,6 +34,7 @@ use url::Url;
 
 use crate::error::{ErrorCode, QueryError};
 use crate::service::validate_node_id;
+use crate::telemetry;
 
 /// The version string every node of a pool must report. Nodes only exchange
 /// tasks with nodes of the same version.
@@ -398,6 +399,12 @@ impl NodePool {
             }
             probes.insert(node_id, probe);
         }
+        let ready = probes
+            .values()
+            .filter(|probe| probe.state == MemberState::Ready)
+            .count();
+        drop(probes);
+        telemetry::pool_probed(ready);
     }
 
     async fn worker_version(&self, url: &Url) -> Result<String, DataFusionError> {
