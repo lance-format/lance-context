@@ -103,7 +103,10 @@ pub struct QueryStats {
     pub execution_tasks: u64,
     /// Those of them that ran on members other than the query's owner.
     pub remote_execution_tasks: u64,
-    /// Bytes the query's tasks exchanged over the network. Absent until a
+    /// Task attempts that failed and ran again (staged execution only).
+    pub task_retries: u64,
+    /// Bytes the query's tasks exchanged over the network, or in staged
+    /// execution wrote to the intermediate storage. Absent until a
     /// distributed query's task metrics arrive, and when some never do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shuffle_bytes: Option<u64>,
@@ -122,7 +125,8 @@ pub struct StageStats {
     pub output_rows: u64,
     pub min_task_rows: u64,
     pub max_task_rows: u64,
-    /// Bytes the stage's consumers read from it over the network.
+    /// Bytes the stage's consumers read from it over the network, or in
+    /// staged execution the bytes it wrote to the intermediate storage.
     pub shuffle_bytes: u64,
 }
 
@@ -131,6 +135,7 @@ pub struct StageStats {
 pub struct ExecutionCounters {
     pub execution_tasks: u64,
     pub remote_execution_tasks: u64,
+    pub task_retries: u64,
     pub shuffle_bytes: Option<u64>,
     pub stages: Vec<StageStats>,
 }
@@ -373,6 +378,7 @@ impl QueryHandle {
             rows_delivered: progress.rows_delivered,
             execution_tasks: progress.counters.execution_tasks,
             remote_execution_tasks: progress.counters.remote_execution_tasks,
+            task_retries: progress.counters.task_retries,
             shuffle_bytes: progress.counters.shuffle_bytes,
             stages: progress.counters.stages.clone(),
         };

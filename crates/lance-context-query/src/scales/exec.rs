@@ -49,12 +49,15 @@ use crate::error::{wire_error, ErrorCode, QueryError};
 pub struct ScalesRuntime {
     registry: Arc<ObjectStoreRegistry>,
     storage_options: Option<HashMap<String, String>>,
+    /// The only intermediate storage this node opens, when set.
+    allowed_uri: Option<String>,
     stores: tokio::sync::Mutex<HashMap<String, ScalesStorage>>,
 }
 
 impl fmt::Debug for ScalesRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScalesRuntime")
+            .field("allowed_uri", &self.allowed_uri)
             .field("has_storage_options", &self.storage_options.is_some())
             .finish_non_exhaustive()
     }
@@ -68,12 +71,32 @@ impl ScalesRuntime {
         Self {
             registry,
             storage_options,
+            allowed_uri: None,
             stores: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
+    /// Open no intermediate storage but the one at `uri`, so plans other
+    /// members send cannot make this node read or write anywhere else.
+    pub fn restricted_to(mut self, uri: impl Into<String>) -> Self {
+        self.allowed_uri = Some(uri.into());
+        self
+    }
+
     /// The intermediate storage at `uri`, opened once per node.
     pub async fn storage(&self, uri: &str) -> Result<ScalesStorage, QueryError> {
+        if let Some(allowed) = &self.allowed_uri {
+            if allowed != uri {
+                return Err(QueryError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "a staged plan names intermediate storage {uri}, but this node's is \
+                         {allowed}; every pool member must configure the same intermediate \
+                         storage"
+                    ),
+                ));
+            }
+        }
         let mut stores = self.stores.lock().await;
         if let Some(storage) = stores.get(uri) {
             return Ok(storage.clone());
@@ -627,15 +650,23 @@ impl ExecutionPlan for MaterializeExec {
     }
 }
 
-/// A stage's plan as task `task` of `task_count` runs it: each distributed
-/// leaf replaced by the variant (scan assignment) of that task. The rest of
-/// the plan, union isolation included, follows the task context
-/// [`MaterializeExec`] sets.
+/// A stage's plan as task `task` of `task_count` runs it, in a form that
+/// can be sent to a worker: each distributed leaf (which DataFusion
+/// Distributed does not serialize) replaced by the variant (scan
+/// assignment) of that task. A leaf under a union that isolates its
+/// children runs as a task of its child's own task count, which only the
+/// union knows when the task runs; such a leaf (its variant count differs
+/// from the stage's task count) keeps every variant in a
+/// [`TaskVariantsExec`], which chooses as the leaf itself would. The rest
+/// of the plan follows the task context [`MaterializeExec`] sets.
 pub fn specialize_for_task(
     plan: Arc<dyn ExecutionPlan>,
     task: usize,
     task_count: usize,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    if task >= task_count {
+        return internal_err!("task {task} of a stage of {task_count} tasks");
+    }
     plan.transform_down(|node| {
         if node.is_network_boundary() {
             // The stages below are other stages, with tasks of their own.
@@ -645,19 +676,106 @@ pub fn specialize_for_task(
             return Ok(Transformed::no(node));
         };
         let variants = leaf.variants();
-        if variants.len() != task_count {
-            return internal_err!(
-                "a distributed leaf has {} task variants, its stage {task_count} tasks",
-                variants.len()
-            );
-        }
-        Ok(Transformed::new(
-            Arc::clone(&variants[task]),
-            true,
-            TreeNodeRecursion::Jump,
-        ))
+        let specialized = if variants.len() == task_count {
+            Arc::clone(&variants[task])
+        } else {
+            Arc::new(TaskVariantsExec::try_new(
+                Arc::clone(leaf.original()),
+                variants.to_vec(),
+            )?) as Arc<dyn ExecutionPlan>
+        };
+        Ok(Transformed::new(specialized, true, TreeNodeRecursion::Jump))
     })
     .map(|transformed| transformed.data)
+}
+
+/// A distributed leaf with its per-task variants, choosing the variant of
+/// the task it runs as when it executes, exactly as DataFusion
+/// Distributed's leaf does: the original plan in a stage (or isolated union
+/// child) of one task, otherwise the variant of the task's index. Unlike
+/// that leaf, it can be sent to workers.
+#[derive(Debug)]
+pub struct TaskVariantsExec {
+    /// The original plan, then the variants in task order.
+    plans: Vec<Arc<dyn ExecutionPlan>>,
+}
+
+impl TaskVariantsExec {
+    pub fn try_new(
+        original: Arc<dyn ExecutionPlan>,
+        variants: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Self> {
+        if variants.is_empty() {
+            return internal_err!("a distributed leaf has no task variants");
+        }
+        let mut plans = Vec::with_capacity(variants.len() + 1);
+        plans.push(original);
+        plans.extend(variants);
+        Ok(Self { plans })
+    }
+
+    pub fn original(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.plans[0]
+    }
+
+    pub fn variants(&self) -> &[Arc<dyn ExecutionPlan>] {
+        &self.plans[1..]
+    }
+}
+
+impl DisplayAs for TaskVariantsExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TaskVariantsExec: variants={}", self.variants().len())
+    }
+}
+
+impl ExecutionPlan for TaskVariantsExec {
+    fn name(&self) -> &str {
+        "TaskVariantsExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.original().properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.plans.iter().collect()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != self.plans.len() {
+            return internal_err!(
+                "TaskVariantsExec has {} children, got {}",
+                self.plans.len(),
+                children.len()
+            );
+        }
+        let original = children.remove(0);
+        Ok(Arc::new(Self::try_new(original, children)?))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let task = DistributedTaskContext::from_ctx(&context);
+        if task.task_count == 1 {
+            return self.original().execute(partition, context);
+        }
+        let Some(plan) = self.variants().get(task.task_index) else {
+            return internal_err!(
+                "task {} of {} has no variant among {}",
+                task.task_index,
+                task.task_count,
+                self.variants().len()
+            );
+        };
+        plan.execute(partition, context)
+    }
 }
 
 fn written_batch(objects: &[PartitionObject]) -> Result<RecordBatch> {

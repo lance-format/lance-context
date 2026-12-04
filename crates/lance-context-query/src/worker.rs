@@ -117,12 +117,23 @@ impl NodeWorker {
         channels: Option<PoolChannels>,
         config: WorkerConfig,
     ) -> Result<Self, QueryError> {
+        let codec = Arc::new(LanceQueryCodec::new(Arc::clone(engine.opener())));
+        Self::with_codec(engine, channels, config, codec)
+    }
+
+    /// A worker that decodes plans with `codec`, which opens datasets (and
+    /// intermediate storage, for staged plans) with this node's settings.
+    pub fn with_codec(
+        engine: &QueryEngine,
+        channels: Option<PoolChannels>,
+        config: WorkerConfig,
+        codec: Arc<LanceQueryCodec>,
+    ) -> Result<Self, QueryError> {
         if config.max_tasks == 0 || config.max_message_bytes == 0 || config.max_request_bytes == 0 {
             return Err(QueryError::invalid_request(
                 "worker task and message limits must be positive",
             ));
         }
-        let codec = Arc::new(LanceQueryCodec::new(Arc::clone(engine.opener())));
         let tasks = Arc::new(Semaphore::new(config.max_tasks));
         let authorization = channels
             .as_ref()

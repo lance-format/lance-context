@@ -1,7 +1,9 @@
 //! Two `lance-context-server` processes form a SQL query pool over a shared
-//! data directory. Each process originates distributed queries whose tasks run
-//! in both processes; results match single-node execution, requests for a
-//! query reach its owner through either process, and losing a process is
+//! data directory (and a shared intermediate directory for staged
+//! execution). Each process originates distributed queries, streaming and
+//! staged, whose tasks run in both processes; results match single-node
+//! execution, staged queries remove their intermediate outputs, requests for
+//! a query reach its owner through either process, and losing a process is
 //! explicit.
 
 use std::path::{Path, PathBuf};
@@ -49,7 +51,8 @@ struct Node {
 
 impl Node {
     fn spawn(id: &str, data_dir: &Path, http_port: u16, worker_port: u16, pool: &str) -> Self {
-        let log = data_dir.parent().unwrap().join(format!("{id}.log"));
+        let root = data_dir.parent().unwrap();
+        let log = root.join(format!("{id}.log"));
         let output = std::fs::File::create(&log).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_lance-context-server"))
             .args(["--host", "127.0.0.1", "--port", &http_port.to_string()])
@@ -62,6 +65,7 @@ impl Node {
             .env("SQL_POOL", pool)
             .env("SQL_WORKER_LISTEN", format!("127.0.0.1:{worker_port}"))
             .env("SQL_POOL_SECRET", SECRET)
+            .env("SQL_SCALES_STORAGE", root.join("intermediate"))
             // Every fragment asks for its own task, so scans spread over
             // both processes.
             .env("SQL_SCAN_BYTES_PER_TASK", "1")
@@ -309,6 +313,8 @@ async fn two_processes_share_distributed_queries() {
     let dir = TempDir::new().unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
+    let intermediate = dir.path().join("intermediate");
+    std::fs::create_dir_all(&intermediate).unwrap();
     let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
     let pool = ports
         .iter()
@@ -355,6 +361,21 @@ async fn two_processes_share_distributed_queries() {
             assert_eq!(actual["rows"], expected["rows"], "{} {sql}", origin.id);
             assert_eq!(actual["row_count"], expected["row_count"]);
             assert!(!actual["rows"].as_array().unwrap().is_empty(), "{sql}");
+            // Staged: every stage commits to the shared directory first.
+            let (submitted, staged) = run(&client, origin, sql, "scales").await;
+            let execution = &submitted["execution"];
+            assert_eq!(execution["mode"], "scales", "{sql}: {submitted}");
+            assert_eq!(
+                execution["distribution"]["distributed"], true,
+                "{submitted}"
+            );
+            assert_ran_distributed(&staged);
+            assert_eq!(staged["stats"]["task_retries"], 0, "{}", staged["stats"]);
+            assert_eq!(
+                staged["rows"], expected["rows"],
+                "{} scales {sql}",
+                origin.id
+            );
         }
         let after = tasks_admitted(&client, other).await;
         assert!(
@@ -366,6 +387,19 @@ async fn two_processes_share_distributed_queries() {
     }
     // Four fragments and two ready members: every plan spreads its scans.
     assert_eq!(distributed, 2 * QUERIES.len());
+    // Staged queries removed their intermediate outputs.
+    let start = Instant::now();
+    loop {
+        let left: Vec<_> = std::fs::read_dir(&intermediate)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{left:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // Each process exports what it ran and what its worker ran for the other.
     let (status, rejected) = send(
@@ -379,7 +413,7 @@ async fn two_processes_share_distributed_queries() {
         let text = scrape(&client, node).await;
         let count = |name: &str, labels: &[(&str, &str)]| sample(&text, name, labels);
         let queries = QUERIES.len() as f64;
-        for mode in ["single", "streaming"] {
+        for mode in ["single", "streaming", "scales"] {
             let succeeded = count(
                 "sql_queries_total",
                 &[("mode", mode), ("state", "succeeded")],

@@ -32,7 +32,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
     rewrite_distributed_plan_with_metrics, CompressionType, DistributedExec, DistributedExt,
     DistributedMetricsFormat, NetworkBoundaryExt, RouteTasksEvent, RouteTasksEventResponse,
-    SessionStateBuilderExt, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
+    RouteTasksHandler, SessionStateBuilderExt, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
 };
 use url::Url;
 
@@ -150,6 +150,7 @@ impl TaskPlacements {
         ExecutionCounters {
             execution_tasks: urls.len() as u64,
             remote_execution_tasks: urls.iter().filter(|url| **url != self.owner).count() as u64,
+            task_retries: 0,
             shuffle_bytes: None,
             stages: Vec::new(),
         }
@@ -185,51 +186,28 @@ fn place_tasks(
     Ok(RouteTasksEventResponse::new(urls))
 }
 
-/// Distributed execution across the pool's ready members.
-pub struct StreamingBackend {
-    pool: Arc<NodePool>,
-    worker: NodeWorker,
-    self_url: Url,
-    codec: Arc<LanceQueryCodec>,
-    config: StreamingConfig,
-    /// Rotates the member that receives a stage's first task.
-    next_worker: Arc<AtomicUsize>,
+/// What the distributed backends share: the pool, this node's worker and
+/// codec, and how distributed plans are made.
+#[derive(Clone)]
+pub(crate) struct PoolContext {
+    pub(crate) pool: Arc<NodePool>,
+    pub(crate) worker: NodeWorker,
+    /// This node's worker URL, as the other members reach it.
+    pub(crate) self_url: Url,
+    pub(crate) codec: Arc<LanceQueryCodec>,
+    pub(crate) config: StreamingConfig,
 }
 
-impl fmt::Debug for StreamingBackend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StreamingBackend")
-            .field("node", &self.pool.self_id())
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
-}
-
-impl StreamingBackend {
-    /// `worker` is this node's worker, reachable by the other members at
-    /// `self_url`; the owner reads its own tasks' output from it in process.
-    pub fn new(
-        pool: Arc<NodePool>,
-        worker: NodeWorker,
-        self_url: Url,
-        codec: Arc<LanceQueryCodec>,
-        config: StreamingConfig,
-    ) -> Self {
-        Self {
-            pool,
-            worker,
-            self_url,
-            codec,
-            config,
-            next_worker: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    fn state(
+impl PoolContext {
+    /// The session `prepared`'s distributed plan is made and runs in: the
+    /// query's own session with DataFusion Distributed's planner (which
+    /// distributes exactly the routed plan), the pool's members, this node's
+    /// codec and worker, and `route` placing every stage's tasks.
+    pub(crate) fn state(
         &self,
         prepared: &PreparedQuery,
         query_id: &str,
-        placements: &Arc<TaskPlacements>,
+        route: impl RouteTasksHandler,
     ) -> Result<SessionState, QueryError> {
         let base = prepared.session().state();
         let options = base.config().options();
@@ -256,14 +234,7 @@ impl StreamingBackend {
             .with_distributed_desired_task_count_handler(lance_desired_task_count)
             .with_distributed_scale_up_leaf_node_handler(lance_scale_up_leaf_node)
             .with_distributed_local_worker_context(self.worker.local_context(self.self_url.clone()))
-            .with_distributed_route_tasks_handler({
-                let pool = Arc::clone(&self.pool);
-                let next = Arc::clone(&self.next_worker);
-                let placements = Arc::clone(placements);
-                move |event: RouteTasksEvent<'_>| {
-                    Some(place_tasks(&pool, &next, &placements, event.task_count))
-                }
-            })
+            .with_distributed_route_tasks_handler(route)
             .with_distributed_option_extension(session)
             .with_distributed_max_tasks_per_stage(self.config.max_tasks_per_stage)?
             .with_distributed_compression(compression)?
@@ -281,6 +252,72 @@ impl StreamingBackend {
             .insert(self.config.scan.clone());
         Ok(builder.build())
     }
+
+    /// Distribute `prepared`'s plan in `state`.
+    pub(crate) async fn distribute(
+        &self,
+        prepared: &PreparedQuery,
+        state: &SessionState,
+    ) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
+        state
+            .query_planner()
+            .create_physical_plan(prepared.logical_plan(), state)
+            .await
+            .map_err(|error| {
+                let error = QueryError::from(error);
+                if error.code == ErrorCode::Internal || error.code == ErrorCode::ExecutionFailed {
+                    QueryError::new(
+                        error.code,
+                        format!("distributed planning failed: {}", error.message),
+                    )
+                } else {
+                    error
+                }
+            })
+    }
+}
+
+/// Distributed execution across the pool's ready members.
+pub struct StreamingBackend {
+    context: PoolContext,
+    /// Rotates the member that receives a stage's first task.
+    next_worker: Arc<AtomicUsize>,
+}
+
+impl fmt::Debug for StreamingBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingBackend")
+            .field("node", &self.context.pool.self_id())
+            .field("config", &self.context.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamingBackend {
+    /// `worker` is this node's worker, reachable by the other members at
+    /// `self_url`; the owner reads its own tasks' output from it in process.
+    pub fn new(
+        pool: Arc<NodePool>,
+        worker: NodeWorker,
+        self_url: Url,
+        codec: Arc<LanceQueryCodec>,
+        config: StreamingConfig,
+    ) -> Self {
+        Self::from_context(PoolContext {
+            pool,
+            worker,
+            self_url,
+            codec,
+            config,
+        })
+    }
+
+    pub(crate) fn from_context(context: PoolContext) -> Self {
+        Self {
+            context,
+            next_worker: Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 #[async_trait]
@@ -294,24 +331,18 @@ impl ExecutionBackend for StreamingBackend {
         prepared: &PreparedQuery,
         query_id: &str,
     ) -> Result<PlannedExecution, QueryError> {
-        let ready_workers = self.pool.ready_workers().len();
-        let placements = Arc::new(TaskPlacements::new(self.self_url.clone()));
-        let state = self.state(prepared, query_id, &placements)?;
-        let plan = state
-            .query_planner()
-            .create_physical_plan(prepared.logical_plan(), &state)
-            .await
-            .map_err(|error| {
-                let error = QueryError::from(error);
-                if error.code == ErrorCode::Internal || error.code == ErrorCode::ExecutionFailed {
-                    QueryError::new(
-                        error.code,
-                        format!("distributed planning failed: {}", error.message),
-                    )
-                } else {
-                    error
-                }
-            })?;
+        let ready_workers = self.context.pool.ready_workers().len();
+        let placements = Arc::new(TaskPlacements::new(self.context.self_url.clone()));
+        let route = {
+            let pool = Arc::clone(&self.context.pool);
+            let next = Arc::clone(&self.next_worker);
+            let placements = Arc::clone(&placements);
+            move |event: RouteTasksEvent<'_>| {
+                Some(place_tasks(&pool, &next, &placements, event.task_count))
+            }
+        };
+        let state = self.context.state(prepared, query_id, route)?;
+        let plan = self.context.distribute(prepared, &state).await?;
         let distribution = describe(&plan, ready_workers);
         Ok(
             PlannedExecution::new(plan, state.task_ctx(), Some(distribution))

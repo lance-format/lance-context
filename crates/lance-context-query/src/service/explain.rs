@@ -2,10 +2,10 @@
 //!
 //! `EXPLAIN` and `EXPLAIN ANALYZE` output rows of `(plan_type, plan)`. The
 //! service appends a `routing` row with the decision (mode, reason and
-//! estimate) and, for a statement that streams across a pool, a
-//! `distributed_plan` row with its stages and their tasks. `EXPLAIN ANALYZE`
-//! in streaming mode already shows the distributed plan with its metrics, so
-//! it gets the `routing` row only.
+//! estimate) and, for a statement distributed across a pool (streaming or
+//! staged), a `distributed_plan` row with its stages and their tasks.
+//! `EXPLAIN ANALYZE` of a distributed statement already shows the plan with
+//! its metrics, so it gets the `routing` row only.
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -26,6 +26,7 @@ use futures::StreamExt;
 
 use super::routing::{Backend, RoutingDecision};
 use crate::error::{ErrorCode, QueryError};
+use crate::scales::ScalesExec;
 
 /// The rows `EXPLAIN` adds for a routing decision. `described` is the plan
 /// the chosen backend made for the explained statement, when it describes
@@ -36,10 +37,11 @@ pub(crate) fn routing_rows(
 ) -> Vec<(String, String)> {
     let mut rows = vec![("routing".to_string(), describe(decision))];
     if let Some(plan) = described {
-        rows.push((
-            "distributed_plan".to_string(),
-            display_plan_ascii(plan.as_ref(), false),
-        ));
+        let text = match plan.downcast_ref::<ScalesExec>() {
+            Some(staged) => staged.display_stages(),
+            None => display_plan_ascii(plan.as_ref(), false),
+        };
+        rows.push(("distributed_plan".to_string(), text));
     }
     rows
 }
@@ -92,7 +94,7 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
 /// Whether a backend's plan for the explained statement is worth showing
 /// beyond the ordinary physical plan `EXPLAIN` already prints.
 pub(crate) fn shows_distribution(decision: &RoutingDecision) -> bool {
-    decision.mode == Backend::Streaming
+    matches!(decision.mode, Backend::Streaming | Backend::Scales)
         && decision
             .distribution
             .as_ref()

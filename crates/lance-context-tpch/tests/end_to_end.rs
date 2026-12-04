@@ -1,7 +1,7 @@
 //! A scale-factor-0.01 fixture, generated, registered and queried end to end
 //! through the REST API by the benchmark runner: every TPC-H query, in
-//! single mode and distributed across a two-node pool, matches DataFusion
-//! run over the same rows in memory.
+//! single mode and distributed across a two-node pool (streaming and
+//! staged), matches DataFusion run over the same rows in memory.
 //!
 //! The official answers are for scale factor 1; `official_answers_at_sf1`
 //! (ignored by default, run it with `--release -- --ignored`) checks them,
@@ -21,6 +21,7 @@ use lance_context_core::RolloutRegistry;
 use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::pool::{MemberState, NodePool, PoolConfig, PoolMember, PROTOCOL_VERSION};
+use lance_context_query::scales::ScalesConfig;
 use lance_context_query::service::{
     PoolSetup, QueryRuntime, QueryService, ServiceConfig, StreamingConfig,
 };
@@ -98,8 +99,8 @@ impl Drop for Node {
 }
 
 /// `nodes` in-process nodes over `manifest`'s tables, in one pool when
-/// there are several.
-async fn start_nodes(manifest: &Manifest, nodes: usize) -> Vec<Node> {
+/// there are several, staging intermediate outputs in `intermediate`.
+async fn start_nodes(manifest: &Manifest, nodes: usize, intermediate: Option<&Path>) -> Vec<Node> {
     let mut listeners = Vec::new();
     let mut members = Vec::new();
     for index in 0..nodes {
@@ -133,6 +134,8 @@ async fn start_nodes(manifest: &Manifest, nodes: usize) -> Vec<Node> {
                 pool: NodePool::new(&id, PROTOCOL_VERSION, pool).unwrap(),
                 worker: WorkerConfig::default(),
                 streaming,
+                scales: intermediate
+                    .map(|dir| ScalesConfig::new(dir.to_str().unwrap().to_string())),
                 listener: worker,
             };
             QueryService::with_pool(engine(manifest), runtime, config, setup).unwrap()
@@ -309,7 +312,7 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     assert!(answers.values().all(|answer| !answer.rows.is_empty()));
 
     // One node: single mode (and auto, which stays single without a pool).
-    let nodes = start_nodes(&manifest, 1).await;
+    let nodes = start_nodes(&manifest, 1, None).await;
     let sink = Arc::new(Collect::default());
     let samples = run::run(
         &run_options(
@@ -340,12 +343,14 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     }
     drop(nodes);
 
-    // Two nodes: forced streaming distributes the queries; every result is
-    // still the reference's.
-    let nodes = start_nodes(&manifest, 2).await;
+    // Two nodes: forced streaming and staged execution distribute the
+    // queries; every result is still the reference's.
+    let intermediate = dir.path().join("intermediate");
+    std::fs::create_dir_all(&intermediate).unwrap();
+    let nodes = start_nodes(&manifest, 2, Some(&intermediate)).await;
     let options = run_options(
         &nodes,
-        &["streaming"],
+        &["streaming", "scales"],
         Verify::Answers(Arc::clone(&answers)),
     );
     // What the run ran against: both nodes' pool diagnostics.
@@ -367,15 +372,35 @@ async fn every_query_matches_the_reference_single_and_distributed() {
         .await
         .unwrap();
     assert_all_right(&samples);
-    let distributed: Vec<u8> = samples
-        .iter()
-        .filter(|sample| sample.run.stats["remote_execution_tasks"].as_u64() > Some(0))
-        .map(|sample| sample.query)
-        .collect();
-    assert!(
-        distributed.len() >= 20,
-        "queries with remote tasks: {distributed:?}"
-    );
+    for mode in ["streaming", "scales"] {
+        let distributed: Vec<u8> = samples
+            .iter()
+            .filter(|sample| {
+                sample.mode == mode
+                    && sample.run.execution["mode"] == mode
+                    && sample.run.stats["remote_execution_tasks"].as_u64() > Some(0)
+            })
+            .map(|sample| sample.query)
+            .collect();
+        assert!(
+            distributed.len() >= 20,
+            "{mode}: queries with remote tasks: {distributed:?}"
+        );
+    }
+    // Staged queries remove their intermediate outputs when they end (in
+    // the background, so the last query's may take a moment).
+    let start = Instant::now();
+    loop {
+        let left: Vec<_> = std::fs::read_dir(&intermediate)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{left:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     // Both nodes owned queries.
     let owners: std::collections::BTreeSet<&str> = samples
         .iter()
@@ -385,9 +410,11 @@ async fn every_query_matches_the_reference_single_and_distributed() {
 
     // The summary totals the modes, which all succeeded.
     let summaries = run::summarize(&samples);
-    assert_eq!(summaries.len(), 1);
-    assert!(summaries[0].sum_of_medians_ms.is_some());
-    assert_eq!(summaries[0].queries.len(), 22);
+    assert_eq!(summaries.len(), 2);
+    for summary in &summaries {
+        assert!(summary.sum_of_medians_ms.is_some());
+        assert_eq!(summary.queries.len(), 22);
+    }
 }
 
 /// The official answers at scale factor 1, on one node. Generates about
@@ -399,7 +426,7 @@ async fn official_answers_at_sf1() {
     let mut options = options(dir.path(), 1.0);
     options.rows_per_fragment = 1 << 20;
     let manifest = fixture::generate(&options).await.unwrap();
-    let nodes = start_nodes(&manifest, 1).await;
+    let nodes = start_nodes(&manifest, 1, None).await;
     let samples = run::run(
         &run_options(&nodes, &["single"], Verify::Official),
         &manifest,

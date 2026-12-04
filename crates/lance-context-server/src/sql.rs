@@ -34,6 +34,7 @@ use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::error::{ErrorCode, QueryError};
 use lance_context_query::pool::{NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION};
 use lance_context_query::resources::{default_memory_limit, runtime_env, ResourceConfig};
+use lance_context_query::scales::{ObjectCompression, ScalesConfig};
 use lance_context_query::service::{
     validate_node_id, Compression, PoolSetup, QueryRuntime, QueryService, ServiceConfig,
     StreamingConfig,
@@ -241,7 +242,7 @@ pub struct SqlArgs {
     )]
     pub sql_single_max_estimated_seconds: f64,
     /// Estimated single-node time above which a query would suit staged
-    /// (`scales`) execution; until that mode is available such queries
+    /// (`scales`) execution; until `auto` selects that mode such queries
     /// stream, and the routing decision says so.
     #[arg(
         long = "sql-streaming-max-estimated-seconds",
@@ -249,6 +250,43 @@ pub struct SqlArgs {
         default_value_t = 3600.0
     )]
     pub sql_streaming_max_estimated_seconds: f64,
+    /// Intermediate storage of staged (`scales`) execution: an object store
+    /// URI (or a local directory every member shares) all pool members read
+    /// and write, the same on every member. Unset: `scales` is unavailable.
+    /// Opened with this node's storage credentials from the environment.
+    #[arg(long = "sql-scales-storage", env = "SQL_SCALES_STORAGE")]
+    pub sql_scales_storage: Option<String>,
+    /// Compression of intermediate outputs: lz4, zstd or none.
+    #[arg(
+        long = "sql-scales-compression",
+        env = "SQL_SCALES_COMPRESSION",
+        default_value = "lz4"
+    )]
+    pub sql_scales_compression: String,
+    /// Attempts a staged task gets before its query fails (1: no retries).
+    #[arg(
+        long = "sql-scales-task-attempts",
+        env = "SQL_SCALES_TASK_ATTEMPTS",
+        default_value_t = 3
+    )]
+    pub sql_scales_task_attempts: u32,
+    /// Tasks of one staged query running at once; 0 means one per ready
+    /// member.
+    #[arg(
+        long = "sql-scales-max-running-tasks",
+        env = "SQL_SCALES_MAX_RUNNING_TASKS",
+        default_value_t = 0
+    )]
+    pub sql_scales_max_running_tasks: usize,
+    /// Intermediate outputs a staged query left behind (its owner stopped
+    /// before removing them) are removed once this old. Must exceed
+    /// SQL_MAX_TIMEOUT_MS.
+    #[arg(
+        long = "sql-scales-retention-seconds",
+        env = "SQL_SCALES_RETENTION_SECONDS",
+        default_value_t = 86_400
+    )]
+    pub sql_scales_retention_seconds: u64,
     /// Stored Lance bytes per second one reference node scans, for routing
     /// estimates.
     #[arg(
@@ -461,8 +499,14 @@ pub fn start(
 fn pool_setup(args: &SqlArgs, node_id: &str) -> Result<Option<PoolSetup>, String> {
     let spec = args.sql_pool.as_deref().map(str::trim).unwrap_or_default();
     if spec.is_empty() {
-        if args.sql_pool_secret.is_some() || args.sql_worker_listen.is_some() {
-            return Err("SQL_POOL_SECRET and SQL_WORKER_LISTEN need SQL_POOL".to_string());
+        if args.sql_pool_secret.is_some()
+            || args.sql_worker_listen.is_some()
+            || args.sql_scales_storage.is_some()
+        {
+            return Err(
+                "SQL_POOL_SECRET, SQL_WORKER_LISTEN and SQL_SCALES_STORAGE need SQL_POOL"
+                    .to_string(),
+            );
         }
         return Ok(None);
     }
@@ -495,6 +539,23 @@ fn pool_setup(args: &SqlArgs, node_id: &str) -> Result<Option<PoolSetup>, String
         max_tasks: args.sql_worker_max_tasks,
         ..Default::default()
     };
+    let scales = match args.sql_scales_storage.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(uri) => {
+            let mut scales = ScalesConfig::new(uri);
+            scales.compression = args
+                .sql_scales_compression
+                .parse::<ObjectCompression>()
+                .map_err(|error| format!("SQL_SCALES_COMPRESSION: {}", error.message))?;
+            scales.task_attempts = args.sql_scales_task_attempts;
+            scales.max_running_tasks = args.sql_scales_max_running_tasks;
+            scales.retention = Duration::from_secs(args.sql_scales_retention_seconds);
+            scales
+                .validate()
+                .map_err(|error| format!("SQL_SCALES_*: {}", error.message))?;
+            Some(scales)
+        }
+    };
     let listen = match args.sql_worker_listen {
         Some(listen) => listen,
         None => {
@@ -524,6 +585,7 @@ fn pool_setup(args: &SqlArgs, node_id: &str) -> Result<Option<PoolSetup>, String
         pool,
         worker,
         streaming,
+        scales,
         listener,
     }))
 }
@@ -768,7 +830,47 @@ mod tests {
         let one = "a=http://127.0.0.1:1,http://127.0.0.1:2";
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = taken.local_addr().unwrap().to_string();
+        let free = format!("127.0.0.1:{}", free_port());
         let cases: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec!["--sql-scales-storage", "/tmp/intermediate"],
+                "need SQL_POOL",
+            ),
+            (
+                vec![
+                    "--sql-pool",
+                    one,
+                    "--sql-scales-storage",
+                    "/tmp/intermediate",
+                    "--sql-scales-compression",
+                    "brotli",
+                ],
+                "SQL_SCALES_COMPRESSION",
+            ),
+            (
+                vec![
+                    "--sql-pool",
+                    one,
+                    "--sql-scales-storage",
+                    "/tmp/intermediate",
+                    "--sql-scales-task-attempts",
+                    "0",
+                ],
+                "at least one attempt",
+            ),
+            (
+                vec![
+                    "--sql-pool",
+                    one,
+                    "--sql-worker-listen",
+                    &free,
+                    "--sql-scales-storage",
+                    "/tmp/intermediate",
+                    "--sql-scales-retention-seconds",
+                    "3600",
+                ],
+                "must exceed the longest query deadline",
+            ),
             (vec!["--sql-pool", "nonsense"], "SQL_POOL"),
             (
                 vec!["--sql-pool", "b=http://127.0.0.1:1,http://127.0.0.1:2"],
@@ -817,6 +919,7 @@ mod tests {
         let port = free_port();
         let pool = format!("pod-0=http://127.0.0.1:1,http://127.0.0.1:{port}");
         let listen = format!("127.0.0.1:{port}");
+        let intermediate = tempfile::tempdir().unwrap();
         let service = start(
             &args(&[
                 "--sql-enabled",
@@ -828,6 +931,8 @@ mod tests {
                 &listen,
                 "--sql-pool-secret",
                 "0123456789abcdef",
+                "--sql-scales-storage",
+                intermediate.path().to_str().unwrap(),
             ]),
             &state,
             Some("pod-0".to_string()),
@@ -860,6 +965,25 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
         assert_eq!(submitted["execution"]["mode"], "streaming", "{submitted}");
+        let (status, result) = call(
+            &app,
+            "GET",
+            submitted["results_url"].as_str().unwrap(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["rows"], json!([["r1"], ["r2"], ["r3"]]));
+        // Staged execution is available too.
+        let (status, submitted) = call(
+            &app,
+            "POST",
+            "/api/v1/sql",
+            Some(json!({"sql": "SELECT id FROM s1 ORDER BY id", "execution": "scales"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+        assert_eq!(submitted["execution"]["mode"], "scales", "{submitted}");
         let (status, result) = call(
             &app,
             "GET",

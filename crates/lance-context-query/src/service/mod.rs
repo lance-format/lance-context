@@ -22,9 +22,10 @@ pub mod handle;
 pub mod id;
 pub mod routing;
 pub mod runtime;
+mod scales;
 pub mod streaming;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -44,16 +45,19 @@ pub use routing::{
     ReferenceBudget, RoutingDecision, RoutingEstimate, RoutingPolicy, SingleBackend, StageInfo,
 };
 pub use runtime::{AbortOnDrop, QueryRuntime};
+pub use scales::ScalesBackend;
 pub use streaming::{Compression, StreamingBackend, StreamingConfig};
 
 use crate::codec::LanceQueryCodec;
 use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{MemberStatus, NodePool};
+use crate::scales::{ScalesConfig, ScalesRuntime};
 use crate::sql::StatementKind;
 use crate::telemetry;
 use crate::worker::{NodeWorker, WorkerConfig, WorkerStats};
 use handle::{QueryHandle, QueryMeta, ResultReader};
+use streaming::PoolContext;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -155,11 +159,16 @@ impl ServiceConfig {
 
 /// Makes a service a member of a query pool: it serves a worker endpoint for
 /// every member's distributed tasks and can run its own queries in streaming
-/// mode across the ready members.
+/// mode across the ready members, and in staged (`scales`) mode when the
+/// pool shares an intermediate storage.
 pub struct PoolSetup {
     pub pool: Arc<NodePool>,
     pub worker: WorkerConfig,
     pub streaming: StreamingConfig,
+    /// Staged execution; every member must configure the same intermediate
+    /// storage. `None`: this node neither runs staged queries nor their
+    /// tasks.
+    pub scales: Option<ScalesConfig>,
     /// The bound listener of this node's worker endpoint (the address of its
     /// pool member entry).
     pub listener: std::net::TcpListener,
@@ -178,8 +187,16 @@ struct Distribution {
     pool: Arc<NodePool>,
     worker: NodeWorker,
     streaming: Arc<dyn ExecutionBackend>,
+    scales: Option<Staged>,
     stop_worker: CancellationToken,
     _tasks: Vec<AbortOnDrop<()>>,
+}
+
+/// Staged execution on a pool member.
+struct Staged {
+    backend: Arc<dyn ExecutionBackend>,
+    runtime: Arc<ScalesRuntime>,
+    config: ScalesConfig,
 }
 
 /// A query to submit.
@@ -299,6 +316,13 @@ impl QueryService {
             Arc::downgrade(&inner),
             inner.config.maintenance_interval,
         ));
+        if let Some(staged) = inner.distribution.as_ref().and_then(|d| d.scales.as_ref()) {
+            inner.runtime.spawn(sweep_intermediate(
+                Arc::downgrade(&inner),
+                Arc::clone(&staged.runtime),
+                staged.config.clone(),
+            ));
+        }
         Ok(Self { inner })
     }
 
@@ -442,6 +466,10 @@ impl QueryService {
 
         let capacity = Capacity {
             streaming: inner.distribution.is_some(),
+            scales: inner
+                .distribution
+                .as_ref()
+                .is_some_and(|d| d.scales.is_some()),
             ready_workers: self.pool().map_or(0, |pool| pool.ready_workers().len()),
         };
         let mut routing = route(request.execution, &prepared, capacity, &config.routing)?;
@@ -452,12 +480,12 @@ impl QueryService {
                 .as_ref()
                 .map(|d| Arc::clone(&d.streaming))
                 .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no streaming backend"))?,
-            Backend::Scales => {
-                return Err(QueryError::new(
-                    ErrorCode::UnsupportedMode,
-                    "scales execution is not implemented yet",
-                ))
-            }
+            Backend::Scales => inner
+                .distribution
+                .as_ref()
+                .and_then(|d| d.scales.as_ref())
+                .map(|staged| Arc::clone(&staged.backend))
+                .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no scales backend"))?,
         };
         let id = QueryId::new(&config.node_id, &inner.instance);
         let planned = match prepared.explained() {
@@ -681,6 +709,7 @@ fn start_distribution(
         pool,
         worker,
         streaming,
+        scales,
         listener,
     } = setup;
     if pool.self_id() != config.node_id {
@@ -690,8 +719,35 @@ fn start_distribution(
             config.node_id
         )));
     }
+    let mut codec = LanceQueryCodec::new(Arc::clone(engine.opener()));
+    let scales = match scales {
+        None => None,
+        Some(scales) => {
+            scales.validate()?;
+            if scales.retention <= config.max_timeout {
+                return Err(QueryError::invalid_request(format!(
+                    "the retention of intermediate outputs ({} s) must exceed the longest \
+                     query deadline ({} s), or live queries could lose them",
+                    scales.retention.as_secs(),
+                    config.max_timeout.as_secs()
+                )));
+            }
+            // Intermediate storage is opened with this node's own options,
+            // like datasets; staged plans name it by URI only.
+            let runtime = Arc::new(
+                ScalesRuntime::new(
+                    Arc::new(lance::io::ObjectStoreRegistry::default()),
+                    scales.storage_options.clone(),
+                )
+                .restricted_to(scales.storage_uri.clone()),
+            );
+            codec = codec.with_scales(Arc::clone(&runtime));
+            Some((scales, runtime))
+        }
+    };
+    let codec = Arc::new(codec);
     let self_url = pool.self_member().worker_url.clone();
-    let worker = NodeWorker::new(engine, Some(pool.channels()), worker)?;
+    let worker = NodeWorker::with_codec(engine, Some(pool.channels()), worker, Arc::clone(&codec))?;
     listener.set_nonblocking(true).map_err(|error| {
         QueryError::new(
             ErrorCode::Internal,
@@ -719,21 +775,72 @@ fn start_distribution(
         runtime.spawn_scoped(serve),
         runtime.spawn_scoped(pool.probe_forever()),
     ];
-    let codec = Arc::new(LanceQueryCodec::new(Arc::clone(engine.opener())));
-    let streaming = Arc::new(StreamingBackend::new(
-        Arc::clone(&pool),
-        worker.clone(),
+    let context = PoolContext {
+        pool: Arc::clone(&pool),
+        worker: worker.clone(),
         self_url,
         codec,
-        streaming,
-    ));
+        config: streaming,
+    };
+    let scales = scales.map(|(config, runtime)| Staged {
+        backend: Arc::new(ScalesBackend::new(
+            context.clone(),
+            config.clone(),
+            Arc::clone(&runtime),
+        )),
+        runtime,
+        config,
+    });
+    let streaming = Arc::new(StreamingBackend::from_context(context));
     Ok(Distribution {
         pool,
         worker,
         streaming,
+        scales,
         stop_worker,
         _tasks: tasks,
     })
+}
+
+/// Remove the intermediate outputs staged queries left behind (when their
+/// owner stopped before cleaning up), once they are older than the
+/// retention, which exceeds every query's deadline. Every member sweeps the
+/// shared storage; a query this node still runs is never swept.
+async fn sweep_intermediate(inner: Weak<Inner>, runtime: Arc<ScalesRuntime>, config: ScalesConfig) {
+    let every = (config.retention / 4).clamp(Duration::from_secs(60), Duration::from_secs(3600));
+    let mut interval = tokio::time::interval(every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let live: HashSet<String> = match inner.upgrade() {
+            None => return,
+            Some(inner) => inner
+                .registry()
+                .live
+                .values()
+                .map(|handle| handle.meta.id.to_string())
+                .collect(),
+        };
+        let swept = match runtime.storage(&config.storage_uri).await {
+            Ok(storage) => {
+                storage
+                    .sweep(config.retention, &|query| live.contains(query))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match swept {
+            Ok(removed) if !removed.is_empty() => tracing::info!(
+                queries = removed.len(),
+                "removed expired intermediate outputs of staged queries"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                error = %error.message,
+                "cannot sweep the intermediate storage of staged queries"
+            ),
+        }
+    }
 }
 
 /// The error a results request gets for a query that already finished.
