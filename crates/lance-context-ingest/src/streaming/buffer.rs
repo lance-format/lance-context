@@ -64,7 +64,18 @@ struct State {
     next_file: u64,
     failed: Option<Arc<anyhow::Error>>,
     closed: bool,
+    // Fences/cuts currently waiting in `drained_through`; lanes stop
+    // coalescing while any is waiting so a cut never waits on a linger.
+    drain_waiters: usize,
 }
+
+/// How long a lane waits for more turns of its shard before sending a record
+/// that is still below `COALESCE_FILL` of the record cap. WAL capacity is
+/// counted in records, so many small records exhaust it while bytes are tiny.
+/// The reader never waits on this: pushes keep landing in the shared buffer.
+pub(super) const COALESCE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Fraction (1/n) of the record cap a lane tries to fill before sending.
+const COALESCE_FILL: usize = 2;
 
 pub(super) struct Buffer {
     memory: Arc<dyn Pool>,
@@ -216,23 +227,43 @@ impl Buffer {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<Option<Pulled>> {
+        // Coalesce small records: the first time turns are visible, allow up
+        // to COALESCE_WAIT for the shard to reach COALESCE_FILL of the cap.
+        let mut linger_until: Option<std::time::Instant> = None;
         loop {
+            if linger_until.is_none() {
+                let state = self.state.lock().unwrap();
+                if state.queues.get(&bucket).is_some_and(|q| !q.is_empty()) {
+                    linger_until = Some(std::time::Instant::now() + COALESCE_WAIT);
+                }
+            }
             let pushed = self.pushed.notified();
             tokio::pin!(pushed);
             pushed.as_mut().enable();
-            let (taken, min_seq) = {
+            let (taken, min_seq, linger) = {
                 let mut state = self.state.lock().unwrap();
                 check(&state)?;
                 if state.closed {
                     return Ok(None);
                 }
+                let lingering = state.drain_waiters == 0
+                    && linger_until.is_some_and(|until| std::time::Instant::now() < until);
                 let queue = state
                     .queues
                     .get_mut(&bucket)
                     .context("unregistered shard")?;
+                let mut linger = None;
+                if lingering && !queue.is_empty() {
+                    let (rows, bytes) = queue
+                        .iter()
+                        .fold((0usize, 0usize), |(r, b), e| (r + e.rows(), b + e.bytes()));
+                    if rows < max_rows / COALESCE_FILL && bytes < max_bytes / COALESCE_FILL {
+                        linger = linger_until;
+                    }
+                }
                 let mut taken = Vec::new();
                 let (mut rows, mut bytes) = (0usize, 0usize);
-                while let Some(next) = queue.front() {
+                while let Some(next) = queue.front().filter(|_| linger.is_none()) {
                     if !taken.is_empty()
                         && (rows + next.rows() > max_rows || bytes + next.bytes() > max_bytes)
                     {
@@ -247,8 +278,13 @@ impl Buffer {
                     *state.in_flight.entry(min_seq).or_default() += 1;
                     state.turns -= rows;
                 }
-                (taken, min_seq)
+                (taken, min_seq, linger)
             };
+            if let Some(until) = linger {
+                let wait = until.saturating_duration_since(std::time::Instant::now());
+                let _ = tokio::time::timeout(wait, pushed).await;
+                continue;
+            }
             if taken.is_empty() {
                 pushed.await;
                 continue;
@@ -378,6 +414,8 @@ impl Buffer {
                     return Ok(());
                 }
             }
+            // Stop lanes from lingering while this cut waits.
+            let _waiting = DrainWaiter::new(self);
             freed.await;
         }
     }
@@ -456,4 +494,23 @@ async fn read_spill(path: PathBuf) -> Result<Vec<RecordBatch>> {
         Ok(reader.collect::<std::result::Result<Vec<_>, _>>()?)
     })
     .await?
+}
+
+/// Counts a cut waiting in `drained_through`, also when its future is dropped.
+struct DrainWaiter<'a>(&'a Buffer);
+
+impl<'a> DrainWaiter<'a> {
+    fn new(buffer: &'a Buffer) -> Self {
+        buffer.state.lock().unwrap().drain_waiters += 1;
+        buffer.pushed.notify_waiters();
+        Self(buffer)
+    }
+}
+
+impl Drop for DrainWaiter<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.drain_waiters -= 1;
+        }
+    }
 }
