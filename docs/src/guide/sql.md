@@ -296,6 +296,7 @@ Errors are `{"error": {"code": "...", "message": "..."}}`:
 | `catalog_unavailable` | 503 | A store registry cannot be read. |
 | `resources_exhausted` | 503 | The query exceeded the memory or spill budget, or a pool member had no task slot left, or no pool member was ready. |
 | `overloaded`, `shutting_down` | 503 | Admission limits reached, or the node is stopping; retry later (`Retry-After`). |
+| `intermediate_missing`, `intermediate_unavailable` | 503 | Staged (`scales`) execution lost an intermediate output it could not produce again, or its intermediate storage failed after the task retries ran out. |
 | `deadline_exceeded` | 504 | The query's deadline passed. |
 | `execution_failed`, `internal` | 500 | Execution failed. |
 

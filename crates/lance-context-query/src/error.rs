@@ -4,6 +4,11 @@
 //! operators propagate them unchanged; [`find_error`] recovers them from an
 //! arbitrary DataFusion error chain, and [`QueryError::from_datafusion`] maps any
 //! failure to a stable [`ErrorCode`].
+//!
+//! Distributed tasks send their errors to the coordinator as text, which
+//! loses the error's type. Errors raised where a task may run are therefore
+//! also wrapped in a context that names their code ([`wire_error`]); the
+//! classification reads it back on the other side.
 
 use std::error::Error;
 
@@ -73,9 +78,13 @@ pub enum SourceError {
 }
 
 impl SourceError {
-    /// Wrap this error for propagation through DataFusion.
+    /// Wrap this error for propagation through DataFusion, naming its code
+    /// for coordinators that receive it from a remote task.
     pub fn into_datafusion(self) -> DataFusionError {
-        DataFusionError::External(Box::new(self))
+        DataFusionError::Context(
+            format!("{WIRE_CONTEXT}{}", ErrorCode::SourceUnavailable.as_str()),
+            Box::new(DataFusionError::External(Box::new(self))),
+        )
     }
 
     /// Find a [`SourceError`] anywhere in a DataFusion error chain.
@@ -139,6 +148,12 @@ pub enum ErrorCode {
     OwnerLost,
     /// The query's owner node could not be reached.
     OwnerUnreachable,
+    /// An intermediate output of staged execution is missing or damaged;
+    /// the task that produced it must run again.
+    IntermediateMissing,
+    /// The intermediate storage of staged execution could not be read or
+    /// written; the task may run again.
+    IntermediateUnavailable,
 }
 
 impl ErrorCode {
@@ -167,7 +182,48 @@ impl ErrorCode {
             Self::ResultTooLarge => "result_too_large",
             Self::OwnerLost => "owner_lost",
             Self::OwnerUnreachable => "owner_unreachable",
+            Self::IntermediateMissing => "intermediate_missing",
+            Self::IntermediateUnavailable => "intermediate_unavailable",
         }
+    }
+
+    /// The code named by its wire name.
+    pub fn from_wire(name: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(name.to_string())).ok()
+    }
+}
+
+/// Prefix of the context [`wire_error`] wraps errors in.
+const WIRE_CONTEXT: &str = "lance-context-query error ";
+
+/// Wrap a classified error so that its code survives a trip from a remote
+/// task to the coordinator (which only receives the error's text and
+/// contexts).
+pub fn wire_error(error: QueryError) -> DataFusionError {
+    DataFusionError::Context(
+        format!("{WIRE_CONTEXT}{}", error.code.as_str()),
+        Box::new(error.into_datafusion()),
+    )
+}
+
+/// The code and message of an error [`wire_error`] wrapped, possibly after
+/// it crossed the network as text.
+fn from_wire(error: &DataFusionError) -> Option<QueryError> {
+    match error {
+        DataFusionError::Context(context, inner) => {
+            if let Some(code) = context
+                .strip_prefix(WIRE_CONTEXT)
+                .and_then(ErrorCode::from_wire)
+            {
+                // The message without DataFusion's prefix (`External error: `).
+                return Some(QueryError::new(code, root(inner).message().into_owned()));
+            }
+            from_wire(inner)
+        }
+        DataFusionError::Diagnostic(_, inner) => from_wire(inner),
+        DataFusionError::Shared(inner) => from_wire(inner),
+        DataFusionError::Collection(errors) => errors.iter().find_map(from_wire),
+        _ => None,
     }
 }
 
@@ -204,6 +260,9 @@ impl QueryError {
     pub fn from_datafusion(error: &DataFusionError) -> Self {
         if let Some(query) = find_error::<QueryError>(error) {
             return query.clone();
+        }
+        if let Some(wired) = from_wire(error) {
+            return wired;
         }
         if let Some(source) = find_error::<SourceError>(error) {
             return Self::new(ErrorCode::SourceUnavailable, source.to_string());
@@ -267,9 +326,43 @@ mod tests {
             ErrorCode::ResultTooLarge,
             ErrorCode::OwnerLost,
             ErrorCode::OwnerUnreachable,
+            ErrorCode::IntermediateMissing,
+            ErrorCode::IntermediateUnavailable,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
+            assert_eq!(ErrorCode::from_wire(code.as_str()), Some(code));
         }
+        assert_eq!(ErrorCode::from_wire("nonsense"), None);
+    }
+
+    #[test]
+    fn codes_survive_errors_sent_as_text() {
+        let error = QueryError::new(ErrorCode::IntermediateMissing, "object p3 is gone");
+        let local = wire_error(error.clone());
+        assert_eq!(QueryError::from_datafusion(&local), error);
+        // What a coordinator receives from a remote task: the contexts, and
+        // every other error as its text only.
+        fn as_text(error: &DataFusionError) -> DataFusionError {
+            match error {
+                DataFusionError::Context(context, inner) => {
+                    DataFusionError::Context(context.clone(), Box::new(as_text(inner)))
+                }
+                other => DataFusionError::Execution(other.to_string()),
+            }
+        }
+        let remote = DataFusionError::Context("reading stage 2".into(), Box::new(as_text(&local)));
+        assert!(find_error::<QueryError>(&remote).is_none());
+        let classified = QueryError::from_datafusion(&remote);
+        assert_eq!(classified.code, ErrorCode::IntermediateMissing);
+        assert!(
+            classified.message.contains("object p3 is gone"),
+            "{classified:?}"
+        );
+        // Unwrapped errors keep the ordinary classification.
+        assert_eq!(
+            QueryError::from_datafusion(&DataFusionError::Execution("boom".into())).code,
+            ErrorCode::ExecutionFailed
+        );
     }
 
     #[test]
@@ -289,6 +382,7 @@ mod tests {
         let error = QueryError::from_datafusion(&wrapped);
         assert_eq!(error.code, ErrorCode::SourceUnavailable);
         assert_eq!(error.message, source.to_string());
+        assert_eq!(SourceError::find(&wrapped), Some(&source));
 
         let limit = QueryError::new(ErrorCode::TooManyTables, "too many").into_datafusion();
         assert_eq!(

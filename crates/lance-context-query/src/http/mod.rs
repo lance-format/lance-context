@@ -244,6 +244,8 @@ pub fn http_status(code: ErrorCode) -> StatusCode {
         ErrorCode::CatalogUnavailable
         | ErrorCode::ResourcesExhausted
         | ErrorCode::Overloaded
+        | ErrorCode::IntermediateMissing
+        | ErrorCode::IntermediateUnavailable
         | ErrorCode::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::OwnerUnreachable => StatusCode::BAD_GATEWAY,
         ErrorCode::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
