@@ -156,6 +156,18 @@ writes it: 0.0001000000 at scale factor 1 (the validation value),
   resident memory, and the CPUs and memory the host allows (the cgroup CPU
   quota and memory limit, which a container may set far below the
   machine's).
+- **Resources per query.** While the command runs, `local_pool.py` samples
+  every node twice a second (`--resource-interval`) into `resources.jsonl`:
+  its CPU seconds, resident memory and the bytes it read from and wrote to
+  storage, with the cgroup's CPU seconds and memory. `query_resources.py RUN`
+  reads them with the run's samples and gives every query run each node's
+  CPU seconds and the cores they kept busy, the bytes read from storage
+  (page-cache hits are not counted, so it tells a warm run from one that
+  read its data from disk), the bytes written (spill files), the largest
+  resident memory, and the CPU that other processes in the cgroup used
+  meanwhile; it lists the runs that took 1.5 times their query's median or
+  more with those numbers, which tells a stalled run (few busy cores), a
+  cold one (bytes read) and a contended one (other processes' CPU) apart.
 - **Concurrency.** `--streams 1` measures queries in isolation;
   `--streams N` measures them under load.
 
