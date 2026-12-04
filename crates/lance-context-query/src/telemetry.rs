@@ -27,6 +27,12 @@ pub const QUERY_DURATION: &str = "sql_query_duration_seconds";
 pub const REJECTED: &str = "sql_rejected_total";
 /// Queries executing on this node now.
 pub const RUNNING_QUERIES: &str = "sql_running_queries";
+/// Queries waiting to run on this node, their owner. Label `class`:
+/// `interactive` | `heavy`.
+pub const QUEUED_QUERIES: &str = "sql_queued_queries";
+/// Estimated state that cannot spill the running queries hold in this
+/// node's admission budget.
+pub const ADMITTED_MEMORY: &str = "sql_admitted_memory_bytes";
 /// Distributed tasks of the queries this node owns. Label `placement`:
 /// `owner` (run by this node) | `remote` (run by another member).
 pub const EXECUTION_TASKS: &str = "sql_execution_tasks_total";
@@ -81,6 +87,18 @@ pub(crate) fn query_finished(
         if counters.recomputed_tasks > 0 {
             metrics::counter!(TASK_RECOMPUTES).increment(counters.recomputed_tasks);
         }
+    }
+}
+
+/// The admission queue changed: queries waiting per class (interactive,
+/// heavy) and the memory the running ones hold.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn admission(waiting: [usize; 2], memory: u64) {
+    #[cfg(feature = "metrics")]
+    {
+        metrics::gauge!(QUEUED_QUERIES, "class" => "interactive").set(waiting[0] as f64);
+        metrics::gauge!(QUEUED_QUERIES, "class" => "heavy").set(waiting[1] as f64);
+        metrics::gauge!(ADMITTED_MEMORY).set(memory as f64);
     }
 }
 

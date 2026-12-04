@@ -912,3 +912,43 @@ async fn large_scans_measure_their_filters_on_a_sample() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queries_report_and_cap_their_memory() {
+    let fixture = Fixture::new().await;
+    let sql = "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k";
+    let engine = fixture.engine_with(EngineConfig::default(), false);
+    let prepared = engine.prepare(&request(sql)).await.unwrap();
+    assert_eq!(prepared.memory().peak(), 0);
+    let batches = collect(&prepared).await.unwrap();
+    assert!(batches.iter().map(|b| b.num_rows()).sum::<usize>() > 0);
+    // The join's hash table was accounted to the query.
+    assert!(prepared.memory().peak() > 0);
+
+    // A limit below the hash table fails the query; a scan holds nothing.
+    let limited = fixture.engine_with(
+        EngineConfig {
+            query_memory_limit: Some(1024),
+            ..Default::default()
+        },
+        false,
+    );
+    let prepared = limited.prepare(&request(sql)).await.unwrap();
+    let error = collect(&prepared).await.unwrap_err();
+    assert_eq!(
+        error.code,
+        ErrorCode::ResourcesExhausted,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("SQL_QUERY_MEMORY_LIMIT_BYTES"),
+        "{}",
+        error.message
+    );
+    let prepared = limited
+        .prepare(&request("SELECT id FROM t WHERE k = 3"))
+        .await
+        .unwrap();
+    assert!(!collect(&prepared).await.unwrap().is_empty());
+}

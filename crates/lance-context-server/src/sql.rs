@@ -100,6 +100,14 @@ pub struct SqlArgs {
         default_value_t = 0
     )]
     pub sql_memory_limit_bytes: usize,
+    /// Bytes of the memory pool one query may hold; 0 lets a query use the
+    /// whole pool.
+    #[arg(
+        long = "sql-query-memory-limit-bytes",
+        env = "SQL_QUERY_MEMORY_LIMIT_BYTES",
+        default_value_t = 0
+    )]
+    pub sql_query_memory_limit_bytes: usize,
     /// Directory for spill files; the OS temporary directory by default.
     #[arg(long = "sql-spill-dir", env = "SQL_SPILL_DIR")]
     pub sql_spill_dir: Option<String>,
@@ -138,6 +146,28 @@ pub struct SqlArgs {
         default_value_t = 64
     )]
     pub sql_max_queued_queries: usize,
+    /// Running slots heavy queries leave to interactive ones; unset, a
+    /// quarter of the running slots (one or two, none with one slot).
+    #[arg(long = "sql-interactive-slots", env = "SQL_INTERACTIVE_SLOTS")]
+    pub sql_interactive_slots: Option<usize>,
+    /// Queries estimated to run within this many seconds, in the mode they
+    /// run in, are interactive; the rest are heavy.
+    #[arg(
+        long = "sql-interactive-max-estimated-seconds",
+        env = "SQL_INTERACTIVE_MAX_ESTIMATED_SECONDS",
+        default_value_t = 10.0
+    )]
+    pub sql_interactive_max_estimated_seconds: f64,
+    /// Hold a query until seven eighths of the memory pool can take the
+    /// state its estimate says cannot spill, next to the running queries'
+    /// estimates.
+    #[arg(
+        long = "sql-memory-admission",
+        env = "SQL_MEMORY_ADMISSION",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_memory_admission: bool,
     /// Queries holding results or execution state; more are rejected.
     #[arg(
         long = "sql-max-open-queries",
@@ -490,6 +520,8 @@ pub fn start(
         batch_size: args.sql_batch_size,
         max_tables_per_query: args.sql_max_tables_per_query,
         cost_based_joins: args.sql_cost_based_joins,
+        query_memory_limit: (args.sql_query_memory_limit_bytes > 0)
+            .then_some(args.sql_query_memory_limit_bytes),
         scan: ScanConfig {
             sample: SampleConfig {
                 rows_per_fragment: args.sql_filter_sample_rows,
@@ -535,6 +567,11 @@ pub fn start(
         config.max_running_queries = args.sql_max_running_queries;
     }
     config.max_queued_queries = args.sql_max_queued_queries;
+    config.interactive_slots = args
+        .sql_interactive_slots
+        .unwrap_or_else(|| ServiceConfig::default_interactive_slots(config.max_running_queries));
+    config.interactive_max_estimated_seconds = args.sql_interactive_max_estimated_seconds;
+    config.memory_admission = args.sql_memory_admission;
     config.max_open_queries = args.sql_max_open_queries;
     config.default_timeout = Duration::from_millis(args.sql_default_timeout_ms);
     config.max_timeout = Duration::from_millis(args.sql_max_timeout_ms);

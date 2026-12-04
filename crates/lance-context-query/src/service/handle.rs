@@ -22,6 +22,7 @@ use super::routing::RoutingDecision;
 use crate::catalog::TableBinding;
 use crate::engine::WorkEstimate;
 use crate::error::{ErrorCode, QueryError};
+use crate::resources::QueryMemoryPool;
 use crate::result::SchemaInfo;
 use crate::sql::StatementKind;
 
@@ -117,6 +118,9 @@ pub struct QueryStats {
     /// The stages of a distributed query, once its task metrics arrived.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageStats>,
+    /// The most memory the query's operators held at once in this node's
+    /// pool (for a distributed query, its part on the owner).
+    pub peak_memory_bytes: u64,
 }
 
 /// What the tasks of one stage of a distributed query did.
@@ -238,6 +242,8 @@ pub(crate) struct QueryMeta {
     pub submitted_at: SystemTime,
     pub timeout: Duration,
     pub planning: Duration,
+    /// The query's view of the node's memory pool.
+    pub memory: Arc<QueryMemoryPool>,
 }
 
 #[derive(Debug)]
@@ -387,6 +393,7 @@ impl QueryHandle {
             recomputed_tasks: progress.counters.recomputed_tasks,
             shuffle_bytes: progress.counters.shuffle_bytes,
             stages: progress.counters.stages.clone(),
+            peak_memory_bytes: self.meta.memory.peak() as u64,
         };
         QueryInfo {
             query_id: self.meta.id.to_string(),

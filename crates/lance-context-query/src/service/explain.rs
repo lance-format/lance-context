@@ -119,6 +119,17 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
     for warning in &decision.warnings {
         let _ = writeln!(text, "warning: {warning}");
     }
+    if let Some(admitted) = &decision.admission {
+        let memory = if admitted.memory_bytes > 0 {
+            format!(
+                "holding {} of the node's memory pool for state that cannot spill",
+                format_bytes(admitted.memory_bytes as f64)
+            )
+        } else {
+            "holding no memory budget".to_string()
+        };
+        let _ = writeln!(text, "admission: {}, {memory}", admitted.class);
+    }
     if let Some(distribution) = &decision.distribution {
         let stages: Vec<String> = distribution
             .stages

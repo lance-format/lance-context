@@ -25,10 +25,14 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_TARGET_PARTITIONS` | `SQL_THREADS` | Parallelism of query plans. |
 | `SQL_BATCH_SIZE` | `8192` | Target rows per batch. |
 | `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill do so at the limit; others fail with `resources_exhausted`. |
+| `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory of the pool one query may hold; it spills, or fails with `resources_exhausted`, at this limit too. |
 | `SQL_SPILL_DIR` / `SQL_SPILL_LIMIT_BYTES` | OS temp dir / 10 GiB | Spill location and budget across all queries; `0` disables spilling. |
 | `SQL_INDEX_CACHE_BYTES` / `SQL_METADATA_CACHE_BYTES` | 512 MiB / 256 MiB | Lance caches shared by all queries. |
 | `SQL_MAX_RUNNING_QUERIES` | CPUs, at most 8 | Queries executing at once. |
 | `SQL_MAX_QUEUED_QUERIES` | `64` | Admitted queries waiting for a slot; more are rejected with `503 overloaded`. |
+| `SQL_INTERACTIVE_SLOTS` | a quarter of the running slots, 1 or 2 | Running slots heavy queries leave to interactive ones (see [Admission](#admission)). |
+| `SQL_INTERACTIVE_MAX_ESTIMATED_SECONDS` | `10` | Queries estimated to run within this many seconds, in the mode they run in, are interactive; the rest, and queries without an estimate, are heavy. |
+| `SQL_MEMORY_ADMISSION` | `true` | Hold a query until seven eighths of the memory pool can take the state its estimate says cannot spill (see [Admission](#admission)); `false` admits by slots alone. |
 | `SQL_MAX_OPEN_QUERIES` | `256` | Queries holding state (queued, running, or with unread results); more are rejected. |
 | `SQL_DEFAULT_TIMEOUT_MS` / `SQL_MAX_TIMEOUT_MS` | 5 min / 6 h | Deadline of requests without `timeout_ms`, and the largest allowed. |
 | `SQL_RESULT_IDLE_TIMEOUT_MS` | 5 min | A query whose results nobody reads or polls for this long expires. |
@@ -495,6 +499,38 @@ disconnects from an NDJSON stream, and node shutdown all stop the query's scans
 and release its resources. Finished queries keep their final status for an
 hour (up to 10 000 queries) so clients can still read it.
 
+### Admission
+
+A query that a node accepts (within `SQL_MAX_QUEUED_QUERIES`) is `queued`
+until it may run on its owner, and `queued_ms` in its `stats` says for how
+long. Two classes share the `SQL_MAX_RUNNING_QUERIES` slots: queries the
+routing estimate expects to run within `SQL_INTERACTIVE_MAX_ESTIMATED_SECONDS`
+in the mode they run in are **interactive**; the others, and queries without
+an estimate, are **heavy**. Each class runs in arrival order, but heavy queries
+leave `SQL_INTERACTIVE_SLOTS` slots to interactive ones, so a burst of heavy
+queries cannot keep short ones waiting, and while a heavy query waits for a
+slot, interactive queries leave it the last one.
+
+With `SQL_MEMORY_ADMISSION` (the default), a query also waits until seven
+eighths of the memory pool can hold the state its estimate says cannot spill
+(hash join build sides, window buffers), next to what the running queries'
+estimates hold; queries that hold no such state, such as scans, filters and
+aggregations, which spill, never wait for memory. The last eighth of the pool
+stays for the operators that spill, which need memory to spill too (an
+aggregation sorts its state before writing it out), and for estimates that
+fall short. The first heavy query waiting for memory holds its place:
+interactive queries are admitted next to it only within what it leaves. A
+query estimated to need more than those seven eighths runs when nothing else
+does. Estimates can be wrong, so the pool itself still enforces its limit, and
+`SQL_QUERY_MEMORY_LIMIT_BYTES` caps what one query holds.
+
+A query's metadata reports how it was admitted, `execution.admission`: its
+`class` and the `memory_bytes` it holds in the budget while it runs; `EXPLAIN`
+shows the same in its routing row. Its `stats.peak_memory_bytes` is the most
+memory its operators held at once in the owner's pool (for a distributed
+query, its part on the owner). A query leaves the queue when it is
+cancelled or its deadline passes.
+
 ## Metrics
 
 The server's `/metrics` endpoint exports the SQL engine's series. Labels are
@@ -507,6 +543,8 @@ stages and their rows is in each query's `stats`, not in labels.
 | `sql_query_duration_seconds{mode}` | histogram | Submission-to-completion time of queries that succeeded (10 ms to 1 h buckets). |
 | `sql_rejected_total{code}` | counter | Submissions that created no query, by error code (`invalid_sql`, `overloaded`, ...). |
 | `sql_running_queries` | gauge | Queries executing on this node now. |
+| `sql_queued_queries{class}` | gauge | Queries waiting to run on this node, their owner: `interactive` or `heavy`. |
+| `sql_admitted_memory_bytes` | gauge | Estimated state that cannot spill the running queries hold in this node's admission budget. |
 | `sql_execution_tasks_total{placement}` | counter | Distributed tasks of the queries this node owns: `owner` (run here) or `remote`. |
 | `sql_shuffle_bytes_total` | counter | Bytes the stages of the queries this node owns read from each other over the network, or in staged (`scales`) execution wrote to the intermediate storage. |
 | `sql_task_retries_total` | counter | Staged task attempts of the queries this node owns that failed and ran again. |

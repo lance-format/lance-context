@@ -2,17 +2,22 @@
 //!
 //! Every query on a node shares one DataFusion memory pool and one spill
 //! budget, so concurrent queries cannot together exceed the node's query
-//! memory. The pool covers memory DataFusion operators account for (hash
+//! memory. Each query sees the pool through a [`QueryMemoryPool`], which
+//! records the query's peak and can cap it. The pool covers memory DataFusion operators account for (hash
 //! tables, sort buffers, aggregation state); Lance scanner, cache and network
 //! buffers are bounded separately (scan concurrency, the shared Lance session
 //! cache, and the result and exchange buffers).
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
+use datafusion::execution::memory_pool::{
+    FairSpillPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, TrackConsumersPool,
+};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 
 use crate::error::{ErrorCode, QueryError};
@@ -111,9 +116,195 @@ pub fn runtime_env(config: &ResourceConfig) -> Result<Arc<RuntimeEnv>, QueryErro
         })
 }
 
+/// One query's view of the node's memory pool.
+///
+/// Every reservation is made in the node's pool, so the node's limit, and
+/// its fairness between operators that spill, hold across queries. The
+/// query's own reservations are also capped at its limit, when it has one,
+/// and their peak is recorded for the query's statistics. Operators that
+/// can spill do so at either limit; others fail the query with
+/// `resources_exhausted`.
+#[derive(Debug)]
+pub struct QueryMemoryPool {
+    node: Arc<dyn MemoryPool>,
+    limit: Option<usize>,
+    reserved: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl QueryMemoryPool {
+    pub fn new(node: Arc<dyn MemoryPool>, limit: Option<usize>) -> Self {
+        Self {
+            node,
+            limit,
+            reserved: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
+    /// The most the query's operators held at once.
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    /// The query's own limit, if it has one.
+    pub fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut current = self.reserved.load(Ordering::Acquire);
+        loop {
+            match self.reserved.compare_exchange_weak(
+                current,
+                current.saturating_sub(bytes),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for QueryMemoryPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "query memory: {} bytes reserved, peak {}",
+            self.reserved.load(Ordering::Relaxed),
+            self.peak()
+        )?;
+        if let Some(limit) = self.limit {
+            write!(f, ", limit {limit}")?;
+        }
+        write!(f, "; node: {}", self.node)
+    }
+}
+
+impl MemoryPool for QueryMemoryPool {
+    fn name(&self) -> &str {
+        "query"
+    }
+
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.node.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.node.unregister(consumer);
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.node.grow(reservation, additional);
+        let reserved = self.reserved.fetch_add(additional, Ordering::AcqRel) + additional;
+        self.peak.fetch_max(reserved, Ordering::Relaxed);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.node.shrink(reservation, shrink);
+        self.release(shrink);
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
+        let reserved = match self.limit {
+            Some(limit) => {
+                let mut current = self.reserved.load(Ordering::Acquire);
+                loop {
+                    let next = current.saturating_add(additional);
+                    if next > limit {
+                        return Err(DataFusionError::ResourcesExhausted(format!(
+                            "cannot reserve {additional} more bytes for {}: the query \
+                             holds {current} bytes and its memory limit is {limit} \
+                             (SQL_QUERY_MEMORY_LIMIT_BYTES)",
+                            reservation.consumer().name()
+                        )));
+                    }
+                    match self.reserved.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = actual,
+                    }
+                }
+                if let Err(error) = self.node.try_grow(reservation, additional) {
+                    self.release(additional);
+                    return Err(error);
+                }
+                current + additional
+            }
+            None => {
+                self.node.try_grow(reservation, additional)?;
+                self.reserved.fetch_add(additional, Ordering::AcqRel) + additional
+            }
+        };
+        self.peak.fetch_max(reserved, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::Relaxed)
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        match (self.limit, self.node.memory_limit()) {
+            (Some(limit), MemoryLimit::Finite(node)) => MemoryLimit::Finite(limit.min(node)),
+            (Some(limit), _) => MemoryLimit::Finite(limit),
+            (None, node) => node,
+        }
+    }
+}
+
+/// A query's runtime: the node's, with the query's view of its memory pool.
+pub fn query_runtime_env(
+    node: &RuntimeEnv,
+    memory: Arc<QueryMemoryPool>,
+) -> Result<Arc<RuntimeEnv>, QueryError> {
+    RuntimeEnvBuilder::from_runtime_env(node)
+        .with_memory_pool(memory)
+        .build_arc()
+        .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
     use super::*;
+
+    #[test]
+    fn query_pools_cap_queries_and_record_their_peak() {
+        let node: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1000));
+        let capped = Arc::new(QueryMemoryPool::new(Arc::clone(&node), Some(600)));
+        let free = Arc::new(QueryMemoryPool::new(Arc::clone(&node), None));
+        let capped_pool: Arc<dyn MemoryPool> = capped.clone();
+        let free_pool: Arc<dyn MemoryPool> = free.clone();
+        let a = MemoryConsumer::new("a").register(&capped_pool);
+        let b = MemoryConsumer::new("b").register(&free_pool);
+        a.try_grow(500).unwrap();
+        // The query's own limit.
+        let error = a.try_grow(200).unwrap_err().to_string();
+        assert!(error.contains("SQL_QUERY_MEMORY_LIMIT_BYTES"), "{error}");
+        assert_eq!(capped.reserved(), 500);
+        // The node's limit holds across queries.
+        assert!(b.try_grow(600).is_err());
+        assert_eq!(free.reserved(), 0);
+        b.try_grow(500).unwrap();
+        assert_eq!(node.reserved(), 1000);
+        a.shrink(300);
+        b.try_grow(300).unwrap();
+        drop(a);
+        assert_eq!(capped.reserved(), 0);
+        assert_eq!(capped.peak(), 500);
+        assert_eq!(free.peak(), 800);
+        assert_eq!(node.reserved(), 800);
+        assert!(matches!(capped.memory_limit(), MemoryLimit::Finite(600)));
+        assert!(matches!(free.memory_limit(), MemoryLimit::Finite(1000)));
+    }
 
     #[test]
     fn budgets_come_from_the_effective_limit() {
