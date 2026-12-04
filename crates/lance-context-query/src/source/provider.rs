@@ -1,0 +1,264 @@
+//! DataFusion table provider over one bound Lance dataset version.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::Arc;
+
+use arrow_schema::SchemaRef;
+use async_trait::async_trait;
+use datafusion::catalog::Session;
+use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, Result, Statistics};
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion::logical_expr::utils::conjunction;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, Volatility};
+use datafusion::physical_plan::ExecutionPlan;
+
+use super::binding::{BoundDataset, DatasetOpener};
+use super::exec::{LanceScanExec, ScanWork};
+use super::spec::{LanceScanSpec, ScanOptions};
+use super::split::{split_fragments, FragmentWork};
+
+/// Scan planning settings for [`LanceSqlTableProvider`].
+#[derive(Debug, Clone, Default)]
+pub struct ScanConfig {
+    /// Maximum local partitions per scan. Defaults to the session's target
+    /// partitions; a scan never has more partitions than fragments (minimum 1).
+    pub max_partitions: Option<usize>,
+    pub options: ScanOptions,
+}
+
+/// A read-only SQL table bound to one committed Lance dataset version.
+///
+/// Every scan of the provider reads the same bound version, so aliases,
+/// repeated references and self-joins in one query observe one snapshot.
+pub struct LanceSqlTableProvider {
+    table: String,
+    bound: BoundDataset,
+    opener: Arc<dyn DatasetOpener>,
+    config: ScanConfig,
+}
+
+impl fmt::Debug for LanceSqlTableProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanceSqlTableProvider")
+            .field("table", &self.table)
+            .field("dataset", &self.bound.reference)
+            .finish()
+    }
+}
+
+impl LanceSqlTableProvider {
+    pub fn new(
+        table: impl Into<String>,
+        bound: BoundDataset,
+        opener: Arc<dyn DatasetOpener>,
+        config: ScanConfig,
+    ) -> Self {
+        Self {
+            table: table.into(),
+            bound,
+            opener,
+            config,
+        }
+    }
+
+    pub fn table_name(&self) -> &str {
+        &self.table
+    }
+
+    pub fn bound(&self) -> &BoundDataset {
+        &self.bound
+    }
+
+    /// Lance field ids (including nested children) for the named top-level
+    /// columns.
+    fn field_ids(&self, columns: &HashSet<String>) -> HashSet<i32> {
+        fn collect(field: &lance_core::datatypes::Field, out: &mut HashSet<i32>) {
+            out.insert(field.id);
+            for child in &field.children {
+                collect(child, out);
+            }
+        }
+        let mut ids = HashSet::new();
+        for field in &self.bound.dataset.schema().fields {
+            if columns.contains(&field.name) {
+                collect(field, &mut ids);
+            }
+        }
+        ids
+    }
+}
+
+/// Whether Lance evaluates `expr` exactly as DataFusion would, so the filter
+/// can be removed from above the scan.
+///
+/// Lance evaluates pushed filters with DataFusion expressions (plus scalar
+/// indexes that cover a subset of fragments, rechecking unindexed fragments),
+/// so any deterministic, self-contained predicate over this table's columns
+/// qualifies. Subqueries, outer references, unbound parameters, aggregates,
+/// windows and volatile functions are left to DataFusion.
+fn exact_pushdown(expr: &Expr, schema: &SchemaRef) -> bool {
+    let mut pushable = true;
+    let _ = expr.apply(|node| {
+        let ok = match node {
+            Expr::Column(column) => schema.field_with_name(&column.name).is_ok(),
+            Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::Placeholder(_)
+            | Expr::AggregateFunction(_)
+            | Expr::WindowFunction(_)
+            | Expr::GroupingSet(_)
+            | Expr::Unnest(_) => false,
+            #[allow(deprecated)]
+            Expr::Wildcard { .. } => false,
+            Expr::ScalarFunction(function) => {
+                function.func.signature().volatility != Volatility::Volatile
+            }
+            _ => true,
+        };
+        if ok {
+            Ok(TreeNodeRecursion::Continue)
+        } else {
+            pushable = false;
+            Ok(TreeNodeRecursion::Stop)
+        }
+    });
+    pushable
+}
+
+/// Strip table qualifiers: Lance resolves columns against its own schema.
+fn unqualify(expr: Expr) -> Result<Expr> {
+    expr.transform(|node| match node {
+        Expr::Column(column) if column.relation.is_some() => Ok(Transformed::yes(Expr::Column(
+            Column::new_unqualified(column.name),
+        ))),
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|transformed| transformed.data)
+}
+
+#[async_trait]
+impl TableProvider for LanceSqlTableProvider {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.bound.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let full = &self.bound.schema;
+        let (schema, columns): (SchemaRef, Vec<String>) = match projection {
+            Some(indices) => (
+                Arc::new(full.project(indices)?),
+                indices
+                    .iter()
+                    .map(|i| full.field(*i).name().clone())
+                    .collect(),
+            ),
+            None => (
+                Arc::clone(full),
+                full.fields().iter().map(|f| f.name().clone()).collect(),
+            ),
+        };
+        let filter = conjunction(
+            filters
+                .iter()
+                .cloned()
+                .map(unqualify)
+                .collect::<Result<Vec<_>>>()?,
+        );
+
+        // Estimate the bytes Lance reads: projected columns plus filter inputs.
+        let mut read_columns: HashSet<String> = columns.iter().cloned().collect();
+        if let Some(filter) = &filter {
+            for column in filter.column_refs() {
+                read_columns.insert(column.name.clone());
+            }
+        }
+        let field_ids = self.field_ids(&read_columns);
+        let fragments: Vec<FragmentWork> = self
+            .bound
+            .dataset
+            .manifest()
+            .fragments
+            .iter()
+            .map(|fragment| FragmentWork::of(fragment, Some(&field_ids)))
+            .collect();
+
+        let target = self
+            .config
+            .max_partitions
+            .unwrap_or_else(|| state.config().target_partitions())
+            .max(1);
+        let partitions = split_fragments(&fragments, target.min(fragments.len()).max(1));
+        let filter_selectivity = filter.as_ref().map(|_| {
+            let percent = state.config_options().optimizer.default_filter_selectivity;
+            (f64::from(percent) / 100.0).clamp(0.0, 1.0)
+        });
+
+        let spec = LanceScanSpec {
+            table: self.table.clone(),
+            dataset: self.bound.reference.clone(),
+            columns,
+            filter,
+            limit,
+            partitions,
+            schema,
+            options: self.config.options.clone(),
+        };
+        let work = ScanWork {
+            fragments,
+            filter_selectivity,
+        };
+        Ok(Arc::new(LanceScanExec::new(
+            spec,
+            Arc::clone(&self.opener),
+            Some(work),
+        )?))
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok(filters
+            .iter()
+            .map(|filter| {
+                if exact_pushdown(filter, &self.bound.schema) {
+                    TableProviderFilterPushDown::Exact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
+            })
+            .collect())
+    }
+
+    fn statistics(&self) -> Option<Statistics> {
+        let mut statistics = Statistics::new_unknown(&self.bound.schema);
+        let rows = self
+            .bound
+            .dataset
+            .manifest()
+            .fragments
+            .iter()
+            .map(|f| f.num_rows())
+            .try_fold(0usize, |acc, rows| rows.map(|r| acc.saturating_add(r)));
+        if let Some(rows) = rows {
+            statistics.num_rows = Precision::Exact(rows);
+        }
+        Some(statistics)
+    }
+}

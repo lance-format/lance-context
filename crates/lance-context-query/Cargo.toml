@@ -1,0 +1,44 @@
+[package]
+name = "lance-context-query"
+version = "0.6.7"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Read-only SQL query engine over registered Lance datasets"
+
+[dependencies]
+lance = "14.0.3"
+lance-core = "14.0.3"
+lance-table = "14.0.3"
+arrow-array = "58"
+arrow-schema = "58"
+# Same DataFusion feature set as the vendored Lance crates, so the unified build
+# gains no new DataFusion features.
+datafusion = { version = "54", default-features = false, features = [
+    "crypto_expressions",
+    "datetime_expressions",
+    "encoding_expressions",
+    "nested_expressions",
+    "regex_expressions",
+    "sql",
+    "string_expressions",
+    "unicode_expressions",
+] }
+datafusion-proto = { version = "54", default-features = false }
+# The only DataFusion 54 / Arrow 58 release; equal to the issue's candidate
+# revision 518f25b3 (tag v3.0.0). Parquet support is not needed.
+datafusion-distributed = { version = "=3.0.0", default-features = false, features = ["grpc", "sql"] }
+async-trait = "0.1.92"
+futures = "0.3"
+moka = { version = "0.12", features = ["future"] }
+prost = "0.14"
+thiserror = "2"
+
+[dev-dependencies]
+arrow-select = "58"
+lance-index = "14.0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", features = ["transport"] }
+url = "2"

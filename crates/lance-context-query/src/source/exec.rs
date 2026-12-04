@@ -1,0 +1,484 @@
+//! The version-bound Lance scan leaf.
+
+use std::fmt;
+use std::sync::Arc;
+
+use arrow_array::{RecordBatch, RecordBatchOptions};
+use arrow_schema::SchemaRef;
+use datafusion::common::stats::Precision;
+use datafusion::common::{internal_err, Result, Statistics};
+use datafusion::error::DataFusionError;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
+use datafusion::physical_plan::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties,
+};
+use futures::{StreamExt, TryStreamExt};
+use lance::Dataset;
+use lance_table::format::Fragment;
+
+use super::binding::{DatasetOpener, VersionRef};
+use super::spec::LanceScanSpec;
+use super::split::{split_for_tasks, FragmentWork};
+use crate::error::SourceError;
+
+/// Planning-time work estimates for the fragments a scan reads.
+///
+/// Only the planning node has these; decoded worker copies do not need them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanWork {
+    /// One entry per fragment read by the scan, in any order.
+    pub fragments: Vec<FragmentWork>,
+    /// Estimated fraction of rows that pass the pushed filter; `None` when the
+    /// scan has no filter.
+    pub filter_selectivity: Option<f64>,
+}
+
+impl ScanWork {
+    fn subset(&self, ids: &[u64]) -> Self {
+        let wanted: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        Self {
+            fragments: self
+                .fragments
+                .iter()
+                .filter(|f| wanted.contains(&f.id))
+                .copied()
+                .collect(),
+            filter_selectivity: self.filter_selectivity,
+        }
+    }
+
+    /// Live rows before filtering, when every fragment records its row count.
+    pub fn rows(&self) -> Option<u64> {
+        self.fragments
+            .iter()
+            .map(|f| f.rows)
+            .try_fold(0u64, |acc, rows| rows.map(|r| acc.saturating_add(r)))
+    }
+
+    /// Estimated stored bytes of the projected columns, when known.
+    pub fn bytes(&self) -> Option<u64> {
+        self.fragments
+            .iter()
+            .map(|f| f.bytes)
+            .try_fold(0u64, |acc, bytes| bytes.map(|b| acc.saturating_add(b)))
+    }
+}
+
+/// Scans one bound Lance dataset version.
+///
+/// Each output partition reads a fixed, disjoint set of fragments, so the
+/// partitions of all task variants of one scan cover the scanned input exactly
+/// once. The scan reports unknown partitioning and no output ordering: fragment
+/// assignment is not a SQL key partitioning.
+pub struct LanceScanExec {
+    spec: Arc<LanceScanSpec>,
+    opener: Arc<dyn DatasetOpener>,
+    work: Option<Arc<ScanWork>>,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl fmt::Debug for LanceScanExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanceScanExec")
+            .field("spec", &self.spec)
+            .field("work", &self.work)
+            .finish()
+    }
+}
+
+impl LanceScanExec {
+    /// Create a scan. `work` should be supplied on the planning node.
+    pub fn new(
+        spec: LanceScanSpec,
+        opener: Arc<dyn DatasetOpener>,
+        work: Option<ScanWork>,
+    ) -> Result<Self> {
+        if spec.partitions.is_empty() {
+            return internal_err!(
+                "LanceScanExec for {} needs at least one partition",
+                spec.table
+            );
+        }
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&spec.schema)),
+            Partitioning::UnknownPartitioning(spec.partitions.len()),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        Ok(Self {
+            spec: Arc::new(spec),
+            opener,
+            work: work.map(Arc::new),
+            properties: Arc::new(properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    pub fn spec(&self) -> &LanceScanSpec {
+        &self.spec
+    }
+
+    pub fn opener(&self) -> &Arc<dyn DatasetOpener> {
+        &self.opener
+    }
+
+    pub fn work(&self) -> Option<&ScanWork> {
+        self.work.as_deref()
+    }
+
+    /// Split this scan into `tasks` variants. Every variant keeps this scan's
+    /// partition count and schema; together the variants read each fragment
+    /// exactly once.
+    pub fn split_for_tasks(&self, tasks: usize) -> Result<Vec<LanceScanExec>> {
+        let partitions = self.spec.partitions.len();
+        let fragments: Vec<FragmentWork> = match &self.work {
+            Some(work) => work.fragments.clone(),
+            None => self
+                .spec
+                .fragment_ids()
+                .map(|id| FragmentWork {
+                    id,
+                    rows: None,
+                    bytes: None,
+                })
+                .collect(),
+        };
+        let assignment = split_for_tasks(&fragments, tasks, partitions);
+        super::split::verify_disjoint_cover(self.spec.fragment_ids(), assignment.iter().flatten())
+            .map_err(|detail| {
+                DataFusionError::Internal(format!(
+                    "invalid fragment assignment for {}: {detail}",
+                    self.spec.table
+                ))
+            })?;
+        assignment
+            .into_iter()
+            .map(|task_partitions| {
+                let ids: Vec<u64> = task_partitions.iter().flatten().copied().collect();
+                let spec = LanceScanSpec {
+                    partitions: task_partitions,
+                    ..(*self.spec).clone()
+                };
+                let work = self.work.as_ref().map(|work| work.subset(&ids));
+                LanceScanExec::new(spec, Arc::clone(&self.opener), work)
+            })
+            .collect()
+    }
+
+    fn statistics_for(&self, work: Option<&ScanWork>) -> Statistics {
+        let mut statistics = Statistics::new_unknown(&self.spec.schema);
+        let Some(work) = work else {
+            return statistics;
+        };
+        let nonempty_partitions = self
+            .spec
+            .partitions
+            .iter()
+            .filter(|p| !p.is_empty())
+            .count();
+        let rows = match work.rows() {
+            None => Precision::Absent,
+            Some(rows) => match work.filter_selectivity {
+                None => Precision::Exact(rows as usize),
+                Some(selectivity) => {
+                    Precision::Inexact(((rows as f64) * selectivity).ceil() as usize)
+                }
+            },
+        };
+        statistics.num_rows = match self.spec.limit {
+            None => rows,
+            Some(limit) => {
+                let bound = limit.saturating_mul(nonempty_partitions.max(1));
+                match rows {
+                    Precision::Exact(rows) => Precision::Inexact(rows.min(bound)),
+                    Precision::Inexact(rows) => Precision::Inexact(rows.min(bound)),
+                    Precision::Absent => Precision::Inexact(bound),
+                }
+            }
+        };
+        statistics
+    }
+}
+
+impl DisplayAs for LanceScanExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        let spec = &self.spec;
+        write!(
+            f,
+            "LanceScanExec: table={}, version={}, partitions={}, fragments={}",
+            spec.table,
+            spec.dataset.version,
+            spec.partitions.len(),
+            spec.fragment_count()
+        )?;
+        write!(f, ", projection=[{}]", spec.columns.join(", "))?;
+        if let Some(filter) = &spec.filter {
+            write!(f, ", filter={filter}")?;
+        }
+        if let Some(limit) = spec.limit {
+            write!(f, ", limit={limit}")?;
+        }
+        if matches!(t, DisplayFormatType::Verbose) {
+            write!(f, ", uri={}", spec.dataset.uri)?;
+            let sizes: Vec<String> = spec
+                .partitions
+                .iter()
+                .map(|p| p.len().to_string())
+                .collect();
+            write!(f, ", fragments_per_partition=[{}]", sizes.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for LanceScanExec {
+    fn name(&self) -> &str {
+        "LanceScanExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return internal_err!("LanceScanExec does not accept children");
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let Some(fragment_ids) = self.spec.partitions.get(partition).cloned() else {
+            return internal_err!(
+                "LanceScanExec for {}: partition {partition} out of range ({} partitions)",
+                self.spec.table,
+                self.spec.partitions.len()
+            );
+        };
+        let schema = self.schema();
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let fragments_scanned =
+            MetricBuilder::new(&self.metrics).counter("fragments_scanned", partition);
+        if fragment_ids.is_empty() {
+            baseline.done();
+            return Ok(Box::pin(EmptyRecordBatchStream::new(schema)));
+        }
+
+        let spec = Arc::clone(&self.spec);
+        let opener = Arc::clone(&self.opener);
+        let batch_size = spec
+            .options
+            .batch_size
+            .unwrap_or_else(|| context.session_config().batch_size());
+        let open = async move {
+            let dataset = opener.open(&spec.table, &spec.dataset).await?;
+            let fragments = select_fragments(&spec, &dataset, &fragment_ids)?;
+            fragments_scanned.add(fragments.len());
+            let mut scanner = dataset.scan();
+            scanner.with_fragments(fragments);
+            scanner
+                .project(&spec.columns)
+                .map_err(|e| lance_error(&spec, e))?;
+            if let Some(filter) = &spec.filter {
+                scanner.filter_expr(filter.clone());
+            }
+            if let Some(limit) = spec.limit {
+                scanner
+                    .limit(Some(limit as i64), None)
+                    .map_err(|e| lance_error(&spec, e))?;
+            }
+            scanner.scan_in_order(false);
+            scanner.batch_size(batch_size);
+            if let Some(readahead) = spec.options.fragment_readahead {
+                scanner.fragment_readahead(readahead);
+            }
+            let plan = scanner
+                .create_plan()
+                .await
+                .map_err(|e| lance_error(&spec, e))?;
+            // Run Lance's plan under the caller's task context so its memory
+            // use is accounted in the caller's pool.
+            let plan: Arc<dyn ExecutionPlan> = if plan.output_partitioning().partition_count() == 1
+            {
+                plan
+            } else {
+                Arc::new(CoalescePartitionsExec::new(plan))
+            };
+            let stream = plan.execute(0, context)?;
+            Ok::<_, DataFusionError>(stream)
+        };
+
+        let table = self.spec.table.clone();
+        let reference = self.spec.dataset.clone();
+        let output_schema = Arc::clone(&schema);
+        let stream = futures::stream::once(open).try_flatten().map(move |batch| {
+            let batch = batch.map_err(|e| classify_scan_error(&table, &reference, e))?;
+            let batch = conform_batch(&table, batch, &output_schema)?;
+            baseline.record_output(batch.num_rows());
+            Ok(batch)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        let Some(work) = self.work.as_deref() else {
+            return Ok(Arc::new(Statistics::new_unknown(&self.spec.schema)));
+        };
+        match partition {
+            None => Ok(Arc::new(self.statistics_for(Some(work)))),
+            Some(index) => {
+                let Some(ids) = self.spec.partitions.get(index) else {
+                    return internal_err!(
+                        "LanceScanExec for {}: partition {index} out of range",
+                        self.spec.table
+                    );
+                };
+                Ok(Arc::new(self.statistics_for(Some(&work.subset(ids)))))
+            }
+        }
+    }
+}
+
+/// Look up the assigned fragments in the bound version, failing on any id that
+/// the version does not contain.
+fn select_fragments(spec: &LanceScanSpec, dataset: &Dataset, ids: &[u64]) -> Result<Vec<Fragment>> {
+    let manifest_fragments = dataset.manifest().fragments.as_ref();
+    ids.iter()
+        .map(|id| {
+            manifest_fragments
+                .iter()
+                .find(|fragment| fragment.id == *id)
+                .cloned()
+                .ok_or_else(|| {
+                    SourceError::MissingFragment {
+                        table: spec.table.clone(),
+                        uri: spec.dataset.uri.clone(),
+                        version: spec.dataset.version,
+                        fragment: *id,
+                    }
+                    .into_datafusion()
+                })
+        })
+        .collect()
+}
+
+fn lance_error(spec: &LanceScanSpec, error: lance::Error) -> DataFusionError {
+    if error.is_not_found() {
+        return SourceError::VersionUnavailable {
+            table: spec.table.clone(),
+            uri: spec.dataset.uri.clone(),
+            version: spec.dataset.version,
+            reason: error.to_string(),
+        }
+        .into_datafusion();
+    }
+    DataFusionError::External(Box::new(error))
+}
+
+/// Report a missing object read during a scan as an unavailable source version.
+fn classify_scan_error(
+    table: &str,
+    reference: &VersionRef,
+    error: DataFusionError,
+) -> DataFusionError {
+    if SourceError::find(&error).is_some() {
+        return error;
+    }
+    if find_lance_error(&error).is_some_and(|e| e.is_not_found()) {
+        return SourceError::VersionUnavailable {
+            table: table.to_string(),
+            uri: reference.uri.clone(),
+            version: reference.version,
+            reason: error.to_string(),
+        }
+        .into_datafusion();
+    }
+    error
+}
+
+fn find_lance_error(error: &DataFusionError) -> Option<&lance::Error> {
+    let mut current: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if let Some(found) = current.downcast_ref::<lance::Error>() {
+            return Some(found);
+        }
+        match current.downcast_ref::<DataFusionError>() {
+            Some(DataFusionError::External(inner)) => {
+                if let Some(found) = inner.downcast_ref::<lance::Error>() {
+                    return Some(found);
+                }
+                current = inner.as_ref();
+                continue;
+            }
+            Some(DataFusionError::Shared(inner)) => {
+                current = inner.as_ref();
+                continue;
+            }
+            Some(DataFusionError::Context(_, inner)) => {
+                current = inner.as_ref();
+                continue;
+            }
+            _ => {}
+        }
+        current = current.source()?;
+    }
+}
+
+/// Rebuild a Lance batch with the bound output schema, failing on any type
+/// difference. Field metadata may differ; names, order and types may not.
+fn conform_batch(table: &str, batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    if batch.schema_ref() == schema {
+        return Ok(batch);
+    }
+    let mismatch = |detail: String| {
+        SourceError::SchemaMismatch {
+            table: table.to_string(),
+            detail,
+        }
+        .into_datafusion()
+    };
+    if batch.num_columns() != schema.fields().len() {
+        return Err(mismatch(format!(
+            "expected {} columns, got {}",
+            schema.fields().len(),
+            batch.num_columns()
+        )));
+    }
+    for (column, field) in batch.columns().iter().zip(schema.fields()) {
+        if column.data_type() != field.data_type() {
+            return Err(mismatch(format!(
+                "column {} has type {}, expected {}",
+                field.name(),
+                column.data_type(),
+                field.data_type()
+            )));
+        }
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(Arc::clone(schema), batch.columns().to_vec(), &options)
+        .map_err(|e| mismatch(e.to_string()))
+}
