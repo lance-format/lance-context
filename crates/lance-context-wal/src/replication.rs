@@ -143,6 +143,15 @@ pub const DEFAULT_MAX_RETAINED_PAYLOAD_BYTES: u64 = 32 << 30;
 /// Historical values of the capacity limits that existing logs were bound with.
 const LEGACY_PLAN_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const LEGACY_MAX_RECORDS: u64 = 100_000;
+/// Record ceiling used by replicated apply (`Applied::Capacity`) and checkpoint
+/// validation. It must be identical on every replica and across restarts:
+/// apply is a deterministic function of the log, so it must never read the
+/// operator-tunable `Limits::max_records`. Replaying a suffix with a different
+/// cap than the one it originally committed under turns old `Capacity`
+/// entries into `Accepted` (or vice versa) and diverges replicas whose
+/// checkpoints sit at different indices. The live cap is enforced only by the
+/// leader before proposal (`ProposalRejection::RetainedRecords`).
+pub(crate) const APPLY_MAX_RECORDS: u64 = 500_000;
 impl Limits {
     /// Effective early-backpressure bound; zero disables it.
     pub fn retained_payload_limit(&self) -> Option<u64> {

@@ -227,7 +227,7 @@ impl State {
             "invalid application checkpoint cut"
         );
         ensure!(
-            self.accepted.len() as u64 <= limits.max_records
+            self.accepted.len() as u64 <= super::APPLY_MAX_RECORDS
                 && self.producers.len() as u64 <= limits.max_producers
                 && self.retired.len() <= self.producers.len(),
             "application checkpoint exceeds state limits"
@@ -361,7 +361,7 @@ impl State {
         if meta.sequence != expected_sequence {
             return Ok(Some(Applied::Rejected { expected_sequence }));
         }
-        if self.accepted.len() >= limits.max_records as usize
+        if self.accepted.len() >= super::APPLY_MAX_RECORDS as usize
             || (previous.is_none() && self.producers.len() >= limits.max_producers as usize)
         {
             return Ok(Some(Applied::Capacity));

@@ -118,7 +118,7 @@ impl Descriptor {
         ensure!(
             self.format == format(limits)
                 && !self.id.is_nil()
-                && self.records <= limits.max_records
+                && self.records <= super::APPLY_MAX_RECORDS
                 && self.producers <= limits.max_producers
                 && self.retired <= self.producers
                 && self.tables <= limits.max_tables
