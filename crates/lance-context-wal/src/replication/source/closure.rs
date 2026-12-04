@@ -354,7 +354,7 @@ pub(super) fn recover(
     // The pending source pin must be exactly this plan's selection: it is
     // the only proof of which metadata in after..through may be retired.
     let Some(pin) = state.pins.get(&c.table).cloned() else {
-        return Ok(Reply::Rejected(Rejection::Pending));
+        return recover_pinless(state, permit, old, index);
     };
     let selection = pin.permit.selection();
     if c.selection_digest != selection_digest(selection)?
@@ -425,6 +425,66 @@ pub(super) fn recover(
         })
     );
     state.pins.remove(&c.table);
+    state.closed.insert(
+        c.table,
+        Arc::new(Closed {
+            index,
+            pin_index,
+            permit,
+        }),
+    );
+    retire_records(state, records);
+    Ok(Reply::Closed { index })
+}
+
+/// No pin can be established for the catalog selection (its range does not
+/// match the WAL's accepted records any more, e.g. records lost with the
+/// closure). The catalog-signed permit still proves `after..through` was
+/// published at `version`; retire every accepted record of this table in
+/// `(old.through, through]` so the source stops stalling. Logged as WARN with
+/// `pinless: true` and exact counts so the ranges can be re-ingested.
+fn recover_pinless(
+    state: &mut State,
+    permit: ClosurePermit,
+    old: Option<Closure>,
+    index: u64,
+) -> Result<Reply> {
+    let c = permit.closure.clone();
+    let floor = old.as_ref().map_or(0, |o| o.through);
+    // index > published_index > manifest_index > plan_index > through.
+    let pin_index = index - 1;
+    ensure!(pin_index > c.through, "recovery index below closure range");
+    let records: Vec<_> = state
+        .accepted
+        .range(floor + 1..=c.through)
+        .filter(|(_, meta)| meta.stream == c.table)
+        .map(|(i, meta)| (*i, meta.clone()))
+        .collect();
+    let in_range = records.iter().filter(|(i, _)| *i > c.after).count();
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "operation": "source_closure_recovered",
+            "level": "WARN",
+            "pinless": true,
+            "table": c.table.to_string(),
+            "group": c.group,
+            "index": index,
+            "expected": {
+                "plan_index": c.plan_index, "transaction": c.transaction.to_string(),
+                "after": c.after, "through": c.through, "version": c.version,
+                "incarnation": c.incarnation.to_string(),
+                "published_index": c.published_index,
+            },
+            "previous": old.as_ref().map(|o| serde_json::json!({
+                "plan_index": o.plan_index, "after": o.after, "through": o.through,
+                "version": o.version, "published_index": o.published_index,
+            })),
+            "wal_records_retired": records.len(),
+            "wal_records_in_selected_range": in_range,
+            "wal_records_gap_catalog_checkpointed": records.len() - in_range,
+        })
+    );
     state.closed.insert(
         c.table,
         Arc::new(Closed {
