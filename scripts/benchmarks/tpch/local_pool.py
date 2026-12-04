@@ -16,8 +16,10 @@ exercises distribution; it does not measure multiple machines.
         target/release/lance-context-tpch run {endpoints} --manifest sf1.json ...
 
 Writes to --out: node-<i>.log (each node's output), nodes.json (per node:
-endpoint, pid, CPU seconds, peak RSS, exit status) and command.json (the
-command, its exit status and duration). Exits with the command's status.
+endpoint, pid, CPU seconds, peak RSS, exit status; for the host: its CPUs,
+the CPUs the affinity mask and cgroup quota allow, and the cgroup memory
+limit) and command.json (the command, its exit status and duration). Exits
+with the command's status.
 """
 
 import argparse
@@ -57,6 +59,35 @@ def proc_usage(pid):
             if line.startswith("VmHWM:"):
                 peak_rss = int(line.split()[1]) * 1024
     return cpu_seconds, peak_rss
+
+
+def host_limits():
+    """The CPUs and memory the processes may use: the cgroup v2 limits when set.
+
+    `os.cpu_count()` counts the machine's CPUs, which a container's CPU quota
+    and affinity mask can cut to far fewer.
+    """
+    limits = {"host_cpus": os.cpu_count(), "affinity_cpus": len(os.sched_getaffinity(0)),
+              "cgroup_cpus": None, "cgroup_memory_bytes": None}
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as cpu_max:
+            quota, period = cpu_max.read().split()
+        if quota != "max":
+            limits["cgroup_cpus"] = int(quota) / int(period)
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/sys/fs/cgroup/memory.max") as memory_max:
+            value = memory_max.read().strip()
+        if value != "max":
+            limits["cgroup_memory_bytes"] = int(value)
+    except (OSError, ValueError):
+        pass
+    cpus = [limits["affinity_cpus"]]
+    if limits["cgroup_cpus"] is not None:
+        cpus.append(limits["cgroup_cpus"])
+    limits["effective_cpus"] = min(cpus)
+    return limits
 
 
 def main():
@@ -175,8 +206,7 @@ def main():
     for record, node in zip(records, nodes):
         record["exit_status"] = node["process"].returncode
     with open(os.path.join(args.out, "nodes.json"), "w") as out:
-        json.dump({"nodes": records, "pool_size": args.nodes,
-                   "host_cpus": os.cpu_count(),
+        json.dump({"nodes": records, "pool_size": args.nodes, **host_limits(),
                    "note": "local processes on one host share its CPUs, memory, disk and network"},
                   out, indent=2)
         out.write("\n")

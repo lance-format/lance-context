@@ -469,7 +469,15 @@ pub struct QuerySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_ms: Option<Spread>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_batch_ms: Option<Spread>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shuffle_bytes: Option<Spread>,
+    /// Tasks of the distributed plan, and those of them that ran on other
+    /// nodes: zero when the query ran on its owner alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_tasks: Option<Spread>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_execution_tasks: Option<Spread>,
     pub rows: u64,
 }
 
@@ -575,7 +583,10 @@ fn summarize_query(query: u8, samples: &[&Sample]) -> QuerySummary {
         planning_ms: spread(&stat("planning_ms")),
         queued_ms: spread(&stat("queued_ms")),
         execution_ms: spread(&stat("execution_ms")),
+        first_batch_ms: spread(&stat("first_batch_ms")),
         shuffle_bytes: spread(&stat("shuffle_bytes")),
+        execution_tasks: spread(&stat("execution_tasks")),
+        remote_execution_tasks: spread(&stat("remote_execution_tasks")),
         rows: ok.first().map_or(0, |sample| sample.run.row_count),
     }
 }
@@ -594,7 +605,7 @@ pub fn render(summaries: &[ModeSummary]) -> String {
             }
         ));
         text.push_str(
-            "  query   runs  fail  wrong  median ms     min ms     max ms  exec ms  backend\n",
+            "  query   runs  fail  wrong  median ms     min ms     max ms  exec ms   tasks  backend\n",
         );
         for query in &summary.queries {
             let ms = |spread: &Option<Spread>, pick: fn(&Spread) -> f64| {
@@ -602,8 +613,13 @@ pub fn render(summaries: &[ModeSummary]) -> String {
                     .as_ref()
                     .map_or("-".to_string(), |spread| format!("{:.1}", pick(spread)))
             };
+            // Median tasks / median remote tasks.
+            let tasks = match (&query.execution_tasks, &query.remote_execution_tasks) {
+                (Some(tasks), Some(remote)) => format!("{}/{}", tasks.median, remote.median),
+                _ => "-".to_string(),
+            };
             text.push_str(&format!(
-                "  Q{:<5} {:>5} {:>5} {:>6} {:>10} {:>10} {:>10} {:>8}  {}\n",
+                "  Q{:<5} {:>5} {:>5} {:>6} {:>10} {:>10} {:>10} {:>8} {:>7}  {}\n",
                 query.query,
                 query.runs,
                 query.failures,
@@ -612,6 +628,7 @@ pub fn render(summaries: &[ModeSummary]) -> String {
                 ms(&query.total_ms, |s| s.min),
                 ms(&query.total_ms, |s| s.max),
                 ms(&query.execution_ms, |s| s.median),
+                tasks,
                 query
                     .backends
                     .iter()
@@ -688,12 +705,14 @@ mod tests {
 
     #[test]
     fn summaries_skip_warmups_and_total_only_complete_modes() {
+        let mut distributed = sample("streaming", 1, false, 12.0, None);
+        distributed.run.stats = json!({"execution_tasks": 19, "remote_execution_tasks": 7});
         let samples = vec![
             sample("single", 1, true, 900.0, None),
             sample("single", 1, false, 10.0, None),
             sample("single", 1, false, 30.0, None),
             sample("single", 2, false, 5.0, None),
-            sample("streaming", 1, false, 12.0, None),
+            distributed,
             sample("streaming", 2, false, 1.0, Some("deadline_exceeded")),
         ];
         let summaries = summarize(&samples);
@@ -707,6 +726,10 @@ mod tests {
         assert_eq!(streaming.failed_queries, [2]);
         assert_eq!(streaming.sum_of_medians_ms, None);
         assert_eq!(streaming.queries[1].errors["deadline_exceeded"], 1);
-        assert!(render(&summaries).contains("FAILED queries [2]"));
+        let table = render(&summaries);
+        assert!(table.contains("FAILED queries [2]"), "{table}");
+        // Tasks and remote tasks, or `-` without statistics.
+        assert!(table.contains("    19/7  streaming×1"), "{table}");
+        assert!(table.contains("       -  single×2"), "{table}");
     }
 }

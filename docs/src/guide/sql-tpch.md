@@ -78,9 +78,13 @@ wrong results) are recorded like every other run and never dropped.
 
 The summary has, per mode and query, the runs, failures, wrong results,
 error codes and backends, and the median, quartiles and range of the
-end-to-end, submission, first-rows, planning, queueing, execution times and
-shuffle bytes; per mode, the failed queries and the sum of the 22 median
-end-to-end times, which is only defined when every query succeeded.
+end-to-end, submission, first-rows, planning, queueing, execution and
+first-batch times, shuffle bytes, and distributed and remote tasks; per
+mode, the failed queries and the sum of the 22 median end-to-end times,
+which is only defined when every query succeeded. The printed table shows
+the median tasks as `tasks/remote`: a streaming run whose queries show
+`0/0` was planned as one task per stage and ran on its owner alone, as
+small scale factors are.
 `lance-context-tpch summarize samples.jsonl ...` recomputes it from samples
 files.
 
@@ -147,5 +151,10 @@ writes it: 0.0001000000 at scale factor 1 (the validation value),
 - **Local processes are not nodes.** A pool of processes on one host shares
   its CPUs, memory, disk and network: it tests distribution, not multi-node
   performance. Record each node's resources with every result.
+  `scripts/benchmarks/tpch/local_pool.py` starts such a pool, runs a command
+  against it and writes `nodes.json`: each process's CPU seconds and peak
+  resident memory, and the CPUs and memory the host allows (the cgroup CPU
+  quota and memory limit, which a container may set far below the
+  machine's).
 - **Concurrency.** `--streams 1` measures queries in isolation;
   `--streams N` measures them under load.
