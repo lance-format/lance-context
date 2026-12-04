@@ -220,6 +220,10 @@ pub struct GroupView {
     pub oldest_unretired_age_lower_bound: bool,
     pub max_retire_lag_index: u64,
     pub producer_receipts: u64,
+    /// `Limits::max_producers`; once `producer_receipts` reaches it, every
+    /// append from a producer without a receipt commits `Applied::Capacity`
+    /// regardless of `max_records`. Receipts are released by source closure.
+    pub max_producers: u64,
     pub retired_boundaries: u64,
     pub pins: u64,
     pub closed_tables: u64,
@@ -303,6 +307,7 @@ impl Node {
             }
         }
         view.max_records = self.limits.max_records;
+        view.max_producers = self.limits.max_producers;
         let cap = self.limits.max_records.max(1) as f64;
         view.record_fill = view.accepted_records as f64 / cap;
         for (table, s) in &sources {

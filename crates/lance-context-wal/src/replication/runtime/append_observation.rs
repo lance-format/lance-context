@@ -30,6 +30,12 @@ pub struct AppendIntervals {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AppendObservation {
     pub accepted: AppendIntervals,
+    /// Committed as `Applied::Capacity`: refused by the replicated state
+    /// (record cap or a full producer-receipt table).
+    pub committed_capacity: AppendIntervals,
+    /// Committed as `Applied::ProducerFenced` or `Applied::Rejected`.
+    pub committed_fenced_or_rejected: AppendIntervals,
+    /// Any other committed outcome (producer/source/publisher replies).
     pub committed_other: AppendIntervals,
     pub unknown: AppendIntervals,
     pub proposal_error: AppendIntervals,
@@ -56,6 +62,10 @@ impl AppendObservation {
     ) {
         let intervals = match result {
             Ok(Outcome::Committed(Applied::Accepted { .. })) => &mut self.accepted,
+            Ok(Outcome::Committed(Applied::Capacity)) => &mut self.committed_capacity,
+            Ok(Outcome::Committed(Applied::ProducerFenced | Applied::Rejected { .. })) => {
+                &mut self.committed_fenced_or_rejected
+            }
             Ok(Outcome::Committed(_)) => &mut self.committed_other,
             Ok(Outcome::Unknown) => &mut self.unknown,
             Err(_) => &mut self.proposal_error,

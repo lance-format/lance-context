@@ -302,6 +302,24 @@ fn prometheus_text(view: &View) -> String {
         per_group(&|x| x.retirement.oldest_unretired_age_ms.unwrap_or(0) as f64 / 1e3),
     );
     family(
+        "lance_wal_producer_receipts",
+        "gauge",
+        "Producer receipts held by the group (released by source closure).",
+        per_group(&|x| x.retirement.producer_receipts as f64),
+    );
+    family(
+        "lance_wal_max_producers",
+        "gauge",
+        "Configured max_producers cap per group; new producers commit Capacity at the cap.",
+        per_group(&|x| x.retirement.max_producers as f64),
+    );
+    family(
+        "lance_wal_append_committed_capacity_total",
+        "counter",
+        "Appends committed as Capacity by the replicated state (record cap or producer table full).",
+        per_group(&|x| x.append.committed_capacity.completed as f64),
+    );
+    family(
         "lance_wal_refused_at_record_cap_total",
         "counter",
         "Data appends refused before proposal because retained records reached max_records.",
