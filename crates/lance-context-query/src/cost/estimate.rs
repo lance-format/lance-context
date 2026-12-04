@@ -75,7 +75,7 @@ pub struct Basis {
 }
 
 impl Basis {
-    fn union(self, other: Basis) -> Basis {
+    pub(crate) fn union(self, other: Basis) -> Basis {
         Basis {
             guessed_selectivity: self.guessed_selectivity || other.guessed_selectivity,
             guessed_join: self.guessed_join || other.guessed_join,

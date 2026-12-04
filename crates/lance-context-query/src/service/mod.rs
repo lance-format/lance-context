@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use arrow_array::RecordBatch;
+use datafusion::execution::memory_pool::MemoryLimit;
 use futures::StreamExt;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
@@ -41,8 +42,9 @@ pub use handle::{
 };
 pub use id::{new_instance_id, validate_node_id, QueryId};
 pub use routing::{
-    route, Backend, Capacity, DistributionInfo, ExecutionBackend, ExecutionMode, PlannedExecution,
-    ReferenceBudget, RoutingDecision, RoutingEstimate, RoutingPolicy, SingleBackend, StageInfo,
+    route, Backend, Candidate, Capacity, DistributionInfo, ExecutionBackend, ExecutionMode,
+    PlannedExecution, ReferenceBudget, RoutingDecision, RoutingEstimate, RoutingPolicy,
+    SingleBackend, StageInfo, UncertaintyPolicy,
 };
 pub use runtime::{AbortOnDrop, QueryRuntime};
 pub use scales::ScalesBackend;
@@ -464,6 +466,7 @@ impl QueryService {
         })??;
         drop(planning);
 
+        let runtime_env = inner.engine.runtime();
         let capacity = Capacity {
             streaming: inner.distribution.is_some(),
             scales: inner
@@ -471,8 +474,27 @@ impl QueryService {
                 .as_ref()
                 .is_some_and(|d| d.scales.is_some()),
             ready_workers: self.pool().map_or(0, |pool| pool.ready_workers().len()),
+            memory_pool_bytes: match runtime_env.memory_pool.memory_limit() {
+                MemoryLimit::Finite(bytes) => Some(bytes as u64),
+                MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+            },
+            spill_bytes: Some(if runtime_env.disk_manager.tmp_files_enabled() {
+                runtime_env
+                    .disk_manager
+                    .max_temp_directory_size()
+                    .saturating_sub(runtime_env.disk_manager.used_disk_space())
+            } else {
+                0
+            }),
         };
-        let mut routing = route(request.execution, &prepared, capacity, &config.routing)?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut routing = route(
+            request.execution,
+            &prepared,
+            capacity,
+            &config.routing,
+            Some(remaining),
+        )?;
         let backend = match routing.mode {
             Backend::Single => Arc::clone(&inner.single),
             Backend::Streaming => inner

@@ -302,22 +302,43 @@ pub struct SqlArgs {
     #[cfg(feature = "sql-fault-injection")]
     #[arg(long = "sql-scales-faults", env = "SQL_SCALES_FAULTS")]
     pub sql_scales_faults: Option<String>,
+    /// Whether `auto` runs queries estimated at or above the streaming
+    /// threshold in staged (`scales`) mode; otherwise they stream.
+    #[arg(
+        long = "sql-auto-scales",
+        env = "SQL_AUTO_SCALES",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_auto_scales: bool,
+    /// Which end of an uncertain estimate `auto` routes on: expected, low
+    /// or high.
+    #[arg(
+        long = "sql-routing-uncertainty",
+        env = "SQL_ROUTING_UNCERTAINTY",
+        default_value = "expected"
+    )]
+    pub sql_routing_uncertainty: String,
+    /// A JSON file with the reference node routing estimates are expressed
+    /// on (throughputs, overheads, operator weights); fields it leaves out
+    /// keep their defaults.
+    #[arg(long = "sql-cost-profile", env = "SQL_COST_PROFILE")]
+    pub sql_cost_profile: Option<std::path::PathBuf>,
     /// Stored Lance bytes per second one reference node scans, for routing
-    /// estimates.
+    /// estimates (default 1 GiB/s; overrides SQL_COST_PROFILE).
     #[arg(
         long = "sql-reference-scan-bytes-per-second",
-        env = "SQL_REFERENCE_SCAN_BYTES_PER_SECOND",
-        default_value_t = 1024.0 * 1024.0 * 1024.0
+        env = "SQL_REFERENCE_SCAN_BYTES_PER_SECOND"
     )]
-    pub sql_reference_scan_bytes_per_second: f64,
-    /// Rows per second one reference node passes through one join,
-    /// aggregation, sort or window operator, for routing estimates.
+    pub sql_reference_scan_bytes_per_second: Option<f64>,
+    /// Rows per second one reference node probes a hash join with, the unit
+    /// of operator work in routing estimates (default 100 M/s; overrides
+    /// SQL_COST_PROFILE).
     #[arg(
         long = "sql-reference-rows-per-second",
-        env = "SQL_REFERENCE_ROWS_PER_SECOND",
-        default_value_t = 100_000_000.0
+        env = "SQL_REFERENCE_ROWS_PER_SECOND"
     )]
-    pub sql_reference_rows_per_second: f64,
+    pub sql_reference_rows_per_second: Option<f64>,
 }
 
 /// The store registries as the SQL engine's table directory.
@@ -479,15 +500,32 @@ pub fn start(
     config.json_max_bytes = args.sql_json_max_bytes;
     config.routing.single_max_estimated_seconds = args.sql_single_max_estimated_seconds;
     config.routing.streaming_max_estimated_seconds = args.sql_streaming_max_estimated_seconds;
+    config.routing.auto_scales = args.sql_auto_scales;
+    config.routing.uncertainty = args
+        .sql_routing_uncertainty
+        .parse()
+        .map_err(|error| format!("SQL_ROUTING_UNCERTAINTY: {error}"))?;
+    if let Some(path) = &args.sql_cost_profile {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read SQL_COST_PROFILE {}: {error}", path.display()))?;
+        config.routing.reference = serde_json::from_str(&text)
+            .map_err(|error| format!("invalid SQL_COST_PROFILE {}: {error}", path.display()))?;
+    }
     let reference = &mut config.routing.reference;
-    if reference.scan_bytes_per_second != args.sql_reference_scan_bytes_per_second
-        || reference.operator_rows_per_second != args.sql_reference_rows_per_second
+    if let Some(bytes) = args.sql_reference_scan_bytes_per_second {
+        reference.scan_bytes_per_second = bytes;
+    }
+    if let Some(rows) = args.sql_reference_rows_per_second {
+        reference.operator_rows_per_second = rows;
+    }
+    if args.sql_reference_scan_bytes_per_second.is_some()
+        || args.sql_reference_rows_per_second.is_some()
     {
-        reference.description = "configured by SQL_REFERENCE_SCAN_BYTES_PER_SECOND and \
-                                 SQL_REFERENCE_ROWS_PER_SECOND"
-            .to_string();
-        reference.scan_bytes_per_second = args.sql_reference_scan_bytes_per_second;
-        reference.operator_rows_per_second = args.sql_reference_rows_per_second;
+        reference.description = format!(
+            "{}; throughputs configured by SQL_REFERENCE_SCAN_BYTES_PER_SECOND and \
+             SQL_REFERENCE_ROWS_PER_SECOND",
+            reference.description
+        );
     }
     config.validate().map_err(|error| error.message)?;
     let setup = pool_setup(args, &node_id)?;
@@ -924,7 +962,15 @@ mod tests {
             ),
             (
                 vec!["--sql-reference-rows-per-second=0"],
-                "reference throughputs",
+                "operator_rows_per_second must be positive",
+            ),
+            (
+                vec!["--sql-routing-uncertainty", "median"],
+                "SQL_ROUTING_UNCERTAINTY",
+            ),
+            (
+                vec!["--sql-cost-profile", "/nonexistent/profile.json"],
+                "cannot read SQL_COST_PROFILE",
             ),
         ];
         for (extra, expected) in cases {

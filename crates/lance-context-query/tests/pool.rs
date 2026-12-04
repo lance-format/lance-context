@@ -156,6 +156,11 @@ struct PoolOptions {
     nodes: usize,
     /// Estimated seconds below which auto runs a query locally.
     single_max_estimated_seconds: f64,
+    /// Estimated seconds from which a query is a scales candidate (ten
+    /// times the single threshold by default), and whether auto runs such
+    /// candidates staged.
+    streaming_max_estimated_seconds: Option<f64>,
+    auto_scales: bool,
     max_tasks: usize,
     max_running_queries: usize,
     /// Node `i`'s pool secret; none for nodes past the end.
@@ -170,6 +175,8 @@ impl Default for PoolOptions {
         Self {
             nodes: 2,
             single_max_estimated_seconds: 600.0,
+            streaming_max_estimated_seconds: None,
+            auto_scales: false,
             max_tasks: 256,
             max_running_queries: 4,
             secrets: Vec::new(),
@@ -208,7 +215,10 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     config.result_buffer_batches = 2;
     config.ndjson_rows_per_record = 64;
     config.routing.single_max_estimated_seconds = options.single_max_estimated_seconds;
-    config.routing.streaming_max_estimated_seconds = options.single_max_estimated_seconds * 10.0;
+    config.routing.streaming_max_estimated_seconds = options
+        .streaming_max_estimated_seconds
+        .unwrap_or(options.single_max_estimated_seconds * 10.0);
+    config.routing.auto_scales = options.auto_scales;
     // Tiny reference throughputs make the fixture's scans "large".
     config.routing.reference.scan_bytes_per_second = 1.0;
     config.routing.reference.operator_rows_per_second = 1.0;
@@ -1350,6 +1360,77 @@ async fn forced_scales_matches_single_and_the_reference() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::UnsupportedMode);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_routes_three_ways_when_it_selects_scales() {
+    // dim's one small fragment estimates below the single threshold; t's
+    // scans estimate above the streaming threshold.
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        single_max_estimated_seconds: 5_000.0,
+        streaming_max_estimated_seconds: Some(5_001.0),
+        auto_scales: true,
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[0];
+    let small = "SELECT k, label FROM dim WHERE weight > 1.0";
+    let (info, rows) = run(receiver, small, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(info.execution.mode, Backend::Single, "{:?}", info.execution);
+    assert_ran_locally(&info);
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(small).await)
+    );
+    // Every mode this node can run was weighed.
+    let modes: Vec<Backend> = info
+        .execution
+        .candidates
+        .iter()
+        .map(|candidate| candidate.mode)
+        .collect();
+    assert_eq!(
+        modes,
+        [Backend::Single, Backend::Streaming, Backend::Scales],
+        "{:?}",
+        info.execution
+    );
+
+    let large = "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k";
+    let (info, rows) = run(receiver, large, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(info.execution.mode, Backend::Scales, "{:?}", info.execution);
+    assert!(
+        info.execution
+            .reason
+            .contains("at or above the 5001 s streaming threshold"),
+        "{}",
+        info.execution.reason
+    );
+    assert_ran_staged(&info);
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(large).await)
+    );
+    let estimate = info.execution.estimate.as_ref().unwrap();
+    let seconds = estimate.single_node_seconds.unwrap();
+    assert!(seconds >= 5_001.0, "{estimate:?}");
+    assert!(estimate.low_seconds.unwrap() <= seconds);
+    assert!(estimate.high_seconds.unwrap() >= seconds);
+    assert!(estimate.breakdown.as_ref().unwrap().scan > 0.0);
+    // The default deadline is far below estimates on the tiny reference
+    // throughputs: the decision warns.
+    assert!(
+        info.execution
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("before the deadline")),
+        "{:?}",
+        info.execution
+    );
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

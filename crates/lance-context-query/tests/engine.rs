@@ -715,3 +715,88 @@ async fn joins_build_on_the_side_estimated_smaller() {
     assert!(!root.basis.is_exact(), "{root:?}");
     assert!(root.rows >= 1.0, "{root:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plans_are_costed_in_every_mode() {
+    use lance_context_query::cost::{Execution, PlanCost, ReferenceBudget};
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine_with(EngineConfig::default(), false);
+    let budget = ReferenceBudget::default();
+
+    // A plain scan: exact, so its range is a point; it holds no state.
+    let prepared = engine
+        .prepare(&request("SELECT id, v FROM t"))
+        .await
+        .unwrap();
+    let cost = PlanCost::of(prepared.physical_plan());
+    assert!(cost.basis.is_exact(), "{:?}", cost.basis);
+    assert_eq!(
+        cost.scan_bytes,
+        prepared.estimate().bytes.unwrap() as f64,
+        "{cost:?}"
+    );
+    let single = cost.mode(&budget, Execution::Single, None);
+    assert!(single.breakdown.scan > 0.0, "{single:?}");
+    assert_eq!(single.low_seconds, single.seconds);
+    assert_eq!(single.high_seconds, single.seconds);
+    assert_eq!(single.memory.peak_bytes, 0.0);
+
+    // A join with grouping: guessed, so it has a range; the join's build
+    // side cannot spill, the grouping can.
+    let sql = "SELECT t.k, count(*) AS n FROM t JOIN dim ON t.k = dim.k GROUP BY t.k";
+    let prepared = engine.prepare(&request(sql)).await.unwrap();
+    println!(
+        "{}",
+        datafusion::physical_plan::displayable(prepared.physical_plan().as_ref()).indent(true)
+    );
+    let cost = PlanCost::of(prepared.physical_plan());
+    assert!(!cost.basis.is_exact(), "{:?}", cost.basis);
+    let single = cost.mode(&budget, Execution::Single, None);
+    println!("{single:?}");
+    assert!(
+        single.low_seconds < single.seconds && single.seconds < single.high_seconds,
+        "{single:?}"
+    );
+    assert!(single.breakdown.compute + single.breakdown.serial > 0.0);
+    assert!(single.memory.required_bytes > 0.0, "{single:?}");
+    assert!(
+        single.memory.peak_bytes > single.memory.required_bytes,
+        "{single:?}"
+    );
+    // The build side (dim) is exact; the grouping is guessed.
+    assert_eq!(
+        single.high_memory.required_bytes,
+        single.memory.required_bytes
+    );
+    assert!(single.high_memory.peak_bytes > single.memory.peak_bytes);
+    assert_eq!(single.breakdown.spill, 0.0);
+    // A pool that holds only the state that cannot spill spills the rest.
+    let tight = cost.mode(
+        &budget,
+        Execution::Single,
+        Some(single.memory.required_bytes),
+    );
+    assert!(
+        (tight.memory.spill_bytes - (single.memory.peak_bytes - single.memory.required_bytes))
+            .abs()
+            < 1.0,
+        "{tight:?}"
+    );
+    assert!(tight.breakdown.spill > 0.0);
+    assert!(tight.seconds > single.seconds);
+
+    // Distributed: the parallel work divides among the members, stages
+    // cost their overhead, and staged exchanges go through storage.
+    let streaming = cost.mode(&budget, Execution::Streaming { workers: 2 }, None);
+    let staged = cost.mode(&budget, Execution::Staged { workers: 2 }, None);
+    assert!(streaming.breakdown.compute < single.breakdown.compute);
+    assert!(streaming.breakdown.stages > 0.0);
+    assert!(staged.breakdown.stages > streaming.breakdown.stages);
+    if cost.exchanges > 0 {
+        assert!(cost.exchange_bytes > 0.0);
+        assert!(streaming.breakdown.exchange > 0.0);
+        assert!(staged.breakdown.exchange > streaming.breakdown.exchange);
+    }
+    assert_eq!(single.breakdown.exchange, 0.0);
+    assert_eq!(single.breakdown.stages, 0.0);
+}

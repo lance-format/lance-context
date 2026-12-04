@@ -24,7 +24,7 @@ use datafusion::physical_plan::{
 use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
 
-use super::routing::{Backend, RoutingDecision};
+use super::routing::{format_bytes, Backend, RoutingDecision};
 use crate::error::{ErrorCode, QueryError};
 use crate::scales::ScalesExec;
 
@@ -46,7 +46,8 @@ pub(crate) fn routing_rows(
     rows
 }
 
-/// The decision as text: mode, reason, estimate and distribution.
+/// The decision as text: mode, reason, estimates, candidates, warnings and
+/// distribution.
 pub(crate) fn describe(decision: &RoutingDecision) -> String {
     let mut text = String::new();
     let requested = serde_json::to_value(decision.requested)
@@ -59,16 +60,64 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
         let seconds = estimate
             .single_node_seconds
             .map_or("unknown".to_string(), |seconds| format!("{seconds:.3} s"));
+        let range = match (estimate.low_seconds, estimate.high_seconds) {
+            (Some(low), Some(high)) => format!(", plausibly {low:.3} s to {high:.3} s"),
+            _ => String::new(),
+        };
         let scanned = |value: Option<u64>| value.map_or("unknown".to_string(), |v| v.to_string());
         let _ = writeln!(
             text,
-            "estimate: {seconds} on one reference node; scans read {} stored bytes and {} rows; \
-             {} joins, aggregations, sorts or windows",
+            "estimate: {seconds} on one reference node{range}; scans read {} stored bytes and \
+             {} rows; {} joins, aggregations, sorts or windows",
             scanned(estimate.scan_bytes),
             scanned(estimate.scan_rows),
             estimate.heavy_operators,
         );
+        if let Some(time) = &estimate.breakdown {
+            let _ = writeln!(
+                text,
+                "estimate breakdown: scan {:.3} s, compute {:.3} s, serial {:.3} s, spill {:.3} \
+                 s, output {:.3} s",
+                time.scan, time.compute, time.serial, time.spill, time.output
+            );
+        }
+        if let (Some(memory), Some(rows), Some(exchanged)) = (
+            &estimate.memory,
+            estimate.output_rows,
+            estimate.exchange_bytes,
+        ) {
+            let _ = writeln!(
+                text,
+                "estimate state: {} that cannot spill, {} at the peak, {} spilled; about {rows:.0} \
+                 rows returned; {} hash repartitions moving {}",
+                format_bytes(memory.required_bytes),
+                format_bytes(memory.peak_bytes),
+                format_bytes(memory.spill_bytes),
+                estimate.exchanges,
+                format_bytes(exchanged),
+            );
+        }
         let _ = writeln!(text, "estimate basis: {}", estimate.basis);
+    }
+    if !decision.candidates.is_empty() {
+        let candidates: Vec<String> = decision
+            .candidates
+            .iter()
+            .map(|candidate| {
+                let mut line = format!("{} {:.3} s", candidate.mode, candidate.seconds);
+                if candidate.mode != Backend::Single {
+                    line.push_str(&format!(" on {} members", candidate.workers));
+                }
+                if let Some(why) = &candidate.infeasible {
+                    line.push_str(&format!(" (infeasible: {why})"));
+                }
+                line
+            })
+            .collect();
+        let _ = writeln!(text, "candidates: {}", candidates.join("; "));
+    }
+    for warning in &decision.warnings {
+        let _ = writeln!(text, "warning: {warning}");
     }
     if let Some(distribution) = &decision.distribution {
         let stages: Vec<String> = distribution
