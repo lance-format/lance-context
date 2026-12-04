@@ -339,6 +339,14 @@ pub(super) fn recover(
         if c.plan_index <= old.plan_index {
             return Ok(Reply::Rejected(Rejection::Closed));
         }
+        // Only a forward gap of the same incarnation is recoverable; overlap,
+        // equality, older versions or a foreign incarnation stay rejected.
+        if c.incarnation != old.incarnation || c.version <= old.version || c.after <= old.through {
+            return Ok(Reply::Rejected(Rejection::Prefix));
+        }
+    } else if c.after == 0 {
+        // No gap: the ordinary Close path applies.
+        return Ok(Reply::Rejected(Rejection::Prefix));
     }
     if old.is_none() && state.closed.len() as u64 >= limits.max_tables {
         return Ok(Reply::Rejected(Rejection::Capacity));

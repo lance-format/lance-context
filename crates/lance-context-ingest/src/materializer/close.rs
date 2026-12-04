@@ -1,25 +1,12 @@
 //! Resolve a source closure, with one exact resubmission after an unknown result.
 use super::*;
 
-/// Consecutive `Prefix` rejections of one plan's closure before the owner
-/// submits the forced recovery closure.
-const PREFIX_RECOVERY_AFTER: u32 = 3;
-
 impl Publisher {
     pub(crate) async fn close_source(
         &self,
         permit: source::ClosurePermit,
     ) -> Result<source::ClosedProof> {
         let expected = permit.closure().clone();
-        let key = (expected.group, expected.plan_index);
-        let prefix_count = self
-            .prefix_rejections
-            .lock()
-            .map(|m| m.get(&key).copied().unwrap_or(0))
-            .unwrap_or(0);
-        if prefix_count >= PREFIX_RECOVERY_AFTER {
-            return self.recover_closure(permit, prefix_count).await;
-        }
         for attempt in 0..2 {
             let result = commit(&self.ingress.client, Command::Close(permit.clone())).await;
             if let Ok(reply) = &result {
@@ -65,14 +52,27 @@ impl Publisher {
                             "previous": previous,
                         })
                     );
-                    if matches!(
+                    // Proven WAL closure gap, read from the same quorum query:
+                    // same incarnation, strictly older plan/version, and the
+                    // catalog-selected `after` lies beyond the WAL's last
+                    // `through`. Recover at once with the exact pin; no
+                    // in-memory retry counter (the Publisher is rebuilt on
+                    // every restart, so a counter would never reach a bound).
+                    let gap = matches!(
                         reply,
                         Applied::Source(source::Reply::Rejected(source::Rejection::Prefix))
-                    ) {
-                        if let Ok(mut m) = self.prefix_rejections.lock() {
-                            m.retain(|k, _| *k == key);
-                            *m.entry(key).or_default() += 1;
+                    ) && match &observed {
+                        Ok(query::Value::ClosedProof(Some(proof))) => {
+                            let old = proof.closed().permit.closure();
+                            old.incarnation == expected.incarnation
+                                && old.version < expected.version
+                                && old.plan_index < expected.plan_index
+                                && expected.after > old.through
                         }
+                        _ => false,
+                    };
+                    if gap {
+                        return self.recover_closure(permit, 1).await;
                     }
                     bail!("source closure rejected: {reply:?}");
                 }
@@ -162,7 +162,7 @@ impl Publisher {
         unreachable!("only the first unknown closure can be resubmitted")
     }
 
-    /// After repeated `Prefix` rejections, submit the same catalog-signed
+    /// On a proven WAL closure gap, submit the same catalog-signed
     /// permit as a forced closure (WAL `Recover`): the source group closes the
     /// catalog-published range without prefix continuity, so the unchanged
     /// `AdvancePublication` can complete. Data in a WAL/catalog gap is retired
@@ -201,7 +201,7 @@ impl Publisher {
         let fields = serde_json::json!({
             "table": expected.table.to_string(),
             "group": expected.group,
-            "consecutive_prefix_rejections": rejections,
+            "prefix_rejections": rejections,
             "expected": {
                 "plan_index": expected.plan_index,
                 "transaction": expected.transaction.to_string(),
@@ -243,9 +243,6 @@ impl Publisher {
             "source closure recovery not applied: {:?}",
             result.map(|r| format!("{r:?}"))
         );
-        if let Ok(mut m) = self.prefix_rejections.lock() {
-            m.remove(&(expected.group, expected.plan_index));
-        }
         Ok(*proof)
     }
 }

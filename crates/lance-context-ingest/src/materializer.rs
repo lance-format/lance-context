@@ -256,8 +256,6 @@ pub struct Publisher {
     source_scan_idle: bool,
     prepared_attempt: Option<p::PrepareRequest>,
     phases: Arc<PhaseCounters>,
-    /// Consecutive `Prefix` closure rejections, keyed by (group, plan_index).
-    prefix_rejections: std::sync::Mutex<BTreeMap<(u64, u64), u32>>,
     #[cfg(feature = "service")]
     preparers: Option<Arc<crate::preparation::Pool>>,
 }
@@ -315,7 +313,6 @@ impl Publisher {
             source_scan_idle: false,
             prepared_attempt: None,
             phases: Arc::default(),
-            prefix_rejections: Default::default(),
             #[cfg(feature = "service")]
             preparers: None,
         };
