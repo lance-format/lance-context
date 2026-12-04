@@ -127,6 +127,93 @@ pub async fn build(uri: &str) -> Dataset {
     dataset
 }
 
+/// Queries over `t` whose results are compared as multisets.
+pub const UNORDERED: &[&str] = &[
+    "SELECT * FROM t",
+    "SELECT id, k FROM t WHERE k = 7",
+    "SELECT id FROM t WHERE k != 7",
+    "SELECT id FROM t WHERE k < 10",
+    "SELECT id FROM t WHERE k IN (1, 2, 49)",
+    "SELECT id FROM t WHERE k NOT IN (1, 2, 49)",
+    "SELECT id FROM t WHERE k IS NULL",
+    "SELECT id FROM t WHERE k IS NOT NULL AND v > 100",
+    "SELECT id FROM t WHERE k BETWEEN 10 AND 20 OR s = 's3'",
+    "SELECT id FROM t WHERE NOT (k = 3)",
+    "SELECT id, s FROM t WHERE s LIKE 's1%'",
+    "SELECT id FROM t WHERE d >= DATE '2019-06-01'",
+    "SELECT \"Mixed Case\", count(*) FROM t GROUP BY \"Mixed Case\"",
+    "SELECT \"order\", sum(v) FROM t WHERE \"order\" > 2 GROUP BY \"order\"",
+    "SELECT count(*) FROM t",
+    "SELECT count(*) FROM t WHERE k = 3",
+    "SELECT count(*), sum(v) FROM t WHERE id < 0",
+    "SELECT * FROM t WHERE id < 0",
+    "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k",
+    "SELECT DISTINCT k FROM t",
+    "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k AND a.id < b.id WHERE a.id < 100",
+    "SELECT a.id FROM t a LEFT JOIN t b ON a.k = b.k + 100 WHERE b.id IS NULL",
+    "SELECT id FROM t WHERE k IN (SELECT k FROM t WHERE id = 33)",
+    "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.k = t.k AND b.id < t.id)",
+    "SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) FROM t",
+    "SELECT id FROM t WHERE k = (SELECT max(k) FROM t)",
+    "WITH x AS (SELECT k, count(*) AS n FROM t GROUP BY k) SELECT k FROM x WHERE n > 25",
+    "SELECT k FROM t WHERE id < 50 UNION SELECT k FROM t WHERE id > 1400",
+    "SELECT k FROM t WHERE id < 200 EXCEPT SELECT k FROM t WHERE id > 1000",
+];
+
+/// Queries over `t` whose results are compared in order.
+pub const ORDERED: &[&str] = &[
+    "SELECT id, v FROM t ORDER BY v DESC NULLS LAST, id LIMIT 7",
+    "SELECT id FROM t WHERE k = 5 ORDER BY id",
+    "SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY n DESC, k NULLS FIRST",
+    "SELECT id FROM t ORDER BY id LIMIT 5 OFFSET 30",
+];
+
+/// Queries joining `t` with `dim`, compared as multisets.
+pub const JOINS: &[&str] = &[
+    "SELECT t.id, dim.label FROM t JOIN dim ON t.k = dim.k WHERE t.id < 300",
+    "SELECT dim.label, count(t.id) FROM dim LEFT JOIN t ON t.k = dim.k GROUP BY dim.label",
+    "SELECT dim.k FROM dim WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = dim.k)",
+    "SELECT t.k, sum(t.v * dim.weight) FROM t JOIN dim USING (k) GROUP BY t.k HAVING count(*) > 20",
+    "SELECT d.label, x.n FROM dim d JOIN (SELECT k, count(*) AS n FROM t GROUP BY k) x ON d.k = x.k",
+    "SELECT k FROM t INTERSECT SELECT k FROM dim WHERE weight > 1.0",
+    "SELECT id FROM t FULL OUTER JOIN dim ON t.k = dim.k AND t.id < 5 WHERE dim.k IS NULL AND t.id < 40",
+];
+
+pub fn dim_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new("weight", DataType::Float64, true),
+    ]))
+}
+
+/// Keys 0..60: some match `t.k` (0..50), some do not.
+pub fn dim_batch() -> RecordBatch {
+    let keys: Vec<i32> = (0..60).collect();
+    RecordBatch::try_new(
+        dim_schema(),
+        vec![
+            Arc::new(Int32Array::from(keys.clone())),
+            Arc::new(StringArray::from(
+                keys.iter()
+                    .map(|k| format!("label-{}", k % 7))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                keys.iter()
+                    .map(|k| (k % 9 != 0).then_some(*k as f64 / 4.0))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+/// Write the `dim` table at `uri` as a single fragment.
+pub async fn build_dim(uri: &str) -> Dataset {
+    write(uri, dim_batch(), WriteMode::Create, 1024).await
+}
+
 /// The fixture's live rows as an in-memory reference table.
 pub fn reference_batches() -> Vec<RecordBatch> {
     let all = rows(0, TOTAL_IDS as usize);
@@ -135,10 +222,13 @@ pub fn reference_batches() -> Vec<RecordBatch> {
     vec![arrow_select::filter::filter_record_batch(&all, &mask).unwrap()]
 }
 
+/// An in-memory reference: the fixture's live rows as `table`, plus `dim`.
 pub fn reference_context(table: &str) -> SessionContext {
     let ctx = SessionContext::new();
     let table_provider = MemTable::try_new(schema(), vec![reference_batches()]).unwrap();
     ctx.register_table(table, Arc::new(table_provider)).unwrap();
+    let dim = MemTable::try_new(dim_schema(), vec![vec![dim_batch()]]).unwrap();
+    ctx.register_table("dim", Arc::new(dim)).unwrap();
     ctx
 }
 

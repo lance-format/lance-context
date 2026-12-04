@@ -48,47 +48,6 @@ async fn run(ctx: &SessionContext, sql: &str) -> Result<Vec<RecordBatch>, DataFu
     ctx.sql(sql).await?.collect().await
 }
 
-/// Queries whose results are compared as multisets.
-const UNORDERED: &[&str] = &[
-    "SELECT * FROM t",
-    "SELECT id, k FROM t WHERE k = 7",
-    "SELECT id FROM t WHERE k != 7",
-    "SELECT id FROM t WHERE k < 10",
-    "SELECT id FROM t WHERE k IN (1, 2, 49)",
-    "SELECT id FROM t WHERE k NOT IN (1, 2, 49)",
-    "SELECT id FROM t WHERE k IS NULL",
-    "SELECT id FROM t WHERE k IS NOT NULL AND v > 100",
-    "SELECT id FROM t WHERE k BETWEEN 10 AND 20 OR s = 's3'",
-    "SELECT id FROM t WHERE NOT (k = 3)",
-    "SELECT id, s FROM t WHERE s LIKE 's1%'",
-    "SELECT id FROM t WHERE d >= DATE '2019-06-01'",
-    "SELECT \"Mixed Case\", count(*) FROM t GROUP BY \"Mixed Case\"",
-    "SELECT \"order\", sum(v) FROM t WHERE \"order\" > 2 GROUP BY \"order\"",
-    "SELECT count(*) FROM t",
-    "SELECT count(*) FROM t WHERE k = 3",
-    "SELECT count(*), sum(v) FROM t WHERE id < 0",
-    "SELECT * FROM t WHERE id < 0",
-    "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k",
-    "SELECT DISTINCT k FROM t",
-    "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k AND a.id < b.id WHERE a.id < 100",
-    "SELECT a.id FROM t a LEFT JOIN t b ON a.k = b.k + 100 WHERE b.id IS NULL",
-    "SELECT id FROM t WHERE k IN (SELECT k FROM t WHERE id = 33)",
-    "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.k = t.k AND b.id < t.id)",
-    "SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) FROM t",
-    "SELECT id FROM t WHERE k = (SELECT max(k) FROM t)",
-    "WITH x AS (SELECT k, count(*) AS n FROM t GROUP BY k) SELECT k FROM x WHERE n > 25",
-    "SELECT k FROM t WHERE id < 50 UNION SELECT k FROM t WHERE id > 1400",
-    "SELECT k FROM t WHERE id < 200 EXCEPT SELECT k FROM t WHERE id > 1000",
-];
-
-/// Queries whose results are compared in order.
-const ORDERED: &[&str] = &[
-    "SELECT id, v FROM t ORDER BY v DESC NULLS LAST, id LIMIT 7",
-    "SELECT id FROM t WHERE k = 5 ORDER BY id",
-    "SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY n DESC, k NULLS FIRST",
-    "SELECT id FROM t ORDER BY id LIMIT 5 OFFSET 30",
-];
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sql_over_bound_version_matches_in_memory_reference() {
     let dir = tempfile::tempdir().unwrap();
@@ -97,7 +56,7 @@ async fn sql_over_bound_version_matches_in_memory_reference() {
     let lance = context_for(bind(&uri, None).await, opener());
     let reference = common::reference_context(TABLE);
 
-    for sql in UNORDERED {
+    for sql in common::UNORDERED {
         let actual = run(&lance, sql)
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -108,7 +67,7 @@ async fn sql_over_bound_version_matches_in_memory_reference() {
             "{sql}"
         );
     }
-    for sql in ORDERED {
+    for sql in common::ORDERED {
         let actual = run(&lance, sql)
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));

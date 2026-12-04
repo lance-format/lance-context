@@ -27,7 +27,7 @@ use lance_table::format::Fragment;
 use super::binding::{DatasetOpener, VersionRef};
 use super::spec::LanceScanSpec;
 use super::split::{split_for_tasks, FragmentWork};
-use crate::error::SourceError;
+use crate::error::{find_error, SourceError};
 
 /// Planning-time work estimates for the fragments a scan reads.
 ///
@@ -408,7 +408,7 @@ fn classify_scan_error(
     if SourceError::find(&error).is_some() {
         return error;
     }
-    if find_lance_error(&error).is_some_and(|e| e.is_not_found()) {
+    if find_error::<lance::Error>(&error).is_some_and(|e| e.is_not_found()) {
         return SourceError::VersionUnavailable {
             table: table.to_string(),
             uri: reference.uri.clone(),
@@ -418,34 +418,6 @@ fn classify_scan_error(
         .into_datafusion();
     }
     error
-}
-
-fn find_lance_error(error: &DataFusionError) -> Option<&lance::Error> {
-    let mut current: &(dyn std::error::Error + 'static) = error;
-    loop {
-        if let Some(found) = current.downcast_ref::<lance::Error>() {
-            return Some(found);
-        }
-        match current.downcast_ref::<DataFusionError>() {
-            Some(DataFusionError::External(inner)) => {
-                if let Some(found) = inner.downcast_ref::<lance::Error>() {
-                    return Some(found);
-                }
-                current = inner.as_ref();
-                continue;
-            }
-            Some(DataFusionError::Shared(inner)) => {
-                current = inner.as_ref();
-                continue;
-            }
-            Some(DataFusionError::Context(_, inner)) => {
-                current = inner.as_ref();
-                continue;
-            }
-            _ => {}
-        }
-        current = current.source()?;
-    }
 }
 
 /// Rebuild a Lance batch with the bound output schema, failing on any type

@@ -1,0 +1,608 @@
+//! The query engine over a table directory: the SQL matrix through the
+//! catalog (no in-memory preload), query-scoped version bindings, version
+//! pins, discovery, EXPLAIN, read-only validation, error classification,
+//! typed parameters and the session time zone.
+
+mod common;
+
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::execution::runtime_env::RuntimeEnv;
+use futures::TryStreamExt;
+use lance::dataset::{Dataset, WriteMode, WriteParams};
+use lance_context_query::catalog::StaticDirectory;
+use lance_context_query::engine::{
+    EngineConfig, PreparedQuery, QueryEngine, QueryRequest, VersionPin,
+};
+use lance_context_query::error::{ErrorCode, QueryError};
+use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener, LanceScanExec};
+use lance_context_query::sql::{QueryParams, StatementKind};
+use serde_json::json;
+use tempfile::TempDir;
+
+struct Fixture {
+    dir: TempDir,
+    t: String,
+    dim: String,
+    /// Version of `t` before its final deletion.
+    t_before_last_delete: u64,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.lance").to_str().unwrap().to_string();
+        let dim = dir.path().join("dim.lance").to_str().unwrap().to_string();
+        let dataset = common::build(&t).await;
+        common::build_dim(&dim).await;
+        Self {
+            dir,
+            t,
+            dim,
+            t_before_last_delete: dataset.version().version - 1,
+        }
+    }
+
+    /// generic: t, dim; rollout: "Exp-1" (same data as t) and a registered
+    /// table whose dataset does not exist; datagen: empty.
+    fn directory(&self, with_missing: bool) -> StaticDirectory {
+        let mut directory = StaticDirectory::new()
+            .with_table("generic", "t", &self.t)
+            .with_table("generic", "dim", &self.dim)
+            .with_table("rollout", "Exp-1", &self.t)
+            .with_kind("datagen");
+        if with_missing {
+            let missing = self.dir.path().join("missing.lance");
+            directory = directory.with_table("rollout", "missing", missing.to_str().unwrap());
+        }
+        directory
+    }
+
+    fn engine_with(&self, config: EngineConfig, with_missing: bool) -> QueryEngine {
+        QueryEngine::new(
+            config,
+            Arc::new(self.directory(with_missing)),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        )
+    }
+
+    fn engine(&self) -> QueryEngine {
+        self.engine_with(EngineConfig::default(), true)
+    }
+}
+
+fn request(sql: &str) -> QueryRequest {
+    QueryRequest {
+        sql: sql.to_string(),
+        ..Default::default()
+    }
+}
+
+async fn collect(prepared: &PreparedQuery) -> Result<Vec<RecordBatch>, QueryError> {
+    prepared
+        .execute()?
+        .try_collect()
+        .await
+        .map_err(|e| QueryError::from_datafusion(&e))
+}
+
+async fn run(engine: &QueryEngine, request: &QueryRequest) -> Result<Vec<RecordBatch>, QueryError> {
+    let prepared = engine.prepare(request).await?;
+    collect(&prepared).await
+}
+
+async fn rows(engine: &QueryEngine, sql: &str) -> Vec<String> {
+    let batches = run(engine, &request(sql))
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {:?}: {}", e.code, e.message));
+    common::rendered_rows(&batches)
+}
+
+async fn failure(engine: &QueryEngine, request: &QueryRequest) -> QueryError {
+    match run(engine, request).await {
+        Ok(batches) => panic!(
+            "{} unexpectedly succeeded: {:?}",
+            request.sql,
+            common::rendered_rows(&batches)
+        ),
+        Err(error) => error,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sql_matrix_through_the_catalog_matches_the_reference() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    let reference = common::reference_context("t");
+
+    for sql in common::UNORDERED.iter().chain(common::JOINS) {
+        let actual = rows(&engine, sql).await;
+        let expected = reference.sql(sql).await.unwrap().collect().await.unwrap();
+        let mut actual = actual;
+        actual.sort();
+        assert_eq!(actual, common::row_multiset(&expected), "{sql}");
+    }
+    for sql in common::ORDERED {
+        let actual = rows(&engine, sql).await;
+        let expected = reference.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(actual, common::rendered_rows(&expected), "{sql}");
+    }
+    // Qualified and quoted names resolve to the same data.
+    let expected = rows(&engine, "SELECT count(*), sum(v) FROM t").await;
+    for sql in [
+        "SELECT count(*), sum(v) FROM lance.generic.t",
+        "SELECT count(*), sum(v) FROM generic.t",
+        "SELECT count(*), sum(v) FROM \"lance\".\"generic\".\"t\"",
+        "SELECT count(*), sum(v) FROM lance.rollout.\"Exp-1\"",
+    ] {
+        assert_eq!(rows(&engine, sql).await, expected, "{sql}");
+    }
+    let mut in_rollout = request("SELECT count(*), sum(v) FROM \"Exp-1\"");
+    in_rollout.default_schema = Some("rollout".to_string());
+    assert_eq!(
+        common::rendered_rows(&run(&engine, &in_rollout).await.unwrap()),
+        expected
+    );
+}
+
+fn scan_versions(prepared: &PreparedQuery) -> Vec<(String, u64)> {
+    let mut versions = Vec::new();
+    prepared
+        .physical_plan()
+        .apply(|node| {
+            if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+                versions.push((scan.spec().table.clone(), scan.spec().dataset.version));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    versions
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_query_binds_each_table_once() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    let sql = "SELECT count(*), sum(a.v) FROM t a JOIN lance.generic.t b ON a.id = b.id \
+               WHERE a.k IN (SELECT k FROM generic.t WHERE id < 500)";
+    let prepared = engine.prepare(&request(sql)).await.unwrap();
+    assert_eq!(prepared.bindings().len(), 1, "{:?}", prepared.bindings());
+    let binding = &prepared.bindings()[0];
+    assert_eq!(binding.table.sql_name(), "lance.generic.t");
+    assert!(!binding.pinned);
+    let versions = scan_versions(&prepared);
+    assert_eq!(versions.len(), 3, "{versions:?}");
+    assert!(versions
+        .iter()
+        .all(|(table, version)| table == "lance.generic.t" && *version == binding.version));
+
+    // Commit new data after binding: the prepared query still reads its
+    // version; a new query binds the new one.
+    let before = rows(&engine, sql).await;
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    };
+    let reader = arrow_array::RecordBatchIterator::new(
+        vec![Ok(common::rows(10_000, 100))],
+        common::schema(),
+    );
+    Dataset::write(reader, fixture.t.as_str(), Some(params))
+        .await
+        .unwrap();
+    assert_eq!(
+        common::rendered_rows(&collect(&prepared).await.unwrap()),
+        before
+    );
+    let again = engine.prepare(&request(sql)).await.unwrap();
+    assert_eq!(again.bindings()[0].version, binding.version + 1);
+    assert_ne!(
+        common::rendered_rows(&collect(&again).await.unwrap()),
+        before
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_can_pin_versions() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    let pinned = |version: u64| QueryRequest {
+        versions: vec![VersionPin {
+            catalog: None,
+            schema: None,
+            table: "t".to_string(),
+            version,
+        }],
+        ..request("SELECT count(*) FROM t")
+    };
+
+    // Before the final `id % 11` deletion only the earlier deletion applies.
+    let expected = (0..common::TOTAL_IDS)
+        .filter(|id| !(*id < common::APPENDED_AFTER_INDEX && id % 7 == 0))
+        .count();
+    let request = pinned(fixture.t_before_last_delete);
+    let prepared = engine.prepare(&request).await.unwrap();
+    assert_eq!(prepared.bindings()[0].version, fixture.t_before_last_delete);
+    assert!(prepared.bindings()[0].pinned);
+    assert_eq!(
+        common::rendered_rows(&collect(&prepared).await.unwrap()),
+        vec![expected.to_string()]
+    );
+
+    let error = failure(&engine, &pinned(999)).await;
+    assert_eq!(
+        error.code,
+        ErrorCode::SourceUnavailable,
+        "{}",
+        error.message
+    );
+
+    let mut unknown = pinned(1);
+    unknown.versions[0].schema = Some("nope".to_string());
+    assert_eq!(
+        engine.prepare(&unknown).await.err().unwrap().code,
+        ErrorCode::InvalidRequest
+    );
+    let mut conflicting = pinned(1);
+    conflicting.versions.push(VersionPin {
+        catalog: Some("lance".to_string()),
+        schema: Some("generic".to_string()),
+        table: "t".to_string(),
+        version: 2,
+    });
+    assert_eq!(
+        engine.prepare(&conflicting).await.err().unwrap().code,
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_lists_without_opening_every_dataset() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+
+    // The registered table whose dataset is missing does not break listing.
+    let prepared = engine.prepare(&request("SHOW TABLES")).await.unwrap();
+    assert_eq!(prepared.kind(), StatementKind::ShowTables);
+    assert!(prepared.bindings().is_empty());
+    let tables = common::rendered_rows(&collect(&prepared).await.unwrap());
+    for expected in [
+        "lance|generic|t|BASE TABLE",
+        "lance|generic|dim|BASE TABLE",
+        "lance|rollout|Exp-1|BASE TABLE",
+        "lance|rollout|missing|BASE TABLE",
+        "lance|information_schema|columns|VIEW",
+    ] {
+        assert!(
+            tables.contains(&expected.to_string()),
+            "{expected} in {tables:?}"
+        );
+    }
+
+    let prepared = engine
+        .prepare(&request("SHOW COLUMNS FROM t"))
+        .await
+        .unwrap();
+    assert_eq!(prepared.kind(), StatementKind::ShowColumns);
+    let columns = common::rendered_rows(&collect(&prepared).await.unwrap());
+    assert_eq!(
+        columns.len(),
+        common::schema().fields().len(),
+        "{columns:?}"
+    );
+    assert!(columns
+        .iter()
+        .all(|row| row.starts_with("lance|generic|t|")));
+    assert_eq!(prepared.bindings().len(), 1);
+
+    let describe = rows(&engine, "DESCRIBE lance.rollout.\"Exp-1\"").await;
+    assert_eq!(describe.len(), common::schema().fields().len());
+    assert!(
+        describe[5].starts_with("Mixed Case|Utf8|NO"),
+        "{describe:?}"
+    );
+
+    // information_schema.columns needs every table's schema: a broken
+    // registration fails it explicitly...
+    let error = failure(
+        &engine,
+        &request("SELECT * FROM information_schema.columns"),
+    )
+    .await;
+    assert_eq!(
+        error.code,
+        ErrorCode::SourceUnavailable,
+        "{}",
+        error.message
+    );
+    // ...and without one it lists every column.
+    let healthy = fixture.engine_with(EngineConfig::default(), false);
+    let columns = rows(
+        &healthy,
+        "SELECT table_schema, table_name, count(*) FROM information_schema.columns \
+         GROUP BY table_schema, table_name ORDER BY table_schema, table_name",
+    )
+    .await;
+    assert_eq!(
+        columns,
+        vec!["generic|dim|3", "generic|t|7", "rollout|Exp-1|7"]
+    );
+    // Binding is bounded per query.
+    let bounded = fixture.engine_with(
+        EngineConfig {
+            max_tables_per_query: 2,
+            ..Default::default()
+        },
+        false,
+    );
+    let error = failure(
+        &bounded,
+        &request("SELECT * FROM information_schema.columns"),
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::TooManyTables, "{}", error.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_and_explain_analyze() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+
+    let prepared = engine
+        .prepare(&request(
+            "EXPLAIN SELECT k, count(*) FROM t WHERE k < 5 GROUP BY k",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prepared.kind(), StatementKind::Explain);
+    let text = common::rendered_rows(&collect(&prepared).await.unwrap()).join("\n");
+    assert!(
+        text.contains("LanceScanExec: table=lance.generic.t"),
+        "{text}"
+    );
+    assert!(text.contains("filter=k < Int32(5)"), "{text}");
+
+    let prepared = engine
+        .prepare(&request(
+            "EXPLAIN ANALYZE SELECT count(*) FROM t WHERE k = 3",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prepared.kind(), StatementKind::ExplainAnalyze);
+    assert_eq!(prepared.estimate().scans, 1);
+    let text = common::rendered_rows(&collect(&prepared).await.unwrap()).join("\n");
+    assert!(text.contains("LanceScanExec"), "{text}");
+    assert!(text.contains("fragments_scanned="), "{text}");
+    assert!(text.contains("output_rows="), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_one_read_only_statement_is_accepted() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    for sql in [
+        "INSERT INTO t (id) VALUES (1)",
+        "UPDATE t SET k = 1",
+        "DELETE FROM t",
+        "CREATE TABLE x AS SELECT 1",
+        "CREATE VIEW v AS SELECT 1",
+        "CREATE EXTERNAL TABLE x STORED AS CSV LOCATION '/tmp/x.csv'",
+        "DROP TABLE t",
+        "COPY t TO '/tmp/out.parquet'",
+        "COPY (SELECT 1) TO '/tmp/out.csv'",
+        "SET datafusion.execution.batch_size = 1",
+        "RESET datafusion.execution.batch_size",
+        "START TRANSACTION",
+        "COMMIT",
+        "PREPARE p AS SELECT 1",
+        "EXECUTE p",
+        "SELECT * INTO x FROM t",
+        "EXPLAIN INSERT INTO t (id) VALUES (1)",
+        "EXPLAIN ANALYZE CREATE TABLE x AS SELECT 1",
+        "SELECT 1; SELECT 2",
+    ] {
+        let error = engine
+            .prepare(&request(sql))
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("{sql} was accepted");
+            });
+        assert_eq!(
+            error.code,
+            ErrorCode::StatementNotAllowed,
+            "{sql}: {}",
+            error.message
+        );
+    }
+    for sql in ["", "  ;  "] {
+        let error = engine.prepare(&request(sql)).await.err().unwrap();
+        assert_eq!(
+            error.code,
+            ErrorCode::InvalidSql,
+            "{sql:?}: {}",
+            error.message
+        );
+    }
+    // A trailing semicolon is still one statement.
+    assert_eq!(rows(&engine, "SELECT 1;").await, vec!["1"]);
+    // Grouping extensions, QUALIFY, DISTINCT ON and pipe syntax keep their
+    // DataFusion semantics.
+    assert_eq!(
+        rows(&engine, "SELECT id FROM t GROUP BY ROLLUP(id)")
+            .await
+            .len(),
+        1233
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT id FROM t QUALIFY row_number() OVER (ORDER BY id) = 1"
+        )
+        .await,
+        vec!["1"]
+    );
+    assert_eq!(
+        rows(&engine, "SELECT DISTINCT ON (k) id FROM t ORDER BY k, id")
+            .await
+            .len(),
+        51
+    );
+    assert_eq!(
+        rows(&engine, "SELECT id FROM t |> ORDER BY id |> LIMIT 1").await,
+        vec!["1"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn errors_are_classified() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    for (sql, code) in [
+        ("SELECT * FROM no_such_table", ErrorCode::InvalidSql),
+        ("SELECT * FROM lance.nope.t", ErrorCode::InvalidSql),
+        ("SELECT * FROM lance.rollout.exp_1", ErrorCode::InvalidSql),
+        ("SELECT no_such_column FROM t", ErrorCode::InvalidSql),
+        ("SELECT no_such_function(k) FROM t", ErrorCode::InvalidSql),
+        ("SELEC 1", ErrorCode::InvalidSql),
+        ("SELECT * FROM lance.rollout.Exp-1", ErrorCode::InvalidSql),
+        ("SELECT k FROM t WHERE k = $1", ErrorCode::InvalidRequest),
+        (
+            "SELECT * FROM lance.rollout.missing",
+            ErrorCode::SourceUnavailable,
+        ),
+        ("SELECT * FROM t FOR UPDATE", ErrorCode::UnsupportedSql),
+        // Clauses DataFusion would silently ignore are rejected.
+        (
+            "SELECT * FROM t TABLESAMPLE SYSTEM (10)",
+            ErrorCode::UnsupportedSql,
+        ),
+        (
+            "SELECT k FROM t GROUP BY k WITH ROLLUP",
+            ErrorCode::UnsupportedSql,
+        ),
+        (
+            "SELECT * FROM t SETTINGS max_threads = 1",
+            ErrorCode::UnsupportedSql,
+        ),
+        ("SELECT * FROM t WITH (NOLOCK)", ErrorCode::UnsupportedSql),
+        ("SELECT * FROM t PREWHERE k = 1", ErrorCode::UnsupportedSql),
+        (
+            "EXPLAIN SELECT * FROM (SELECT * FROM t) TABLESAMPLE SYSTEM (1)",
+            ErrorCode::UnsupportedSql,
+        ),
+        (
+            "SELECT k FROM t ORDER BY k FETCH FIRST 3 ROWS WITH TIES",
+            ErrorCode::UnsupportedSql,
+        ),
+        (
+            "SELECT * FROM dim PIVOT (sum(weight) FOR k IN (1, 2))",
+            ErrorCode::UnsupportedSql,
+        ),
+    ] {
+        let error = failure(&engine, &request(sql)).await;
+        assert_eq!(error.code, code, "{sql}: {}", error.message);
+    }
+    let mut unknown_schema = request("SELECT 1");
+    unknown_schema.default_schema = Some("nope".to_string());
+    assert_eq!(
+        engine.prepare(&unknown_schema).await.err().unwrap().code,
+        ErrorCode::InvalidRequest
+    );
+    let mut unknown_catalog = request("SELECT 1");
+    unknown_catalog.default_catalog = Some("datafusion".to_string());
+    assert_eq!(
+        engine.prepare(&unknown_catalog).await.err().unwrap().code,
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_parameters_bind_before_planning() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    let with = |sql: &str, params: serde_json::Value| QueryRequest {
+        params: Some(serde_json::from_value::<QueryParams>(params).unwrap()),
+        ..request(sql)
+    };
+    let count = |rows: Vec<RecordBatch>| common::rendered_rows(&rows);
+
+    let expected = rows(&engine, "SELECT count(*) FROM t WHERE k = 7").await;
+    let positional = with(
+        "SELECT count(*) FROM t WHERE k = $1",
+        json!([{"type": "INT", "value": 7}]),
+    );
+    assert_eq!(count(run(&engine, &positional).await.unwrap()), expected);
+    // The bound literal reaches the scan as an exact filter.
+    let prepared = engine.prepare(&positional).await.unwrap();
+    let filter = {
+        let mut filter = None;
+        prepared
+            .physical_plan()
+            .apply(|node| {
+                if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+                    filter = scan.spec().filter.clone();
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        filter.expect("pushed filter")
+    };
+    assert_eq!(filter.to_string(), "k = Int32(7)");
+
+    let expected = rows(
+        &engine,
+        "SELECT count(*) FROM t WHERE v BETWEEN 10.5 AND 400 AND s = 's3' AND d < DATE '2019-06-01'",
+    )
+    .await;
+    let named = with(
+        "SELECT count(*) FROM t WHERE v BETWEEN $low AND $high AND s = $s AND d < $day",
+        json!({
+            "low": {"type": "DOUBLE", "value": 10.5},
+            "high": {"type": "BIGINT", "value": "400"},
+            "s": {"type": "VARCHAR", "value": "s3"},
+            "day": {"type": "DATE", "value": "2019-06-01"}
+        }),
+    );
+    assert_eq!(count(run(&engine, &named).await.unwrap()), expected);
+
+    let big = with(
+        "SELECT $1 + 0",
+        json!([{"type": "BIGINT", "value": "9007199254740993"}]),
+    );
+    assert_eq!(
+        count(run(&engine, &big).await.unwrap()),
+        vec!["9007199254740993"]
+    );
+
+    let bad = with(
+        "SELECT count(*) FROM t WHERE k = $1",
+        json!([{"type": "INT", "value": "seven"}]),
+    );
+    let error = engine.prepare(&bad).await.err().unwrap();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_session_time_zone_is_configured() {
+    let fixture = Fixture::new().await;
+    let utc = fixture.engine();
+    assert_eq!(
+        rows(&utc, "SELECT arrow_typeof(now())").await,
+        vec![r#"Timestamp(ns, "+00:00")"#]
+    );
+    let shifted = fixture.engine_with(
+        EngineConfig {
+            time_zone: "+08:00".to_string(),
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(
+        rows(&shifted, "SELECT arrow_typeof(now())").await,
+        vec![r#"Timestamp(ns, "+08:00")"#]
+    );
+}

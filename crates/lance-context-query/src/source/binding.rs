@@ -105,6 +105,11 @@ impl BoundDataset {
 pub trait DatasetOpener: fmt::Debug + Send + Sync {
     /// Open `reference` for the table named `table` (used in errors).
     async fn open(&self, table: &str, reference: &VersionRef) -> Result<Arc<Dataset>>;
+
+    /// Bind `table`, stored at `uri`, to `version`, or to the latest committed
+    /// version when `version` is `None`. The manifest is always read from
+    /// storage, so a binding never comes from a stale cache entry.
+    async fn bind(&self, table: &str, uri: &str, version: Option<u64>) -> Result<BoundDataset>;
 }
 
 /// Bounds for [`LanceDatasetOpener`]'s caches.
@@ -183,10 +188,11 @@ impl LanceDatasetOpener {
             .await;
     }
 
-    async fn load(&self, reference: &VersionRef) -> lance::Result<Arc<Dataset>> {
-        let mut builder = DatasetBuilder::from_uri(&reference.uri)
-            .with_version(reference.version)
-            .with_session(Arc::clone(&self.session));
+    async fn load(&self, uri: &str, version: Option<u64>) -> lance::Result<Arc<Dataset>> {
+        let mut builder = DatasetBuilder::from_uri(uri).with_session(Arc::clone(&self.session));
+        if let Some(version) = version {
+            builder = builder.with_version(version);
+        }
         if let Some(options) = &self.storage_options {
             builder = builder.with_storage_options(options.clone());
         }
@@ -200,7 +206,10 @@ impl DatasetOpener for LanceDatasetOpener {
         let key = (reference.uri.clone(), reference.version);
         let dataset = self
             .cache
-            .try_get_with(key.clone(), self.load(reference))
+            .try_get_with(
+                key.clone(),
+                self.load(&reference.uri, Some(reference.version)),
+            )
             .await
             .map_err(|error| {
                 SourceError::VersionUnavailable {
@@ -217,5 +226,30 @@ impl DatasetOpener for LanceDatasetOpener {
             return Err(error);
         }
         Ok(dataset)
+    }
+
+    async fn bind(&self, table: &str, uri: &str, version: Option<u64>) -> Result<BoundDataset> {
+        let dataset = self.load(uri, version).await.map_err(|error| {
+            let reason = error.to_string();
+            match version {
+                Some(version) => SourceError::VersionUnavailable {
+                    table: table.to_string(),
+                    uri: uri.to_string(),
+                    version,
+                    reason,
+                },
+                None => SourceError::DatasetUnavailable {
+                    table: table.to_string(),
+                    uri: uri.to_string(),
+                    reason,
+                },
+            }
+            .into_datafusion()
+        })?;
+        let bound = BoundDataset::new(uri, Arc::clone(&dataset));
+        // Replace any cached handle for this version number: the fresh
+        // manifest is authoritative.
+        self.remember(&bound.reference, dataset).await;
+        Ok(bound)
     }
 }
