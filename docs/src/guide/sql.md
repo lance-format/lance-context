@@ -106,8 +106,11 @@ coordinates its tasks across the ready members, and holds its results.
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
 | `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
 | `SQL_SINGLE_MAX_ESTIMATED_SECONDS` | `600` | `auto` runs a query on its owner alone when its estimated time on one reference node is below this. |
-| `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | Above this, a query would suit staged execution (`scales`); `auto` does not select staged execution yet, so such queries stream, and the routing reason says so. |
-| `SQL_REFERENCE_SCAN_BYTES_PER_SECOND` / `SQL_REFERENCE_ROWS_PER_SECOND` | 1 GiB/s / 100 M rows/s | Throughput of the reference node the estimates assume: stored bytes scanned, and rows through each join, aggregation, sort or window. |
+| `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | At or above this, a query is a staged-execution (`scales`) candidate; below it (and at or above the single threshold), a streaming candidate. |
+| `SQL_AUTO_SCALES` | `false` | Whether `auto` runs `scales` candidates in `scales` mode (three-way routing). Otherwise they stream, and the routing reason says so. |
+| `SQL_ROUTING_UNCERTAINTY` | `expected` | Which end of an estimate's plausible range `auto` compares with the thresholds, the memory pool and the deadline: `expected`, `low` or `high`. |
+| `SQL_COST_PROFILE` | unset | A JSON file describing the reference node: `cores`, throughputs (`scan_bytes_per_second`, `operator_rows_per_second`, `spill_bytes_per_second`, `network_bytes_per_second`, `storage_bytes_per_second`, `output_bytes_per_second`), stage overheads (`streaming_stage_seconds`, `scales_stage_seconds`) and operator `weights`. Fields it leaves out keep their defaults. |
+| `SQL_REFERENCE_SCAN_BYTES_PER_SECOND` / `SQL_REFERENCE_ROWS_PER_SECOND` | 1 GiB/s / 100 M rows/s | Throughputs of the reference node: stored bytes scanned, and rows probing a hash join (the unit of operator work). They override `SQL_COST_PROFILE`. |
 | `SQL_SCALES_STORAGE` | unset | Intermediate storage of staged (`scales`) execution: an object store URI (`s3://bucket/prefix`, ...) or a directory every member reads and writes, the same on every member, opened with the member's storage credentials from its environment. Unset: `scales` is unavailable on this node. |
 | `SQL_SCALES_COMPRESSION` | `lz4` | Compression of intermediate outputs: `lz4`, `zstd` or `none`. |
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
@@ -128,13 +131,65 @@ not ready, and new queries place no tasks on it until it answers again.
 activity (running, admitted and rejected tasks, refused calls).
 
 **Routing.** `auto` estimates how long a query would take on one reference
-node from its scanned bytes and rows and its joins, aggregations, sorts and
-windows. It runs the query on its owner alone when the estimate is below
-`SQL_SINGLE_MAX_ESTIMATED_SECONDS`, when fewer than two members are ready, or
-for metadata statements, and otherwise streams it across the ready members.
-`streaming` always distributes (on a node with a pool). The response's
-`execution` reports the decision, its reason, the estimate and, for streaming,
-the stages and their task counts.
+node, described by the defaults below or by `SQL_COST_PROFILE`: 16 cores,
+1 GiB/s of stored bytes scanned and decoded, 100 M hash-join probe rows per
+second, 512 MiB/s of spill, 1 GiB/s of network per node, 512 MiB/s of
+intermediate storage per node, 128 MiB/s of results encoded for the client,
+and 0.05 s (streaming) or 0.5 s (staged) per distributed stage. The estimate
+walks the final physical plan with the row estimates of
+[join planning](#join-planning) and adds:
+
+- **scan**: stored bytes of the scanned columns;
+- **compute**: rows through every operator, weighted per operator (filters
+  0.1, computed projections 0.05, hash builds 1.5, probes 1, join output 0.3,
+  grouped aggregation 1, aggregation without grouping 0.2, sorts 0.1 per row
+  and doubling, top-k 0.2, windows 1, hash repartitioning 0.2), on as many
+  cores as the operator has partitions;
+- **serial** work on one core: single-partition operators, a hash table
+  collected into one partition, merging sorted partitions;
+- **spill**: aggregation and sort state beyond the node's memory pool, written
+  and read back once;
+- **output**: the result's bytes.
+
+The parts are added, not overlapped, so the estimate leans long when scans and
+compute overlap. Queueing is not included. Every row estimate has a plausible
+range, and the estimate is reported with its range: every row estimate at the
+low, or the high, end of its own range. The query's memory is estimated too:
+hash join build sides (twice their size while they are concatenated) and
+window buffers cannot spill; aggregation and sort state can.
+
+Below `SQL_SINGLE_MAX_ESTIMATED_SECONDS` the query is a `single` candidate,
+below `SQL_STREAMING_MAX_ESTIMATED_SECONDS` a `streaming` candidate, and
+otherwise a `scales` candidate, which runs in `scales` mode only with
+`SQL_AUTO_SCALES` on. `SQL_ROUTING_UNCERTAINTY` picks the end of the range
+compared with the thresholds; when the range spans a threshold the reason
+says so. Each mode the node can run is then weighed for the query, with the
+work and state divided among the ready members for distributed modes (other
+members are assumed to have this node's memory pool and spill space),
+exchanges over the network (streaming) or through intermediate storage
+(staged), and the per-stage overheads:
+
+- A mode is infeasible when it needs more state that cannot spill per member
+  than the memory pool holds, more spill than the spill space left (or any
+  spill with spilling disabled), or, for distributed modes, fewer than two
+  ready members. An infeasible candidate gives way to the next feasible mode
+  (`single` to `streaming`, then `scales`; `streaming` to `scales`, then
+  `single`; `scales` to `streaming`, then `single`), and `scales` only with
+  `SQL_AUTO_SCALES` on.
+- When the selected mode is estimated to take longer than the time left before
+  the deadline and another feasible mode is not, the query runs in the fastest
+  such mode. The deadline itself never changes.
+
+The query runs on its owner alone without a pool, when fewer than two members
+are ready, and for metadata statements. A query whose scans do not all know
+their stored size and rows is not estimated: `auto` uses the fallback mode,
+`single`. An explicitly requested mode is never replaced; when the estimates
+expect it to run out of memory or spill space, or to pass its deadline, the
+decision carries warnings instead. `streaming` always distributes (on a node
+with a pool). The response's `execution` reports the decision: its reason,
+the estimate with its range, breakdown and memory, every candidate with its
+estimate and feasibility, warnings and, for distributed modes, the stages and
+their task counts.
 
 **Staged execution.** `scales` plans a query exactly as `streaming` does (the
 same stages, tasks and scan assignments) but runs the stages one after
@@ -173,13 +228,14 @@ and every member removes those older than `SQL_SCALES_RETENTION_SECONDS`
 that a stopped owner left behind. Stages run to completion before the next
 starts, so a staged query is slower than a streaming one, in exchange for
 surviving the loss of a member, a failed task or lost intermediate outputs.
-`auto` never selects `scales` yet.
+`auto` selects `scales` only with `SQL_AUTO_SCALES` on.
 
 **EXPLAIN.** `EXPLAIN` reads no data and runs on the node that receives it,
 but it is routed as the statement it explains would be (with the request's
 `execution` mode), and its `execution` and `estimate` are that statement's.
-Its output ends with a `routing` row (mode, reason, estimate and, for
-streaming, the stages and their tasks) and, when the statement would be
+Its output ends with a `routing` row (mode, reason, the estimate with its
+range, breakdown, state and basis, the candidates, warnings and, for
+distributed modes, the stages and their tasks) and, when the statement would be
 distributed, a `distributed_plan` row showing each stage, its tasks and the
 fragments each task scans (for `scales`, under a `ScalesExec` line with the
 intermediate storage). `EXPLAIN ANALYZE` runs the statement in the chosen
@@ -258,7 +314,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `sql` | The statement. |
 | `parameters` | Typed values for `$1, $2, ...` (an array) or `$name` (an object), each `{"type": ..., "value": ...}`. Types are SQL names (`BIGINT`, `DOUBLE`, `VARCHAR`, `DATE`, `TIMESTAMP`, `DECIMAL(p, s)`, `BOOLEAN`, `BYTEA`) or the Arrow type names results report. Values convert exactly or fail: 64-bit integers may be strings, decimals and temporal values are strings, binary values are base64, `null` is a typed NULL. |
 | `format` | `json` (default) or `ndjson`: the results format when the results request does not choose. |
-| `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#query-pools)); `auto` chooses between `single` and `streaming`. A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements) fails with `unsupported_mode`; it is never replaced by another mode. |
+| `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#query-pools)); `auto` chooses one of them ([routing](#query-pools)). A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements) fails with `unsupported_mode`; it is never replaced by another mode. |
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
 | `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |
@@ -272,9 +328,20 @@ The response describes the query:
   "results": "pending",
   "statement": "query",
   "execution": {"requested": "auto", "mode": "single",
-                "reason": "auto: estimated 0.000 s on one node, below the 600 s single threshold",
-                "estimate": {"single_node_seconds": 1.55e-5, "scan_bytes": 5938, "scan_rows": 500,
-                             "heavy_operators": 2, "basis": "..."}},
+                "reason": "auto: no query pool is configured, so the query runs locally",
+                "estimate": {"single_node_seconds": 0.0012, "low_seconds": 0.0009,
+                             "high_seconds": 0.0019,
+                             "breakdown": {"scan": 5.5e-6, "compute": 0.0011, "serial": 0.0001,
+                                           "spill": 0.0, "exchange": 0.0, "stages": 0.0,
+                                           "output": 2.1e-6},
+                             "memory": {"required_bytes": 0.0, "peak_bytes": 3584.0,
+                                        "spill_bytes": 0.0},
+                             "output_rows": 40.0, "exchange_bytes": 9000.0, "exchanges": 1,
+                             "scan_bytes": 5938, "scan_rows": 500, "heavy_operators": 2,
+                             "basis": "..."},
+                "candidates": [{"mode": "single", "workers": 1, "seconds": 0.0012,
+                                "low_seconds": 0.0009, "high_seconds": 0.0019,
+                                "required_bytes": 0.0, "spill_bytes": 0.0}]},
   "schema": {"fields": [{"name": "category", "type": "Utf8", "nullable": true, "encoding": "string"},
                         {"name": "n", "type": "Int64", "nullable": false, "encoding": "int-string"}]},
   "bindings": [{"catalog": "lance", "schema": "generic", "table": "events", "version": 3, "pinned": false}],

@@ -5,15 +5,23 @@
 //! that selects one of the backends; an explicitly requested mode is never
 //! silently replaced by another one.
 //!
-//! The auto policy compares the estimated single-node execution time on a
-//! documented reference node with configurable thresholds: below
-//! `single_max_estimated_seconds` (600 s by default) the query runs locally,
-//! otherwise it is distributed with streaming exchanges. The thresholds are
-//! starting heuristics to calibrate, not measured crossover points. A third
-//! threshold (`streaming_max_estimated_seconds`, 3600 s) will make auto
-//! select staged `scales` execution once that mode is validated at scale;
-//! until then auto uses streaming above it and says so, and `scales` runs
-//! only when a request asks for it.
+//! The auto policy estimates the query's execution time on one documented
+//! reference node with the cost model of [`crate::cost::model`] (scans,
+//! operator work on estimated rows, serial work, spill and output) and
+//! compares it with configurable thresholds: below
+//! `single_max_estimated_seconds` (600 s by default) the query is a
+//! `single` candidate, below `streaming_max_estimated_seconds` (3600 s) a
+//! `streaming` candidate, and otherwise a `scales` candidate, which auto
+//! runs in `scales` mode only when `auto_scales` is on (it streams
+//! otherwise, and says so). The thresholds are starting heuristics to
+//! calibrate, not measured crossover points. A candidate this node cannot
+//! run (too few ready members, more state that cannot spill than the
+//! memory pool holds, more spill than the spill space left) gives way to
+//! the next feasible mode, and a mode estimated to finish before the
+//! deadline is preferred to one that is not. Every estimate has a plausible
+//! range; `uncertainty` says which end of it auto routes on. Decisions
+//! report the estimates, every candidate with its feasibility, the reasons
+//! and warnings.
 
 use std::fmt;
 use std::sync::Arc;
@@ -26,7 +34,9 @@ use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
 use super::handle::{ExecutionCounters, StageStats};
 use super::streaming::{self, TaskPlacements};
-use crate::engine::{PreparedQuery, WorkEstimate};
+pub use crate::cost::ReferenceBudget;
+use crate::cost::{Basis, Execution, MemoryEstimate, ModeCost, PlanCost, TimeBreakdown};
+use crate::engine::PreparedQuery;
 use crate::error::{ErrorCode, QueryError};
 use crate::scales::ScalesProgress;
 use crate::sql::StatementKind;
@@ -238,27 +248,53 @@ impl ExecutionBackend for SingleBackend {
     }
 }
 
-/// Throughputs of the reference node that single-node estimates are
-/// expressed on. Starting values to calibrate from measured executions.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct ReferenceBudget {
-    /// What the numbers describe.
-    pub description: String,
-    /// Stored (encoded) Lance bytes per second one node reads and decodes.
-    pub scan_bytes_per_second: f64,
-    /// Rows per second one node passes through one join, aggregation, sort
-    /// or window operator.
-    pub operator_rows_per_second: f64,
+/// Which end of an uncertain estimate `auto` routes on.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UncertaintyPolicy {
+    /// The expected value.
+    #[default]
+    Expected,
+    /// The low end of the plausible range: a query moves to a costlier mode
+    /// only when even its best case needs it.
+    Low,
+    /// The high end: a query moves to the mode its worst case needs.
+    High,
 }
 
-impl Default for ReferenceBudget {
-    fn default() -> Self {
-        Self {
-            description: "one node with 16 vCPUs and 64 GiB of memory reading same-region \
-                          object storage"
-                .to_string(),
-            scan_bytes_per_second: 1024.0 * 1024.0 * 1024.0,
-            operator_rows_per_second: 100_000_000.0,
+impl UncertaintyPolicy {
+    fn pick(self, expected: f64, low: f64, high: f64) -> f64 {
+        match self {
+            Self::Expected => expected,
+            Self::Low => low,
+            Self::High => high,
+        }
+    }
+}
+
+impl fmt::Display for UncertaintyPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Expected => "expected",
+            Self::Low => "low",
+            Self::High => "high",
+        })
+    }
+}
+
+impl std::str::FromStr for UncertaintyPolicy {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "expected" => Ok(Self::Expected),
+            "low" => Ok(Self::Low),
+            "high" => Ok(Self::High),
+            other => Err(format!(
+                "unknown uncertainty policy {other:?}: expected, low or high"
+            )),
         }
     }
 }
@@ -270,10 +306,17 @@ pub struct RoutingPolicy {
     /// in `single` mode.
     pub single_max_estimated_seconds: f64,
     /// Queries estimated at or above this many seconds are `scales`
-    /// candidates; auto uses streaming for them until scales is enabled.
+    /// candidates; below it (and at or above the single threshold),
+    /// `streaming` candidates.
     pub streaming_max_estimated_seconds: f64,
     /// The backend auto selects when the estimate is unknown.
     pub unknown_estimate: Backend,
+    /// Whether auto runs `scales` candidates in `scales` mode (three-way
+    /// routing). Otherwise they stream, and the decision says so.
+    pub auto_scales: bool,
+    /// Which end of an uncertain estimate auto compares with the thresholds,
+    /// the memory pool and the deadline.
+    pub uncertainty: UncertaintyPolicy,
     pub reference: ReferenceBudget,
 }
 
@@ -283,6 +326,8 @@ impl Default for RoutingPolicy {
             single_max_estimated_seconds: 600.0,
             streaming_max_estimated_seconds: 3600.0,
             unknown_estimate: Backend::Single,
+            auto_scales: false,
+            uncertainty: UncertaintyPolicy::Expected,
             reference: ReferenceBudget::default(),
         }
     }
@@ -300,77 +345,70 @@ impl RoutingPolicy {
                  streaming threshold",
             ));
         }
-        if !(finite_positive(self.reference.scan_bytes_per_second)
-            && finite_positive(self.reference.operator_rows_per_second))
-        {
-            return Err(QueryError::invalid_request(
-                "reference throughputs must be positive",
-            ));
+        if let Some(problem) = self.reference.invalid() {
+            return Err(QueryError::invalid_request(problem));
         }
-        if self.unknown_estimate == Backend::Scales {
+        if self.unknown_estimate == Backend::Scales && !self.auto_scales {
             return Err(QueryError::invalid_request(
-                "scales cannot be the fallback for unknown estimates yet",
+                "scales can be the fallback for unknown estimates only when auto selects scales",
             ));
         }
         Ok(())
     }
 }
 
-/// The single-node work estimate behind a routing decision.
+/// The estimates behind a routing decision.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct RoutingEstimate {
-    /// Estimated execution seconds on the reference node; absent when the
-    /// inputs are unknown.
+    /// Expected execution seconds on one reference node; absent when a
+    /// scan's size is unknown.
     pub single_node_seconds: Option<f64>,
+    /// The plausible range of `single_node_seconds`: with every row
+    /// estimate at the low, or the high, end of its own range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high_seconds: Option<f64>,
+    /// Where the expected single-node seconds go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<TimeBreakdown>,
+    /// The state a single-node execution holds at its peak (expected).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryEstimate>,
+    /// Rows the query is estimated to return.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_rows: Option<f64>,
+    /// Bytes the plan's hash repartitions move (expected), which
+    /// distributed modes exchange between members, and how many there are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange_bytes: Option<f64>,
+    pub exchanges: usize,
     /// Stored bytes and rows the scans read.
     pub scan_bytes: Option<u64>,
     pub scan_rows: Option<u64>,
     /// Joins, aggregations, sorts and windows in the plan.
     pub heavy_operators: usize,
-    /// What the estimate does not cover.
+    /// What the estimate covers, and the heuristics it rests on.
     pub basis: String,
 }
 
-impl RoutingEstimate {
-    /// Estimate a physical plan: scan time from stored bytes, plus every
-    /// heavy operator processing every scanned row. Filter selectivity, join
-    /// fan-out and spilling are not modelled yet; the scanned rows bound the
-    /// rows most operators see.
-    pub fn of(
-        plan: &Arc<dyn ExecutionPlan>,
-        work: &WorkEstimate,
-        reference: &ReferenceBudget,
-    ) -> Self {
-        let mut heavy_operators = 0;
-        let _ = plan.apply(|node| {
-            let name = node.name();
-            if name.contains("Join")
-                || name == "AggregateExec"
-                || name == "SortExec"
-                || name.contains("WindowAggExec")
-            {
-                heavy_operators += 1;
-            }
-            Ok(TreeNodeRecursion::Continue)
-        });
-        let single_node_seconds = match (work.bytes, work.rows) {
-            (Some(bytes), Some(rows)) => Some(
-                bytes as f64 / reference.scan_bytes_per_second
-                    + (rows as f64 * heavy_operators as f64) / reference.operator_rows_per_second,
-            ),
-            _ => None,
-        };
-        Self {
-            single_node_seconds,
-            scan_bytes: work.bytes,
-            scan_rows: work.rows,
-            heavy_operators,
-            basis: "stored scan bytes plus scanned rows through each join, aggregation, sort \
-                    and window on the reference node; filter selectivity, join fan-out and \
-                    spilling are not modelled"
-                .to_string(),
-        }
-    }
+/// One mode a query could run in, as routing weighed it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Candidate {
+    pub mode: Backend,
+    /// Pool members the estimate spreads the query over.
+    pub workers: usize,
+    /// Expected seconds in this mode, and their plausible range.
+    pub seconds: f64,
+    pub low_seconds: f64,
+    pub high_seconds: f64,
+    /// Bytes per member that cannot spill, and bytes per member that
+    /// spill, at the end of the range the policy routes on.
+    pub required_bytes: f64,
+    pub spill_bytes: f64,
+    /// Why the mode cannot run the query here; absent when it can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub infeasible: Option<String>,
 }
 
 /// Which mode a query runs in, and why.
@@ -383,6 +421,13 @@ pub struct RoutingDecision {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimate: Option<RoutingEstimate>,
+    /// The modes this node could run the query in, with their estimates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
+    /// What the estimates expect to go wrong in the selected mode: running
+    /// out of memory or spill space, or passing the deadline.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// The distributed plan's shape, for distributed backends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distribution: Option<DistributionInfo>,
@@ -397,33 +442,50 @@ pub struct Capacity {
     pub scales: bool,
     /// Pool members, this node included, ready to run tasks.
     pub ready_workers: usize,
+    /// This node's query memory pool, when it is bounded. Pool members are
+    /// assumed to have the same.
+    pub memory_pool_bytes: Option<u64>,
+    /// Bytes this node may still spill (0 when spilling is disabled), when
+    /// that is bounded. Pool members are assumed to have the same.
+    pub spill_bytes: Option<u64>,
 }
 
-/// Decide where a prepared query runs.
+/// Decide where a prepared query runs. `remaining` is the time left before
+/// the query's deadline.
 pub fn route(
     requested: ExecutionMode,
     prepared: &PreparedQuery,
     capacity: Capacity,
     policy: &RoutingPolicy,
+    remaining: Option<Duration>,
 ) -> Result<RoutingDecision, QueryError> {
     // EXPLAIN reports the decision the statement it explains would get.
     if let Some(explained) = prepared.explained() {
-        return route(requested, explained, capacity, policy);
+        return route(requested, explained, capacity, policy, remaining);
     }
-    let estimate = match prepared.kind() {
-        StatementKind::Query | StatementKind::ExplainAnalyze => Some(RoutingEstimate::of(
-            prepared.physical_plan(),
-            &prepared.estimate(),
-            &policy.reference,
-        )),
+    let costed = match prepared.kind() {
+        StatementKind::Query | StatementKind::ExplainAnalyze => {
+            Some(Costed::new(prepared, &capacity, policy))
+        }
         _ => None,
     };
-    let decision = |mode, reason: String| RoutingDecision {
-        requested,
-        mode,
-        reason,
-        estimate: estimate.clone(),
-        distribution: None,
+    let decision = |mode, reason: String| {
+        let mut decision = RoutingDecision {
+            requested,
+            mode,
+            reason,
+            estimate: costed.as_ref().map(|costed| costed.estimate.clone()),
+            candidates: costed
+                .as_ref()
+                .map(|costed| costed.candidates.clone())
+                .unwrap_or_default(),
+            warnings: Vec::new(),
+            distribution: None,
+        };
+        if let Some(costed) = &costed {
+            decision.warnings = costed.warnings(mode, policy, remaining);
+        }
+        decision
     };
     match requested {
         ExecutionMode::Single => Ok(decision(
@@ -434,7 +496,7 @@ pub fn route(
             ErrorCode::UnsupportedMode,
             "streaming execution is not available: this node has no query pool configured",
         )),
-        ExecutionMode::Streaming if estimate.is_none() => Err(QueryError::new(
+        ExecutionMode::Streaming if costed.is_none() => Err(QueryError::new(
             ErrorCode::UnsupportedMode,
             "streaming execution applies to queries and EXPLAIN ANALYZE, not metadata \
              statements",
@@ -448,7 +510,7 @@ pub fn route(
             "scales execution is not available: this node has no query pool with intermediate \
              storage configured",
         )),
-        ExecutionMode::Scales if estimate.is_none() => Err(QueryError::new(
+        ExecutionMode::Scales if costed.is_none() => Err(QueryError::new(
             ErrorCode::UnsupportedMode,
             "scales execution applies to queries and EXPLAIN ANALYZE, not metadata statements",
         )),
@@ -457,7 +519,7 @@ pub fn route(
             "scales execution was requested".to_string(),
         )),
         ExecutionMode::Auto => {
-            let Some(found) = &estimate else {
+            let Some(costed) = &costed else {
                 return Ok(decision(
                     Backend::Single,
                     "auto: metadata statements run locally".to_string(),
@@ -478,39 +540,673 @@ pub fn route(
                     ),
                 ));
             }
-            let Some(seconds) = found.single_node_seconds else {
+            let Some(expected) = costed.estimate.single_node_seconds else {
                 return Ok(decision(
                     policy.unknown_estimate,
                     format!(
-                        "auto: the single-node estimate is unknown (scan sizes or row counts \
-                         are missing), so the configured fallback {} is used",
+                        "auto: the single-node estimate is unknown (a scan's stored size or row \
+                         count is missing), so the configured fallback {} is used",
                         policy.unknown_estimate
                     ),
                 ));
             };
-            if seconds < policy.single_max_estimated_seconds {
-                return Ok(decision(
-                    Backend::Single,
-                    format!(
-                        "auto: estimated {seconds:.3} s on one node, below the {} s single \
-                         threshold",
-                        policy.single_max_estimated_seconds
-                    ),
-                ));
-            }
-            let mut reason = format!(
-                "auto: estimated {seconds:.3} s on one node, at or above the {} s single \
-                 threshold",
-                policy.single_max_estimated_seconds
-            );
-            if seconds >= policy.streaming_max_estimated_seconds {
-                reason.push_str(&format!(
-                    "; at or above the {} s streaming threshold scales would be the \
-                     candidate, but it is not enabled for auto yet",
-                    policy.streaming_max_estimated_seconds
-                ));
-            }
-            Ok(decision(Backend::Streaming, reason))
+            let (mode, reason) = costed.auto(expected, &capacity, policy, remaining);
+            Ok(decision(mode, reason))
         }
+    }
+}
+
+/// A query's estimates in every mode this node could run it in.
+struct Costed {
+    estimate: RoutingEstimate,
+    candidates: Vec<Candidate>,
+}
+
+impl Costed {
+    fn new(prepared: &PreparedQuery, capacity: &Capacity, policy: &RoutingPolicy) -> Self {
+        let plan = prepared.physical_plan();
+        let work = prepared.estimate();
+        let heavy_operators = heavy_operators(plan);
+        let unknown = RoutingEstimate {
+            single_node_seconds: None,
+            low_seconds: None,
+            high_seconds: None,
+            breakdown: None,
+            memory: None,
+            output_rows: None,
+            exchange_bytes: None,
+            exchanges: 0,
+            scan_bytes: work.bytes,
+            scan_rows: work.rows,
+            heavy_operators,
+            basis: "a scan's stored size or row count is unknown, so the query is not estimated"
+                .to_string(),
+        };
+        if work.bytes.is_none() || work.rows.is_none() {
+            return Self {
+                estimate: unknown,
+                candidates: Vec::new(),
+            };
+        }
+        let cost = PlanCost::of(plan);
+        let pool = capacity.memory_pool_bytes.map(|bytes| bytes as f64);
+        let reference = &policy.reference;
+        let single = cost.mode(reference, Execution::Single, pool);
+        let estimate = RoutingEstimate {
+            single_node_seconds: Some(single.seconds),
+            low_seconds: Some(single.low_seconds),
+            high_seconds: Some(single.high_seconds),
+            breakdown: Some(single.breakdown),
+            memory: Some(single.memory),
+            output_rows: Some(cost.output.rows),
+            exchange_bytes: Some(cost.exchange_bytes),
+            exchanges: cost.exchanges,
+            basis: basis(cost.basis),
+            ..unknown
+        };
+        let workers = capacity.ready_workers.max(1);
+        let mut candidates = vec![candidate(Backend::Single, 1, &single, capacity, policy)];
+        if capacity.streaming {
+            let streaming = cost.mode(reference, Execution::Streaming { workers }, pool);
+            candidates.push(candidate(
+                Backend::Streaming,
+                workers,
+                &streaming,
+                capacity,
+                policy,
+            ));
+        }
+        if capacity.scales {
+            let staged = cost.mode(reference, Execution::Staged { workers }, pool);
+            candidates.push(candidate(
+                Backend::Scales,
+                workers,
+                &staged,
+                capacity,
+                policy,
+            ));
+        }
+        Self {
+            estimate,
+            candidates,
+        }
+    }
+
+    fn candidate(&self, mode: Backend) -> Option<&Candidate> {
+        self.candidates
+            .iter()
+            .find(|candidate| candidate.mode == mode)
+    }
+
+    /// The auto decision for a query estimated at `expected` single-node
+    /// seconds, on a node with a pool of at least two ready members.
+    fn auto(
+        &self,
+        expected: f64,
+        capacity: &Capacity,
+        policy: &RoutingPolicy,
+        remaining: Option<Duration>,
+    ) -> (Backend, String) {
+        let low = self.estimate.low_seconds.unwrap_or(expected);
+        let high = self.estimate.high_seconds.unwrap_or(expected);
+        let seconds = policy.uncertainty.pick(expected, low, high);
+        let single_max = policy.single_max_estimated_seconds;
+        let streaming_max = policy.streaming_max_estimated_seconds;
+        let estimated = match policy.uncertainty {
+            UncertaintyPolicy::Expected => {
+                format!("estimated {seconds:.3} s on one reference node")
+            }
+            end => format!(
+                "estimated {seconds:.3} s on one reference node at the {end} end of its \
+                 plausible range"
+            ),
+        };
+        let (mut mode, mut reason) = if seconds < single_max {
+            (
+                Backend::Single,
+                format!("auto: {estimated}, below the {single_max} s single threshold"),
+            )
+        } else if seconds < streaming_max {
+            (
+                Backend::Streaming,
+                format!("auto: {estimated}, at or above the {single_max} s single threshold"),
+            )
+        } else if !policy.auto_scales {
+            (
+                Backend::Streaming,
+                format!(
+                    "auto: {estimated}, at or above the {single_max} s single threshold; at or \
+                     above the {streaming_max} s streaming threshold scales would be the \
+                     candidate, but auto does not select scales (SQL_AUTO_SCALES)"
+                ),
+            )
+        } else if !capacity.scales {
+            (
+                Backend::Streaming,
+                format!(
+                    "auto: {estimated}, at or above the {single_max} s single threshold; at or \
+                     above the {streaming_max} s streaming threshold scales would be the \
+                     candidate, but this node has no intermediate storage"
+                ),
+            )
+        } else {
+            (
+                Backend::Scales,
+                format!("auto: {estimated}, at or above the {streaming_max} s streaming threshold"),
+            )
+        };
+        for threshold in [single_max, streaming_max] {
+            if low < threshold && threshold <= high {
+                reason.push_str(&format!(
+                    "; the plausible range {low:.3} s to {high:.3} s spans the {threshold} s \
+                     threshold"
+                ));
+            }
+        }
+
+        let allowed = |mode: Backend| match mode {
+            Backend::Single => true,
+            Backend::Streaming => capacity.streaming,
+            Backend::Scales => capacity.scales && policy.auto_scales,
+        };
+        let feasible = |mode: Backend| {
+            allowed(mode)
+                && self
+                    .candidate(mode)
+                    .is_some_and(|candidate| candidate.infeasible.is_none())
+        };
+        if !feasible(mode) {
+            let why = self
+                .candidate(mode)
+                .and_then(|candidate| candidate.infeasible.clone())
+                .unwrap_or_else(|| "is not available".to_string());
+            let alternatives = match mode {
+                Backend::Single => [Backend::Streaming, Backend::Scales],
+                Backend::Streaming => [Backend::Scales, Backend::Single],
+                Backend::Scales => [Backend::Streaming, Backend::Single],
+            };
+            if let Some(alternative) = alternatives.into_iter().find(|mode| feasible(*mode)) {
+                reason.push_str(&format!(
+                    "; {mode} {why}, so the query runs in {alternative} mode"
+                ));
+                mode = alternative;
+            }
+        }
+
+        // Prefer a mode estimated to finish before the deadline; the
+        // deadline itself never changes.
+        if let Some(left) = remaining.map(|left| left.as_secs_f64()) {
+            let routed = |mode: Backend| {
+                self.candidate(mode).map(|candidate| {
+                    policy.uncertainty.pick(
+                        candidate.seconds,
+                        candidate.low_seconds,
+                        candidate.high_seconds,
+                    )
+                })
+            };
+            if let Some(selected) = routed(mode).filter(|seconds| *seconds > left) {
+                let faster = [Backend::Single, Backend::Streaming, Backend::Scales]
+                    .into_iter()
+                    .filter(|other| *other != mode && feasible(*other))
+                    .filter_map(|other| routed(other).map(|seconds| (other, seconds)))
+                    .filter(|(_, seconds)| *seconds <= left)
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((other, seconds)) = faster {
+                    reason.push_str(&format!(
+                        "; {mode} is estimated at {selected:.3} s, beyond the {left:.3} s left \
+                         before the deadline, and {other} at {seconds:.3} s, so the query runs \
+                         in {other} mode"
+                    ));
+                    mode = other;
+                }
+            }
+        }
+        (mode, reason)
+    }
+
+    /// What the estimates expect to go wrong when the query runs in `mode`.
+    fn warnings(
+        &self,
+        mode: Backend,
+        policy: &RoutingPolicy,
+        remaining: Option<Duration>,
+    ) -> Vec<String> {
+        let Some(candidate) = self.candidate(mode) else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        if let Some(why) = &candidate.infeasible {
+            warnings.push(format!("{mode} {why}"));
+        }
+        let seconds = policy.uncertainty.pick(
+            candidate.seconds,
+            candidate.low_seconds,
+            candidate.high_seconds,
+        );
+        if let Some(left) = remaining.map(|left| left.as_secs_f64()) {
+            if seconds > left {
+                warnings.push(format!(
+                    "{mode} is estimated at {seconds:.3} s, beyond the {left:.3} s left before \
+                     the deadline"
+                ));
+            }
+        }
+        warnings
+    }
+}
+
+/// A candidate for `mode` from its cost, with whether this node's limits
+/// allow it.
+fn candidate(
+    mode: Backend,
+    workers: usize,
+    cost: &ModeCost,
+    capacity: &Capacity,
+    policy: &RoutingPolicy,
+) -> Candidate {
+    let memory = match policy.uncertainty {
+        UncertaintyPolicy::Expected => &cost.memory,
+        UncertaintyPolicy::Low => &cost.low_memory,
+        UncertaintyPolicy::High => &cost.high_memory,
+    };
+    let mut infeasible = None;
+    if mode != Backend::Single && capacity.ready_workers < 2 {
+        infeasible = Some(format!(
+            "needs at least 2 pool members ready to run tasks, and {} are",
+            capacity.ready_workers
+        ));
+    } else if let Some(pool) = capacity
+        .memory_pool_bytes
+        .filter(|pool| memory.required_bytes > *pool as f64)
+    {
+        infeasible = Some(format!(
+            "is estimated to need {} per member that cannot spill, more than the {} memory pool",
+            format_bytes(memory.required_bytes),
+            format_bytes(pool as f64)
+        ));
+    } else if let Some(spill) = capacity
+        .spill_bytes
+        .filter(|spill| memory.spill_bytes > *spill as f64)
+    {
+        infeasible = Some(if spill == 0 {
+            format!(
+                "is estimated to spill {} per member, and spilling is disabled",
+                format_bytes(memory.spill_bytes)
+            )
+        } else {
+            format!(
+                "is estimated to spill {} per member, more than the {} of spill space left",
+                format_bytes(memory.spill_bytes),
+                format_bytes(spill as f64)
+            )
+        });
+    }
+    Candidate {
+        mode,
+        workers,
+        seconds: cost.seconds,
+        low_seconds: cost.low_seconds,
+        high_seconds: cost.high_seconds,
+        required_bytes: memory.required_bytes,
+        spill_bytes: memory.spill_bytes,
+        infeasible,
+    }
+}
+
+/// Joins, aggregations, sorts and windows in `plan`.
+fn heavy_operators(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    let mut heavy = 0;
+    let _ = plan.apply(|node| {
+        let name = node.name();
+        if name.contains("Join")
+            || name == "AggregateExec"
+            || name == "SortExec"
+            || name.contains("WindowAggExec")
+        {
+            heavy += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    heavy
+}
+
+/// What an estimate covers, and the heuristics it rests on.
+fn basis(basis: Basis) -> String {
+    let mut text = "stored scan bytes, operator work on estimated rows, serial work, spill \
+                    beyond the memory pool and result output on the reference node; queueing \
+                    is not included"
+        .to_string();
+    let mut heuristics = Vec::new();
+    if basis.guessed_selectivity {
+        heuristics.push("filter selectivity guessed per predicate");
+    }
+    if basis.guessed_join {
+        heuristics.push("join sizes estimated without distinct counts");
+    }
+    if basis.guessed_groups {
+        heuristics.push("group counts guessed from key types");
+    }
+    if basis.unknown_input {
+        heuristics.push("some inputs or operators unknown");
+    }
+    if heuristics.is_empty() {
+        text.push_str("; every row count is exact");
+    } else {
+        text.push_str("; heuristics: ");
+        text.push_str(&heuristics.join(", "));
+    }
+    text
+}
+
+/// `bytes` for people: B, KiB, MiB, GiB or TiB with one decimal.
+pub(crate) fn format_bytes(bytes: f64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes.max(0.0);
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn estimate(seconds: f64) -> RoutingEstimate {
+        RoutingEstimate {
+            single_node_seconds: Some(seconds),
+            low_seconds: Some(seconds / 2.0),
+            high_seconds: Some(seconds * 2.0),
+            breakdown: None,
+            memory: None,
+            output_rows: None,
+            exchange_bytes: None,
+            exchanges: 0,
+            scan_bytes: Some(1),
+            scan_rows: Some(1),
+            heavy_operators: 0,
+            basis: String::new(),
+        }
+    }
+
+    /// A mode estimated at `seconds` (plausibly half to twice that).
+    fn cost(seconds: f64, required: f64, spill: f64) -> ModeCost {
+        let memory = MemoryEstimate {
+            required_bytes: required,
+            peak_bytes: required + spill,
+            spill_bytes: spill,
+        };
+        ModeCost {
+            seconds,
+            low_seconds: seconds / 2.0,
+            high_seconds: seconds * 2.0,
+            breakdown: TimeBreakdown::default(),
+            memory,
+            low_memory: memory,
+            high_memory: memory,
+        }
+    }
+
+    fn capacity() -> Capacity {
+        Capacity {
+            streaming: true,
+            scales: true,
+            ready_workers: 2,
+            memory_pool_bytes: Some(1000),
+            spill_bytes: Some(1000),
+        }
+    }
+
+    /// Candidates in every mode, estimated at the given seconds, holding
+    /// the given state.
+    fn costed(
+        modes: [(Backend, ModeCost); 3],
+        capacity: &Capacity,
+        policy: &RoutingPolicy,
+    ) -> Costed {
+        Costed {
+            estimate: estimate(modes[0].1.seconds),
+            candidates: modes
+                .iter()
+                .filter(|(mode, _)| *mode != Backend::Scales || capacity.scales)
+                .map(|(mode, cost)| {
+                    let workers = if *mode == Backend::Single { 1 } else { 2 };
+                    candidate(*mode, workers, cost, capacity, policy)
+                })
+                .collect(),
+        }
+    }
+
+    fn timed(single: f64, streaming: f64, scales: f64) -> [(Backend, ModeCost); 3] {
+        [
+            (Backend::Single, cost(single, 0.0, 0.0)),
+            (Backend::Streaming, cost(streaming, 0.0, 0.0)),
+            (Backend::Scales, cost(scales, 0.0, 0.0)),
+        ]
+    }
+
+    fn auto(
+        modes: [(Backend, ModeCost); 3],
+        capacity: &Capacity,
+        policy: &RoutingPolicy,
+        remaining: Option<Duration>,
+    ) -> (Backend, String) {
+        let costed = costed(modes, capacity, policy);
+        let expected = costed.estimate.single_node_seconds.unwrap();
+        costed.auto(expected, capacity, policy, remaining)
+    }
+
+    #[test]
+    fn thresholds_choose_the_candidate() {
+        let capacity = capacity();
+        let mut policy = RoutingPolicy::default();
+        let (mode, reason) = auto(timed(100.0, 60.0, 80.0), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Single);
+        assert!(
+            reason.contains("estimated 100.000 s on one reference node, below the 600 s single"),
+            "{reason}"
+        );
+        assert!(!reason.contains("spans"), "{reason}");
+
+        let (mode, reason) = auto(timed(1000.0, 600.0, 800.0), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Streaming);
+        assert!(
+            reason.contains("at or above the 600 s single threshold"),
+            "{reason}"
+        );
+        // 500 s to 2000 s spans the single threshold.
+        assert!(
+            reason.contains("the plausible range 500.000 s to 2000.000 s spans the 600 s"),
+            "{reason}"
+        );
+
+        let (mode, reason) = auto(timed(5000.0, 3000.0, 4000.0), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Streaming);
+        assert!(reason.contains("SQL_AUTO_SCALES"), "{reason}");
+
+        policy.auto_scales = true;
+        let (mode, reason) = auto(timed(5000.0, 3000.0, 4000.0), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Scales);
+        assert!(
+            reason.contains("at or above the 3600 s streaming threshold"),
+            "{reason}"
+        );
+        let without_storage = Capacity {
+            scales: false,
+            ..capacity
+        };
+        let (mode, reason) = auto(
+            timed(5000.0, 3000.0, 4000.0),
+            &without_storage,
+            &policy,
+            None,
+        );
+        assert_eq!(mode, Backend::Streaming);
+        assert!(reason.contains("no intermediate storage"), "{reason}");
+    }
+
+    #[test]
+    fn the_uncertainty_policy_routes_on_one_end_of_the_range() {
+        let capacity = capacity();
+        let mut policy = RoutingPolicy {
+            uncertainty: UncertaintyPolicy::High,
+            ..Default::default()
+        };
+        // Expected 400 s, plausibly up to 800 s.
+        let (mode, reason) = auto(timed(400.0, 300.0, 350.0), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Streaming);
+        assert!(
+            reason.contains("estimated 800.000 s on one reference node at the high end"),
+            "{reason}"
+        );
+        policy.uncertainty = UncertaintyPolicy::Low;
+        // Expected 1000 s, plausibly down to 500 s.
+        let (mode, reason) = auto(timed(1000.0, 600.0, 700.0), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Single);
+        assert!(reason.contains("at the low end"), "{reason}");
+        assert_eq!(
+            "high".parse::<UncertaintyPolicy>(),
+            Ok(UncertaintyPolicy::High)
+        );
+        assert!("median".parse::<UncertaintyPolicy>().is_err());
+    }
+
+    #[test]
+    fn infeasible_candidates_give_way_to_feasible_ones() {
+        let capacity = capacity();
+        let policy = RoutingPolicy::default();
+        // Single needs more state that cannot spill than the pool holds; a
+        // member of two needs exactly the pool.
+        let modes = [
+            (Backend::Single, cost(100.0, 2000.0, 0.0)),
+            (Backend::Streaming, cost(60.0, 1000.0, 0.0)),
+            (Backend::Scales, cost(80.0, 1000.0, 0.0)),
+        ];
+        let (mode, reason) = auto(modes.clone(), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Streaming);
+        assert!(
+            reason.contains(
+                "; single is estimated to need 2.0 KiB per member that cannot spill, more than \
+                 the 1000 B memory pool, so the query runs in streaming mode"
+            ),
+            "{reason}"
+        );
+
+        // Spilling beyond the spill space left, or with spilling disabled.
+        let spilling = [
+            (Backend::Single, cost(100.0, 0.0, 5000.0)),
+            (Backend::Streaming, cost(60.0, 0.0, 500.0)),
+            (Backend::Scales, cost(80.0, 0.0, 500.0)),
+        ];
+        let (mode, reason) = auto(spilling.clone(), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Streaming);
+        assert!(
+            reason.contains("more than the 1000 B of spill space left"),
+            "{reason}"
+        );
+        let no_spill = Capacity {
+            spill_bytes: Some(0),
+            ..capacity
+        };
+        let weighed = costed(spilling, &no_spill, &policy);
+        assert!(weighed.candidates.iter().all(|candidate| candidate
+            .infeasible
+            .as_ref()
+            .is_some_and(|why| why.contains("spilling is disabled"))));
+        // Nothing fits: the candidate stays, with a warning.
+        let (mode, _) = weighed.auto(100.0, &no_spill, &policy, None);
+        assert_eq!(mode, Backend::Single);
+        let warnings = weighed.warnings(Backend::Single, &policy, None);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("single is estimated to spill 4.9 KiB per member"));
+
+        // Distributed candidates need two ready members.
+        let alone = Capacity {
+            ready_workers: 1,
+            ..capacity
+        };
+        let weighed = costed(timed(1.0, 1.0, 1.0), &alone, &policy);
+        assert!(weighed
+            .candidate(Backend::Single)
+            .unwrap()
+            .infeasible
+            .is_none());
+        assert!(weighed
+            .candidate(Backend::Streaming)
+            .unwrap()
+            .infeasible
+            .as_ref()
+            .unwrap()
+            .contains("at least 2 pool members"));
+    }
+
+    #[test]
+    fn deadlines_prefer_a_mode_estimated_to_finish_in_time() {
+        let capacity = capacity();
+        let mut policy = RoutingPolicy::default();
+        let left = Some(Duration::from_secs(100));
+        let (mode, reason) = auto(timed(500.0, 80.0, 90.0), &capacity, &policy, left);
+        assert_eq!(mode, Backend::Streaming);
+        assert!(
+            reason.contains(
+                "; single is estimated at 500.000 s, beyond the 100.000 s left before the \
+                 deadline, and streaming at 80.000 s, so the query runs in streaming mode"
+            ),
+            "{reason}"
+        );
+        // Scales finishes in time, but auto does not select it.
+        let (mode, _) = auto(timed(500.0, 300.0, 50.0), &capacity, &policy, left);
+        assert_eq!(mode, Backend::Single);
+        policy.auto_scales = true;
+        let (mode, _) = auto(timed(500.0, 300.0, 50.0), &capacity, &policy, left);
+        assert_eq!(mode, Backend::Scales);
+        // Nothing finishes in time: the candidate stays, with a warning.
+        let weighed = costed(timed(500.0, 300.0, 400.0), &capacity, &policy);
+        assert_eq!(
+            weighed.auto(500.0, &capacity, &policy, left).0,
+            Backend::Single
+        );
+        let warnings = weighed.warnings(Backend::Single, &policy, left);
+        assert_eq!(
+            warnings,
+            vec![
+                "single is estimated at 500.000 s, beyond the 100.000 s left before the deadline"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn policies_validate() {
+        assert!(RoutingPolicy::default().validate().is_ok());
+        let mut policy = RoutingPolicy {
+            unknown_estimate: Backend::Scales,
+            ..Default::default()
+        };
+        assert!(policy.validate().is_err());
+        policy.auto_scales = true;
+        assert!(policy.validate().is_ok());
+        policy.reference.output_bytes_per_second = -1.0;
+        let error = policy.validate().unwrap_err();
+        assert!(
+            error.message.contains("output_bytes_per_second"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn byte_counts_read_like_people_write_them() {
+        assert_eq!(format_bytes(0.0), "0 B");
+        assert_eq!(format_bytes(1023.0), "1023 B");
+        assert_eq!(format_bytes(1536.0), "1.5 KiB");
+        assert_eq!(format_bytes(3.0 * 1024.0 * 1024.0 * 1024.0), "3.0 GiB");
     }
 }
