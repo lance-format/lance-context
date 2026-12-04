@@ -170,6 +170,114 @@ pub async fn provision_body_shard(
     .await
 }
 
+/// Re-bind an EXISTING nonempty managed dataset to a fresh WAL catalog
+/// (recovery after the catalog group was lost). Acquires the publisher at
+/// epoch 1 and reserves the dataset's current latest version as the initial
+/// catalog manifest, so later publications continue from it. Rows already
+/// in the dataset stay visible; WAL payload that was never published is
+/// gone and must be replayed from source. Same idempotence rules as
+/// `provision_body_shard`: reuse the exact identity on unknown outcomes.
+pub async fn adopt_body_shard(
+    client: Arc<Client>,
+    layout: Arc<Layout>,
+    binding: TableBinding,
+    storage: Storage,
+    identity: Identity,
+    limits: &lance_context_core::annotation_staging::Limits,
+    shard: crate::annotations::Shard,
+    spec: &crate::turn_ingestion::TurnIngestionSpec,
+) -> Result<u64> {
+    layout.group_for_bucket(shard.bucket)?;
+    let scope = Scope {
+        cluster: layout.cluster,
+        layout: layout.fingerprint()?,
+        table: binding.table,
+        destination: binding.destination.clone(),
+        incarnation: binding.incarnation,
+        contract: crate::annotations::single_body::contract(&binding, spec, limits, shard)?,
+    };
+    let expected_schema = crate::annotations::single_body::storage_schema(spec)?;
+    ensure!(
+        client.identity() == (scope.cluster, scope.layout)
+            && !identity.owner.is_nil()
+            && !identity.acquisition.is_nil()
+            && !identity.manifest.is_nil(),
+        "invalid adoption identity"
+    );
+    let dataset = DatasetBuilder::from_uri(&storage.uri)
+        .with_read_params(storage.read_params(Default::default()))
+        .with_session(storage.session.clone())
+        .with_commit_handler(Arc::new(ConditionalPutCommitHandler))
+        .load()
+        .await?;
+    let schema: arrow_schema::Schema = dataset.schema().into();
+    ensure!(schema == *expected_schema, "adopted dataset schema differs");
+    let version = dataset.version().version;
+    let location = dataset.manifest_location();
+    ensure!(
+        location.path.parent().and_then(|p| p.parent()).as_ref() == Some(&storage.base),
+        "adopted manifest path differs from configured storage"
+    );
+    let object = p::ManifestObject {
+        path: format!(
+            "_versions/{}",
+            location.path.filename().context("manifest filename missing")?
+        ),
+        bytes: location.size.context("manifest size missing")?,
+        v2_names: location.naming_scheme == ManifestNamingScheme::V2,
+    };
+    let transaction = match dataset.read_transaction_by_version(version).await? {
+        Some(t) => Uuid::parse_str(&t.uuid)?,
+        None => identity.manifest,
+    };
+    if let Some(existing) = state(&client, &scope).await? {
+        if let Some(m) = existing.manifests.as_ref() {
+            ensure!(
+                m.incarnation == scope.incarnation && m.bootstrap_request == identity.manifest,
+                "catalog already bound to a different generation"
+            );
+            return Ok(m.initial_version);
+        }
+    }
+    let applied = commit(
+        &client,
+        Command::Acquire(p::Acquire {
+            table: scope.table,
+            destination: scope.destination.clone(),
+            ingest: scope.contract.clone(),
+            owner: identity.owner,
+            request: identity.acquisition,
+            expected_epoch: 0,
+        }),
+    )
+    .await?;
+    let Applied::Publisher(p::Reply::Acquired(authority)) = applied else {
+        bail!("adoption acquisition rejected: {applied:?}");
+    };
+    let applied = commit(
+        &client,
+        Command::Bootstrap(p::BootstrapManifest {
+            authority,
+            incarnation: scope.incarnation,
+            request: identity.manifest,
+            version,
+            object: object.clone(),
+            transaction,
+        }),
+    )
+    .await?;
+    let Applied::Publisher(p::Reply::ManifestReserved(selected)) = applied else {
+        bail!("adopted manifest not confirmed: {applied:?}");
+    };
+    ensure!(
+        selected.version == version && selected.object == object,
+        "catalog selected another manifest"
+    );
+    eprintln!("{}", serde_json::json!({"operation":"managed_shard_adopted",
+        "table": scope.table.to_string(), "bucket": shard.bucket, "version": version}));
+    Ok(version)
+}
+
 async fn provision_schema(
     client: Arc<Client>,
     layout: Arc<Layout>,
