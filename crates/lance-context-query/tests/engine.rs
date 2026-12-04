@@ -800,3 +800,115 @@ async fn plans_are_costed_in_every_mode() {
     assert_eq!(single.breakdown.exchange, 0.0);
     assert_eq!(single.breakdown.stages, 0.0);
 }
+
+/// The filter sample of the scan of `t` in `prepared`, and the scan's
+/// estimate.
+fn scan_of_t(
+    prepared: &PreparedQuery,
+) -> (
+    Option<lance_context_query::source::FilterSample>,
+    lance_context_query::cost::NodeEstimate,
+) {
+    lance_context_query::cost::estimate_plan(prepared.physical_plan())
+        .into_iter()
+        .find_map(|(node, estimate)| {
+            node.downcast_ref::<LanceScanExec>()
+                .filter(|scan| scan.spec().table == "lance.generic.t")
+                .map(|scan| (scan.work().and_then(|work| work.filter_sample), estimate))
+        })
+        .expect("a scan of t")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_scans_measure_their_filters_on_a_sample() {
+    use lance_context_query::source::{SampleConfig, ScanConfig};
+    use std::time::Duration;
+    let fixture = Fixture::new().await;
+    let engine = |sample: SampleConfig| {
+        fixture.engine_with(
+            EngineConfig {
+                scan: ScanConfig {
+                    sample,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+        )
+    };
+    // A range guessed to keep a third of the rows; it keeps most of them.
+    let sql = "SELECT id FROM t WHERE k < 45";
+    let live = common::live_count() as u64;
+    let kept = (0..common::TOTAL_IDS)
+        .filter(|id| common::live(*id) && id % 13 != 0 && id % 50 < 45)
+        .count() as u64;
+    assert!(kept * 2 > live, "{kept} of {live}");
+
+    // Sampling every row of every fragment measures the selectivity exactly.
+    let whole = engine(SampleConfig {
+        rows_per_fragment: 4096,
+        fragments: 64,
+        min_table_rows: 0,
+        timeout: Duration::from_secs(60),
+    });
+    let prepared = whole.prepare(&request(sql)).await.unwrap();
+    let (sample, estimate) = scan_of_t(&prepared);
+    let sample = sample.expect("a sample");
+    assert_eq!((sample.matched, sample.rows), (kept, live));
+    assert_eq!(estimate.rows, kept as f64, "{estimate:?}");
+    assert!(estimate.basis.sampled_selectivity, "{estimate:?}");
+    assert!(!estimate.basis.guessed_selectivity, "{estimate:?}");
+    assert!(
+        (estimate.sigma - std::f64::consts::LN_2).abs() < 1e-12,
+        "{estimate:?}"
+    );
+    let text = datafusion::physical_plan::displayable(prepared.physical_plan().as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        text.contains(&format!("filter_sample={kept}/{live}")),
+        "{text}"
+    );
+    // Sampling changes estimates, not results.
+    assert_eq!(
+        common::rendered_rows(&collect(&prepared).await.unwrap()).len() as u64,
+        kept
+    );
+
+    // A few rows of a few fragments: a sample of exactly those rows.
+    let few = engine(SampleConfig {
+        rows_per_fragment: 10,
+        fragments: 3,
+        min_table_rows: 0,
+        timeout: Duration::from_secs(60),
+    });
+    let prepared = few.prepare(&request(sql)).await.unwrap();
+    let (sample, estimate) = scan_of_t(&prepared);
+    assert_eq!(sample.expect("a sample").rows, 30);
+    assert!(estimate.basis.sampled_selectivity, "{estimate:?}");
+
+    // Defaults leave tables below a million rows to the guess, and so do
+    // samples that are disabled or run out of time.
+    for sample in [
+        SampleConfig::default(),
+        SampleConfig {
+            rows_per_fragment: 0,
+            min_table_rows: 0,
+            ..Default::default()
+        },
+        SampleConfig {
+            min_table_rows: 0,
+            timeout: Duration::ZERO,
+            ..Default::default()
+        },
+    ] {
+        let prepared = engine(sample.clone()).prepare(&request(sql)).await.unwrap();
+        let (taken, estimate) = scan_of_t(&prepared);
+        assert_eq!(taken, None, "{sample:?}");
+        assert!(estimate.basis.guessed_selectivity, "{sample:?}");
+        assert!(
+            (estimate.rows - live as f64 / 3.0).abs() < 1.0,
+            "{estimate:?}"
+        );
+    }
+}

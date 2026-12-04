@@ -35,6 +35,10 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_JSON_MAX_ROWS` / `SQL_JSON_MAX_BYTES` | 100 000 / 64 MiB | Bounds of JSON results. |
 | `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
 | `SQL_COST_BASED_JOINS` | `true` | Choose hash join build sides from estimates of what every plan node produces (see [Join planning](#join-planning)); `false` leaves DataFusion with the statistics of the Lance scans alone. |
+| `SQL_FILTER_SAMPLE_ROWS` | `4096` | Rows a filtered scan of a large table reads from each sampled fragment to measure its filter (see [Join planning](#join-planning)); `0` keeps the guesses. |
+| `SQL_FILTER_SAMPLE_FRAGMENTS` | `8` | Fragments one scan samples, spread over the table; `0` keeps the guesses. |
+| `SQL_FILTER_SAMPLE_MIN_TABLE_ROWS` | `1000000` | Tables with fewer live rows keep the guesses. |
+| `SQL_FILTER_SAMPLE_TIMEOUT_MS` | `2000` | A sample that takes longer is abandoned, and the scan keeps its guess. |
 
 Every setting is also a `--sql-...` flag.
 
@@ -70,6 +74,19 @@ instead, from these documented heuristics:
 - an aggregation produces one row without `GROUP BY`, and otherwise the
   product of each key's guessed distinct values (2 for a boolean, 2,500 for a
   date, 1,000 for a string, every row for numbers), at most its input.
+
+A guessed filter can be far off: at scale factor 100, `l_returnflag = 'R'`
+keeps a quarter of `lineitem` (guessed a tenth) and a three-month date range
+4 % of `orders` (guessed a quarter), enough to build TPC-H Q10's join on 148
+million rows instead of 5.7 million. So before planning a filtered scan of a
+table with at least `SQL_FILTER_SAMPLE_MIN_TABLE_ROWS` live rows, the node
+reads the first `SQL_FILTER_SAMPLE_ROWS` rows of `SQL_FILTER_SAMPLE_FRAGMENTS`
+fragments spread over the table (only the filter's columns, concurrently) and
+counts the rows the filter keeps; the scan is estimated at that fraction, and
+`EXPLAIN` shows the count as `filter_sample=<kept>/<read>`. The sampled rows
+are not random, so a sampled estimate's plausible range still spans a factor
+of two either way (a guess's spans four). A sample that fails or takes longer
+than `SQL_FILTER_SAMPLE_TIMEOUT_MS` leaves the guess in place.
 
 Each estimate records how uncertain it is. The estimates only decide how a
 query is planned, never its result. At TPC-H scale factor 100, they let Q7,

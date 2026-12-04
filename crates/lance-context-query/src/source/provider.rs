@@ -17,8 +17,10 @@ use datafusion::physical_plan::ExecutionPlan;
 
 use super::binding::{BoundDataset, DatasetOpener};
 use super::exec::{LanceScanExec, ScanWork};
+use super::sample::{pick_fragments, sample_filter, SampleConfig};
 use super::spec::{LanceScanSpec, ScanOptions};
 use super::split::{split_fragments, FragmentWork};
+use crate::cost::estimate::logical_selectivity;
 
 /// Scan planning settings for [`LanceSqlTableProvider`].
 #[derive(Debug, Clone, Default)]
@@ -27,6 +29,8 @@ pub struct ScanConfig {
     /// partitions; a scan never has more partitions than fragments (minimum 1).
     pub max_partitions: Option<usize>,
     pub options: ScanOptions,
+    /// How scans of large tables measure their filters' selectivity.
+    pub sample: SampleConfig,
 }
 
 /// A read-only SQL table bound to one committed Lance dataset version.
@@ -88,6 +92,34 @@ impl LanceSqlTableProvider {
             }
         }
         ids
+    }
+}
+
+impl LanceSqlTableProvider {
+    /// The rows `filter` keeps in a sample of the table, when the table is
+    /// large enough for a wrong guess to matter and the guess is a guess.
+    async fn sample(
+        &self,
+        filter: &Expr,
+        fragments: &[FragmentWork],
+        state: &dyn Session,
+    ) -> Option<super::sample::FilterSample> {
+        let config = &self.config.sample;
+        if !config.enabled() || !logical_selectivity(filter).1 {
+            return None;
+        }
+        let table_rows: u64 = fragments.iter().filter_map(|fragment| fragment.rows).sum();
+        if table_rows < config.min_table_rows {
+            return None;
+        }
+        let rows: Vec<Option<u64>> = fragments.iter().map(|fragment| fragment.rows).collect();
+        // `fragments` lists the manifest's fragments in order.
+        let manifest = &self.bound.dataset.manifest().fragments;
+        let picked = pick_fragments(&rows, config.fragments)
+            .into_iter()
+            .filter_map(|index| manifest.get(index).cloned())
+            .collect();
+        sample_filter(&self.bound.dataset, picked, filter, config, state).await
     }
 }
 
@@ -208,6 +240,10 @@ impl TableProvider for LanceSqlTableProvider {
             let percent = state.config_options().optimizer.default_filter_selectivity;
             (f64::from(percent) / 100.0).clamp(0.0, 1.0)
         });
+        let filter_sample = match &filter {
+            Some(filter) => self.sample(filter, &fragments, state).await,
+            None => None,
+        };
 
         let spec = LanceScanSpec {
             table: self.table.clone(),
@@ -222,6 +258,7 @@ impl TableProvider for LanceSqlTableProvider {
         let work = ScanWork {
             fragments,
             filter_selectivity,
+            filter_sample,
         };
         Ok(Arc::new(LanceScanExec::new(
             spec,
