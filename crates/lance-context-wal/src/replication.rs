@@ -879,6 +879,20 @@ impl Node {
         self.propose(group, request, batch)
     }
 
+    /// Emergency operator sweep; see `source::Command::Sweep`.
+    pub fn sweep_sources(&mut self, request: u64, group: u64) -> Result<()> {
+        let nonce = self
+            .groups
+            .get(&group)
+            .context("unhosted group")?
+            .raw
+            .raft
+            .raft_log
+            .last_index()
+            + 1;
+        self.propose(group, request, source::sweep_batch(group, nonce)?)
+    }
+
     /// Local applied view, not a quorum read or proof that an owner is current.
     pub fn publisher(&self, table: Uuid) -> Result<Option<&publication::Table>> {
         self.healthy()?;

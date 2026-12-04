@@ -147,6 +147,8 @@ pub enum Command {
     Producer(producer::Command),
     /// Forced catalog-authorized closure; see `source::closure::recover`.
     RecoverClose(source::ClosurePermit),
+    /// Emergency operator sweep of catalog-checkpointed records.
+    SweepSources { group: u64 },
 }
 impl Command {
     fn group(&self, catalog: u64) -> u64 {
@@ -155,6 +157,7 @@ impl Command {
             Self::Pin(p) => p.selection().group,
             Self::Close(p) | Self::RecoverClose(p) => p.closure().group,
             Self::Producer(p) => p.group,
+            Self::SweepSources { group } => *group,
             _ => catalog,
         }
     }
@@ -173,6 +176,7 @@ impl Command {
             Self::Close(p) => node.close_source(token, p),
             Self::Producer(p) => node.producer_command(token, p),
             Self::RecoverClose(p) => node.recover_source_closure(token, p),
+            Self::SweepSources { group } => node.sweep_sources(token, group),
         }
     }
 }

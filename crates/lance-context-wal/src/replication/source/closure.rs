@@ -280,7 +280,7 @@ pub(super) fn apply(
     Ok(Reply::Closed { index })
 }
 
-fn retire_records(state: &mut State, group: u64, table: Uuid, records: Vec<(u64, BatchMeta)>) {
+pub(super) fn retire_records(state: &mut State, group: u64, table: Uuid, records: Vec<(u64, BatchMeta)>) {
     // Metrics only; does not affect replicated state.
     super::super::retire_metrics::retired(group, table, &records);
     for (i, meta) in &records {

@@ -198,6 +198,75 @@ pub(super) enum Command {
     /// Appended variant: old binaries cannot decode it, so every voter of a
     /// group must run this binary before an owner may submit it.
     Recover(ClosurePermit),
+    /// Operator emergency sweep (appended variant; every voter must run this
+    /// binary first). Deterministic on replicated state: for every catalog
+    /// table, retire accepted records at or below the catalog checkpoint for
+    /// `group` and drop pins that no longer match the catalog pending plan.
+    Sweep { group: u64 },
+}
+pub(super) const SWEEP_STREAM: Uuid = Uuid::from_u128(0x5ee9_0000_0000_4000_8000_0000_0000_0001);
+pub(super) fn sweep_batch(group: u64, nonce: u64) -> Result<Batch> {
+    let bytes = codec(MAX_BYTES).serialize(&Command::Sweep { group })?;
+    let mut batch = Batch::new(SWEEP_STREAM, 0, SWEEP_STREAM, nonce, Bytes::from(bytes));
+    batch.meta.kind = RecordKind::Source;
+    Ok(batch)
+}
+fn sweep(state: &mut State, group: u64, index: u64) -> Reply {
+    let mut total = 0usize;
+    let mut pins = 0usize;
+    let tables: Vec<(Uuid, u64, Option<u64>)> = state
+        .catalog
+        .tables
+        .iter()
+        .map(|(table, t)| {
+            (
+                *table,
+                t.progress.checkpoint.get(&group).copied().unwrap_or(0),
+                t.progress.pending.as_ref().map(|p| p.index),
+            )
+        })
+        .collect();
+    for (table, checkpoint, pending) in tables {
+        if state
+            .pins
+            .get(&table)
+            .is_some_and(|pin| Some(pin.permit.selection().plan_index) != pending)
+        {
+            state.pins.remove(&table);
+            pins += 1;
+        }
+        let records: Vec<(u64, BatchMeta)> = state
+            .accepted
+            .range(..=checkpoint)
+            .filter(|(_, meta)| meta.stream == table)
+            .map(|(i, meta)| (*i, meta.clone()))
+            .collect();
+        total += records.len();
+        if !records.is_empty() {
+            closure::retire_records(state, group, table, records);
+        }
+    }
+    // A superseded slot generation can never append again (admission
+    // requires the current generation), so its receipt only pins capacity.
+    let stale: Vec<_> = state
+        .producers
+        .iter()
+        .filter(|(_, (meta, i))| state.producer_superseded(meta) && !state.accepted.contains_key(i))
+        .map(|(key, _)| *key)
+        .collect();
+    for key in &stale {
+        state.producers.remove(key);
+        state.retired.remove(key);
+    }
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "operation": "source_sweep", "level": "WARN", "group": group,
+            "index": index, "records_retired": total, "stale_pins_dropped": pins, "receipts_dropped": stale.len(),
+            "accepted_after": state.accepted.len(), "producers_after": state.producers.len(),
+        })
+    );
+    Reply::Closed { index }
 }
 pub(super) fn decode(bytes: &[u8]) -> Result<Command> {
     ensure!(bytes.len() <= MAX_BYTES, "oversized source pin command");
@@ -226,6 +295,17 @@ pub(super) fn validate_record(
             permit.verify(layout, limits, group)?;
             let c = permit.closure();
             (c.table, c.transaction, c.plan_index)
+        }
+        Command::Sweep { group: g } => {
+            ensure!(
+                g == group
+                    && meta.kind == RecordKind::Source
+                    && meta.stream == SWEEP_STREAM
+                    && meta.producer == SWEEP_STREAM
+                    && meta.bucket == 0,
+                "source sweep envelope mismatch"
+            );
+            return Ok(());
         }
     };
     ensure!(
@@ -299,6 +379,7 @@ pub(super) fn apply(
     let (group, kind) = match &command {
         Command::Pin(p) => (p.selection().group, "pin"),
         Command::Close(p) => (p.closure().group, "close"),
+        Command::Sweep { group } => (*group, "sweep"),
         Command::Recover(p) => (
             p.closure().group,
             if state.pins.contains_key(&p.closure().table) {
@@ -312,6 +393,7 @@ pub(super) fn apply(
         Command::Pin(permit) => Ok(pin(state, permit, index, limits)),
         Command::Close(permit) => closure::apply(state, permit, index, limits),
         Command::Recover(permit) => closure::recover(state, permit, index, limits),
+        Command::Sweep { group } => Ok(sweep(state, group, index)),
     }?;
     super::retire_metrics::outcome(group, outcome_name(kind, &reply, index));
     Ok(reply)
@@ -327,6 +409,7 @@ fn outcome_name(kind: &str, reply: &Reply, index: u64) -> &'static str {
                 "pin" => concat!("pin.", $suffix),
                 "close" => concat!("close.", $suffix),
                 "recover" => concat!("recover.", $suffix),
+                "sweep" => concat!("sweep.", $suffix),
                 _ => concat!("recover_pinless.", $suffix),
             }
         };

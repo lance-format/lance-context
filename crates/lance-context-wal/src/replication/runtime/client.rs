@@ -213,6 +213,7 @@ impl WireRequest {
                     Command::Close(_) => "close",
                     Command::Producer(_) => "producer",
                     Command::RecoverClose(_) => "recover_close",
+                    Command::SweepSources { .. } => "sweep_sources",
                 },
             ),
             Self::Query { group, query } => (
