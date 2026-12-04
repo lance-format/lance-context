@@ -14,11 +14,21 @@
 //!   query-scoped version bindings.
 //! - [`sql`]: read-only statement validation and typed parameters.
 //! - [`engine`]: per-query sessions, planning and local execution.
+//! - [`service`]: the in-process `QueryService`: submission, admission,
+//!   execution backends and routing, deadlines, cancellation and
+//!   single-consumption results, on a dedicated query runtime.
+//! - [`result`]: lossless JSON encoding of results.
+//! - [`resources`]: the node's shared query memory pool and spill budget.
+//! - [`http`]: the REST adapter (`/api/v1/sql`, `/api/v1/queries/...`).
 
 pub mod catalog;
 pub mod codec;
 pub mod distributed;
 pub mod engine;
 pub mod error;
+pub mod http;
+pub mod resources;
+pub mod result;
+pub mod service;
 pub mod source;
 pub mod sql;

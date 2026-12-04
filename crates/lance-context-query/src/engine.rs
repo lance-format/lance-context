@@ -65,6 +65,7 @@ impl Default for EngineConfig {
 
 /// An explicit dataset version for one table of a request.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VersionPin {
     /// Catalog; defaults to the request's default catalog.
     #[serde(default)]
@@ -258,8 +259,9 @@ impl QueryEngine {
         ));
         let state = self.session_state(&default_catalog, &default_schema, Arc::clone(&catalog));
 
-        if let Some(scope) = listing_scope(&state, &statement, &default_catalog, &default_schema)? {
-            catalog.load_listing(&scope).await?;
+        let scope = listing_scope(&state, &statement, &default_catalog, &default_schema)?;
+        if let Some(scope) = &scope {
+            catalog.load_listing(scope).await?;
         }
         let kind = statement.kind;
         let plan = state.statement_to_plan(statement.statement).await?;
@@ -282,6 +284,20 @@ impl QueryEngine {
             )));
         }
         let physical_plan = state.create_physical_plan(&plan).await?;
+        // A pin that matches no table the query reads would otherwise be
+        // ignored silently, and the query would read the latest version.
+        // Discovery statements bind tables while they execute, so they are
+        // exempt.
+        if scope.is_none() {
+            let unused = bindings.unused_pins().await;
+            if !unused.is_empty() {
+                let names: Vec<_> = unused.iter().map(ToString::to_string).collect();
+                return Err(QueryError::invalid_request(format!(
+                    "version pins match no table the query reads: {}",
+                    names.join(", ")
+                )));
+            }
+        }
         let bindings = bindings.bindings().await;
         Ok(PreparedQuery {
             session: SessionContext::new_with_state(state),

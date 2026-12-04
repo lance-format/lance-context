@@ -15,5 +15,5 @@ mod directory;
 mod provider;
 
 pub use bindings::{QueryBindings, TableBinding, TableKey};
-pub use directory::{DirectoryEntry, StaticDirectory, TableDirectory};
+pub use directory::{DirectoryEntry, DirectoryResult, StaticDirectory, TableDirectory};
 pub use provider::{LanceCatalog, LanceSchema, ListingScope};
