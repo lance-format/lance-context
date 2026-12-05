@@ -3,6 +3,8 @@ use super::*;
 use futures::{stream, StreamExt};
 use lance_context_wal::replication::runtime::client::payload_memory;
 
+// Match the WAL source-page cap. Replies are also bounded by metadata size.
+const SOURCE_PAGE_RECORDS: usize = 128;
 const MAX_REQUESTS: usize = 8;
 // Match one core cold-lookup window. Bodies stay in their original requests;
 // only IDs participate in the shared query. Bound cumulative wire bytes as
@@ -65,9 +67,7 @@ async fn read_page(
                     table: ingress.scope.table,
                     bucket: service.bucket(),
                     after,
-                    // One routed round trip per page: use the WAL page cap
-                    // (128) instead of 32; replies stay reply-metadata bounded.
-                    limit: 128,
+                    limit: SOURCE_PAGE_RECORDS,
                 },
             }),
         )
@@ -112,7 +112,10 @@ async fn read_page(
         page.through >= after && page.through <= observed.applied,
         "invalid annotation source cursor"
     );
-    ensure!(page.entries.len() <= 32, "oversized annotation source page");
+    ensure!(
+        page.entries.len() <= SOURCE_PAGE_RECORDS,
+        "oversized annotation source page"
+    );
     let mut previous = after;
     for (index, _) in &page.entries {
         ensure!(
