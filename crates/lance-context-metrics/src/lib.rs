@@ -9,11 +9,11 @@
 //! Master exposes only its *own* metrics; it does not scrape workers.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{MatchedPath, State},
-    http::Request,
+    http::{Method, Request},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
@@ -53,6 +53,12 @@ const STORAGE_LATENCY_BUCKETS: &[f64] = &[
     0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0,
     300.0, 600.0, 1800.0,
 ];
+
+/// SQL queries range from point lookups (milliseconds) to distributed scans
+/// near the streaming threshold (an hour by default). 9 buckets from 10 ms to
+/// an hour keep adjacent ratios at or below 6x, the same cardinality reasoning
+/// as [`REQUEST_LATENCY_BUCKETS`].
+const SQL_QUERY_LATENCY_BUCKETS: &[f64] = &[0.01, 0.05, 0.25, 1.0, 5.0, 30.0, 120.0, 600.0, 3600.0];
 
 /// Coarser buckets (upper bounds, seconds) for long-running background jobs
 /// (compaction, WAL merge, index builds) whose latency can reach minutes.
@@ -106,6 +112,9 @@ pub struct MetricsHandle {
 ///
 /// Must be called exactly once, before any metrics are emitted. Panics if a
 /// recorder was already installed (mirrors the metrics ecosystem contract).
+/// Starts one process-lifetime upkeep thread to aggregate buffered histogram
+/// samples every five seconds, even when no metrics are scraped. Installation
+/// does not require a Tokio runtime; failure to start upkeep is a startup error.
 ///
 /// Latency histograms (`*_duration_seconds`) are configured with explicit
 /// buckets so they export as true Prometheus histograms (`_bucket{le="..."}`)
@@ -147,10 +156,25 @@ pub fn install_recorder() -> MetricsHandle {
             Matcher::Full("rollout_wal_pending_generations".to_string()),
             PENDING_GENERATIONS_BUCKETS,
         )
-        .expect("pending generation buckets are non-empty");
+        .expect("pending generation buckets are non-empty")
+        .set_buckets_for_metric(
+            Matcher::Full("sql_query_duration_seconds".to_string()),
+            SQL_QUERY_LATENCY_BUCKETS,
+        )
+        .expect("SQL query latency buckets are non-empty");
     let prometheus = builder
         .install_recorder()
         .expect("failed to install Prometheus recorder");
+    // install_recorder() does not start the exporter's normal upkeep task.
+    // Keep aggregation independent of both HTTP scraping and Tokio availability.
+    let upkeep = prometheus.clone();
+    std::thread::Builder::new()
+        .name("metrics-upkeep".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            upkeep.run_upkeep();
+        })
+        .expect("failed to start Prometheus upkeep");
 
     let process = Collector::default();
     // Register the process metric descriptions once up front.
@@ -216,6 +240,34 @@ fn describe_metrics() {
         "Unix timestamp of the last local informer queue sample; not an etcd linearizable-read timestamp.");
     describe_counter!("master_index_sweep_skips_total",
         "Coverage discovery skips by reason: cooldown, active_task, empty_base, covered. Not a current inventory or coverage percentage.");
+
+    describe_histogram!("master_compaction_phase_duration_seconds", Unit::Seconds,
+        "Elapsed compaction phase time, including success, error and cancelled local futures. Phases: prepare, commit_wait, commit, inline, stats_refresh.");
+    describe_counter!("master_compaction_phase_outcomes_total",
+        "Local compaction phase outcomes by fixed phase and outcome. Cancellation does not establish a remote commit outcome.");
+    describe_counter!("master_compaction_completed_total",
+        "Acknowledged compactions by outcome: rewritten or noop. A no-op is not a fragment rewrite; crash recovery may omit a process-local observation.");
+    describe_counter!("master_compaction_fragments_total",
+        "Fragments in acknowledged compaction results by action: removed or added. Does not count append-only WAL merges or no-op tasks.");
+    describe_gauge!(
+        "master_compaction_in_flight",
+        "Executing compaction phases on this Master, sampled every five seconds."
+    );
+    describe_gauge!("master_compaction_oldest_inflight_seconds", Unit::Seconds,
+        "Age of the oldest executing compaction phase; zero when idle. Age alone does not establish that progress has stopped.");
+    describe_gauge!(
+        "master_compaction_metrics_timestamp_seconds",
+        Unit::Seconds,
+        "Unix timestamp of the last local compaction execution sample."
+    );
+    describe_gauge!("master_compaction_queue_depth",
+        "Compact tasks in the controller's observed shared queue, including dependencies. Use only a fresh available snapshot; max across Masters, not sum.");
+    describe_gauge!("master_compaction_queue_oldest_age_seconds", Unit::Seconds,
+        "Age since enqueue of the oldest Compact task still in the observed queue, including dependencies and admission waits.");
+    describe_gauge!("master_compaction_queue_snapshot_available",
+        "One while the controller has a readable queue observation; zero on followers, reconnect, or malformed queue records.");
+    describe_gauge!("master_compaction_queue_observed_timestamp_seconds", Unit::Seconds,
+        "Unix timestamp of the last local informer queue sample; not an etcd linearizable-read timestamp.");
 
     describe_histogram!(
         "http_request_duration_seconds",
@@ -427,6 +479,68 @@ fn describe_metrics() {
         "master_rollout_fragments_total",
         "DEPRECATED alias for master_rollout_fragments; a gauge despite the _total suffix."
     );
+
+    // SQL engine (lance-context-query). Labels are bounded: backend, query
+    // state, error code, task placement and admission outcome.
+    describe_counter!(
+        "sql_queries_total",
+        "SQL queries that finished executing on this node, their owner. Labels: mode (single | streaming | scales), state (succeeded | failed | cancelled | expired)."
+    );
+    describe_histogram!(
+        "sql_query_duration_seconds",
+        Unit::Seconds,
+        "Submission-to-completion time of SQL queries that succeeded. Label: mode. Failures are counted by sql_queries_total, not timed."
+    );
+    describe_counter!(
+        "sql_rejected_total",
+        "SQL submissions that created no query (invalid SQL, overload, ...). Label: code."
+    );
+    describe_gauge!(
+        "sql_running_queries",
+        "SQL queries executing on this node now."
+    );
+    describe_gauge!(
+        "sql_queued_queries",
+        "SQL queries waiting to run on this node, their owner. Label: class (interactive | heavy)."
+    );
+    describe_gauge!(
+        "sql_admitted_memory_bytes",
+        Unit::Bytes,
+        "Estimated state that cannot spill the running SQL queries hold in this node's admission budget."
+    );
+    describe_counter!(
+        "sql_execution_tasks_total",
+        "Distributed tasks of the SQL queries this node owns. Label: placement (owner | remote)."
+    );
+    describe_counter!(
+        "sql_shuffle_bytes_total",
+        Unit::Bytes,
+        "Bytes the stages of the SQL queries this node owns read from each other over the network, or in staged (scales) execution wrote to intermediate storage."
+    );
+    describe_counter!(
+        "sql_task_retries_total",
+        "Staged (scales) SQL task attempts of the queries this node owns that failed and ran again."
+    );
+    describe_counter!(
+        "sql_task_recomputes_total",
+        "Staged (scales) SQL tasks of the queries this node owns that ran again because committed intermediate outputs were lost."
+    );
+    describe_counter!(
+        "sql_worker_tasks_total",
+        "Distributed SQL tasks this node's worker was asked to run, for any pool member's queries. Label: outcome (admitted | rejected at the task limit)."
+    );
+    describe_gauge!(
+        "sql_worker_running_tasks",
+        "Distributed SQL tasks this node's worker runs now."
+    );
+    describe_counter!(
+        "sql_worker_refused_calls_total",
+        "SQL worker calls refused because they lacked the query pool secret."
+    );
+    describe_gauge!(
+        "sql_pool_ready_members",
+        "SQL query pool members, this node included, ready to run tasks at the last probe."
+    );
 }
 
 /// Process metrics and fresh, read-only cgroup observations for recovery admission.
@@ -468,7 +582,7 @@ pub async fn http_metrics_layer(req: Request<axum::body::Body>, next: Next) -> R
     let status = response.status().as_u16().to_string();
     let elapsed = elapsed.as_secs_f64();
     let labels = [
-        ("method", method.to_string()),
+        ("method", method_label(&method).to_owned()),
         ("path", path),
         ("status", status),
     ];
@@ -476,6 +590,23 @@ pub async fn http_metrics_layer(req: Request<axum::body::Body>, next: Next) -> R
     metrics::histogram!("http_request_duration_seconds", &labels).record(elapsed);
 
     response
+}
+
+// Extension methods are valid HTTP, but their names are unbounded client input.
+// Keep the original method for routing and recovery signals; normalize only labels.
+fn method_label(method: &Method) -> &str {
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::DELETE
+        | Method::CONNECT
+        | Method::OPTIONS
+        | Method::TRACE
+        | Method::PATCH => method.as_str(),
+        _ => "OTHER",
+    }
 }
 
 #[cfg(test)]
@@ -526,6 +657,10 @@ mod tests {
             "kind" => "merge_wal", "phase" => "claim")
         .record(90.0);
         metrics::histogram!("master_merge_wal_worker_duration_seconds").record(200.0);
+        // SQL queries run from milliseconds to the hour-long streaming range.
+        metrics::histogram!("sql_query_duration_seconds", "mode" => "streaming").record(900.0);
+        metrics::counter!("sql_queries_total", "mode" => "single", "state" => "succeeded")
+            .increment(2);
         // Flushes need to distinguish subsecond work from minute-long stalls.
         for name in [
             "rollout_wal_flush_duration_seconds",
@@ -640,6 +775,23 @@ mod tests {
         assert!(
             !text.contains("http_request_duration_seconds{quantile="),
             "request latency must not export summary quantiles; body: {text}"
+        );
+
+        // SQL query latency has its own ladder, up to an hour, and the SQL
+        // series are described.
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with("sql_query_duration_seconds_bucket{")
+                    && line.contains("mode=\"streaming\"")
+                    && line.contains("le=\"3600\"")
+            }),
+            "SQL query latency should use its own bucket set; body: {text}"
+        );
+        assert!(
+            text.contains("# TYPE sql_queries_total counter")
+                && text.contains("# HELP sql_queries_total SQL queries that finished")
+                && text.contains("sql_queries_total{mode=\"single\",state=\"succeeded\"} 2"),
+            "SQL query counts should be described; body: {text}"
         );
 
         // Job-scale metric gets the extended tail (a 600s bucket exists), so a
@@ -767,13 +919,15 @@ mod tests {
         // +Inf/sum/count, one in-flight gauge and two flat outcome counters.
         // No dataset/shard IDs or result labels are added to histograms.
         // Keep this bound explicit so another label/bucket requires review.
+        // The SQL fixture adds 13: one `mode` of the query latency histogram
+        // (9 finite buckets, +Inf/sum/count) and one query counter series.
         let series = text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
             .count();
         assert!(
-            series <= 317,
-            "metric cardinality regressed to {series} series (budget 317). Every series is a \
+            series <= 330,
+            "metric cardinality regressed to {series} series (budget 330). Every series is a \
              billed custom metric in Datadog — prefer a counter label over a histogram label."
         );
     }

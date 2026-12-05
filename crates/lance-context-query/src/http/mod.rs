@@ -1,0 +1,717 @@
+//! The REST adapter: Axum handlers over the in-process [`QueryService`].
+//!
+//! | Endpoint | Behavior |
+//! | --- | --- |
+//! | `POST /api/v1/sql` | Parse, bind, plan and submit one read-only statement; `202 Accepted` with the query id, schema, bound versions, execution mode and reason, and status/results URLs. |
+//! | `GET /api/v1/queries/{id}` | Status, structured error and statistics. |
+//! | `GET /api/v1/queries/{id}/results` | The results, once: bounded JSON by default, or NDJSON with `format=ndjson`. |
+//! | `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
+//! | `GET /api/v1/sql/pool` | Diagnostics: this node and the state of every query pool member. |
+//!
+//! Every node accepts every request. A status, results or cancel request for
+//! a query owned by another pool member is forwarded to that member's HTTP
+//! API and its response streamed back unchanged (forwarded once; only to
+//! configured members). An owner that cannot be reached fails the request
+//! with `502 owner_unreachable`; an owner process that restarted answers
+//! `410 owner_lost`.
+//!
+//! Errors are `{"error": {"code": "...", "message": "..."}}` with an HTTP
+//! status derived from the code. Values use the lossless encodings documented
+//! in [`crate::result::json`].
+//!
+//! JSON results are bounded by rows and bytes. A result over the bounds fails
+//! with `422 result_too_large` instead of being truncated, and remains
+//! available as NDJSON. NDJSON results are one JSON object per line: a
+//! `schema` record, `rows` records, and a final `complete` or `error` record.
+//! A stream without a final `complete` record is not a successful result,
+//! whatever its HTTP status.
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{OriginalUri, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use tokio::sync::mpsc;
+use url::Url;
+
+use crate::engine::{QueryRequest, VersionPin};
+use crate::error::{ErrorCode, QueryError};
+use crate::pool::MemberStatus;
+use crate::result::{RowEncoder, SchemaInfo};
+use crate::service::{
+    ErrorInfo, ExecutionMode, Owner, QueryInfo, QueryService, ResultFormat, ResultStream,
+    StreamEvent, SubmitRequest,
+};
+use crate::sql::QueryParams;
+use crate::worker::WorkerStats;
+
+/// Path prefix of every route.
+pub const API_PREFIX: &str = "/api/v1";
+
+const NDJSON: &str = "application/x-ndjson";
+
+/// Marks a request forwarded to a query's owner, naming the forwarding node.
+pub const FORWARDED_BY: &str = "x-lance-query-forwarded-by";
+/// Names the node that answered a forwarded request.
+pub const ANSWERED_BY: &str = "x-lance-query-owner";
+
+/// Bound on forwarded status and cancel requests. Result requests are bounded
+/// by the query's deadline at the owner instead.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The SQL routes, to merge into a node's router.
+pub fn router<S>(service: QueryService) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let forwarder = Forwarder::new(service.node_id());
+    Router::new()
+        .route("/api/v1/sql", post(submit))
+        .route("/api/v1/sql/pool", get(pool))
+        .route("/api/v1/queries/{id}", get(status).delete(cancel))
+        .route("/api/v1/queries/{id}/results", get(results))
+        .with_state(Api { service, forwarder })
+}
+
+#[derive(Clone)]
+struct Api {
+    service: QueryService,
+    forwarder: Forwarder,
+}
+
+/// Forwards requests to the pool member that owns a query.
+#[derive(Clone)]
+struct Forwarder {
+    client: reqwest::Client,
+    node_id: String,
+}
+
+impl Forwarder {
+    fn new(node_id: &str) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .tcp_keepalive(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Self {
+            client,
+            node_id: node_id.to_string(),
+        }
+    }
+
+    /// Send the request to `owner` and stream its response back.
+    async fn forward(
+        &self,
+        node: &str,
+        http_url: &Url,
+        method: Method,
+        path_and_query: &str,
+        bounded: bool,
+    ) -> Result<Response, QueryError> {
+        let url = format!(
+            "{}{}",
+            http_url.as_str().trim_end_matches('/'),
+            path_and_query
+        );
+        let mut request = self
+            .client
+            .request(method, &url)
+            .header(FORWARDED_BY, &self.node_id);
+        if bounded {
+            request = request.timeout(FORWARD_TIMEOUT);
+        }
+        let response = request.send().await.map_err(|error| {
+            QueryError::new(
+                ErrorCode::OwnerUnreachable,
+                format!("the query's owner node {node:?} cannot be reached at {url}: {error}"),
+            )
+        })?;
+        let mut forwarded = Response::builder().status(response.status().as_u16());
+        for name in [header::CONTENT_TYPE, header::LOCATION, header::RETRY_AFTER] {
+            if let Some(value) = response.headers().get(name.as_str()) {
+                if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
+                    forwarded = forwarded.header(name, value);
+                }
+            }
+        }
+        if let Ok(value) = HeaderValue::from_str(node) {
+            forwarded = forwarded.header(HeaderName::from_static(ANSWERED_BY), value);
+        }
+        forwarded
+            .body(Body::from_stream(response.bytes_stream()))
+            .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))
+    }
+}
+
+impl Api {
+    /// The owner's response when another node owns query `id`; `None` when
+    /// this node does.
+    async fn route_to_owner(
+        &self,
+        id: &str,
+        method: Method,
+        uri: &OriginalUri,
+        headers: &HeaderMap,
+        bounded: bool,
+    ) -> Result<Option<Response>, QueryError> {
+        let (node, http_url) = match self.service.owner(id)? {
+            Owner::Local => return Ok(None),
+            Owner::Remote { node, http_url } => (node, http_url),
+        };
+        if let Some(from) = headers.get(FORWARDED_BY) {
+            // Membership differs between the two nodes; never forward twice.
+            return Err(QueryError::new(
+                ErrorCode::OwnerUnreachable,
+                format!(
+                    "query {id} is owned by node {node:?}, but this request was forwarded here \
+                     by {:?}; it is not forwarded again",
+                    from.to_str().unwrap_or("?")
+                ),
+            ));
+        }
+        let path_and_query = uri
+            .0
+            .path_and_query()
+            .map(|path| path.as_str())
+            .unwrap_or_else(|| uri.0.path());
+        self.forwarder
+            .forward(&node, &http_url, method, path_and_query, bounded)
+            .await
+            .map(Some)
+    }
+}
+
+/// `POST /api/v1/sql` request body.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlRequest {
+    sql: String,
+    /// `[{"type": ..., "value": ...}, ...]` for `$1, $2, ...`, or
+    /// `{"name": {"type": ..., "value": ...}}` for `$name`.
+    #[serde(default)]
+    parameters: Option<serde_json::Value>,
+    #[serde(default)]
+    format: ResultFormat,
+    #[serde(default)]
+    execution: ExecutionMode,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    default_catalog: Option<String>,
+    #[serde(default)]
+    default_schema: Option<String>,
+    #[serde(default)]
+    versions: Vec<VersionPin>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultsParams {
+    #[serde(default)]
+    format: Option<ResultFormat>,
+}
+
+/// An error response.
+struct ApiError(QueryError);
+
+impl From<QueryError> for ApiError {
+    fn from(error: QueryError) -> Self {
+        Self(error)
+    }
+}
+
+/// The HTTP status for an error code.
+pub fn http_status(code: ErrorCode) -> StatusCode {
+    match code {
+        ErrorCode::InvalidRequest
+        | ErrorCode::InvalidSql
+        | ErrorCode::UnsupportedSql
+        | ErrorCode::StatementNotAllowed
+        | ErrorCode::TooManyTables
+        | ErrorCode::UnsupportedMode => StatusCode::BAD_REQUEST,
+        ErrorCode::QueryNotFound => StatusCode::NOT_FOUND,
+        ErrorCode::ResultsConsumed
+        | ErrorCode::ResultsBusy
+        | ErrorCode::Cancelled
+        | ErrorCode::SourceUnavailable => StatusCode::CONFLICT,
+        ErrorCode::QueryExpired | ErrorCode::OwnerLost => StatusCode::GONE,
+        ErrorCode::ResultTooLarge => StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::CatalogUnavailable
+        | ErrorCode::ResourcesExhausted
+        | ErrorCode::Overloaded
+        | ErrorCode::IntermediateMissing
+        | ErrorCode::IntermediateUnavailable
+        | ErrorCode::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::OwnerUnreachable => StatusCode::BAD_GATEWAY,
+        ErrorCode::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
+        ErrorCode::ExecutionFailed | ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ErrorBody<'a> {
+    error: &'a ErrorInfo,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let info = ErrorInfo::from(&self.0);
+        let mut response = (
+            http_status(info.code),
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::to_vec(&ErrorBody { error: &info }).unwrap_or_default(),
+        )
+            .into_response();
+        if matches!(info.code, ErrorCode::Overloaded | ErrorCode::ShuttingDown) {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
+    }
+}
+
+fn status_url(id: &str) -> String {
+    format!("{API_PREFIX}/queries/{id}")
+}
+
+fn results_url(id: &str) -> String {
+    format!("{API_PREFIX}/queries/{id}/results")
+}
+
+/// A query's status with links.
+#[derive(serde::Serialize)]
+struct QueryResponse<'a> {
+    #[serde(flatten)]
+    info: &'a QueryInfo,
+    status_url: String,
+    results_url: String,
+}
+
+fn query_response(status: StatusCode, info: &QueryInfo) -> Response {
+    let body = QueryResponse {
+        info,
+        status_url: status_url(&info.query_id),
+        results_url: results_url(&info.query_id),
+    };
+    let mut response = (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&body).unwrap_or_default(),
+    )
+        .into_response();
+    if status == StatusCode::ACCEPTED {
+        if let Ok(location) = HeaderValue::from_str(&body.status_url) {
+            response.headers_mut().insert(header::LOCATION, location);
+        }
+    }
+    response
+}
+
+fn is_json(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
+        return true;
+    };
+    let Ok(content_type) = content_type.to_str() else {
+        return false;
+    };
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
+}
+
+async fn submit(
+    State(Api { service, .. }): State<Api>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    if !is_json(&headers) {
+        return Err(QueryError::invalid_request(
+            "the request body must be JSON (Content-Type: application/json)",
+        )
+        .into());
+    }
+    let request: SqlRequest = serde_json::from_slice(&body)
+        .map_err(|error| QueryError::invalid_request(format!("invalid request body: {error}")))?;
+    let params = request.parameters.map(QueryParams::from_json).transpose()?;
+    let submit = SubmitRequest {
+        query: QueryRequest {
+            sql: request.sql,
+            params,
+            default_catalog: request.default_catalog,
+            default_schema: request.default_schema,
+            versions: request.versions,
+        },
+        execution: request.execution,
+        timeout: request.timeout_ms.map(Duration::from_millis),
+        format: request.format,
+    };
+    let info = service.submit(submit).await?;
+    Ok(query_response(StatusCode::ACCEPTED, &info))
+}
+
+/// `GET /api/v1/sql/pool` response.
+#[derive(serde::Serialize)]
+struct PoolResponse {
+    node_id: String,
+    instance: String,
+    /// This node's worker endpoint: tasks it runs for any member's queries.
+    worker: WorkerStats,
+    members: Vec<MemberStatus>,
+}
+
+async fn pool(State(Api { service, .. }): State<Api>) -> Response {
+    let body = PoolResponse {
+        node_id: service.node_id().to_string(),
+        instance: service.instance_id().to_string(),
+        worker: service.worker_stats().unwrap_or_default(),
+        members: service.pool_status(),
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&body).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+async fn status(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(response) = api
+        .route_to_owner(&id, Method::GET, &uri, &headers, true)
+        .await?
+    {
+        return Ok(response);
+    }
+    let info = api.service.status(&id)?;
+    Ok(query_response(StatusCode::OK, &info))
+}
+
+async fn cancel(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(response) = api
+        .route_to_owner(&id, Method::DELETE, &uri, &headers, true)
+        .await?
+    {
+        return Ok(response);
+    }
+    let info = api.service.cancel(&id)?;
+    Ok(query_response(StatusCode::OK, &info))
+}
+
+async fn results(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    params: Result<Query<ResultsParams>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    if let Some(response) = api
+        .route_to_owner(&id, Method::GET, &uri, &headers, false)
+        .await?
+    {
+        return Ok(response);
+    }
+    let service = api.service;
+    let Query(params) = params.map_err(|error| {
+        QueryError::invalid_request(format!(
+            "invalid query string: {}; use format=json or format=ndjson",
+            error.body_text()
+        ))
+    })?;
+    let format = match params.format {
+        Some(format) => format,
+        None => service.results_format(&id)?,
+    };
+    match format {
+        ResultFormat::Json => json_results(service, id).await,
+        ResultFormat::Ndjson => ndjson_results(&service, &id),
+    }
+}
+
+/// The JSON document of a complete result, or an error if it exceeds the
+/// bounds; encoding runs on the query runtime.
+async fn json_results(service: QueryService, id: String) -> Result<Response, ApiError> {
+    let mut read = service.bounded_read(&id)?;
+    let max_rows = service.config().json_max_rows;
+    let max_bytes = service.config().json_max_bytes;
+    let results_url = results_url(&id);
+    let task = service.runtime().spawn_scoped(async move {
+        let too_large = || {
+            QueryError::new(
+                ErrorCode::ResultTooLarge,
+                format!(
+                    "the result exceeds the JSON limits of {max_rows} rows and {max_bytes} \
+                     bytes; it was not truncated and is still available as a stream: \
+                     GET {results_url}?format=ndjson"
+                ),
+            )
+        };
+        let mut rows = vec![b'['];
+        let mut row_count = 0usize;
+        while let Some(batch) = read.next().await? {
+            let mut encoder = RowEncoder::try_new(&batch).map_err(encoding_error)?;
+            for row in 0..batch.num_rows() {
+                if row_count > 0 {
+                    rows.push(b',');
+                }
+                encoder.write_row(row, &mut rows).map_err(encoding_error)?;
+                row_count += 1;
+                if row_count > max_rows || rows.len() > max_bytes {
+                    return Err(too_large());
+                }
+            }
+        }
+        rows.push(b']');
+        let info = read.complete()?;
+        Ok::<_, QueryError>((info, rows, row_count))
+    });
+    let (info, rows, row_count) = task
+        .await
+        .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))??;
+
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        #[serde(flatten)]
+        info: &'a QueryInfo,
+        row_count: usize,
+    }
+    let mut body = serde_json::to_vec(&Envelope {
+        info: &info,
+        row_count,
+    })
+    .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))?;
+    // Splice the pre-encoded rows in as the last member.
+    body.pop();
+    body.extend_from_slice(b",\"rows\":");
+    body.extend_from_slice(&rows);
+    body.push(b'}');
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+fn encoding_error(error: arrow_schema::ArrowError) -> QueryError {
+    QueryError::new(
+        ErrorCode::ExecutionFailed,
+        format!("cannot encode the result as JSON: {error}"),
+    )
+}
+
+/// Stream the results as NDJSON. Errors before the stream starts are HTTP
+/// errors; after that, the final record reports the outcome.
+fn ndjson_results(service: &QueryService, id: &str) -> Result<Response, ApiError> {
+    let stream = service.result_stream(id)?;
+    let (tx, mut rx) = mpsc::channel::<Bytes>(4);
+    let rows_per_record = service.config().ndjson_rows_per_record;
+    service
+        .runtime()
+        .spawn(write_ndjson(stream, tx, rows_per_record));
+    let body = Body::from_stream(futures::stream::poll_fn(move |cx| {
+        rx.poll_recv(cx).map(|chunk| chunk.map(Ok::<_, Infallible>))
+    }));
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, NDJSON),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+fn record(value: &impl serde::Serialize) -> Bytes {
+    let mut line = serde_json::to_vec(value).unwrap_or_default();
+    line.push(b'\n');
+    Bytes::from(line)
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Record<'a> {
+    Schema {
+        query_id: &'a str,
+        schema: SchemaInfo,
+    },
+    Complete {
+        query_id: &'a str,
+        row_count: u64,
+        stats: &'a crate::service::QueryStats,
+    },
+    Error {
+        query_id: &'a str,
+        row_count: u64,
+        error: ErrorInfo,
+    },
+}
+
+/// Why a stream stopped early.
+enum Stop {
+    /// The client went away.
+    Disconnected,
+    /// The deadline passed while a record was waiting to be sent.
+    Deadline,
+}
+
+/// How long the final record of a stream may wait for the client.
+const FINAL_RECORD_GRACE: Duration = Duration::from_secs(2);
+
+/// Send one rows record, unless the client disconnects or the deadline
+/// passes first.
+async fn send(
+    tx: &mpsc::Sender<Bytes>,
+    chunk: Bytes,
+    deadline: tokio::time::Instant,
+) -> Result<(), Stop> {
+    tokio::select! {
+        sent = tx.send(chunk) => sent.map_err(|_| Stop::Disconnected),
+        _ = tokio::time::sleep_until(deadline) => Err(Stop::Deadline),
+    }
+}
+
+/// Send the final record. It may fail to reach a client that went away or
+/// stopped reading; the query's status records the outcome either way.
+async fn send_final(tx: &mpsc::Sender<Bytes>, chunk: Bytes) {
+    let _ = tokio::time::timeout(FINAL_RECORD_GRACE, tx.send(chunk)).await;
+}
+
+async fn write_ndjson(stream: ResultStream, tx: mpsc::Sender<Bytes>, rows_per_record: usize) {
+    let query_id = stream.query_id();
+    let deadline = tokio::time::Instant::from_std(stream.deadline());
+    let outcome = write_records(&query_id, stream, &tx, rows_per_record, deadline).await;
+    match outcome {
+        Ok(()) => {}
+        Err((stream, Stop::Disconnected, _)) => stream.abandon(QueryError::new(
+            ErrorCode::Cancelled,
+            "the client disconnected from the result stream",
+        )),
+        Err((stream, Stop::Deadline, row_count)) => {
+            // The query fails as it would at its deadline anywhere else, and
+            // the final record reports what the status reports.
+            let error = stream.fail(QueryError::new(
+                ErrorCode::DeadlineExceeded,
+                "the query's deadline passed before its results were delivered",
+            ));
+            let line = record(&Record::Error {
+                query_id: &query_id,
+                row_count,
+                error: ErrorInfo::from(&error),
+            });
+            send_final(&tx, line).await;
+        }
+    }
+}
+
+async fn write_records(
+    query_id: &str,
+    mut stream: ResultStream,
+    tx: &mpsc::Sender<Bytes>,
+    rows_per_record: usize,
+    deadline: tokio::time::Instant,
+) -> Result<(), (ResultStream, Stop, u64)> {
+    let schema = record(&Record::Schema {
+        query_id,
+        schema: SchemaInfo::new(&stream.schema()),
+    });
+    if let Err(stop) = send(tx, schema, deadline).await {
+        return Err((stream, stop, 0));
+    }
+    let mut row_count = 0u64;
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = tx.closed() => return Err((stream, Stop::Disconnected, row_count)),
+            event = stream.next() => event,
+        };
+        match event {
+            Some(StreamEvent::Batch(batch)) => {
+                let lines = match encode_rows(&batch, rows_per_record) {
+                    Ok(lines) => lines,
+                    Err(error) => {
+                        let line = record(&Record::Error {
+                            query_id,
+                            row_count,
+                            error: ErrorInfo::from(&error),
+                        });
+                        stream.abandon(error);
+                        send_final(tx, line).await;
+                        return Ok(());
+                    }
+                };
+                for (line, rows) in lines {
+                    if let Err(stop) = send(tx, line, deadline).await {
+                        return Err((stream, stop, row_count));
+                    }
+                    row_count += rows as u64;
+                }
+            }
+            Some(StreamEvent::Complete(info)) => {
+                let line = record(&Record::Complete {
+                    query_id,
+                    row_count,
+                    stats: &info.stats,
+                });
+                send_final(tx, line).await;
+                return Ok(());
+            }
+            Some(StreamEvent::Failed(error)) => {
+                let line = record(&Record::Error {
+                    query_id,
+                    row_count,
+                    error: ErrorInfo::from(&error),
+                });
+                send_final(tx, line).await;
+                return Ok(());
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+/// `rows` records of at most `rows_per_record` rows, with their row counts.
+fn encode_rows(
+    batch: &arrow_array::RecordBatch,
+    rows_per_record: usize,
+) -> Result<Vec<(Bytes, usize)>, QueryError> {
+    let mut encoder = RowEncoder::try_new(batch).map_err(encoding_error)?;
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < batch.num_rows() {
+        let end = (start + rows_per_record).min(batch.num_rows());
+        let mut line = br#"{"type":"rows","rows":["#.to_vec();
+        for row in start..end {
+            if row > start {
+                line.push(b',');
+            }
+            encoder.write_row(row, &mut line).map_err(encoding_error)?;
+        }
+        line.extend_from_slice(b"]}\n");
+        lines.push((Bytes::from(line), end - start));
+        start = end;
+    }
+    Ok(lines)
+}

@@ -180,13 +180,21 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
                 _ => {
                     crate::maintenance_execution::run(state, &claim, async {
                         match task.kind {
-                            TaskKind::Compact => run_compaction(state, &task).await,
+                            TaskKind::Compact => {
+                                state
+                                    .compaction_metrics
+                                    .observe(
+                                        crate::maintenance_metrics::Phase::Inline,
+                                        run_compaction(state, &task),
+                                    )
+                                    .await
+                            }
                             TaskKind::IndexId => {
                                 if let Some(tag) = &task.snapshot_tag {
                                     let version = state
                                         .index_metrics
                                         .observe(
-                                            crate::index_metrics::Phase::Snapshot,
+                                            crate::maintenance_metrics::Phase::Snapshot,
                                             crate::index_snapshot::prepare(
                                                 state,
                                                 &task.target,
@@ -201,7 +209,7 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
                                     state
                                         .index_metrics
                                         .observe(
-                                            crate::index_metrics::Phase::Inline,
+                                            crate::maintenance_metrics::Phase::Inline,
                                             run_index_id(state, &task.target),
                                         )
                                         .await
@@ -216,6 +224,13 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
             },
         }
     };
+    if outcome.is_ok() && task.kind == TaskKind::IndexId && task.snapshot_tag.is_none() {
+        // The index execution has already completed and released its durable
+        // mutation scope. Cleanup gets a separate execution and fresh handle;
+        // even an ambiguous cleanup commit cannot poison the index's outcome.
+        // Keep the task claim and permits until cleanup has drained or fenced.
+        cleanup_after_index(state, &claim).await;
+    }
     let work_elapsed = started.elapsed();
     let result = if outcome.is_ok() { "success" } else { "failed" };
 
@@ -253,11 +268,17 @@ async fn run_task(state: &Arc<MasterState>, mut claim: TaskClaim, timing: TaskCl
         // finish releases table ownership durably. Stats bookkeeping must not
         // hold up the next writer, but stays inside the caller's task/compact
         // permits so slow refreshes cannot create unbounded background work.
-        let started = std::time::Instant::now();
-        let (_, name) = parse_target(&task.target);
-        update_stats_after_compaction(state, name, &state.rollout_uri(name)).await;
-        metrics::histogram!("master_compaction_phase_duration_seconds", "phase" => "stats_refresh")
-            .record(started.elapsed().as_secs_f64());
+        let result = state
+            .compaction_metrics
+            .observe(crate::maintenance_metrics::Phase::StatsRefresh, async {
+                let uri = maintenance_uri(state, &task.target).await?;
+                update_stats_after_compaction(state, &task.target, &uri).await;
+                Ok::<_, String>(())
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(target = %task.target, %error, "post-compaction URI resolution failed");
+        }
     }
 }
 
@@ -717,33 +738,33 @@ async fn run_prepared_compaction(
     state: &Arc<MasterState>,
     claim: &mut TaskClaim,
 ) -> Result<(String, bool), String> {
+    use crate::maintenance_metrics::Phase;
     crate::merge_capacity::phase("preparing_compaction");
     let target = claim.task.target.clone();
-    let (_, name) = parse_target(&target);
-    let uri = state.rollout_uri(name);
+    let uri = maintenance_uri(state, &target).await?;
     let scope = lance_context_core::merge_write_scope::MergeWriteScope::with_preparation_authorizer(
         Arc::new(PreparationOnly),
     );
     let began = std::time::Instant::now();
     tracing::info!(task = %claim.task.id, target = %claim.task.target, "compaction file preparation started without table ownership");
-    let prepared = {
-        let work = scope.run(async {
-            let store =
-                RolloutStore::open_existing_with_options(&uri, state.rollout_store_options())
+    let prepared = state
+        .compaction_metrics
+        .observe(Phase::Prepare, async {
+            let work = scope.run(async {
+                let store = crate::registered_store::open(state, &uri)
                     .await
                     .map_err(|e| e.to_string())?;
-            store
-                .prepare_compaction(state.compaction_config())
-                .await
-                .map_err(|e| e.to_string())
-        });
-        tokio::select! {
-            result = work => result?,
-            error = watch_maintenance_preparation(state, claim, &scope) => return Err(error),
-        }
-    };
-    metrics::histogram!("master_compaction_phase_duration_seconds", "phase" => "prepare")
-        .record(began.elapsed().as_secs_f64());
+                store
+                    .prepare_compaction(state.compaction_config())
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+            tokio::select! {
+                result = work => result,
+                error = watch_maintenance_preparation(state, claim, &scope) => Err(error),
+            }
+        })
+        .await?;
     if prepared.is_empty() {
         // Suppress only the observed snapshot; any concurrent append changes
         // the version and makes this hint inapplicable.
@@ -752,35 +773,37 @@ async fn run_prepared_compaction(
             Duration::from_secs(3),
             state
                 .task_store
-                .record_compact_noop(name, &uri, prepared.read_version(), &options),
+                .record_compact_noop(&target, &uri, prepared.read_version(), &options),
         )
         .await;
+        record_compaction_result(&claim.task, &Default::default());
         return Ok(("compaction snapshot needs no rewrite".into(), false));
     }
-    let waiting = std::time::Instant::now();
     crate::merge_capacity::phase("waiting_maintenance_commit");
     tracing::info!(task = %claim.task.id, target = %claim.task.target, seconds = began.elapsed().as_secs_f64(), "compaction files ready; waiting for commit ownership");
-    wait_for_maintenance_commit(state, claim).await?;
-    metrics::histogram!("master_compaction_phase_duration_seconds", "phase" => "commit_wait")
-        .record(waiting.elapsed().as_secs_f64());
+    state
+        .compaction_metrics
+        .observe(Phase::CommitWait, wait_for_maintenance_commit(state, claim))
+        .await?;
     // No preparation handle is reused: only this scope may authorize metadata
     // commits, including Lance's fragment-ID reservation and index remap.
-    crate::maintenance_execution::reconcile_previous(state, claim).await?;
-    let started = std::time::Instant::now();
-    let outcome = crate::maintenance_execution::run(state, claim, async {
-        let mut store =
-            RolloutStore::open_existing_with_options(&uri, state.rollout_store_options())
-                .await
-                .map_err(|e| e.to_string())?;
-        let metrics = store
-            .commit_prepared_compaction(prepared)
+    let outcome = state
+        .compaction_metrics
+        .observe(Phase::Commit, async {
+            crate::maintenance_execution::reconcile_previous(state, claim).await?;
+            crate::maintenance_execution::run(state, claim, async {
+                let mut store = crate::registered_store::open(state, &uri)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let metrics = store
+                    .commit_prepared_compaction(prepared)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                finish_compaction(state, &claim.task, metrics).await
+            })
             .await
-            .map_err(|e| e.to_string())?;
-        finish_compaction(state, &claim.task, metrics).await
-    })
-    .await;
-    metrics::histogram!("master_compaction_phase_duration_seconds", "phase" => "commit")
-        .record(started.elapsed().as_secs_f64());
+        })
+        .await;
     outcome.map(|detail| (detail, true))
 }
 
@@ -808,6 +831,7 @@ async fn finish_compaction(
     task: &TaskRecord,
     metrics: lance::dataset::optimize::CompactionMetrics,
 ) -> Result<String, String> {
+    record_compaction_result(task, &metrics);
     if state.config.index_after_compaction && metrics.fragments_added > 0 {
         // Best-effort: the compaction itself is done; the next compaction of
         // this target re-enqueues the index anyway.
@@ -826,6 +850,27 @@ async fn finish_compaction(
         "removed {} / added {} fragments",
         metrics.fragments_removed, metrics.fragments_added
     ))
+}
+
+/// Count acknowledged rewrites, not merely successfully executed Compact tasks.
+fn record_compaction_result(
+    task: &TaskRecord,
+    result: &lance::dataset::optimize::CompactionMetrics,
+) {
+    let outcome = if result.fragments_removed == 0 && result.fragments_added == 0 {
+        "noop"
+    } else {
+        "rewritten"
+    };
+    metrics::counter!("master_compaction_completed_total", "outcome" => outcome).increment(1);
+    metrics::counter!("master_compaction_fragments_total", "action" => "removed")
+        .increment(result.fragments_removed as u64);
+    metrics::counter!("master_compaction_fragments_total", "action" => "added")
+        .increment(result.fragments_added as u64);
+    tracing::info!(task = %task.id, target = %task.target, outcome,
+        fragments_removed = result.fragments_removed, fragments_added = result.fragments_added,
+        files_removed = result.files_removed, files_added = result.files_added,
+        "compaction result");
 }
 
 /// Build the configured scalar index on one experiment's `id` column. Shares the
@@ -873,11 +918,41 @@ async fn index_id_inner(state: &Arc<MasterState>, name: &str) -> Result<String, 
     ))
 }
 
+async fn cleanup_after_index(state: &Arc<MasterState>, claim: &TaskClaim) {
+    let started = std::time::Instant::now();
+    let result = async {
+        crate::maintenance_execution::reconcile_previous(state, claim).await?;
+        crate::maintenance_execution::run(state, claim, async {
+            let uri = maintenance_uri(state, &claim.task.target).await?;
+            let store = crate::registered_store::open(state, &uri)
+                .await
+                .map_err(|error| error.to_string())?;
+            crate::registered_store::cleanup_index_remapping(&store)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok("reclaimed consumed index remapping history".into())
+        })
+        .await
+    }
+    .await;
+    metrics::histogram!("master_index_history_cleanup_duration_seconds")
+        .record(started.elapsed().as_secs_f64());
+    metrics::counter!(
+        "master_index_history_cleanup_total",
+        "result" => if result.is_ok() { "success" } else { "error" },
+    )
+    .increment(1);
+    if let Err(error) = result {
+        tracing::warn!(task = %claim.task.id, target = %claim.task.target, %error,
+            "index publication succeeded but remap-history cleanup failed; retry on later maintenance");
+    }
+}
+
 async fn run_prepared_index(
     state: &Arc<MasterState>,
     claim: &mut TaskClaim,
 ) -> Result<String, String> {
-    use crate::index_metrics::Phase;
+    use crate::maintenance_metrics::Phase;
     crate::merge_capacity::phase("preparing_index");
     let uri = maintenance_uri(state, &claim.task.target).await?;
     let scope = lance_context_core::merge_write_scope::MergeWriteScope::with_preparation_authorizer(
@@ -1523,7 +1598,7 @@ async fn enqueue_buffered_merge_request(
 /// If no general-pool kinds are enabled, the returned handle is already done;
 /// the independent WAL and resident pools still run when enabled.
 pub fn spawn_scheduler(state: &Arc<MasterState>) -> JoinHandle<()> {
-    crate::index_metrics::spawn(state);
+    crate::maintenance_metrics::spawn(state);
     crate::wal_tail::spawn(state);
     crate::planner::spawn(state);
     crate::executors::spawn(state);
@@ -1739,6 +1814,10 @@ fn spawn_filtered_pool_poller(
 }
 
 #[cfg(test)]
+#[path = "scheduler/index_cleanup_tests.rs"]
+mod index_cleanup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::MasterConfig;
@@ -1746,7 +1825,7 @@ mod tests {
     use lance_context_core::generate_id;
     use tempfile::TempDir;
 
-    fn config(dir: &TempDir) -> MasterConfig {
+    pub(super) fn config(dir: &TempDir) -> MasterConfig {
         MasterConfig {
             legacy_retirement_request: None,
             local_merge: Default::default(),
@@ -6459,6 +6538,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ETCD_TEST_ENDPOINTS"]
     async fn registered_store_maintenance_preserves_custom_key_queries() {
+        check_registered_store_maintenance(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ETCD_TEST_ENDPOINTS"]
+    async fn registered_prepared_maintenance_preserves_custom_key_queries() {
+        check_registered_store_maintenance(true).await;
+    }
+
+    async fn check_registered_store_maintenance(prepared: bool) {
         use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
         use arrow_schema::{DataType, Field, Schema};
         use lance::dataset::{Dataset, WriteMode, WriteParams};
@@ -6469,6 +6558,14 @@ mod tests {
         cfg.managed_store_kind = Some("events".into());
         cfg.index_after_compaction = true;
         cfg.key_index_type = lance_context_core::KeyIndexType::Btree;
+        if prepared {
+            cfg.maintenance.compaction_prepare_targets = vec!["*".into()];
+            cfg.maintenance.index_prepare_targets = vec!["*".into()];
+            cfg.append.rollout_append_targets = vec!["*".into()];
+            cfg.append.rollout_append_local = true;
+            cfg.catchup.shards = vec!["writer".into()];
+            cfg.maintenance.fence_legacy_maintenance = true;
+        }
         let state = MasterState::new(cfg).await.unwrap();
         let uri = format!("{}/application-chosen-location.lance", dir.path().display());
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -6562,6 +6659,7 @@ mod tests {
             .unwrap();
         let claim = state.task_store.claim_next().await.unwrap().unwrap();
         assert_eq!(claim.task.id, compact.id);
+        assert_eq!(claim.preparing_maintenance(), prepared);
         run_task(&state, claim, TaskClaimTiming::default()).await;
         let compacted = state.task_store.get(&compact.id).await.unwrap().unwrap();
         assert_eq!(compacted.state, TaskState::Done, "{compacted:?}");

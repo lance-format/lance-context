@@ -1,0 +1,1173 @@
+//! The in-process query service shared by every transport.
+//!
+//! `QueryService` owns prepare, execute, status, cancellation and the result
+//! stream of every query a node owns. Transports such as the REST adapter in
+//! [`crate::http`] call it in-process.
+//!
+//! Lifecycle: `submit` validates, binds and plans the query on the calling
+//! request (planning errors are returned directly and create no handle), picks
+//! the execution backend, and starts execution in the background on the query
+//! runtime. Batches flow through a bounded channel, so a query whose results
+//! are not being read pauses instead of buffering. A query ends when it fails,
+//! is cancelled, passes its deadline, or its results are delivered; its handle
+//! is then reclaimed into a bounded record of finished queries.
+//!
+//! Resource bounds: open handles (`max_open_queries`), admitted executions
+//! (`max_running_queries` running plus `max_queued_queries` waiting, run in
+//! the order and classes of [`admission`], within the node's memory pool),
+//! concurrent planning, per-query deadlines (`max_timeout`), an idle timeout
+//! for results nobody fetches, and the batches buffered per query.
+
+pub mod admission;
+mod explain;
+pub mod handle;
+pub mod id;
+pub mod routing;
+pub mod runtime;
+mod scales;
+pub mod streaming;
+
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+use arrow_array::RecordBatch;
+use datafusion::execution::memory_pool::MemoryLimit;
+use futures::StreamExt;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+
+pub use admission::{Admission, AdmissionConfig, Admitted, Demand, QueryClass};
+pub use handle::{
+    BindingInfo, DeliveryState, ErrorInfo, OwnerInfo, QueryInfo, QueryState, QueryStats,
+    ResultFormat, ResultStream, StageStats, StreamEvent,
+};
+pub use id::{new_instance_id, validate_node_id, QueryId};
+pub use routing::{
+    route, Backend, Candidate, Capacity, DistributionInfo, ExecutionBackend, ExecutionMode,
+    PlannedExecution, ReferenceBudget, RoutingDecision, RoutingEstimate, RoutingPolicy,
+    SingleBackend, StageInfo, UncertaintyPolicy,
+};
+pub use runtime::{AbortOnDrop, QueryRuntime};
+pub use scales::ScalesBackend;
+pub use streaming::{Compression, StreamingBackend, StreamingConfig};
+
+use crate::codec::LanceQueryCodec;
+use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
+use crate::error::{ErrorCode, QueryError};
+use crate::pool::{MemberStatus, NodePool};
+use crate::scales::{ScalesConfig, ScalesRuntime, Sweep};
+use crate::sql::StatementKind;
+use crate::telemetry;
+use crate::worker::{NodeWorker, WorkerConfig, WorkerStats};
+use handle::{QueryHandle, QueryMeta, ResultReader};
+use streaming::PoolContext;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+pub(crate) use handle::BoundedRead;
+
+/// Node-level service limits and timeouts.
+#[derive(Debug, Clone)]
+pub struct ServiceConfig {
+    /// This node's name in query ids; the pool's membership maps it to an
+    /// address.
+    pub node_id: String,
+    /// Queries executing at once.
+    pub max_running_queries: usize,
+    /// Admitted queries waiting for an execution slot; more are rejected.
+    pub max_queued_queries: usize,
+    /// Queries holding transient state (queued, running, or with results not
+    /// yet delivered); more are rejected.
+    pub max_open_queries: usize,
+    /// Requests planning at once; others wait within their deadline.
+    pub max_concurrent_planning: usize,
+    /// Deadline of a request that does not set one.
+    pub default_timeout: Duration,
+    /// Largest deadline a request may set.
+    pub max_timeout: Duration,
+    /// A query whose results nobody reads or polls for this long is expired.
+    pub result_idle_timeout: Duration,
+    /// Batches buffered between execution and the results reader.
+    pub result_buffer_batches: usize,
+    /// Bounds of a JSON (non-streaming) result.
+    pub json_max_rows: usize,
+    pub json_max_bytes: usize,
+    /// Rows per NDJSON `rows` record.
+    pub ndjson_rows_per_record: usize,
+    /// Finished queries whose final status is kept, and for how long.
+    pub finished_capacity: usize,
+    pub finished_ttl: Duration,
+    /// How often deadlines and idle timeouts are enforced.
+    pub maintenance_interval: Duration,
+    /// How `auto` chooses a mode.
+    pub routing: RoutingPolicy,
+    /// Running slots heavy queries leave to interactive ones (see
+    /// [`admission`]); at most `max_running_queries - 1` take effect.
+    pub interactive_slots: usize,
+    /// Queries estimated to run within this many seconds, in the mode they
+    /// run in, are interactive.
+    pub interactive_max_estimated_seconds: f64,
+    /// Hold a query until the memory budget (seven eighths of the node's
+    /// memory pool, [`admission::memory_budget`]) can take the state its
+    /// estimate says cannot spill, next to the running queries' estimates.
+    pub memory_admission: bool,
+}
+
+impl ServiceConfig {
+    pub fn new(node_id: impl Into<String>) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let running = cpus.clamp(1, 8);
+        Self {
+            node_id: node_id.into(),
+            max_running_queries: running,
+            max_queued_queries: 64,
+            max_open_queries: 256,
+            max_concurrent_planning: cpus.clamp(1, 16),
+            default_timeout: Duration::from_secs(300),
+            max_timeout: Duration::from_secs(6 * 3600),
+            result_idle_timeout: Duration::from_secs(300),
+            result_buffer_batches: 4,
+            json_max_rows: 100_000,
+            json_max_bytes: 64 * 1024 * 1024,
+            ndjson_rows_per_record: 4096,
+            finished_capacity: 10_000,
+            finished_ttl: Duration::from_secs(3600),
+            maintenance_interval: Duration::from_millis(500),
+            routing: RoutingPolicy::default(),
+            interactive_slots: Self::default_interactive_slots(running),
+            interactive_max_estimated_seconds: 10.0,
+            memory_admission: true,
+        }
+    }
+
+    /// Slots left to interactive queries by default: a quarter of
+    /// `max_running_queries`, one or two, and none with a single slot.
+    pub fn default_interactive_slots(max_running_queries: usize) -> usize {
+        (max_running_queries / 4)
+            .clamp(1, 2)
+            .min(max_running_queries.saturating_sub(1))
+    }
+
+    /// Check the settings; services also check them when they start.
+    pub fn validate(&self) -> Result<(), QueryError> {
+        validate_node_id(&self.node_id)?;
+        let positive = [
+            ("max_running_queries", self.max_running_queries),
+            ("max_open_queries", self.max_open_queries),
+            ("max_concurrent_planning", self.max_concurrent_planning),
+            ("result_buffer_batches", self.result_buffer_batches),
+            ("json_max_rows", self.json_max_rows),
+            ("json_max_bytes", self.json_max_bytes),
+            ("ndjson_rows_per_record", self.ndjson_rows_per_record),
+            ("finished_capacity", self.finished_capacity),
+        ];
+        for (name, value) in positive {
+            if value == 0 {
+                return Err(QueryError::invalid_request(format!(
+                    "{name} must be positive"
+                )));
+            }
+        }
+        if self.default_timeout.is_zero() || self.default_timeout > self.max_timeout {
+            return Err(QueryError::invalid_request(
+                "default_timeout must be positive and at most max_timeout",
+            ));
+        }
+        if self.result_idle_timeout.is_zero() || self.maintenance_interval.is_zero() {
+            return Err(QueryError::invalid_request(
+                "result_idle_timeout and maintenance_interval must be positive",
+            ));
+        }
+        if !(self.interactive_max_estimated_seconds.is_finite()
+            && self.interactive_max_estimated_seconds >= 0.0)
+        {
+            return Err(QueryError::invalid_request(
+                "interactive_max_estimated_seconds must be at least 0",
+            ));
+        }
+        self.routing.validate()
+    }
+}
+
+/// Makes a service a member of a query pool: it serves a worker endpoint for
+/// every member's distributed tasks and can run its own queries in streaming
+/// mode across the ready members, and in staged (`scales`) mode when the
+/// pool shares an intermediate storage.
+pub struct PoolSetup {
+    pub pool: Arc<NodePool>,
+    pub worker: WorkerConfig,
+    pub streaming: StreamingConfig,
+    /// Staged execution; every member must configure the same intermediate
+    /// storage. `None`: this node neither runs staged queries nor their
+    /// tasks.
+    pub scales: Option<ScalesConfig>,
+    /// The bound listener of this node's worker endpoint (the address of its
+    /// pool member entry).
+    pub listener: std::net::TcpListener,
+}
+
+/// Where a query's owner is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    /// This node.
+    Local,
+    /// Another pool member, reachable at its HTTP API.
+    Remote { node: String, http_url: Url },
+}
+
+struct Distribution {
+    pool: Arc<NodePool>,
+    worker: NodeWorker,
+    streaming: Arc<dyn ExecutionBackend>,
+    scales: Option<Staged>,
+    stop_worker: CancellationToken,
+    _tasks: Vec<AbortOnDrop<()>>,
+}
+
+/// Staged execution on a pool member.
+struct Staged {
+    backend: Arc<dyn ExecutionBackend>,
+    runtime: Arc<ScalesRuntime>,
+    config: ScalesConfig,
+}
+
+/// A query to submit.
+#[derive(Debug, Clone, Default)]
+pub struct SubmitRequest {
+    pub query: QueryRequest,
+    pub execution: ExecutionMode,
+    /// End-to-end deadline from submission, across planning, queueing,
+    /// execution and result delivery; the node default when `None`.
+    pub timeout: Option<Duration>,
+    /// Preferred result format.
+    pub format: ResultFormat,
+}
+
+struct Finished {
+    info: QueryInfo,
+    at: Instant,
+}
+
+struct Registry {
+    live: HashMap<String, Arc<QueryHandle>>,
+    finished: lru::LruCache<String, Finished>,
+}
+
+struct Inner {
+    engine: QueryEngine,
+    config: ServiceConfig,
+    instance: String,
+    single: Arc<dyn ExecutionBackend>,
+    distribution: Option<Distribution>,
+    registry: Mutex<Registry>,
+    open: Arc<Semaphore>,
+    admission: Arc<Semaphore>,
+    queue: Arc<Admission>,
+    planning: Arc<Semaphore>,
+    shutting_down: AtomicBool,
+    // Last, so queries are dropped before their runtime shuts down.
+    runtime: QueryRuntime,
+}
+
+/// The query service. Cheap to clone.
+#[derive(Clone)]
+pub struct QueryService {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for QueryService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryService")
+            .field("node_id", &self.inner.config.node_id)
+            .field("instance", &self.inner.instance)
+            .finish_non_exhaustive()
+    }
+}
+
+enum Found {
+    Live(Arc<QueryHandle>),
+    Finished(Box<QueryInfo>),
+}
+
+impl QueryService {
+    /// Create the service. Must be called within a Tokio runtime when
+    /// `runtime` is [`QueryRuntime::current`].
+    pub fn new(
+        engine: QueryEngine,
+        runtime: QueryRuntime,
+        config: ServiceConfig,
+    ) -> Result<Self, QueryError> {
+        Self::build(engine, runtime, config, None)
+    }
+
+    /// Create the service as a member of a query pool. The worker endpoint
+    /// and the probe of the other members run on the query runtime.
+    pub fn with_pool(
+        engine: QueryEngine,
+        runtime: QueryRuntime,
+        config: ServiceConfig,
+        setup: PoolSetup,
+    ) -> Result<Self, QueryError> {
+        Self::build(engine, runtime, config, Some(setup))
+    }
+
+    fn build(
+        engine: QueryEngine,
+        runtime: QueryRuntime,
+        config: ServiceConfig,
+        setup: Option<PoolSetup>,
+    ) -> Result<Self, QueryError> {
+        config.validate()?;
+        let distribution = match setup {
+            None => None,
+            Some(setup) => Some(start_distribution(&engine, &runtime, &config, setup)?),
+        };
+        let finished = lru::LruCache::new(
+            NonZeroUsize::new(config.finished_capacity).unwrap_or(NonZeroUsize::MIN),
+        );
+        let queue = Admission::new(AdmissionConfig {
+            slots: config.max_running_queries,
+            interactive_slots: config.interactive_slots,
+            interactive_max_estimated_seconds: config.interactive_max_estimated_seconds,
+            memory_bytes: match engine.runtime().memory_pool.memory_limit() {
+                MemoryLimit::Finite(bytes) if config.memory_admission => {
+                    Some(admission::memory_budget(bytes as u64))
+                }
+                _ => None,
+            },
+        });
+        let inner = Arc::new(Inner {
+            engine,
+            instance: new_instance_id(),
+            single: Arc::new(SingleBackend),
+            distribution,
+            registry: Mutex::new(Registry {
+                live: HashMap::new(),
+                finished,
+            }),
+            open: Arc::new(Semaphore::new(config.max_open_queries)),
+            admission: Arc::new(Semaphore::new(
+                config.max_running_queries + config.max_queued_queries,
+            )),
+            queue,
+            planning: Arc::new(Semaphore::new(config.max_concurrent_planning)),
+            shutting_down: AtomicBool::new(false),
+            config,
+            runtime,
+        });
+        inner.runtime.spawn(maintain(
+            Arc::downgrade(&inner),
+            inner.config.maintenance_interval,
+        ));
+        if let Some(staged) = inner.distribution.as_ref().and_then(|d| d.scales.as_ref()) {
+            inner.runtime.spawn(sweep_intermediate(
+                Arc::downgrade(&inner),
+                Arc::clone(&staged.runtime),
+                staged.config.clone(),
+            ));
+        }
+        Ok(Self { inner })
+    }
+
+    pub fn config(&self) -> &ServiceConfig {
+        &self.inner.config
+    }
+
+    pub fn engine(&self) -> &QueryEngine {
+        &self.inner.engine
+    }
+
+    pub fn runtime(&self) -> &QueryRuntime {
+        &self.inner.runtime
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.inner.config.node_id
+    }
+
+    /// This process instance's id; it changes on every start.
+    pub fn instance_id(&self) -> &str {
+        &self.inner.instance
+    }
+
+    /// The query pool, when this node is a member of one.
+    pub fn pool(&self) -> Option<&Arc<NodePool>> {
+        self.inner.distribution.as_ref().map(|d| &d.pool)
+    }
+
+    /// Every pool member's last probe; empty without a pool.
+    pub fn pool_status(&self) -> Vec<MemberStatus> {
+        self.pool().map(|pool| pool.status()).unwrap_or_default()
+    }
+
+    /// Distributed tasks this node is running for any member's queries.
+    pub fn running_tasks(&self) -> usize {
+        self.inner
+            .distribution
+            .as_ref()
+            .map_or(0, |d| d.worker.running_tasks())
+    }
+
+    /// This node's worker endpoint activity; `None` without a pool.
+    pub fn worker_stats(&self) -> Option<WorkerStats> {
+        self.inner.distribution.as_ref().map(|d| d.worker.stats())
+    }
+
+    /// Which node owns query `id`. Fails for malformed ids and for nodes that
+    /// are not members of this node's pool.
+    pub fn owner(&self, id: &str) -> Result<Owner, QueryError> {
+        let id = QueryId::parse(id)?;
+        if id.node() == self.inner.config.node_id {
+            return Ok(Owner::Local);
+        }
+        match self.pool().and_then(|pool| pool.member(id.node())) {
+            Some(member) => Ok(Owner::Remote {
+                node: member.node_id.clone(),
+                http_url: member.http_url.clone(),
+            }),
+            None => Err(QueryError::new(
+                ErrorCode::OwnerUnreachable,
+                format!(
+                    "query {id} is owned by node {:?}, which is not a member of this node's \
+                     ({:?}) query pool",
+                    id.node(),
+                    self.inner.config.node_id
+                ),
+            )),
+        }
+    }
+
+    /// Validate, bind, plan and start a query.
+    pub async fn submit(&self, request: SubmitRequest) -> Result<QueryInfo, QueryError> {
+        let submitted = self.submit_query(request).await;
+        if let Err(error) = &submitted {
+            telemetry::rejected(error.code);
+        }
+        submitted
+    }
+
+    async fn submit_query(&self, request: SubmitRequest) -> Result<QueryInfo, QueryError> {
+        let inner = &self.inner;
+        inner.check_accepting()?;
+        let config = &inner.config;
+        let timeout = match request.timeout {
+            None => config.default_timeout,
+            Some(timeout) if timeout.is_zero() => {
+                return Err(QueryError::invalid_request("timeout_ms must be positive"))
+            }
+            Some(timeout) if timeout > config.max_timeout => {
+                return Err(QueryError::invalid_request(format!(
+                    "timeout_ms {} exceeds this node's maximum of {} ms",
+                    timeout.as_millis(),
+                    config.max_timeout.as_millis()
+                )))
+            }
+            Some(timeout) => timeout,
+        };
+        let submitted_at = SystemTime::now();
+        let submitted = Instant::now();
+        let deadline = tokio::time::Instant::from_std(submitted + timeout);
+        let deadline_error = || {
+            QueryError::new(
+                ErrorCode::DeadlineExceeded,
+                format!(
+                    "the query did not complete within its {} ms deadline",
+                    timeout.as_millis()
+                ),
+            )
+        };
+
+        let open = Arc::clone(&inner.open).try_acquire_owned().map_err(|_| {
+            QueryError::new(
+                ErrorCode::Overloaded,
+                format!(
+                    "this node holds its maximum of {} open queries; fetch or cancel results, \
+                     or retry later",
+                    config.max_open_queries
+                ),
+            )
+        })?;
+        let planning =
+            tokio::time::timeout_at(deadline, Arc::clone(&inner.planning).acquire_owned())
+                .await
+                .map_err(|_| deadline_error())?
+                .map_err(|_| shutting_down())?;
+        let engine = inner.engine.clone();
+        let query = request.query;
+        let prepared = tokio::time::timeout_at(
+            deadline,
+            inner
+                .runtime
+                .spawn_scoped(async move { engine.prepare(&query).await }),
+        )
+        .await
+        .map_err(|_| deadline_error())?
+        .map_err(|error| {
+            QueryError::new(ErrorCode::Internal, format!("planning failed: {error}"))
+        })??;
+        drop(planning);
+
+        let runtime_env = inner.engine.runtime();
+        let capacity = Capacity {
+            streaming: inner.distribution.is_some(),
+            scales: inner
+                .distribution
+                .as_ref()
+                .is_some_and(|d| d.scales.is_some()),
+            ready_workers: self.pool().map_or(0, |pool| pool.ready_workers().len()),
+            memory_pool_bytes: match runtime_env.memory_pool.memory_limit() {
+                MemoryLimit::Finite(bytes) => Some(bytes as u64),
+                MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+            },
+            spill_bytes: Some(if runtime_env.disk_manager.tmp_files_enabled() {
+                runtime_env
+                    .disk_manager
+                    .max_temp_directory_size()
+                    .saturating_sub(runtime_env.disk_manager.used_disk_space())
+            } else {
+                0
+            }),
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut routing = route(
+            request.execution,
+            &prepared,
+            capacity,
+            &config.routing,
+            Some(remaining),
+        )?;
+        let backend = match routing.mode {
+            Backend::Single => Arc::clone(&inner.single),
+            Backend::Streaming => inner
+                .distribution
+                .as_ref()
+                .map(|d| Arc::clone(&d.streaming))
+                .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no streaming backend"))?,
+            Backend::Scales => inner
+                .distribution
+                .as_ref()
+                .and_then(|d| d.scales.as_ref())
+                .map(|staged| Arc::clone(&staged.backend))
+                .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no scales backend"))?,
+        };
+        // The selected mode's estimate decides the query's class and the
+        // memory it holds in the node's budget. EXPLAIN reports the
+        // explained statement's, and itself runs as a small query.
+        let demand = admission_demand(&routing, &inner.queue, &config.routing);
+        routing.admission = Some(Admitted {
+            class: demand.class,
+            memory_bytes: demand.memory_bytes,
+        });
+        let demand = if prepared.explained().is_some() {
+            Demand {
+                class: QueryClass::Interactive,
+                memory_bytes: 0,
+            }
+        } else {
+            demand
+        };
+        let id = QueryId::new(&config.node_id, &inner.instance);
+        let planned = match prepared.explained() {
+            // EXPLAIN reads no data: the chosen backend plans the explained
+            // statement to describe it, and the EXPLAIN runs on this node.
+            Some(explained) => {
+                let described =
+                    tokio::time::timeout_at(deadline, backend.plan(explained, &id.to_string()))
+                        .await
+                        .map_err(|_| deadline_error())??;
+                routing.distribution = described.distribution().cloned();
+                let described = explain::shows_distribution(&routing).then(|| described.plan());
+                let rows = explain::routing_rows(&routing, described);
+                let plan =
+                    explain::AppendRowsExec::try_new(Arc::clone(prepared.physical_plan()), &rows)?;
+                PlannedExecution::new(Arc::new(plan), prepared.session().task_ctx(), None)
+            }
+            None => {
+                let planned =
+                    tokio::time::timeout_at(deadline, backend.plan(&prepared, &id.to_string()))
+                        .await
+                        .map_err(|_| deadline_error())??;
+                routing.distribution = planned.distribution().cloned();
+                if prepared.kind() == StatementKind::ExplainAnalyze {
+                    planned.append_rows(&explain::routing_rows(&routing, None))?
+                } else {
+                    planned
+                }
+            }
+        };
+        let planning_time = submitted.elapsed();
+        let admitted = Arc::clone(&inner.admission)
+            .try_acquire_owned()
+            .map_err(|_| {
+                QueryError::new(
+                    ErrorCode::Overloaded,
+                    format!(
+                        "this node is running {} and queueing {} queries, its maximum; \
+                         retry later",
+                        config.max_running_queries, config.max_queued_queries
+                    ),
+                )
+            })?;
+
+        let (tx, rx) = mpsc::channel(config.result_buffer_batches);
+        let meta = QueryMeta {
+            id,
+            kind: prepared.kind(),
+            schema: prepared.schema(),
+            bindings: prepared.bindings().to_vec(),
+            routing,
+            // EXPLAIN reports the work of the statement it explains.
+            estimate: prepared.explained().unwrap_or(&prepared).estimate(),
+            format: request.format,
+            submitted_at,
+            timeout,
+            planning: planning_time,
+            memory: Arc::clone(prepared.memory()),
+        };
+        let handle = Arc::new(QueryHandle::new(
+            meta,
+            submitted,
+            ResultReader::new(rx),
+            open,
+        ));
+        {
+            let mut registry = inner.registry();
+            // Checked again under the lock so shutdown sees every query.
+            inner.check_accepting()?;
+            registry
+                .live
+                .insert(handle.meta.id.token().to_string(), Arc::clone(&handle));
+        }
+        let info = handle.info();
+        inner.runtime.spawn(produce(
+            handle,
+            prepared,
+            planned,
+            tx,
+            Arc::clone(&inner.queue),
+            demand,
+            admitted,
+        ));
+        Ok(info)
+    }
+
+    /// The query's current status.
+    pub fn status(&self, id: &str) -> Result<QueryInfo, QueryError> {
+        match self.inner.find(id)? {
+            Found::Live(handle) => {
+                handle.touch();
+                Ok(handle.info())
+            }
+            Found::Finished(info) => Ok(*info),
+        }
+    }
+
+    /// Cancel the query: stop execution and discard undelivered results. A
+    /// query that already ended is left unchanged.
+    pub fn cancel(&self, id: &str) -> Result<QueryInfo, QueryError> {
+        match self.inner.find(id)? {
+            Found::Live(handle) => {
+                handle.cancel(QueryError::new(
+                    ErrorCode::Cancelled,
+                    "the query was cancelled by request",
+                ));
+                Ok(handle.info())
+            }
+            Found::Finished(info) => Ok(*info),
+        }
+    }
+
+    /// The format the query's results use when a request does not choose,
+    /// or the error a results request gets.
+    pub fn results_format(&self, id: &str) -> Result<ResultFormat, QueryError> {
+        match self.inner.find(id)? {
+            Found::Live(handle) => Ok(handle.meta.format),
+            Found::Finished(info) => Err(finished_results_error(&info)),
+        }
+    }
+
+    /// Start a bounded read of the query's results.
+    pub(crate) fn bounded_read(&self, id: &str) -> Result<BoundedRead, QueryError> {
+        match self.inner.find(id)? {
+            Found::Live(handle) => BoundedRead::new(&handle),
+            Found::Finished(info) => Err(finished_results_error(&info)),
+        }
+    }
+
+    /// Take the query's results as a stream.
+    pub fn result_stream(&self, id: &str) -> Result<ResultStream, QueryError> {
+        match self.inner.find(id)? {
+            Found::Live(handle) => ResultStream::new(&handle),
+            Found::Finished(info) => Err(finished_results_error(&info)),
+        }
+    }
+
+    /// Read the complete result into memory, failing with
+    /// [`ErrorCode::ResultTooLarge`] (and keeping the results available) if
+    /// it exceeds `max_rows` or `max_bytes` of Arrow memory.
+    pub async fn collect(
+        &self,
+        id: &str,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<(QueryInfo, Vec<RecordBatch>), QueryError> {
+        let mut read = self.bounded_read(id)?;
+        let task = self.inner.runtime.spawn_scoped(async move {
+            let mut batches = Vec::new();
+            let (mut rows, mut bytes) = (0usize, 0usize);
+            while let Some(batch) = read.next().await? {
+                rows += batch.num_rows();
+                bytes += batch.get_array_memory_size();
+                if rows > max_rows || bytes > max_bytes {
+                    return Err(QueryError::new(
+                        ErrorCode::ResultTooLarge,
+                        format!(
+                            "the result exceeds {max_rows} rows or {max_bytes} bytes; \
+                             read it as a stream"
+                        ),
+                    ));
+                }
+                batches.push(batch);
+            }
+            Ok((read.complete()?, batches))
+        });
+        task.await
+            .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))?
+    }
+
+    /// Stop accepting queries and cancel every open one.
+    pub fn shutdown(&self) {
+        let inner = &self.inner;
+        let handles: Vec<_> = {
+            let registry = inner.registry();
+            inner.shutting_down.store(true, Ordering::SeqCst);
+            registry.live.values().cloned().collect()
+        };
+        for handle in handles {
+            handle.cancel(shutting_down());
+        }
+        inner.queue.close();
+        inner.planning.close();
+        // The worker endpoint stops accepting connections and tasks; tasks
+        // already running for other members' queries continue until the
+        // process exits.
+        if let Some(distribution) = &inner.distribution {
+            distribution.stop_worker.cancel();
+        }
+    }
+
+    /// Run deadline and idle-timeout enforcement and reclamation now.
+    pub fn run_maintenance(&self) {
+        self.inner.maintain(Instant::now());
+    }
+
+    /// Queries holding transient state.
+    pub fn open_queries(&self) -> usize {
+        self.inner.config.max_open_queries - self.inner.open.available_permits()
+    }
+
+    /// Queries executing now.
+    pub fn running_queries(&self) -> usize {
+        if self.inner.queue.is_closed() {
+            return 0;
+        }
+        let (running, _) = self.inner.queue.running();
+        running[0] + running[1]
+    }
+
+    /// Queries waiting to run, per class (interactive, heavy).
+    pub fn queued_queries(&self) -> [usize; 2] {
+        self.inner.queue.waiting()
+    }
+}
+
+/// What the query asks of the node's admission: the selected mode's
+/// estimate, at the end of its range the routing policy uses, and its state
+/// per member that cannot spill.
+fn admission_demand(
+    routing: &RoutingDecision,
+    queue: &Admission,
+    policy: &RoutingPolicy,
+) -> Demand {
+    match routing.candidates.iter().find(|c| c.mode == routing.mode) {
+        Some(candidate) => queue.demand(
+            Some(policy.uncertainty.pick(
+                candidate.seconds,
+                candidate.low_seconds,
+                candidate.high_seconds,
+            )),
+            candidate.required_bytes,
+        ),
+        None => queue.demand(None, 0.0),
+    }
+}
+
+fn shutting_down() -> QueryError {
+    QueryError::new(ErrorCode::ShuttingDown, "the node is shutting down")
+}
+
+/// Start this node's worker endpoint and the probe of the pool members.
+fn start_distribution(
+    engine: &QueryEngine,
+    runtime: &QueryRuntime,
+    config: &ServiceConfig,
+    setup: PoolSetup,
+) -> Result<Distribution, QueryError> {
+    let PoolSetup {
+        pool,
+        worker,
+        streaming,
+        scales,
+        listener,
+    } = setup;
+    if pool.self_id() != config.node_id {
+        return Err(QueryError::invalid_request(format!(
+            "the pool is configured for node {:?}, this service is node {:?}",
+            pool.self_id(),
+            config.node_id
+        )));
+    }
+    let mut codec = LanceQueryCodec::new(Arc::clone(engine.opener()));
+    let scales = match scales {
+        None => None,
+        Some(scales) => {
+            scales.validate()?;
+            if scales.retention <= config.max_timeout {
+                return Err(QueryError::invalid_request(format!(
+                    "the retention of intermediate outputs ({} s) must exceed the longest \
+                     query deadline ({} s), or live queries could lose them",
+                    scales.retention.as_secs(),
+                    config.max_timeout.as_secs()
+                )));
+            }
+            // Intermediate storage is opened with this node's own options,
+            // like datasets; staged plans name it by URI only.
+            let runtime = Arc::new(
+                ScalesRuntime::new(
+                    Arc::new(lance::io::ObjectStoreRegistry::default()),
+                    scales.storage_options.clone(),
+                )
+                .restricted_to(scales.storage_uri.clone())
+                .with_faults(scales.faults.clone()),
+            );
+            codec = codec.with_scales(Arc::clone(&runtime));
+            Some((scales, runtime))
+        }
+    };
+    let codec = Arc::new(codec);
+    let self_url = pool.self_member().worker_url.clone();
+    let worker = NodeWorker::with_codec(engine, Some(pool.channels()), worker, Arc::clone(&codec))?;
+    listener.set_nonblocking(true).map_err(|error| {
+        QueryError::new(
+            ErrorCode::Internal,
+            format!("cannot use the worker listener: {error}"),
+        )
+    })?;
+    let stop_worker = CancellationToken::new();
+    let serve = {
+        let worker = worker.clone();
+        let stop = stop_worker.clone();
+        async move {
+            let listener = match tokio::net::TcpListener::from_std(listener) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    tracing::error!(%error, "cannot serve the query worker endpoint");
+                    return;
+                }
+            };
+            if let Err(error) = worker.serve(listener, stop.cancelled_owned()).await {
+                tracing::error!(error = %error.message, "the query worker endpoint stopped");
+            }
+        }
+    };
+    let tasks = vec![
+        runtime.spawn_scoped(serve),
+        runtime.spawn_scoped(pool.probe_forever()),
+    ];
+    let context = PoolContext {
+        pool: Arc::clone(&pool),
+        worker: worker.clone(),
+        self_url,
+        codec,
+        config: streaming,
+    };
+    let scales = scales.map(|(config, runtime)| Staged {
+        backend: Arc::new(ScalesBackend::new(
+            context.clone(),
+            config.clone(),
+            Arc::clone(&runtime),
+        )),
+        runtime,
+        config,
+    });
+    let streaming = Arc::new(StreamingBackend::from_context(context));
+    Ok(Distribution {
+        pool,
+        worker,
+        streaming,
+        scales,
+        stop_worker,
+        _tasks: tasks,
+    })
+}
+
+/// Remove the intermediate outputs staged queries left behind when their
+/// owner stopped before removing them. A query ends with its owner's
+/// process, so a node that starts removes at once what its earlier processes
+/// left (until its first sweep succeeds). Every member removes the rest once
+/// it is older than the retention, which exceeds every query's deadline. A
+/// query this node still runs is never swept.
+async fn sweep_intermediate(inner: Weak<Inner>, runtime: Arc<ScalesRuntime>, config: ScalesConfig) {
+    let every = (config.retention / 4).clamp(Duration::from_secs(60), Duration::from_secs(3600));
+    let mut interval = tokio::time::interval(every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut starting = true;
+    loop {
+        interval.tick().await;
+        let (live, node, instance): (HashSet<String>, String, String) = match inner.upgrade() {
+            None => return,
+            Some(inner) => (
+                inner
+                    .registry()
+                    .live
+                    .values()
+                    .map(|handle| handle.meta.id.to_string())
+                    .collect(),
+                inner.config.node_id.clone(),
+                inner.instance.clone(),
+            ),
+        };
+        let rule = |query: &str| {
+            if live.contains(query) {
+                return Sweep::Keep;
+            }
+            match QueryId::parse(query) {
+                // A query of an earlier process of this node.
+                Ok(id) if starting && id.node() == node && id.instance() != instance => {
+                    Sweep::Remove
+                }
+                _ => Sweep::Expire,
+            }
+        };
+        let swept = match runtime.storage(&config.storage_uri).await {
+            Ok(storage) => storage.sweep(config.retention, &rule).await,
+            Err(error) => Err(error),
+        };
+        if swept.is_ok() {
+            starting = false;
+        }
+        match swept {
+            Ok(removed) if !removed.is_empty() => tracing::info!(
+                queries = removed.len(),
+                "removed the intermediate outputs staged queries left behind"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                error = %error.message,
+                "cannot sweep the intermediate storage of staged queries"
+            ),
+        }
+    }
+}
+
+/// The error a results request gets for a query that already finished.
+fn finished_results_error(info: &QueryInfo) -> QueryError {
+    match (&info.error, info.state) {
+        (Some(error), QueryState::Failed | QueryState::Cancelled | QueryState::Expired) => {
+            QueryError::new(error.code, error.message.clone())
+        }
+        _ if info.results == DeliveryState::Delivered => QueryError::new(
+            ErrorCode::ResultsConsumed,
+            "the query's results were already consumed; results are delivered once",
+        ),
+        _ => QueryError::new(
+            ErrorCode::QueryExpired,
+            "the query's results are no longer available",
+        ),
+    }
+}
+
+impl Inner {
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn check_accepting(&self) -> Result<(), QueryError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            Err(shutting_down())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn find(&self, text: &str) -> Result<Found, QueryError> {
+        let id = QueryId::parse(text)?;
+        if id.node() != self.config.node_id {
+            return Err(QueryError::new(
+                ErrorCode::OwnerUnreachable,
+                format!(
+                    "query {id} is owned by node {:?}; this node ({:?}) cannot reach it",
+                    id.node(),
+                    self.config.node_id
+                ),
+            ));
+        }
+        if id.instance() != self.instance {
+            return Err(QueryError::new(
+                ErrorCode::OwnerLost,
+                format!(
+                    "query {id} was owned by an earlier process of node {:?}, which has \
+                     stopped; its state is gone and queries are not re-executed",
+                    id.node()
+                ),
+            ));
+        }
+        let registry = self.registry();
+        if let Some(handle) = registry.live.get(id.token()) {
+            return Ok(Found::Live(Arc::clone(handle)));
+        }
+        if let Some(finished) = registry.finished.peek(id.token()) {
+            return Ok(Found::Finished(Box::new(finished.info.clone())));
+        }
+        Err(QueryError::new(
+            ErrorCode::QueryNotFound,
+            format!("query {id} is unknown, or its record has expired"),
+        ))
+    }
+
+    fn maintain(&self, now: Instant) {
+        let handles: Vec<_> = self.registry().live.values().cloned().collect();
+        for handle in &handles {
+            handle.maintain(now, self.config.result_idle_timeout);
+        }
+        let mut registry = self.registry();
+        let settled: Vec<String> = registry
+            .live
+            .iter()
+            .filter(|(_, handle)| handle.settled())
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in settled {
+            if let Some(handle) = registry.live.remove(&token) {
+                let info = handle.info();
+                registry.finished.put(token, Finished { info, at: now });
+            }
+        }
+        while registry.finished.peek_lru().is_some_and(|(_, finished)| {
+            now.duration_since(finished.at) >= self.config.finished_ttl
+        }) {
+            registry.finished.pop_lru();
+        }
+    }
+}
+
+async fn maintain(inner: Weak<Inner>, interval: Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        inner.maintain(Instant::now());
+    }
+}
+
+/// How long a completed distributed query waits for its tasks' metrics
+/// before reporting its statistics without the exchanged bytes.
+const TASK_METRICS_WAIT: Duration = Duration::from_secs(2);
+
+/// Execute a query and feed its batches to the result channel.
+async fn produce(
+    handle: Arc<QueryHandle>,
+    prepared: PreparedQuery,
+    planned: PlannedExecution,
+    tx: mpsc::Sender<RecordBatch>,
+    queue: Arc<Admission>,
+    demand: Demand,
+    admitted: OwnedSemaphorePermit,
+) {
+    let result = execute(&handle, &planned, &tx, queue, demand).await;
+    // The plan's stream is gone, which makes the workers report the tasks'
+    // metrics. The statistics are final before the outcome is published.
+    let counters = if result.is_ok() {
+        let left = handle.deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => planned.placement_counters(),
+            counters = planned.counters(TASK_METRICS_WAIT.min(left)) => counters,
+        }
+    } else {
+        planned.placement_counters()
+    };
+    let counters_for_metrics = counters.clone();
+    handle.record_counters(counters);
+    // Record the outcome before closing the channel: a reader that sees the
+    // channel closed reads the outcome next.
+    handle.finish_execution(result);
+    telemetry::query_finished(
+        handle.meta.routing.mode,
+        handle.state(),
+        handle.submitted.elapsed(),
+        &counters_for_metrics,
+    );
+    drop(tx);
+    drop(planned);
+    drop(prepared);
+    drop(admitted);
+}
+
+async fn execute(
+    handle: &QueryHandle,
+    planned: &PlannedExecution,
+    tx: &mpsc::Sender<RecordBatch>,
+    queue: Arc<Admission>,
+    demand: Demand,
+) -> Result<(), QueryError> {
+    let deadline = tokio::time::Instant::from_std(handle.deadline);
+    let _grant = tokio::select! {
+        biased;
+        _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
+        _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
+        grant = queue.admit(demand) => grant.map_err(|_| shutting_down())?,
+    };
+    if !handle.start_running() {
+        return Err(handle.terminal_error());
+    }
+    let _running = telemetry::Running::start();
+    // The stream is declared after the grant, so it is dropped (stopping
+    // every scan and exchange) before the slot and memory are released.
+    let mut stream = planned.execute()?;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
+            _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
+            next = stream.next() => next,
+        };
+        let batch = match next {
+            None => return Ok(()),
+            Some(Err(error)) => return Err(QueryError::from(error)),
+            Some(Ok(batch)) => batch,
+        };
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        handle.record_batch(&batch);
+        tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
+            _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
+            sent = tx.send(batch) => {
+                if sent.is_err() {
+                    return Err(QueryError::new(
+                        ErrorCode::Cancelled,
+                        "the query's results were discarded",
+                    ));
+                }
+            }
+        }
+    }
+}

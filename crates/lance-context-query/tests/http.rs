@@ -1,0 +1,1016 @@
+//! The REST SQL API end to end, over a real TCP listener with an ordinary HTTP
+//! client: submission, status, JSON and NDJSON results, single consumption,
+//! JSON bounds, error codes and HTTP statuses, owner checks, cancellation,
+//! client disconnects, deadlines, idle expiry, admission limits and shutdown.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arrow_array::RecordBatch;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use futures::StreamExt;
+use lance_context_query::catalog::StaticDirectory;
+use lance_context_query::engine::{EngineConfig, QueryEngine};
+use lance_context_query::result::RowEncoder;
+use lance_context_query::service::{QueryRuntime, QueryService, ServiceConfig};
+use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+/// Effectively unbounded, lazily produced rows: a query over it runs until
+/// it is cancelled or its consumer stops reading.
+const ENDLESS: &str = "SELECT value FROM generate_series(1, 1000000000000)";
+
+struct Fixture {
+    dir: TempDir,
+    t: String,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.lance").to_str().unwrap().to_string();
+        common::build(&t).await;
+        let dim = dir.path().join("dim.lance");
+        common::build_dim(dim.to_str().unwrap()).await;
+        Self { dir, t }
+    }
+
+    fn engine(&self) -> QueryEngine {
+        let directory = StaticDirectory::new()
+            .with_table("generic", "t", &self.t)
+            .with_table(
+                "generic",
+                "dim",
+                self.dir.path().join("dim.lance").to_str().unwrap(),
+            )
+            .with_table(
+                "rollout",
+                "missing",
+                self.dir.path().join("missing.lance").to_str().unwrap(),
+            );
+        let config = EngineConfig {
+            batch_size: 100,
+            target_partitions: 2,
+            ..Default::default()
+        };
+        QueryEngine::new(
+            config,
+            Arc::new(directory),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        )
+    }
+}
+
+fn config() -> ServiceConfig {
+    let mut config = ServiceConfig::new("node-a");
+    config.maintenance_interval = Duration::from_millis(20);
+    config.result_buffer_batches = 2;
+    config.ndjson_rows_per_record = 64;
+    config
+}
+
+struct Server {
+    base: String,
+    service: QueryService,
+    client: reqwest::Client,
+    _fixture: Fixture,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Server {
+    async fn start(config: ServiceConfig) -> Self {
+        let fixture = Fixture::new().await;
+        let runtime = QueryRuntime::dedicated("query-http-test", 2).unwrap();
+        let service = QueryService::new(fixture.engine(), runtime, config).unwrap();
+        let app = lance_context_query::http::router::<()>(service.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            base,
+            service,
+            client: reqwest::Client::new(),
+            _fixture: fixture,
+            task,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    async fn post(&self, body: Value) -> (StatusCode, Value) {
+        let response = self
+            .client
+            .post(self.url("/api/v1/sql"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap())
+    }
+
+    /// Submit and expect success; returns the response body.
+    async fn submit(&self, body: Value) -> Value {
+        let (status, body) = self.post(body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        body
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        let response = self.client.get(self.url(path)).send().await.unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap())
+    }
+
+    async fn delete(&self, path: &str) -> (StatusCode, Value) {
+        let response = self.client.delete(self.url(path)).send().await.unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap())
+    }
+
+    async fn status(&self, submitted: &Value) -> Value {
+        let (status, body) = self.get(submitted["status_url"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// Read an NDJSON result to its end and return the parsed records.
+    async fn ndjson(&self, path: &str) -> Vec<Value> {
+        let response = self.client.get(self.url(path)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"].to_str().unwrap(),
+            "application/x-ndjson"
+        );
+        let text = response.text().await.unwrap();
+        assert!(text.ends_with('\n'), "every record ends with a newline");
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// Poll the status until `done` accepts it.
+    async fn wait_for(&self, submitted: &Value, done: impl Fn(&Value) -> bool) -> Value {
+        let start = Instant::now();
+        loop {
+            let status = self.status(submitted).await;
+            if done(&status) {
+                return status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "timed out waiting; last status {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The JSON rows the API returns for `batches`.
+fn json_rows(batches: &[RecordBatch]) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let mut encoder = RowEncoder::try_new(batch).unwrap();
+        for row in 0..batch.num_rows() {
+            let mut out = Vec::new();
+            encoder.write_row(row, &mut out).unwrap();
+            rows.push(serde_json::from_slice(&out).unwrap());
+        }
+    }
+    rows
+}
+
+async fn reference_rows(sql: &str) -> Vec<Value> {
+    let batches = common::reference_context("t")
+        .sql(sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    json_rows(&batches)
+}
+
+fn error_code(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_status_and_json_results() {
+    let server = Server::start(config()).await;
+    let sql = "SELECT id, k, v, s, d FROM t WHERE id < $1 ORDER BY id";
+    let response = server
+        .client
+        .post(server.url("/api/v1/sql"))
+        .json(&json!({
+            "sql": sql,
+            "parameters": [{"type": "BIGINT", "value": 300}],
+            "timeout_ms": 60000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let location = response.headers()["location"].to_str().unwrap().to_string();
+    let submitted: Value = response.json().await.unwrap();
+    let id = submitted["query_id"].as_str().unwrap();
+    assert!(id.starts_with("node-a."), "{id}");
+    assert_eq!(location, format!("/api/v1/queries/{id}"));
+    assert_eq!(submitted["status_url"], location);
+    assert_eq!(
+        submitted["results_url"],
+        format!("/api/v1/queries/{id}/results")
+    );
+    assert_eq!(submitted["statement"], "query");
+    assert_eq!(submitted["execution"]["requested"], "auto");
+    assert_eq!(submitted["execution"]["mode"], "single");
+    assert!(submitted["execution"]["reason"].as_str().unwrap().len() > 10);
+    assert_eq!(submitted["owner"]["node"], "node-a");
+    assert_eq!(submitted["owner"]["instance"], server.service.instance_id());
+    assert_eq!(submitted["timeout_ms"], 60000);
+    assert_eq!(submitted["format"], "json");
+    let fields = submitted["schema"]["fields"].as_array().unwrap();
+    let encodings: Vec<_> = fields
+        .iter()
+        .map(|f| (f["name"].as_str().unwrap(), f["encoding"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        encodings,
+        [
+            ("id", "int-string"),
+            ("k", "number"),
+            ("v", "number"),
+            ("s", "string"),
+            ("d", "date")
+        ]
+    );
+    let bindings = submitted["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["catalog"], "lance");
+    assert_eq!(bindings[0]["schema"], "generic");
+    assert_eq!(bindings[0]["table"], "t");
+    assert_eq!(bindings[0]["pinned"], false);
+    assert!(bindings[0]["version"].as_u64().unwrap() > 1);
+    assert!(submitted["estimate"]["fragments"].as_u64().unwrap() > 0);
+
+    let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expected = reference_rows(&sql.replace("$1", "300")).await;
+    assert!(expected.len() > 200);
+    assert_eq!(body["rows"].as_array().unwrap(), &expected);
+    assert_eq!(body["row_count"], expected.len());
+    assert_eq!(body["state"], "succeeded");
+    assert_eq!(body["results"], "delivered");
+    assert_eq!(body["stats"]["rows"], expected.len());
+    assert_eq!(body["stats"]["rows_delivered"], expected.len());
+    assert!(body["stats"]["execution_ms"].as_f64().is_some());
+    assert!(body["stats"]["first_batch_ms"].as_f64().is_some());
+
+    // Results are delivered once and never re-executed.
+    let (status, again) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&again), "results_consumed");
+    let (status, again) = server
+        .get(&format!("/api/v1/queries/{id}/results?format=ndjson"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&again), "results_consumed");
+
+    // Status stays available after the handle is reclaimed.
+    server.service.run_maintenance();
+    assert_eq!(server.service.open_queries(), 0);
+    let status = server.status(&submitted).await;
+    assert_eq!(status["state"], "succeeded");
+    assert_eq!(status["results"], "delivered");
+    assert_eq!(status["stats"]["rows_delivered"], expected.len());
+    // Cancelling a finished query changes nothing.
+    let (code, cancelled) = server.delete(&location).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(cancelled["state"], "succeeded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ndjson_streams_every_batch_and_ends_with_complete() {
+    let server = Server::start(config()).await;
+    let sql = "SELECT * FROM t ORDER BY id DESC";
+    let submitted = server.submit(json!({"sql": sql, "format": "ndjson"})).await;
+    assert_eq!(submitted["format"], "ndjson");
+    // Without a format parameter, results use the submitted format.
+    let records = server
+        .ndjson(submitted["results_url"].as_str().unwrap())
+        .await;
+    assert_eq!(records[0]["type"], "schema");
+    assert_eq!(records[0]["query_id"], submitted["query_id"]);
+    assert_eq!(records[0]["schema"], submitted["schema"]);
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], "complete", "{last}");
+    let mut rows = Vec::new();
+    for record in &records[1..records.len() - 1] {
+        assert_eq!(record["type"], "rows");
+        let chunk = record["rows"].as_array().unwrap();
+        assert!(!chunk.is_empty() && chunk.len() <= 64);
+        rows.extend(chunk.iter().cloned());
+    }
+    let expected = reference_rows(sql).await;
+    assert_eq!(rows, expected, "every row once, in the plan's order");
+    assert_eq!(last["row_count"], expected.len());
+    assert_eq!(last["stats"]["rows_delivered"], expected.len());
+    assert!(records.len() > 10, "many rows records");
+
+    let status = server.status(&submitted).await;
+    assert_eq!(status["state"], "succeeded");
+    assert_eq!(status["results"], "delivered");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_overflow_is_explicit_and_keeps_the_results() {
+    let mut config = config();
+    config.json_max_rows = 250;
+    let server = Server::start(config).await;
+    let sql = "SELECT id, s FROM t ORDER BY id";
+    let submitted = server.submit(json!({"sql": sql})).await;
+    let results = submitted["results_url"].as_str().unwrap();
+
+    let (status, body) = server.get(results).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(error_code(&body), "result_too_large");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("format=ndjson"));
+    // Nothing was consumed by the rejected read.
+    let status = server.status(&submitted).await;
+    assert_eq!(status["results"], "pending");
+    assert_eq!(status["stats"]["rows_delivered"], 0);
+
+    let records = server.ndjson(&format!("{results}?format=ndjson")).await;
+    let rows: Vec<Value> = records
+        .iter()
+        .filter(|r| r["type"] == "rows")
+        .flat_map(|r| r["rows"].as_array().unwrap().clone())
+        .collect();
+    assert_eq!(rows, reference_rows(sql).await);
+    assert_eq!(records.last().unwrap()["type"], "complete");
+
+    // A small result still fits.
+    let small = server
+        .submit(json!({"sql": "SELECT count(*) AS n FROM t"}))
+        .await;
+    let (status, body) = server.get(small["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([[common::live_count().to_string()]]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_statements_over_http() {
+    let server = Server::start(config()).await;
+    for (sql, expected_rows) in [
+        ("SHOW TABLES", None),
+        (
+            "SELECT table_schema, table_name FROM information_schema.tables \
+             WHERE table_catalog = 'lance' AND table_schema = 'generic' ORDER BY table_name",
+            Some(json!([["generic", "dim"], ["generic", "t"]])),
+        ),
+        (
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'dim' ORDER BY ordinal_position",
+            Some(json!([
+                ["k", "Int32"],
+                ["label", "Utf8"],
+                ["weight", "Float64"]
+            ])),
+        ),
+    ] {
+        let submitted = server.submit(json!({"sql": sql})).await;
+        let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+        if sql.contains("information_schema.columns") {
+            // The registered table whose dataset is missing makes a full
+            // column listing fail explicitly rather than silently omitting it.
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(error_code(&body), "source_unavailable");
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{sql}: {body}");
+        if let Some(expected) = expected_rows {
+            assert_eq!(body["rows"], expected, "{sql}");
+        } else {
+            assert!(body["row_count"].as_u64().unwrap() >= 3, "{body}");
+        }
+    }
+
+    let submitted = server
+        .submit(json!({"sql": "EXPLAIN SELECT id FROM t WHERE k = 3"}))
+        .await;
+    assert_eq!(submitted["statement"], "explain");
+    // The decision is the explained query's, and so is the estimate.
+    let execution = &submitted["execution"];
+    assert_eq!(execution["mode"], "single", "{submitted}");
+    assert!(
+        execution["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no query pool"),
+        "{submitted}"
+    );
+    assert!(execution["estimate"]["scan_rows"].as_u64().unwrap() > 0);
+    assert_eq!(submitted["estimate"]["scans"], 1, "{submitted}");
+    let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let plans = body["rows"].to_string();
+    assert!(plans.contains("LanceScan"), "{plans}");
+    let rows = body["rows"].as_array().unwrap();
+    let routing = rows.last().unwrap();
+    assert_eq!(routing[0], "routing", "{body}");
+    let text = routing[1].as_str().unwrap();
+    assert!(
+        text.starts_with("mode: single (requested: auto)\nreason: auto: no query pool"),
+        "{text}"
+    );
+    assert!(text.contains("\nestimate: "), "{text}");
+    assert!(!plans.contains("distributed_plan"), "{plans}");
+
+    let submitted = server
+        .submit(json!({"sql": "EXPLAIN ANALYZE SELECT count(*) FROM t"}))
+        .await;
+    assert_eq!(submitted["statement"], "explain_analyze");
+    let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["rows"].to_string().contains("output_rows"), "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let routing = rows.last().unwrap();
+    assert_eq!(routing[0], "routing", "{body}");
+    assert!(
+        routing[1].as_str().unwrap().starts_with("mode: single"),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn errors_have_stable_codes_and_statuses() {
+    let server = Server::start(config()).await;
+    for (body, status, code) in [
+        (json!({"sql": "SELEC 1"}), 400, "invalid_sql"),
+        (json!({"sql": "SELECT nope FROM t"}), 400, "invalid_sql"),
+        (
+            json!({"sql": "SELECT * FROM no_such_table"}),
+            400,
+            "invalid_sql",
+        ),
+        (json!({"sql": "DROP TABLE t"}), 400, "statement_not_allowed"),
+        (
+            json!({"sql": "SELECT 1; SELECT 2"}),
+            400,
+            "statement_not_allowed",
+        ),
+        (
+            json!({"sql": "SELECT * FROM t TABLESAMPLE (10 PERCENT)"}),
+            400,
+            "unsupported_sql",
+        ),
+        (
+            json!({"sql": "SELECT 1", "unknown": true}),
+            400,
+            "invalid_request",
+        ),
+        (json!({"query": "SELECT 1"}), 400, "invalid_request"),
+        (
+            json!({"sql": "SELECT $1", "parameters": [{"type": "INT", "value": "x"}]}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT $1", "parameters": [{"typ": "INT", "value": 1}]}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT $1", "parameters": 7}),
+            400,
+            "invalid_request",
+        ),
+        (json!({"sql": "SELECT $1"}), 400, "invalid_request"),
+        (
+            json!({"sql": "SELECT 1", "execution": "scales"}),
+            400,
+            "unsupported_mode",
+        ),
+        (
+            json!({"sql": "SELECT 1", "execution": "streaming"}),
+            400,
+            "unsupported_mode",
+        ),
+        (
+            json!({"sql": "SELECT 1", "execution": "fastest"}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT 1", "format": "csv"}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT 1", "timeout_ms": 0}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT 1", "timeout_ms": 100_000_000u64}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT 1", "default_schema": "nope"}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT 1", "versions": [{"table": "t", "version": 1, "x": 1}]}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT count(*) FROM t", "versions": [{"schema": "rollout", "table": "t", "version": 1}]}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT * FROM rollout.missing"}),
+            409,
+            "source_unavailable",
+        ),
+    ] {
+        let (actual, response) = server.post(body.clone()).await;
+        assert_eq!(actual.as_u16(), status, "{body}: {response}");
+        assert_eq!(error_code(&response), code, "{body}: {response}");
+        assert!(!response["error"]["message"].as_str().unwrap().is_empty());
+    }
+    // Failed submissions create no queries.
+    assert_eq!(server.service.open_queries(), 0);
+
+    // Bodies that are not JSON.
+    let response = server
+        .client
+        .post(server.url("/api/v1/sql"))
+        .header("content-type", "text/plain")
+        .body("SELECT 1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = server
+        .client
+        .post(server.url("/api/v1/sql"))
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(error_code(&body), "invalid_request");
+
+    // Unknown, malformed and foreign query ids.
+    let instance = server.service.instance_id().to_string();
+    let token = "0123456789abcdef0123456789abcdef";
+    for (path, status, code) in [
+        ("/api/v1/queries/nope".to_string(), 404, "query_not_found"),
+        (
+            format!("/api/v1/queries/node-a.{instance}.{token}"),
+            404,
+            "query_not_found",
+        ),
+        (
+            format!("/api/v1/queries/node-a.{instance}.{token}/results"),
+            404,
+            "query_not_found",
+        ),
+        (
+            format!("/api/v1/queries/node-a.0123456789ab.{token}"),
+            410,
+            "owner_lost",
+        ),
+        (
+            format!("/api/v1/queries/node-a.0123456789ab.{token}/results"),
+            410,
+            "owner_lost",
+        ),
+        (
+            format!("/api/v1/queries/node-b.{instance}.{token}"),
+            502,
+            "owner_unreachable",
+        ),
+    ] {
+        let (actual, body) = server.get(&path).await;
+        assert_eq!(actual.as_u16(), status, "{path}: {body}");
+        assert_eq!(error_code(&body), code, "{path}");
+    }
+    let (status, body) = server
+        .delete(&format!("/api/v1/queries/node-a.0123456789ab.{token}"))
+        .await;
+    assert_eq!(status.as_u16(), 410);
+    assert_eq!(error_code(&body), "owner_lost");
+
+    // An invalid results format.
+    let submitted = server.submit(json!({"sql": "SELECT 1"})).await;
+    let (status, body) = server
+        .get(&format!(
+            "{}?format=csv",
+            submitted["results_url"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "invalid_request");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_stops_execution_and_discards_results() {
+    let server = Server::start(config()).await;
+    let submitted = server.submit(json!({"sql": ENDLESS})).await;
+    // The query runs until its result buffer fills, then waits for a reader.
+    server
+        .wait_for(&submitted, |s| {
+            s["state"] == "running" && s["stats"]["rows"].as_u64() > Some(0)
+        })
+        .await;
+    assert_eq!(server.service.running_queries(), 1);
+
+    let (status, cancelled) = server
+        .delete(submitted["status_url"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["results"], "discarded");
+    assert_eq!(cancelled["error"]["code"], "cancelled");
+    let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&body), "cancelled");
+
+    // Execution stopped and released its slot and handle.
+    let start = Instant::now();
+    while server.service.running_queries() > 0 || server.service.open_queries() > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "query did not stop"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Cancelling again is harmless.
+    let (status, again) = server
+        .delete(submitted["status_url"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["state"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_stream_cancels_the_query() {
+    let server = Server::start(config()).await;
+    let submitted = server
+        .submit(json!({"sql": ENDLESS, "format": "ndjson"}))
+        .await;
+    let response = server
+        .client
+        .get(server.url(submitted["results_url"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.bytes_stream();
+    let first = body.next().await.unwrap().unwrap();
+    assert!(first.starts_with(b"{\"type\":\"schema\""));
+    drop(body);
+
+    let status = server
+        .wait_for(&submitted, |s| s["state"] != "running")
+        .await;
+    assert_eq!(status["state"], "cancelled", "{status}");
+    assert_eq!(status["results"], "discarded");
+    assert!(status["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("disconnected"));
+    let start = Instant::now();
+    while server.service.running_queries() > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "query did not stop"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_that_fails_ends_with_an_error_record() {
+    let server = Server::start(config()).await;
+    let submitted = server
+        .submit(json!({"sql": ENDLESS, "format": "ndjson", "timeout_ms": 400}))
+        .await;
+    let records = server
+        .ndjson(submitted["results_url"].as_str().unwrap())
+        .await;
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], "error", "{last}");
+    assert_eq!(last["error"]["code"], "deadline_exceeded");
+    let rows: u64 = records
+        .iter()
+        .filter(|r| r["type"] == "rows")
+        .map(|r| r["rows"].as_array().unwrap().len() as u64)
+        .sum();
+    assert_eq!(last["row_count"], rows);
+    assert!(rows > 0);
+    let status = server.status(&submitted).await;
+    assert_eq!(status["state"], "failed");
+    assert_eq!(status["error"]["code"], "deadline_exceeded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_its_reader_stalls_fails_at_the_deadline() {
+    let server = Server::start(config()).await;
+    let submitted = server
+        .submit(json!({"sql": ENDLESS, "format": "ndjson", "timeout_ms": 400}))
+        .await;
+    let response = server
+        .client
+        .get(server.url(submitted["results_url"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.bytes_stream();
+    let mut text = body.next().await.unwrap().unwrap().to_vec();
+    assert!(text.starts_with(b"{\"type\":\"schema\""));
+
+    // The client stays connected but stops reading. Whether the deadline
+    // finds the stream waiting on the client or on the query, the query
+    // fails with the deadline (it is not reported as cancelled).
+    let status = server
+        .wait_for(&submitted, |s| s["state"] != "running")
+        .await;
+    assert_eq!(status["state"], "failed", "{status}");
+    assert_eq!(status["error"]["code"], "deadline_exceeded");
+    assert_eq!(status["results"], "discarded");
+
+    // Reading again delivers what was sent and a final record that agrees
+    // with the status.
+    while let Some(chunk) = body.next().await {
+        text.extend_from_slice(&chunk.unwrap());
+    }
+    let records: Vec<Value> = text
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], "error", "{last}");
+    assert_eq!(last["error"]["code"], "deadline_exceeded");
+    let rows: u64 = records
+        .iter()
+        .filter(|r| r["type"] == "rows")
+        .map(|r| r["rows"].as_array().unwrap().len() as u64)
+        .sum();
+    assert_eq!(last["row_count"], rows);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deadlines_and_idle_results_are_enforced() {
+    let mut config = config();
+    config.result_idle_timeout = Duration::from_millis(300);
+    let server = Server::start(config).await;
+
+    // A deadline that passes while nobody reads the results.
+    let late = server
+        .submit(json!({"sql": ENDLESS, "timeout_ms": 250}))
+        .await;
+    let status = server.wait_for(&late, |s| s["state"] == "failed").await;
+    assert_eq!(status["error"]["code"], "deadline_exceeded");
+    let (code, body) = server.get(late["results_url"].as_str().unwrap()).await;
+    assert_eq!(code, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(error_code(&body), "deadline_exceeded");
+
+    // A JSON read that is still waiting when the deadline passes.
+    let waiting = server
+        .submit(json!({"sql": ENDLESS, "timeout_ms": 300}))
+        .await;
+    let (code, body) = server.get(waiting["results_url"].as_str().unwrap()).await;
+    assert!(
+        code == StatusCode::GATEWAY_TIMEOUT || code == StatusCode::UNPROCESSABLE_ENTITY,
+        "{code}: {body}"
+    );
+
+    // Results nobody fetches or polls for are reclaimed.
+    let idle = server.submit(json!({"sql": "SELECT 1"})).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (code, body) = server.get(idle["results_url"].as_str().unwrap()).await;
+    assert_eq!(code, StatusCode::GONE, "{body}");
+    assert_eq!(error_code(&body), "query_expired");
+    let status = server.status(&idle).await;
+    assert_eq!(status["state"], "expired");
+    assert_eq!(status["results"], "discarded");
+    let start = Instant::now();
+    while server.service.open_queries() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_limits_reject_instead_of_queueing_without_bound() {
+    let mut config = config();
+    config.max_running_queries = 1;
+    config.max_queued_queries = 1;
+    let server = Server::start(config).await;
+
+    // One running query, one queued, and the next is rejected.
+    let first = server.submit(json!({"sql": ENDLESS})).await;
+    server.wait_for(&first, |s| s["state"] == "running").await;
+    let second = server.submit(json!({"sql": ENDLESS})).await;
+    assert_eq!(second["state"], "queued");
+    let response = server
+        .client
+        .post(server.url("/api/v1/sql"))
+        .json(&json!({"sql": ENDLESS}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(error_code(&body), "overloaded");
+
+    // Cancelling the running query lets the queued one run.
+    server.delete(first["status_url"].as_str().unwrap()).await;
+    let status = server.wait_for(&second, |s| s["state"] == "running").await;
+    assert!(status["stats"]["queued_ms"].as_f64().unwrap() > 0.0);
+    server.delete(second["status_url"].as_str().unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unread_results_count_against_the_open_query_limit() {
+    let mut config = config();
+    config.max_open_queries = 2;
+    let server = Server::start(config).await;
+
+    let first = server.submit(json!({"sql": "SELECT 1"})).await;
+    let second = server.submit(json!({"sql": "SELECT 2"})).await;
+    server.wait_for(&first, |s| s["state"] == "succeeded").await;
+    server
+        .wait_for(&second, |s| s["state"] == "succeeded")
+        .await;
+    let (status, body) = server.post(json!({"sql": "SELECT 3"})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(error_code(&body), "overloaded");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("open queries"));
+
+    // Reading the results releases the slot.
+    let (status, body) = server.get(first["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([["1"]]));
+    let third = server.submit(json!({"sql": "SELECT 3"})).await;
+    assert_eq!(third["state"], "queued");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_cancels_open_queries_and_rejects_new_ones() {
+    let server = Server::start(config()).await;
+    let running = server.submit(json!({"sql": ENDLESS})).await;
+    server.wait_for(&running, |s| s["state"] == "running").await;
+    server.service.shutdown();
+    let status = server.status(&running).await;
+    assert_eq!(status["state"], "cancelled");
+    assert_eq!(status["error"]["code"], "shutting_down");
+    let (code, body) = server.post(json!({"sql": "SELECT 1"})).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&body), "shutting_down");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_values_round_trip_through_json() {
+    let server = Server::start(config()).await;
+    let submitted = server
+        .submit(json!({
+            "sql": "SELECT $big AS big, $dec AS dec, $ts AS ts, $bin AS bin, \
+                    CAST(1.5 AS DOUBLE) / 0 AS inf, $txt AS txt, NULL AS nothing, \
+                    [1, 2] AS list, named_struct('a', 1, 'b', 'x') AS obj",
+            "parameters": {
+                "big": {"type": "BIGINT", "value": "9007199254740993"},
+                "dec": {"type": "DECIMAL(12, 3)", "value": "-12.345"},
+                "ts": {"type": "Timestamp(µs, \"+00:00\")", "value": "2024-02-29T12:34:56.789012Z"},
+                "bin": {"type": "BYTEA", "value": "AAH/"},
+                "txt": {"type": "VARCHAR", "value": "line\nbreak \"quoted\" é"}
+            }
+        }))
+        .await;
+    let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([[
+            "9007199254740993",
+            "-12.345",
+            "2024-02-29T12:34:56.789012Z",
+            "AAH/",
+            "Infinity",
+            "line\nbreak \"quoted\" é",
+            null,
+            ["1", "2"],
+            {"a": "1", "b": "x"}
+        ]])
+    );
+    let encodings: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["encoding"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        encodings,
+        [
+            "int-string",
+            "decimal-string",
+            "timestamp",
+            "base64",
+            "number",
+            "string",
+            "null",
+            "array",
+            "object"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heavy_queries_leave_slots_to_interactive_ones() {
+    // Endless queries: a series alone, and the series joined to every row of
+    // `t`, estimated far longer. The threshold between the classes is set
+    // between their estimates.
+    const HEAVY: &str =
+        "SELECT t.id, g.value FROM t CROSS JOIN generate_series(1, 1000000000000) g";
+    let estimated = |submitted: &Value| {
+        let execution = &submitted["execution"];
+        execution["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["mode"] == execution["mode"])
+            .unwrap()["seconds"]
+            .as_f64()
+            .unwrap()
+    };
+    let probe = Server::start(config()).await;
+    let mut seconds = Vec::new();
+    for sql in [ENDLESS, HEAVY] {
+        let submitted = probe.submit(json!({"sql": sql})).await;
+        seconds.push(estimated(&submitted));
+        probe
+            .delete(submitted["status_url"].as_str().unwrap())
+            .await;
+    }
+    assert!(seconds[0] < seconds[1], "{seconds:?}");
+    drop(probe);
+
+    let mut config = config();
+    config.max_running_queries = 2;
+    config.interactive_slots = 1;
+    config.interactive_max_estimated_seconds = (seconds[0] * seconds[1]).sqrt();
+    let server = Server::start(config).await;
+    let first = server.submit(json!({"sql": HEAVY})).await;
+    assert_eq!(first["execution"]["admission"]["class"], "heavy", "{first}");
+    server.wait_for(&first, |s| s["state"] == "running").await;
+    // The second slot is left to interactive queries.
+    let second = server.submit(json!({"sql": HEAVY})).await;
+    let quick = server.submit(json!({"sql": ENDLESS})).await;
+    assert_eq!(
+        quick["execution"]["admission"]["class"], "interactive",
+        "{quick}"
+    );
+    server.wait_for(&quick, |s| s["state"] == "running").await;
+    assert_eq!(server.status(&second).await["state"], "queued");
+    assert_eq!(server.service.queued_queries(), [0, 1]);
+    // When the running heavy query ends, the waiting one runs.
+    server.delete(first["status_url"].as_str().unwrap()).await;
+    let status = server.wait_for(&second, |s| s["state"] == "running").await;
+    assert!(status["stats"]["queued_ms"].as_f64().unwrap() > 0.0);
+    assert_eq!(server.service.queued_queries(), [0, 0]);
+    for query in [&second, &quick] {
+        server.delete(query["status_url"].as_str().unwrap()).await;
+    }
+}

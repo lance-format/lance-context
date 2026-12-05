@@ -1,0 +1,1581 @@
+//! The coordinator of a staged query: runs the stages of a distributed plan
+//! bottom-up, each to completion, and then the head stage on the owner.
+//!
+//! The plan is the one DataFusion Distributed's planner made for streaming
+//! execution: the same stages, task counts, scan assignments and producer
+//! heads (hash repartitioning for shuffles, broadcast heads, none for
+//! coalesces). A stage runs once every stage it reads has committed; stages
+//! that do not depend on each other run at the same time. Before a stage
+//! runs, the network boundaries in its plan are replaced with
+//! [`MaterializedReadExec`] leaves over the committed outputs of the stages
+//! below, so a task needs nothing from the tasks of other stages.
+//!
+//! Every task runs as a one-task DataFusion Distributed query on the member
+//! it is placed on: the stage plan, specialized for the task, under a
+//! [`MaterializeExec`] head that writes its output partitions to the
+//! intermediate storage. This reuses the pool's worker endpoint, its
+//! secret, task slots, keep-alives and cancellation. A query runs at most
+//! `max_running_tasks` tasks at once; the others wait for a slot.
+//!
+//! A task that fails for a reason another attempt may not meet (the
+//! intermediate storage, a worker without slots or memory, a lost
+//! connection, a stopping worker) runs again, on another member when there
+//! is one, up to `task_attempts` attempts; any other failure fails the
+//! query at once, and the query's deadline is never extended. Attempts
+//! write to paths of their own. Once every task of a stage succeeded, the
+//! coordinator commits the stage's manifest, which names exactly one
+//! attempt per task; readers only read what a manifest names, so the output
+//! of an attempt that was not committed is never read. A manifest is
+//! committed once (the first commit stands).
+//!
+//! A task that finds committed outputs it reads lost or damaged
+//! (`intermediate_missing`) has them recomputed from their lineage: the
+//! coordinator finds which producer tasks' committed objects are gone,
+//! runs those tasks again (recursively, when their own inputs are gone
+//! too) and commits the producer stage's next manifest generation. Consumer
+//! tasks that already read a recomputed task's old outputs keep their
+//! results only when the producer stage is reproducible (running a task
+//! again writes the same rows to the same partitions: no volatile
+//! expressions, limits, windows or order-dependent aggregates in it or
+//! below it); otherwise they run again too, so no consumer ever combines
+//! two runs of one producer task. The head stage starts again after a
+//! repair only before it returned its first batch. Repairs, like retries,
+//! are bounded by `task_attempts` and never extend the deadline.
+//!
+//! When the query ends, however it ends, its intermediate objects are
+//! removed, and once more after
+//! [`LATE_WRITE_GRACE`]: attempts the query stopped waiting for (cancelled,
+//! or running when another task failed the query) can still create objects
+//! or, on a local file system, directories until their workers see the
+//! cancellation. Whatever is left after that, or when the owner stopped
+//! first, is swept: by the owner's node when it starts again, or by every
+//! member once it is older than the retention.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{internal_err, Result};
+use datafusion::error::DataFusionError;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::physical_expr::{Partitioning, PhysicalExpr};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    collect, displayable, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+};
+use datafusion_distributed::{
+    display_plan_ascii, BroadcastExec, DistributedCodec, DistributedExec, DistributedLeafExec,
+    NetworkBoundary, NetworkBoundaryExt, NetworkBroadcastExec, NetworkCoalesceExec,
+    NetworkShuffleExec, Stage,
+};
+use datafusion_proto::physical_plan::AsExecutionPlan;
+use datafusion_proto::protobuf::PhysicalPlanNode;
+use futures::future::{BoxFuture, Either};
+use futures::{FutureExt, StreamExt, TryStreamExt};
+use prost::Message;
+use tokio::sync::Semaphore;
+use url::Url;
+use uuid::Uuid;
+
+use super::exec::{
+    producer_tasks_read, specialize_for_task, written_objects, ExchangeKind, MaterializeExec,
+    MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
+};
+use super::faults::FaultInjector;
+use super::storage::{AttemptId, CommittedTask, ObjectCompression, ScalesStorage, StageManifest};
+use crate::error::{find_error, ErrorCode, QueryError};
+use crate::source::LanceScanExec;
+
+/// Settings of staged execution.
+#[derive(Clone)]
+pub struct ScalesConfig {
+    /// Where intermediate outputs live: a Lance object store URI every pool
+    /// member can read and write (a shared directory or a bucket prefix).
+    pub storage_uri: String,
+    /// This node's options for opening the intermediate storage
+    /// (credentials, endpoints); the environment's when `None`. Never sent
+    /// to other members or printed.
+    pub storage_options: Option<HashMap<String, String>>,
+    pub compression: ObjectCompression,
+    /// Attempts a task gets before its query fails (1: no retries).
+    pub task_attempts: u32,
+    /// Tasks of one query running at once; 0: one per ready pool member.
+    pub max_running_tasks: usize,
+    /// Intermediate outputs of queries that no longer run are removed once
+    /// their newest object is this old. Longer than any query may live.
+    pub retention: Duration,
+    /// Faults to inject into staged execution on this node (tests and fault
+    /// drills; see [`FaultInjector`]).
+    pub faults: Option<Arc<dyn FaultInjector>>,
+}
+
+impl fmt::Debug for ScalesConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScalesConfig")
+            .field("storage_uri", &self.storage_uri)
+            .field("has_storage_options", &self.storage_options.is_some())
+            .field("compression", &self.compression)
+            .field("task_attempts", &self.task_attempts)
+            .field("max_running_tasks", &self.max_running_tasks)
+            .field("retention", &self.retention)
+            .field("faults", &self.faults)
+            .finish()
+    }
+}
+
+impl ScalesConfig {
+    pub fn new(storage_uri: impl Into<String>) -> Self {
+        Self {
+            storage_uri: storage_uri.into(),
+            storage_options: None,
+            compression: ObjectCompression::default(),
+            task_attempts: 3,
+            max_running_tasks: 0,
+            retention: Duration::from_secs(24 * 60 * 60),
+            faults: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), QueryError> {
+        if self.storage_uri.trim().is_empty() {
+            return Err(QueryError::invalid_request(
+                "staged execution needs an intermediate storage URI",
+            ));
+        }
+        if self.task_attempts == 0 {
+            return Err(QueryError::invalid_request(
+                "staged tasks need at least one attempt",
+            ));
+        }
+        if self.retention.is_zero() {
+            return Err(QueryError::invalid_request(
+                "the retention of intermediate outputs must be positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Where the tasks of staged queries may run.
+pub trait TaskPlacement: fmt::Debug + Send + Sync {
+    /// The worker URL of the node that coordinates (the query's owner).
+    fn owner(&self) -> &Url;
+    /// The members ready to run tasks now.
+    fn ready_workers(&self) -> Vec<Url>;
+}
+
+/// One committed stage of a staged query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageSummary {
+    pub stage: usize,
+    pub tasks: usize,
+    /// Rows the stage wrote, in total and for its tasks that wrote the
+    /// fewest and the most.
+    pub rows: u64,
+    pub min_task_rows: u64,
+    pub max_task_rows: u64,
+    /// Bytes the stage wrote to the intermediate storage.
+    pub bytes: u64,
+}
+
+/// What a staged query has done so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    /// Task attempts started, and those of them on other members than the
+    /// owner.
+    pub attempts: u64,
+    pub remote_attempts: u64,
+    /// Attempts that failed and were tried again.
+    pub retries: u64,
+    /// Tasks that ran again because committed outputs were lost: the tasks
+    /// that wrote them, and consumer tasks whose inputs those changed.
+    pub recomputed_tasks: u64,
+    /// Times the head stage started again before its first batch.
+    pub head_restarts: u64,
+    /// Committed stages, by stage number.
+    pub stages: Vec<StageSummary>,
+}
+
+/// Progress of one staged query, shared with its handle.
+#[derive(Debug, Default)]
+pub struct ScalesProgress {
+    inner: Mutex<ProgressSnapshot>,
+}
+
+impl ScalesProgress {
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProgressSnapshot> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn attempt_started(&self, remote: bool) {
+        let mut progress = self.lock();
+        progress.attempts += 1;
+        progress.remote_attempts += u64::from(remote);
+    }
+
+    fn retried(&self) {
+        self.lock().retries += 1;
+    }
+
+    fn retried_tasks(&self, tasks: usize) {
+        self.lock().retries += tasks as u64;
+    }
+
+    fn recomputed(&self, tasks: usize) {
+        self.lock().recomputed_tasks += tasks as u64;
+    }
+
+    fn head_restarted(&self) {
+        self.lock().head_restarts += 1;
+    }
+
+    fn committed(&self, manifest: &StageManifest) {
+        let rows: Vec<u64> = manifest
+            .tasks
+            .iter()
+            .map(|task| task.partitions.iter().map(|object| object.rows).sum())
+            .collect();
+        let summary = StageSummary {
+            stage: manifest.stage,
+            tasks: manifest.tasks.len(),
+            rows: rows.iter().sum(),
+            min_task_rows: rows.iter().copied().min().unwrap_or(0),
+            max_task_rows: rows.iter().copied().max().unwrap_or(0),
+            bytes: manifest.bytes(),
+        };
+        let mut progress = self.lock();
+        progress.stages.retain(|stage| stage.stage != summary.stage);
+        progress.stages.push(summary);
+        progress.stages.sort_by_key(|stage| stage.stage);
+    }
+}
+
+/// A stage below the head, as the distributed planner made it.
+#[derive(Debug)]
+struct StagePlan {
+    num: usize,
+    tasks: usize,
+    plan: Arc<dyn ExecutionPlan>,
+    /// How the stage's consumer reads it.
+    kind: ExchangeKind,
+    /// Stages its plan reads.
+    inputs: Vec<usize>,
+    /// Whether a task that runs again writes the same rows to the same
+    /// output partitions: its plan is [`determinate`], and so is every
+    /// stage below.
+    reproducible: bool,
+}
+
+fn exchange_kind(node: &Arc<dyn ExecutionPlan>) -> Result<ExchangeKind> {
+    if node.downcast_ref::<NetworkShuffleExec>().is_some() {
+        Ok(ExchangeKind::Shuffle)
+    } else if node.downcast_ref::<NetworkBroadcastExec>().is_some() {
+        Ok(ExchangeKind::Broadcast)
+    } else if node.downcast_ref::<NetworkCoalesceExec>().is_some() {
+        Ok(ExchangeKind::Coalesce)
+    } else {
+        internal_err!(
+            "{} is not a network boundary staged execution knows",
+            node.name()
+        )
+    }
+}
+
+/// Collect the stages under `plan` into `stages`; returns the numbers of
+/// those `plan` reads directly.
+fn collect_stages(
+    plan: &Arc<dyn ExecutionPlan>,
+    stages: &mut BTreeMap<usize, StagePlan>,
+) -> Result<Vec<usize>> {
+    let mut inputs = Vec::new();
+    let mut failure = None;
+    plan.apply(|node| {
+        let Some(boundary) = node.as_network_boundary() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let Stage::Local(stage) = boundary.input_stage() else {
+            failure = Some(DataFusionError::Internal(
+                "a staged plan's stages must be local".to_string(),
+            ));
+            return Ok(TreeNodeRecursion::Stop);
+        };
+        let kind = exchange_kind(node)?;
+        let nested = collect_stages(&stage.plan, stages)?;
+        let reproducible = determinate(&stage.plan)
+            && nested
+                .iter()
+                .all(|input| stages.get(input).is_some_and(|input| input.reproducible));
+        stages.insert(
+            stage.num,
+            StagePlan {
+                num: stage.num,
+                tasks: stage.tasks,
+                plan: Arc::clone(&stage.plan),
+                kind,
+                inputs: nested,
+                reproducible,
+            },
+        );
+        inputs.push(stage.num);
+        // The stage's own plan was walked above.
+        Ok(TreeNodeRecursion::Jump)
+    })?;
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(inputs),
+    }
+}
+
+/// Whether every task of a stage with this plan writes the same rows to the
+/// same output partitions whenever it runs on the same inputs. Volatile
+/// expressions, limits (they keep whichever rows come first), windows,
+/// aggregates whose result depends on the order of their input, and
+/// operators not known here make a stage nondeterminate. That is only ever
+/// conservative: the consumers of a recomputed nondeterminate stage run
+/// again too.
+fn determinate(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut determinate = true;
+    let _ = plan.apply(|node| {
+        // The stages below are judged on their own.
+        if node.as_network_boundary().is_some() {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let Some(leaf) = node.downcast_ref::<DistributedLeafExec>() {
+            determinate = std::iter::once(leaf.original())
+                .chain(leaf.variants())
+                .all(self::determinate);
+            return Ok(if determinate {
+                TreeNodeRecursion::Continue
+            } else {
+                TreeNodeRecursion::Stop
+            });
+        }
+        if !node_is_determinate(node) {
+            determinate = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    determinate
+}
+
+/// [`determinate`] for one operator, without its inputs.
+fn node_is_determinate(node: &Arc<dyn ExecutionPlan>) -> bool {
+    if node.fetch().is_some() {
+        return false;
+    }
+    let mut expressions: Vec<&Arc<dyn PhysicalExpr>> = Vec::new();
+    if let Some(filter) = node.downcast_ref::<FilterExec>() {
+        expressions.push(filter.predicate());
+    } else if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+        expressions.extend(projection.expr().iter().map(|projected| &projected.expr));
+    } else if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+        if !aggregate
+            .aggr_expr()
+            .iter()
+            .all(|function| aggregate_is_determinate(function))
+        {
+            return false;
+        }
+        expressions.extend(aggregate.group_expr().expr().iter().map(|(expr, _)| expr));
+        expressions.extend(aggregate.filter_expr().iter().flatten());
+        let inputs: Vec<Arc<dyn PhysicalExpr>> = aggregate
+            .aggr_expr()
+            .iter()
+            .flat_map(|function| function.expressions())
+            .collect();
+        return inputs
+            .iter()
+            .chain(expressions)
+            .all(|expr| !is_volatile(expr));
+    } else if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+        expressions.extend(join.on().iter().flat_map(|(left, right)| [left, right]));
+        expressions.extend(join.filter().map(|filter| filter.expression()));
+    } else if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
+        expressions.extend(join.on().iter().flat_map(|(left, right)| [left, right]));
+        expressions.extend(join.filter().as_ref().map(|filter| filter.expression()));
+    } else if let Some(join) = node.downcast_ref::<NestedLoopJoinExec>() {
+        expressions.extend(join.filter().map(|filter| filter.expression()));
+    } else if let Some(sort) = node.downcast_ref::<SortExec>() {
+        expressions.extend(sort.expr().iter().map(|key| &key.expr));
+    } else if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
+        expressions.extend(merge.expr().iter().map(|key| &key.expr));
+    } else if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+        if let Partitioning::Hash(keys, _) = repartition.partitioning() {
+            expressions.extend(keys);
+        }
+    } else if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+        // A limited scan reads its fragments in no fixed order.
+        return scan.spec().limit.is_none();
+    } else if !matches!(
+        node.name(),
+        "CoalesceBatchesExec"
+            | "CoalescePartitionsExec"
+            | "UnionExec"
+            | "InterleaveExec"
+            | "CrossJoinExec"
+            | "EmptyExec"
+            | "PlaceholderRowExec"
+            | "CooperativeExec"
+            | "DataSourceExec"
+            | "ChildrenIsolatorUnionExec"
+            | "TaskVariantsExec"
+            | "BroadcastExec"
+            | "MaterializedReadExec"
+    ) {
+        return false;
+    }
+    expressions.into_iter().all(|expr| !is_volatile(expr))
+}
+
+/// Whether an aggregate's result is the same for any order of the same
+/// input rows: order-insensitive functions, and sums and averages only of
+/// exact types (floating point sums round differently in another order).
+fn aggregate_is_determinate(function: &AggregateFunctionExpr) -> bool {
+    if !function.order_bys().is_empty() {
+        return false;
+    }
+    let exact = || {
+        let floating = |data_type: &datafusion::arrow::datatypes::DataType| data_type.is_floating();
+        !floating(function.field().data_type())
+    };
+    match function.fun().name() {
+        "count" | "min" | "max" | "bool_and" | "bool_or" | "bit_and" | "bit_or" | "bit_xor"
+        | "approx_distinct" => true,
+        "sum" | "avg" | "mean" | "median" => exact(),
+        _ => false,
+    }
+}
+
+/// `plan` with every network boundary replaced by a reader of the committed
+/// stage it reads.
+fn with_readers(
+    plan: &Arc<dyn ExecutionPlan>,
+    manifests: &HashMap<usize, Arc<StageManifest>>,
+    storage_uri: &str,
+    runtime: &Arc<ScalesRuntime>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    Arc::clone(plan)
+        .transform_down(|node| {
+            let Some(boundary) = node.as_network_boundary() else {
+                return Ok(Transformed::no(node));
+            };
+            let stage = boundary.input_stage().num();
+            let Some(manifest) = manifests.get(&stage) else {
+                return internal_err!("stage {stage} has not been committed");
+            };
+            let reader = MaterializedReadExec::new(
+                exchange_kind(&node)?,
+                storage_uri.to_string(),
+                Arc::clone(manifest),
+                Arc::clone(node.properties()),
+                Arc::clone(runtime),
+            );
+            Ok(Transformed::new(
+                Arc::new(reader),
+                true,
+                TreeNodeRecursion::Jump,
+            ))
+        })
+        .map(|transformed| transformed.data)
+}
+
+/// A broadcast stage writes its partitions once; every consumer task reads
+/// all of them ([`ExchangeKind::Broadcast`]), so the head that replicates
+/// them for streaming consumers is not needed.
+fn without_broadcast_head(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    if plan.downcast_ref::<BroadcastExec>().is_some() {
+        if let [input] = plan.children().as_slice() {
+            return Arc::clone(input);
+        }
+    }
+    plan
+}
+
+/// A one-task DataFusion Distributed query that runs `head` on the member
+/// it names. Its stage has a query id of its own, so attempts never share a
+/// worker's task state.
+fn one_task_query(head: MaterializeExec) -> Result<Arc<dyn ExecutionPlan>> {
+    let head: Arc<dyn ExecutionPlan> = Arc::new(head);
+    let boundary = NetworkCoalesceExec::try_new(head, 1, 1)?;
+    let Stage::Local(stage) = boundary.input_stage() else {
+        return internal_err!("a new network boundary has a local stage");
+    };
+    let mut stage = stage.clone();
+    stage.query_id = Uuid::new_v4();
+    stage.num = 1;
+    let boundary: Arc<dyn NetworkBoundary> = boundary.with_input_stage(Stage::Local(stage))?;
+    let boundary: Arc<dyn ExecutionPlan> = boundary;
+    Ok(Arc::new(DistributedExec::new(boundary)))
+}
+
+/// Whether another attempt of a task that failed with `error` may succeed.
+fn retryable(error: &DataFusionError, classified: &QueryError) -> bool {
+    match classified.code {
+        ErrorCode::IntermediateUnavailable
+        | ErrorCode::ResourcesExhausted
+        | ErrorCode::Overloaded
+        | ErrorCode::ShuttingDown
+        | ErrorCode::OwnerUnreachable => true,
+        ErrorCode::ExecutionFailed | ErrorCode::Internal => lost_connection(error),
+        _ => false,
+    }
+}
+
+/// A failure of the connection to a worker (the worker stopped, restarted
+/// or cannot be reached), not of the task.
+fn lost_connection(error: &DataFusionError) -> bool {
+    // Arrow Flight errors hold their status boxed.
+    let status = find_error::<tonic::Status>(error)
+        .or_else(|| find_error::<Box<tonic::Status>>(error).map(AsRef::as_ref));
+    if let Some(status) = status {
+        // DataFusion Distributed sends task errors as `Internal` statuses it
+        // decodes; one that is still a status came from the transport.
+        return matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::Unknown
+                | tonic::Code::Internal
+                | tonic::Code::Cancelled
+                | tonic::Code::Aborted
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::ResourceExhausted
+        );
+    }
+    if let Some(error) = find_error::<std::io::Error>(error) {
+        return matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::UnexpectedEof
+        );
+    }
+    false
+}
+
+/// Pause before retry `attempt` (1 for the first): 100 ms, doubling, at
+/// most 2 s.
+fn backoff(attempt: u32) -> Duration {
+    Duration::from_millis(50u64.saturating_mul(1 << attempt.min(6))).min(Duration::from_secs(2))
+}
+
+/// A failed attempt: where it ran, and why it failed.
+struct AttemptFailure {
+    worker: Url,
+    error: DataFusionError,
+}
+
+/// What became of a task.
+enum TaskOutcome {
+    /// An attempt succeeded: its output, to commit.
+    Done(CommittedTask),
+    /// An attempt found committed outputs it reads lost or damaged.
+    InputsLost(QueryError),
+}
+
+/// Runs the stages of one query.
+struct Coordinator {
+    query: String,
+    config: ScalesConfig,
+    runtime: Arc<ScalesRuntime>,
+    placement: Arc<dyn TaskPlacement>,
+    progress: Arc<ScalesProgress>,
+    stages: BTreeMap<usize, StagePlan>,
+    slots: Semaphore,
+    next_worker: AtomicUsize,
+    /// The current generation of every committed stage.
+    manifests: Mutex<HashMap<usize, Arc<StageManifest>>>,
+    /// The next attempt number of every task, so that no two attempts of a
+    /// task (retried, duplicated or recomputed) share objects.
+    next_attempts: Mutex<HashMap<(usize, usize), u32>>,
+    /// Repairs of lost outputs run one at a time.
+    repairing: tokio::sync::Mutex<()>,
+}
+
+impl Coordinator {
+    fn stage(&self, num: usize) -> Result<&StagePlan, QueryError> {
+        self.stages
+            .get(&num)
+            .ok_or_else(|| QueryError::new(ErrorCode::Internal, format!("stage {num} is unknown")))
+    }
+
+    fn manifests(&self) -> HashMap<usize, Arc<StageManifest>> {
+        self.manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn manifest(&self, num: usize) -> Result<Arc<StageManifest>, QueryError> {
+        self.manifests().remove(&num).ok_or_else(|| {
+            QueryError::new(
+                ErrorCode::Internal,
+                format!("stage {num} has not been committed"),
+            )
+        })
+    }
+
+    fn attempt_id(&self, stage: usize, task: usize) -> AttemptId {
+        let mut next = self
+            .next_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let attempt = next.entry((stage, task)).or_insert(0);
+        let id = AttemptId {
+            query: self.query.clone(),
+            stage,
+            task,
+            attempt: *attempt,
+        };
+        *attempt += 1;
+        id
+    }
+
+    /// Run the stage `num` after the stages it reads, and commit it.
+    fn run_stage<'a>(
+        &'a self,
+        num: usize,
+        context: &'a Arc<TaskContext>,
+        storage: &'a ScalesStorage,
+    ) -> BoxFuture<'a, Result<(), QueryError>> {
+        async move {
+            let stage = self.stage(num)?;
+            futures::future::try_join_all(
+                stage
+                    .inputs
+                    .iter()
+                    .map(|input| self.run_stage(*input, context, storage)),
+            )
+            .await?;
+            let all = (0..stage.tasks).collect();
+            let (tasks, _) = self.run_tasks(stage, all, false, context, storage).await?;
+            let manifest = StageManifest {
+                query: self.query.clone(),
+                stage: num,
+                generation: 0,
+                tasks,
+            };
+            self.commit(manifest, storage).await
+        }
+        .boxed()
+    }
+
+    /// Commit a generation of a stage's manifest and make it the one
+    /// consumers read.
+    async fn commit(
+        &self,
+        manifest: StageManifest,
+        storage: &ScalesStorage,
+    ) -> Result<(), QueryError> {
+        let manifest = if storage.commit_manifest(&manifest).await? {
+            manifest
+        } else {
+            // Committed before: the first commit stands.
+            storage
+                .read_manifest(&self.query, manifest.stage, manifest.generation)
+                .await?
+                .ok_or_else(|| {
+                    QueryError::new(
+                        ErrorCode::IntermediateUnavailable,
+                        format!(
+                            "generation {} of the manifest of stage {} was committed but cannot \
+                             be read",
+                            manifest.generation, manifest.stage
+                        ),
+                    )
+                })?
+        };
+        self.progress.committed(&manifest);
+        if let Some(faults) = self.runtime.faults() {
+            for path in faults.lost_after_commit(&manifest) {
+                tracing::info!(
+                    query = %self.query,
+                    stage = manifest.stage,
+                    %path,
+                    "injected fault: a committed intermediate object is lost"
+                );
+                storage.remove_object(&path).await?;
+            }
+        }
+        self.manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(manifest.stage, Arc::new(manifest));
+        Ok(())
+    }
+
+    /// The plan the tasks of `stage` run: its network boundaries read the
+    /// current generations of the stages below.
+    fn stage_plan(&self, stage: &StagePlan) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
+        let plan = with_readers(
+            &stage.plan,
+            &self.manifests(),
+            &self.config.storage_uri,
+            &self.runtime,
+        )?;
+        Ok(match stage.kind {
+            ExchangeKind::Broadcast => without_broadcast_head(plan),
+            ExchangeKind::Shuffle | ExchangeKind::Coalesce => plan,
+        })
+    }
+
+    /// Run `tasks` of `stage` until each has an attempt whose output can be
+    /// committed. Tasks that find committed outputs they read lost run again
+    /// once [`Self::repair`] recomputed those, together with the tasks the
+    /// repair changed the inputs of. `nested` when this runs within a
+    /// repair. Returns the outputs, by task, and every task that ran: those
+    /// asked for and those repairs added.
+    async fn run_tasks(
+        &self,
+        stage: &StagePlan,
+        tasks: BTreeSet<usize>,
+        nested: bool,
+        context: &Arc<TaskContext>,
+        storage: &ScalesStorage,
+    ) -> Result<(Vec<CommittedTask>, BTreeSet<usize>), QueryError> {
+        let mut done: BTreeMap<usize, CommittedTask> = BTreeMap::new();
+        let mut ran = tasks.clone();
+        let mut pending = tasks;
+        let mut repairs = 0;
+        loop {
+            let plan = self.stage_plan(stage)?;
+            let codec = DistributedCodec::new_combined_with_user(context.session_config());
+            let outcomes = futures::future::try_join_all(pending.iter().map(|&task| {
+                let encoded = specialize_for_task(Arc::clone(&plan), task, stage.tasks)
+                    .and_then(|plan| PhysicalPlanNode::try_from_physical_plan(plan, &codec))
+                    .map(|node| Bytes::from(node.encode_to_vec()));
+                async move {
+                    let outcome = self.run_task(stage, task, encoded?, context).await?;
+                    Ok::<_, QueryError>((task, outcome))
+                }
+            }))
+            .await?;
+            let mut lost = Vec::new();
+            let mut failed = BTreeSet::new();
+            for (task, outcome) in outcomes {
+                match outcome {
+                    TaskOutcome::Done(output) => {
+                        done.insert(task, output);
+                    }
+                    TaskOutcome::InputsLost(error) => {
+                        failed.insert(task);
+                        lost.push(error);
+                    }
+                }
+            }
+            if lost.is_empty() {
+                return Ok((done.into_values().collect(), ran));
+            }
+            repairs += 1;
+            if repairs > self.config.task_attempts {
+                let error = lost.swap_remove(0);
+                return Err(QueryError::new(
+                    error.code,
+                    format!(
+                        "the inputs of stage {} were lost {} times; the last time: {}",
+                        stage.num, self.config.task_attempts, error.message
+                    ),
+                ));
+            }
+            self.progress.retried_tasks(failed.len());
+            let changed = self
+                .repair(&stage.inputs, stage.tasks, &lost, nested, context, storage)
+                .await?;
+            let mut discarded = 0;
+            for task in &changed {
+                if let Some(output) = done.remove(task) {
+                    discarded += 1;
+                    self.remove_attempt(AttemptId {
+                        query: self.query.clone(),
+                        stage: stage.num,
+                        task: *task,
+                        attempt: output.attempt,
+                    });
+                }
+            }
+            self.progress.recomputed(discarded);
+            pending = failed.union(&changed).copied().collect();
+            ran.extend(pending.iter().copied());
+        }
+    }
+
+    /// Recompute the committed outputs of the stages `inputs` that are lost,
+    /// or damaged as `errors` (failures of tasks of their consumer, which
+    /// has `consumer_tasks` tasks) report; with no errors, only verify that
+    /// they are all there. Returns the consumer tasks that must run again
+    /// because what they read changed: those that read outputs recomputed
+    /// by a stage that is not reproducible. `nested` when this runs within
+    /// another repair (which holds the repair lock).
+    fn repair<'a>(
+        &'a self,
+        inputs: &'a [usize],
+        consumer_tasks: usize,
+        errors: &'a [QueryError],
+        nested: bool,
+        context: &'a Arc<TaskContext>,
+        storage: &'a ScalesStorage,
+    ) -> BoxFuture<'a, Result<BTreeSet<usize>, QueryError>> {
+        async move {
+            let _repairing = match nested {
+                true => None,
+                false => Some(self.repairing.lock().await),
+            };
+            // The committed tasks whose objects are gone, changed, or named
+            // by a failure (present but damaged).
+            let mut lost: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            for &input in inputs {
+                let manifest = self.manifest(input)?;
+                let present = storage.stage_objects(&self.query, input).await?;
+                for task in &manifest.tasks {
+                    let damaged = task.partitions.iter().any(|object| {
+                        present.get(&object.path) != Some(&object.bytes)
+                            || errors
+                                .iter()
+                                .any(|error| error.message.contains(&object.path))
+                    });
+                    if damaged {
+                        lost.entry(input).or_default().insert(task.task);
+                    }
+                }
+            }
+            if lost.is_empty() {
+                // Nothing this query committed is gone: the failure is not one
+                // a recomputation repairs.
+                let Some(error) = errors.first() else {
+                    return Ok(BTreeSet::new());
+                };
+                return Err(QueryError::new(
+                    error.code,
+                    format!(
+                        "{}; every committed object it reads is intact",
+                        error.message
+                    ),
+                ));
+            }
+            let mut changed = BTreeSet::new();
+            for (input, tasks) in lost {
+                let producer = self.stage(input)?;
+                tracing::warn!(
+                    query = %self.query,
+                    stage = input,
+                    tasks = ?tasks,
+                    reproducible = producer.reproducible,
+                    "committed intermediate outputs were lost; running their tasks again"
+                );
+                let recomputed = self.recompute(producer, tasks, context, storage).await?;
+                if producer.reproducible {
+                    continue;
+                }
+                for consumer in 0..consumer_tasks {
+                    let read = producer_tasks_read(
+                        producer.kind,
+                        producer.tasks,
+                        consumer,
+                        consumer_tasks,
+                    );
+                    if recomputed.iter().any(|task| read.contains(task)) {
+                        changed.insert(consumer);
+                    }
+                }
+            }
+            Ok(changed)
+        }
+        .boxed()
+    }
+
+    /// Run `tasks` of the committed stage `stage` again and commit the
+    /// stage's next generation with their outputs. Returns every task that
+    /// ran (more than `tasks` when recomputing below changed what others
+    /// read).
+    async fn recompute(
+        &self,
+        stage: &StagePlan,
+        tasks: BTreeSet<usize>,
+        context: &Arc<TaskContext>,
+        storage: &ScalesStorage,
+    ) -> Result<BTreeSet<usize>, QueryError> {
+        self.progress.recomputed(tasks.len());
+        let (outputs, ran) = self.run_tasks(stage, tasks, true, context, storage).await?;
+        let mut manifest = (*self.manifest(stage.num)?).clone();
+        manifest.generation += 1;
+        for output in outputs {
+            let Some(slot) = manifest
+                .tasks
+                .iter_mut()
+                .find(|committed| committed.task == output.task)
+            else {
+                return Err(QueryError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "stage {} has no task {} to recompute",
+                        stage.num, output.task
+                    ),
+                ));
+            };
+            let replaced = std::mem::replace(slot, output);
+            self.remove_attempt(AttemptId {
+                query: self.query.clone(),
+                stage: stage.num,
+                task: replaced.task,
+                attempt: replaced.attempt,
+            });
+        }
+        self.commit(manifest, storage).await?;
+        Ok(ran)
+    }
+
+    /// Run one task of `stage` until an attempt succeeds, finds the inputs
+    /// it reads lost, fails in a way another attempt may not avoid, or the
+    /// attempts run out.
+    async fn run_task(
+        &self,
+        stage: &StagePlan,
+        task: usize,
+        plan: Bytes,
+        context: &Arc<TaskContext>,
+    ) -> Result<TaskOutcome, QueryError> {
+        let mut failed_on: Vec<Url> = Vec::new();
+        let mut tries = 0;
+        loop {
+            let attempt = self.attempt_id(stage.num, task);
+            let worker = self.place(&failed_on)?;
+            let duplicate = self
+                .runtime
+                .faults()
+                .is_some_and(|faults| faults.duplicate(&attempt));
+            let result = if duplicate {
+                let mut avoid = failed_on.clone();
+                avoid.push(worker.clone());
+                let other = self.place(&avoid)?;
+                let twin = self.attempt_id(stage.num, task);
+                tracing::info!(
+                    query = %self.query,
+                    stage = stage.num,
+                    task,
+                    "injected fault: a duplicate attempt runs at the same time"
+                );
+                let first = self.attempt(stage, attempt.clone(), worker, plan.clone(), context);
+                let second = self.attempt(stage, twin.clone(), other, plan.clone(), context);
+                let result = first_success(first, second).await;
+                // The attempt that did not win may still be writing.
+                if let Ok(output) = &result {
+                    let loser = if output.attempt == attempt.attempt {
+                        twin
+                    } else {
+                        attempt
+                    };
+                    self.remove_attempt(loser);
+                }
+                result
+            } else {
+                self.attempt(stage, attempt, worker, plan.clone(), context)
+                    .await
+            };
+            let AttemptFailure { worker, error } = match result {
+                Ok(output) => return Ok(TaskOutcome::Done(output)),
+                Err(failure) => *failure,
+            };
+            let classified = QueryError::from_datafusion(&error);
+            tries += 1;
+            let describe = |what: &str| {
+                QueryError::new(
+                    classified.code,
+                    format!(
+                        "staged task {task} of stage {} {what} on {worker}: {}",
+                        stage.num, classified.message
+                    ),
+                )
+            };
+            if classified.code == ErrorCode::IntermediateMissing {
+                return Ok(TaskOutcome::InputsLost(describe(
+                    "found committed outputs it reads lost",
+                )));
+            }
+            if !retryable(&error, &classified) {
+                return Err(describe("failed"));
+            }
+            if tries >= self.config.task_attempts {
+                return Err(describe(&format!(
+                    "failed {tries} attempt(s), the last one"
+                )));
+            }
+            tracing::warn!(
+                query = %self.query,
+                stage = stage.num,
+                task,
+                tries,
+                %worker,
+                code = %classified.code.as_str(),
+                error = %classified.message,
+                "a staged task failed; trying it again"
+            );
+            self.progress.retried();
+            failed_on.push(worker);
+            tokio::time::sleep(backoff(tries)).await;
+        }
+    }
+
+    /// Run one attempt of a task of `stage` on `worker`. A failed attempt's
+    /// objects are removed, and its failure is returned with its member.
+    async fn attempt(
+        &self,
+        stage: &StagePlan,
+        attempt: AttemptId,
+        worker: Url,
+        plan: Bytes,
+        context: &Arc<TaskContext>,
+    ) -> Result<CommittedTask, Box<AttemptFailure>> {
+        let spec = TaskOutputSpec {
+            storage_uri: self.config.storage_uri.clone(),
+            attempt: attempt.clone(),
+            task_count: stage.tasks,
+            compression: self.config.compression,
+        };
+        let head = MaterializeExec::encoded(plan, spec, Arc::clone(&self.runtime))
+            .with_worker(worker.clone());
+        let result = async {
+            let query = one_task_query(head)?;
+            let _slot =
+                self.slots.acquire().await.map_err(|_| {
+                    DataFusionError::Internal("the task slots were closed".to_string())
+                })?;
+            self.progress
+                .attempt_started(&worker != self.placement.owner());
+            let batches = collect(query, Arc::clone(context)).await?;
+            written_objects(&batches).map_err(QueryError::into_datafusion)
+        }
+        .await;
+        match result {
+            Ok(partitions) => Ok(CommittedTask {
+                task: attempt.task,
+                attempt: attempt.attempt,
+                worker: worker.to_string(),
+                partitions,
+            }),
+            Err(error) => {
+                self.remove_attempt(attempt);
+                Err(Box::new(AttemptFailure { worker, error }))
+            }
+        }
+    }
+
+    /// The member for a task's next attempt: round robin over the ready
+    /// members, avoiding those the task already failed on while others are
+    /// ready.
+    fn place(&self, failed_on: &[Url]) -> Result<Url, QueryError> {
+        let ready = self.placement.ready_workers();
+        if ready.is_empty() {
+            return Err(QueryError::new(
+                ErrorCode::ResourcesExhausted,
+                "no query pool member is ready to execute tasks",
+            ));
+        }
+        let fresh: Vec<&Url> = ready
+            .iter()
+            .filter(|url| !failed_on.contains(url))
+            .collect();
+        let candidates: Vec<&Url> = if fresh.is_empty() {
+            ready.iter().collect()
+        } else {
+            fresh
+        };
+        let next = self.next_worker.fetch_add(1, Ordering::Relaxed);
+        Ok(candidates[next % candidates.len()].clone())
+    }
+
+    /// Remove an attempt's objects in the background (the query's
+    /// removal at its end covers whatever this misses).
+    fn remove_attempt(&self, attempt: AttemptId) {
+        let runtime = Arc::clone(&self.runtime);
+        let uri = self.config.storage_uri.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Ok(storage) = runtime.storage(&uri).await {
+                    let _ = storage.remove_attempt(&attempt).await;
+                }
+            });
+        }
+    }
+}
+
+/// The output of the first of two attempts of a task to succeed, or the
+/// failure of the second to fail. The other attempt is dropped.
+async fn first_success<A, B>(first: A, second: B) -> Result<CommittedTask, Box<AttemptFailure>>
+where
+    A: std::future::Future<Output = Result<CommittedTask, Box<AttemptFailure>>>,
+    B: std::future::Future<Output = Result<CommittedTask, Box<AttemptFailure>>>,
+{
+    let first = std::pin::pin!(first);
+    let second = std::pin::pin!(second);
+    match futures::future::select(first, second).await {
+        Either::Left((Ok(output), _)) | Either::Right((Ok(output), _)) => Ok(output),
+        Either::Left((Err(_), second)) => second.await,
+        Either::Right((Err(_), first)) => first.await,
+    }
+}
+
+/// How long after a staged query ends its intermediate objects are removed
+/// a second time, for attempts that were still running when it ended.
+pub const LATE_WRITE_GRACE: Duration = Duration::from_secs(5);
+
+/// Removes a query's intermediate objects when dropped, and again after
+/// [`LATE_WRITE_GRACE`].
+struct RemoveOnDrop {
+    runtime: Arc<ScalesRuntime>,
+    uri: String,
+    query: String,
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let uri = std::mem::take(&mut self.uri);
+        let query = std::mem::take(&mut self.query);
+        handle.spawn(async move {
+            // The second pass runs even when the first failed: removing a
+            // directory an attempt still writes into is what fails (a
+            // local directory is not empty any more), and that is the case
+            // the second pass is for.
+            let mut failure = None;
+            for pass in 0..2 {
+                if pass > 0 {
+                    tokio::time::sleep(LATE_WRITE_GRACE).await;
+                }
+                let removed = match runtime.storage(&uri).await {
+                    Ok(storage) => storage.remove_query(&query).await,
+                    Err(error) => Err(error),
+                };
+                failure = removed.err();
+            }
+            if let Some(error) = failure {
+                tracing::warn!(
+                    %query,
+                    error = %error.message,
+                    "cannot remove a staged query's intermediate outputs; the sweep will"
+                );
+            }
+        });
+    }
+}
+
+/// Executes a distributed plan in stages (see the module documentation).
+/// Its child is the distributed plan's head stage, with the network
+/// boundaries of the stages below.
+pub struct ScalesExec {
+    head: Arc<dyn ExecutionPlan>,
+    /// The head stage as it runs, reading the committed stage outputs.
+    executed: Arc<OnceLock<Arc<dyn ExecutionPlan>>>,
+    query: String,
+    config: ScalesConfig,
+    runtime: Arc<ScalesRuntime>,
+    placement: Arc<dyn TaskPlacement>,
+    progress: Arc<ScalesProgress>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl fmt::Debug for ScalesExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScalesExec")
+            .field("query", &self.query)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScalesExec {
+    /// Stage `plan`, a distributed plan (a `DistributedExec`), for the query
+    /// `query`.
+    pub fn try_new(
+        plan: &Arc<dyn ExecutionPlan>,
+        query: impl Into<String>,
+        config: ScalesConfig,
+        runtime: Arc<ScalesRuntime>,
+        placement: Arc<dyn TaskPlacement>,
+    ) -> Result<Self> {
+        let Some(distributed) = plan.downcast_ref::<DistributedExec>() else {
+            return internal_err!("staged execution needs a distributed plan");
+        };
+        let children = distributed.children();
+        let [head] = children.as_slice() else {
+            return internal_err!("a distributed plan has one child");
+        };
+        if head.properties().partitioning.partition_count() != 1 {
+            return internal_err!("a distributed plan's head stage has one partition");
+        }
+        Ok(Self {
+            head: Arc::clone(head),
+            executed: Arc::default(),
+            query: query.into(),
+            config,
+            runtime,
+            placement,
+            progress: Arc::new(ScalesProgress::default()),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    pub fn progress(&self) -> &Arc<ScalesProgress> {
+        &self.progress
+    }
+
+    /// The staged plan as text: this node, then the stages it runs, drawn
+    /// as DataFusion Distributed draws a distributed plan.
+    pub fn display_stages(&self) -> String {
+        let stages = DistributedExec::new(Arc::clone(&self.head));
+        format!(
+            "{}\n{}",
+            displayable(self as &dyn ExecutionPlan).one_line(),
+            display_plan_ascii(&stages, false)
+        )
+    }
+}
+
+impl DisplayAs for ScalesExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ScalesExec: storage={}, compression={:?}, task_attempts={}",
+            self.config.storage_uri, self.config.compression, self.config.task_attempts
+        )?;
+        // After execution (EXPLAIN ANALYZE), what the stages did.
+        let progress = self.progress.snapshot();
+        if progress.attempts > 0 {
+            write!(
+                f,
+                ", attempts={}, remote_attempts={}, retries={}",
+                progress.attempts, progress.remote_attempts, progress.retries
+            )?;
+            if progress.recomputed_tasks > 0 || progress.head_restarts > 0 {
+                write!(
+                    f,
+                    ", recomputed_tasks={}, head_restarts={}",
+                    progress.recomputed_tasks, progress.head_restarts
+                )?;
+            }
+            for stage in &progress.stages {
+                write!(
+                    f,
+                    ", stage {}=[tasks={}, rows={}, task_rows={}..{}, bytes={}]",
+                    stage.stage,
+                    stage.tasks,
+                    stage.rows,
+                    stage.min_task_rows,
+                    stage.max_task_rows,
+                    stage.bytes
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for ScalesExec {
+    fn name(&self) -> &str {
+        "ScalesExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.head.properties()
+    }
+
+    /// The head stage as planned, or once it runs, the head stage that reads
+    /// the committed stage outputs (so EXPLAIN ANALYZE shows its metrics).
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![self.executed.get().unwrap_or(&self.head)]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return internal_err!("ScalesExec has one child, got {}", children.len());
+        }
+        Ok(Arc::new(Self {
+            head: children.remove(0),
+            executed: Arc::default(),
+            query: self.query.clone(),
+            config: self.config.clone(),
+            runtime: Arc::clone(&self.runtime),
+            placement: Arc::clone(&self.placement),
+            progress: Arc::clone(&self.progress),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return internal_err!("ScalesExec has one partition, not {partition}");
+        }
+        let mut stages = BTreeMap::new();
+        let head_inputs = collect_stages(&self.head, &mut stages)?;
+        let ready = self.placement.ready_workers().len().max(1);
+        let slots = match self.config.max_running_tasks {
+            0 => ready,
+            limit => limit,
+        };
+        let coordinator = Arc::new(Coordinator {
+            query: self.query.clone(),
+            config: self.config.clone(),
+            runtime: Arc::clone(&self.runtime),
+            placement: Arc::clone(&self.placement),
+            progress: Arc::clone(&self.progress),
+            stages,
+            slots: Semaphore::new(slots),
+            next_worker: AtomicUsize::new(0),
+            manifests: Mutex::new(HashMap::new()),
+            next_attempts: Mutex::new(HashMap::new()),
+            repairing: tokio::sync::Mutex::new(()),
+        });
+        let cleanup = RemoveOnDrop {
+            runtime: Arc::clone(&self.runtime),
+            uri: self.config.storage_uri.clone(),
+            query: self.query.clone(),
+        };
+        let head = Arc::clone(&self.head);
+        let executed = Arc::clone(&self.executed);
+        let staging_time = MetricBuilder::new(&self.metrics).subset_time("staging_time", 0);
+        let stream = futures::stream::once(async move {
+            let timer = staging_time.timer();
+            let storage = coordinator
+                .runtime
+                .storage(&coordinator.config.storage_uri)
+                .await
+                .map_err(QueryError::into_datafusion)?;
+            futures::future::try_join_all(
+                head_inputs
+                    .iter()
+                    .map(|input| coordinator.run_stage(*input, &context, &storage)),
+            )
+            .await
+            .map_err(QueryError::into_datafusion)?;
+            // The head stage cannot start again once it returned a batch, so
+            // what it reads is verified (and recomputed if lost) first.
+            coordinator
+                .repair(&head_inputs, 1, &[], false, &context, &storage)
+                .await
+                .map_err(QueryError::into_datafusion)?;
+            timer.done();
+            // The head stage runs here. Until it returns its first batch it
+            // can start again: after its lost inputs were recomputed, or
+            // after a failure another attempt may avoid.
+            let mut restarts = 0;
+            loop {
+                let running = with_readers(
+                    &head,
+                    &coordinator.manifests(),
+                    &coordinator.config.storage_uri,
+                    &coordinator.runtime,
+                )?;
+                let mut batches = running.execute(0, Arc::clone(&context))?;
+                let error = match batches.next().await {
+                    Some(Err(error)) => error,
+                    first => {
+                        let _ = executed.set(running);
+                        return Ok::<_, DataFusionError>(
+                            futures::stream::iter(first).chain(batches).boxed(),
+                        );
+                    }
+                };
+                let classified = QueryError::from_datafusion(&error);
+                let missing = classified.code == ErrorCode::IntermediateMissing;
+                if restarts >= coordinator.config.task_attempts
+                    || !(missing || retryable(&error, &classified))
+                {
+                    return Err(error);
+                }
+                restarts += 1;
+                coordinator.progress.head_restarted();
+                if missing {
+                    coordinator
+                        .repair(&head_inputs, 1, &[classified], false, &context, &storage)
+                        .await
+                        .map_err(QueryError::into_datafusion)?;
+                } else {
+                    tracing::warn!(
+                        query = %coordinator.query,
+                        code = %classified.code.as_str(),
+                        error = %classified.message,
+                        "the head stage of a staged query failed; starting it again"
+                    );
+                    tokio::time::sleep(backoff(restarts)).await;
+                }
+            }
+        })
+        .try_flatten()
+        // The intermediate outputs go once the head stage stops reading.
+        .map(move |batch| {
+            let _ = &cleanup;
+            batch
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.head.schema(),
+            stream,
+        )))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn classify(error: DataFusionError) -> bool {
+        let classified = QueryError::from_datafusion(&error);
+        retryable(&error, &classified)
+    }
+
+    #[test]
+    fn failures_another_attempt_may_avoid_are_retried() {
+        // The intermediate storage, a worker without slots or memory.
+        assert!(classify(
+            QueryError::new(ErrorCode::IntermediateUnavailable, "store down").into_datafusion()
+        ));
+        assert!(classify(DataFusionError::ResourcesExhausted(
+            "the worker runs its maximum of 4 tasks".into()
+        )));
+        // A worker that stopped or cannot be reached, however the transport
+        // error is wrapped.
+        let status = tonic::Status::unavailable("connection refused");
+        assert!(classify(DataFusionError::External(Box::new(
+            status.clone()
+        ))));
+        assert!(classify(DataFusionError::External(Box::new(Box::new(
+            status
+        )))));
+        assert!(classify(DataFusionError::IoError(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset by peer"
+        ))));
+        assert!(classify(DataFusionError::Context(
+            "fetching a task's output".into(),
+            Box::new(DataFusionError::External(Box::new(
+                tonic::Status::cancelled("stream closed")
+            ))),
+        )));
+    }
+
+    #[test]
+    fn failures_of_the_query_itself_are_not_retried() {
+        assert!(!classify(DataFusionError::Execution(
+            "division by zero".into()
+        )));
+        assert!(!classify(DataFusionError::External(Box::new(
+            tonic::Status::invalid_argument("bad plan")
+        ))));
+        assert!(!classify(
+            QueryError::new(ErrorCode::IntermediateMissing, "object gone").into_datafusion()
+        ));
+        assert!(!classify(
+            QueryError::new(ErrorCode::Cancelled, "cancelled").into_datafusion()
+        ));
+        assert!(!classify(DataFusionError::IoError(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        ))));
+    }
+
+    #[test]
+    fn backoff_grows_and_is_bounded() {
+        assert_eq!(backoff(1), Duration::from_millis(100));
+        assert!(backoff(2) > backoff(1));
+        assert_eq!(backoff(30), Duration::from_secs(2));
+    }
+
+    async fn physical(sql: &str) -> Arc<dyn ExecutionPlan> {
+        use datafusion::arrow::array::{Float64Array, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::prelude::SessionContext;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("f", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 2, 3])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+                Arc::new(Float64Array::from(vec![0.1, 0.2, 0.3, 0.4])),
+            ],
+        )
+        .unwrap();
+        let context = SessionContext::new();
+        context.register_batch("t", batch).unwrap();
+        context
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stages_that_reproduce_their_outputs_are_told_apart() {
+        for (sql, expected) in [
+            ("SELECT k, v + 1 FROM t WHERE v > 15", true),
+            (
+                "SELECT k, count(*), count(DISTINCT v), sum(v), min(f), max(f) FROM t GROUP BY k",
+                true,
+            ),
+            ("SELECT a.k, b.v FROM t a JOIN t b ON a.k = b.k", true),
+            ("SELECT * FROM t ORDER BY v", true),
+            // Volatile expressions.
+            ("SELECT * FROM t WHERE random() < 2", false),
+            ("SELECT k, random() FROM t", false),
+            // Limits keep whichever rows come first.
+            ("SELECT * FROM t LIMIT 3", false),
+            ("SELECT * FROM t ORDER BY v LIMIT 2", false),
+            // Order-dependent results.
+            ("SELECT k, sum(f) FROM t GROUP BY k", false),
+            ("SELECT k, array_agg(v) FROM t GROUP BY k", false),
+            ("SELECT k, first_value(v) FROM t GROUP BY k", false),
+            ("SELECT k, row_number() OVER (ORDER BY v) FROM t", false),
+        ] {
+            let plan = physical(sql).await;
+            assert_eq!(
+                determinate(&plan),
+                expected,
+                "{sql}\n{}",
+                displayable(plan.as_ref()).indent(true)
+            );
+        }
+    }
+}

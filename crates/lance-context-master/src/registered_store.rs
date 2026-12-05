@@ -119,18 +119,6 @@ pub(crate) async fn maintain_indexes(
     commit_prepared_indexes(store, prepared).await
 }
 
-/// Called under the same maintenance fence as index publication. Lance keeps
-/// mappings still needed by any index and only trims consumed reuse history;
-/// retained snapshots continue to reference their original manifests.
-async fn cleanup_index_remapping(store: &mut StorageBase) -> Result<()> {
-    let mut dataset = store.dataset().clone();
-    lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset).await?;
-    if dataset.version().version != store.version() {
-        store.reload().await?;
-    }
-    Ok(())
-}
-
 pub(crate) struct PreparedIndexes {
     key: Option<PreparedKeyIndex>,
     updates: Option<PreparedIndexOptimization>,
@@ -171,7 +159,18 @@ pub(crate) async fn commit_prepared_indexes(
     if let Some(updates) = prepared.updates {
         store.commit_prepared_index_optimization(updates).await?;
     }
-    cleanup_index_remapping(store).await
+    // Index publication defines success. Reclaiming unused remap history is
+    // separate maintenance and must not turn a committed index into a failure.
+    Ok(())
+}
+
+/// Reclaim only history no current index needs. Run in its own fenced
+/// maintenance execution after index publication has completed: a cleanup
+/// commit can fail or need reconciliation without changing the index outcome.
+/// Older snapshots retain their original manifests and mappings.
+pub(crate) async fn cleanup_index_remapping(store: &StorageBase) -> Result<()> {
+    let mut dataset = store.dataset().clone();
+    lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset).await
 }
 
 /// Return the exact post-index handle; callers can retain it without opening latest.
@@ -250,10 +249,12 @@ mod tests {
     ) -> Result<()> {
         if prepared {
             let work = prepare_indexes(store, kind).await?;
-            commit_prepared_indexes(store, work).await
+            commit_prepared_indexes(store, work).await?;
         } else {
-            maintain_indexes(store, kind).await
+            maintain_indexes(store, kind).await?;
         }
+        cleanup_index_remapping(store).await?;
+        store.reload().await
     }
 
     #[tokio::test]
@@ -482,9 +483,9 @@ mod tests {
             );
         }
 
-        // A covered index still needs its deferred remapping. After a later
-        // incremental update consumes that mapping, maintenance should trim it
-        // without changing reads through the retained pre-update snapshot.
+        // Native incremental optimization retains its source build version.
+        // Cleanup must keep the history it still needs, without changing
+        // indexed reads through the current or retained pre-update snapshot.
         for value in 4..7 {
             let retained = store.dataset().clone();
             assert!(!retained
@@ -510,7 +511,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                store
+                !store
                     .dataset()
                     .frag_reuse_index()
                     .await
@@ -519,7 +520,7 @@ mod tests {
                     .details
                     .versions
                     .is_empty(),
-                "consumed remapping must not accumulate across compactions"
+                "native reuse must retain history required by its source build version"
             );
             assert!(
                 !index_work(&store, KeyIndexType::Btree)

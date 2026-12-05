@@ -2,4 +2,6 @@ nav:
   - Quickstart: quickstart.md
   - Rollouts (RolloutDB): rollouts.md
   - Storage backends: storage.md
+  - SQL queries: sql.md
+  - TPC-H benchmark: sql-tpch.md
   - Development: development.md

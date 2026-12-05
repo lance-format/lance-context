@@ -1,0 +1,192 @@
+//! DataFusion Distributed hooks for Lance scan leaves.
+//!
+//! The desired-task-count handler sizes a stage from the scan's estimated
+//! bytes; the scale-up handler splits the leaf into per-task variants with
+//! disjoint fragment assignments that cover the whole input.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::common::{extensions_options, Result};
+use datafusion::config::ConfigExtension;
+use datafusion::error::DataFusionError;
+use datafusion::execution::config::SessionConfig;
+use datafusion::execution::SessionState;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion_distributed::{
+    DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedExt, DistributedLeafExec,
+    ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, WorkerQueryContext, WorkerSessionBuilder,
+};
+
+use crate::codec::LanceQueryCodec;
+use crate::pool::PoolChannels;
+use crate::source::LanceScanExec;
+
+extensions_options! {
+    /// Distributed sizing of Lance scans.
+    pub struct LanceDistributedConfig {
+        /// Estimated stored bytes of projected columns that one task should
+        /// scan. Larger scans request proportionally more tasks.
+        pub bytes_per_task: usize, default = 256 * 1024 * 1024
+        /// Live rows one task should scan when byte sizes are unknown.
+        pub rows_per_task: usize, default = 8 * 1024 * 1024
+        /// Tasks requested for a scan whose size is entirely unknown.
+        pub unknown_size_tasks: usize, default = 1
+    }
+}
+
+impl ConfigExtension for LanceDistributedConfig {
+    const PREFIX: &'static str = "lance_scan";
+}
+
+fn config(session_config: &SessionConfig) -> LanceDistributedConfig {
+    session_config
+        .options()
+        .extensions
+        .get::<LanceDistributedConfig>()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The number of tasks a Lance scan asks for: proportional to its estimated
+/// size, at least one, and never more than its fragment count (fragments are
+/// the unit of assignment).
+pub fn desired_task_count(scan: &LanceScanExec, cfg: &LanceDistributedConfig) -> usize {
+    let fragments = scan.spec().fragment_count();
+    if fragments <= 1 {
+        return 1;
+    }
+    let by_work = scan.work().and_then(|work| {
+        if let Some(bytes) = work.bytes() {
+            Some(bytes.div_ceil(cfg.bytes_per_task.max(1) as u64) as usize)
+        } else {
+            work.rows()
+                .map(|rows| rows.div_ceil(cfg.rows_per_task.max(1) as u64) as usize)
+        }
+    });
+    by_work
+        .unwrap_or(cfg.unknown_size_tasks)
+        .clamp(1, fragments)
+}
+
+/// [`datafusion_distributed::DesiredTaskCountHandler`] for [`LanceScanExec`].
+pub fn lance_desired_task_count(
+    event: DesiredTaskCountEvent,
+) -> Option<Result<DesiredTaskCountEventResponse>> {
+    let scan = event.plan.downcast_ref::<LanceScanExec>()?;
+    let tasks = desired_task_count(scan, &config(event.session_config));
+    Some(Ok(DesiredTaskCountEventResponse::desired(tasks)))
+}
+
+/// [`datafusion_distributed::ScaleUpLeafNodeHandler`] for [`LanceScanExec`].
+pub fn lance_scale_up_leaf_node(
+    event: ScaleUpLeafNodeEvent,
+) -> Option<Result<ScaleUpLeafNodeEventResponse>> {
+    let scan = event.plan.downcast_ref::<LanceScanExec>()?;
+    let result = scan.split_for_tasks(event.task_count).and_then(|variants| {
+        let variants = variants
+            .into_iter()
+            .map(|variant| Arc::new(variant) as Arc<dyn ExecutionPlan>);
+        let leaf = DistributedLeafExec::try_new(Arc::clone(event.plan), variants)?;
+        Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(leaf)))
+    });
+    Some(result)
+}
+
+extensions_options! {
+    /// Session settings the coordinator fixes for every task of a query. DFD
+    /// worker sessions start from DataFusion's defaults, so settings that
+    /// affect results (the time zone of time functions) travel with each task.
+    pub struct LanceSessionOptions {
+        /// Session time zone, e.g. `+00:00`.
+        pub time_zone: String, default = "+00:00".to_string()
+        /// Id of the query the task belongs to, for diagnostics.
+        pub query_id: String, default = String::new()
+    }
+}
+
+impl ConfigExtension for LanceSessionOptions {
+    const PREFIX: &'static str = "lance_query";
+}
+
+/// Set by the worker endpoint on a task it has no slot for.
+pub const TASK_REJECTED_HEADER: &str = "x-lance-query-task-rejected";
+
+/// Builds the session each worker task runs in: DataFusion defaults plus this
+/// engine's codec (registered at the same codec position as on coordinators),
+/// the coordinator's session options and the pool's worker connections. A
+/// task the worker endpoint had no slot for fails here with
+/// `resources_exhausted`, which reaches the coordinator as such.
+#[derive(Clone)]
+pub struct LanceWorkerSessionBuilder {
+    codec: Arc<LanceQueryCodec>,
+    channels: Option<PoolChannels>,
+    max_tasks: Option<usize>,
+}
+
+impl std::fmt::Debug for LanceWorkerSessionBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanceWorkerSessionBuilder")
+            .field("channels", &self.channels)
+            .field("max_tasks", &self.max_tasks)
+            .finish()
+    }
+}
+
+impl LanceWorkerSessionBuilder {
+    pub fn new(codec: Arc<LanceQueryCodec>) -> Self {
+        Self {
+            codec,
+            channels: None,
+            max_tasks: None,
+        }
+    }
+
+    /// Connect to other workers only through `channels`.
+    pub fn with_channels(mut self, channels: PoolChannels) -> Self {
+        self.channels = Some(channels);
+        self
+    }
+
+    /// The task limit named in rejections.
+    pub fn with_task_limit(mut self, max_tasks: usize) -> Self {
+        self.max_tasks = Some(max_tasks);
+        self
+    }
+}
+
+#[async_trait]
+impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
+    async fn build_session_state(
+        &self,
+        ctx: WorkerQueryContext,
+    ) -> Result<SessionState, DataFusionError> {
+        if ctx.headers.contains_key(TASK_REJECTED_HEADER) {
+            let limit = self.max_tasks.map_or_else(
+                || "its maximum number of".to_string(),
+                |max| format!("its maximum of {max}"),
+            );
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "a query pool worker is running {limit} tasks; retry later"
+            )));
+        }
+        let mut builder = ctx
+            .builder
+            .with_distributed_user_codec_arc(Arc::clone(&self.codec) as _)
+            .with_distributed_option_extension_from_headers::<LanceSessionOptions>(&ctx.headers)?;
+        if let Some(channels) = &self.channels {
+            builder = builder.with_distributed_channel_resolver(channels.clone());
+        }
+        crate::functions::replace_in(&mut builder);
+        let config = builder.config().get_or_insert_default();
+        let options = config
+            .options()
+            .extensions
+            .get::<LanceSessionOptions>()
+            .cloned()
+            .unwrap_or_default();
+        tracing::debug!(query = %options.query_id, "starting a distributed task");
+        config.options_mut().execution.time_zone = Some(options.time_zone);
+        Ok(builder.build())
+    }
+}

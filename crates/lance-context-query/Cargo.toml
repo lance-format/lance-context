@@ -1,0 +1,81 @@
+[package]
+name = "lance-context-query"
+version = "0.6.7"
+edition = "2021"
+license = "Apache-2.0"
+description = "Read-only SQL query engine over registered Lance datasets"
+
+[features]
+default = ["metrics"]
+# Emit Prometheus metrics (queries, tasks, exchanged bytes, worker admission)
+# through the `metrics` facade. Optional so embedders are not forced to take
+# the dependency; the call sites compile to nothing when disabled.
+metrics = ["dep:metrics"]
+
+[dependencies]
+lance = "14.0.3"
+lance-core = "14.0.3"
+lance-table = "14.0.3"
+lance-io = "14.0.3"
+# The object store Lance uses (patched in the workspace), for conditional
+# writes of staged-execution manifests.
+object_store = "0.14.2"
+arrow-array = "58"
+arrow-buffer = "58"
+# Intermediate outputs of staged execution; both codecs are already enabled
+# by DataFusion Distributed's exchanges.
+arrow-ipc = { version = "58", features = ["lz4", "zstd"] }
+arrow-schema = "58"
+# Same DataFusion feature set as the vendored Lance crates, so the unified build
+# gains no new DataFusion features.
+datafusion = { version = "54", default-features = false, features = [
+    "crypto_expressions",
+    "datetime_expressions",
+    "encoding_expressions",
+    "nested_expressions",
+    "regex_expressions",
+    "sql",
+    "string_expressions",
+    "unicode_expressions",
+] }
+datafusion-proto = { version = "54", default-features = false }
+# The only DataFusion 54 / Arrow 58 release; equal to the issue's candidate
+# revision 518f25b3 (tag v3.0.0). Parquet support is not needed.
+datafusion-distributed = { version = "=3.0.0", default-features = false, features = ["grpc", "sql"] }
+async-trait = "0.1.92"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures = "0.3"
+http-body = "1"
+itoa = "1"
+lru = "0.12"
+metrics = { version = "0.24", optional = true }
+moka = { version = "0.12", features = ["future"] }
+prost = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+ryu = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = "0.7"
+tonic = { version = "0.14", features = ["transport"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+# The CPU time of a thread evaluating runtime filters; already in the build
+# through tempfile.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+arrow-select = "58"
+lance-index = "14.0.3"
+metrics-util = { version = "0.19", default-features = false, features = ["debugging"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

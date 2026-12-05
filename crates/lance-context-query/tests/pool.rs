@@ -1,0 +1,2098 @@
+//! A query pool of homogeneous nodes inside one test process. Every node
+//! serves the REST API and a worker endpoint on loopback, probes the other
+//! members, and can own queries and run tasks for the other nodes' queries.
+//!
+//! Covers: automatic routing (small queries stay local, large ones are
+//! distributed whichever node receives them), forced modes, results equal to
+//! the in-memory reference, tasks on every node, forwarding of status,
+//! results and cancellation to the owner, owner loss, worker failures and
+//! loss, the per-node task limit, and task cleanup after cancellation; for
+//! staged (`scales`) execution, results, statistics, retries of failed and
+//! lost tasks, and the removal of intermediate outputs.
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use datafusion::common::Result;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion_distributed::grpc::{create_worker_client, BoxCloneSyncChannel};
+use datafusion_distributed::GetWorkerInfoRequest;
+use lance::dataset::NewColumnTransform;
+use lance::Dataset;
+use lance_context_query::catalog::StaticDirectory;
+use lance_context_query::engine::{EngineConfig, QueryEngine, QueryRequest, VersionPin};
+use lance_context_query::error::{ErrorCode, SourceError};
+use lance_context_query::pool::{
+    MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
+};
+use lance_context_query::scales::{
+    FaultInjector, FaultRates, ScalesConfig, SeededFaults, LATE_WRITE_GRACE,
+};
+use lance_context_query::service::{
+    new_instance_id, Backend, ExecutionMode, PoolSetup, QueryId, QueryInfo, QueryRuntime,
+    QueryService, QueryState, ServiceConfig, StreamingConfig, SubmitRequest,
+};
+use lance_context_query::source::{
+    BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
+};
+use lance_context_query::worker::WorkerConfig;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tonic::codegen::{http, Context, Poll, Service};
+
+const ENDLESS: &str = "SELECT value FROM generate_series(1, 1000000000000)";
+
+/// Counts the dataset versions a node opens to scan: one per executed,
+/// non-empty scan partition. Can be told to refuse every open, to fail the
+/// next opens as a worker out of memory would, or to delay opens.
+#[derive(Debug)]
+struct CountingOpener {
+    inner: LanceDatasetOpener,
+    opens: AtomicUsize,
+    fail: AtomicBool,
+    exhausted: AtomicUsize,
+    delay_ms: AtomicU64,
+}
+
+impl CountingOpener {
+    fn new() -> Self {
+        Self {
+            inner: LanceDatasetOpener::new(DatasetOpenerConfig::default()),
+            opens: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            exhausted: AtomicUsize::new(0),
+            delay_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl DatasetOpener for CountingOpener {
+    async fn open(&self, table: &str, reference: &VersionRef) -> Result<Arc<Dataset>> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let delay = self.delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let mut left = self.exhausted.load(Ordering::SeqCst);
+        let exhausted = loop {
+            if left == 0 {
+                break false;
+            }
+            match self.exhausted.compare_exchange(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break true,
+                Err(current) => left = current,
+            }
+        };
+        if exhausted {
+            return Err(datafusion::error::DataFusionError::ResourcesExhausted(
+                "injected: this worker is out of memory".to_string(),
+            ));
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(SourceError::VersionUnavailable {
+                table: table.to_string(),
+                uri: reference.uri.clone(),
+                version: reference.version,
+                reason: "injected: storage unavailable on this worker".to_string(),
+            }
+            .into_datafusion());
+        }
+        self.inner.open(table, reference).await
+    }
+
+    async fn bind(&self, table: &str, uri: &str, version: Option<u64>) -> Result<BoundDataset> {
+        self.inner.bind(table, uri, version).await
+    }
+}
+
+struct Fixture {
+    dir: TempDir,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        common::build(dir.path().join("t.lance").to_str().unwrap()).await;
+        common::build_dim(dir.path().join("dim.lance").to_str().unwrap()).await;
+        Self { dir }
+    }
+
+    fn engine(&self, opener: Arc<CountingOpener>) -> QueryEngine {
+        let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
+        let directory = StaticDirectory::new()
+            .with_table("generic", "t", path("t.lance"))
+            .with_table("generic", "dim", path("dim.lance"));
+        let config = EngineConfig {
+            batch_size: 100,
+            target_partitions: 2,
+            ..Default::default()
+        };
+        QueryEngine::new(
+            config,
+            Arc::new(directory),
+            opener,
+            Arc::new(RuntimeEnv::default()),
+        )
+    }
+}
+
+/// Settings shared by every node of a test pool.
+#[derive(Clone)]
+struct PoolOptions {
+    nodes: usize,
+    /// Estimated seconds below which auto runs a query locally.
+    single_max_estimated_seconds: f64,
+    /// Estimated seconds from which a query is a scales candidate (ten
+    /// times the single threshold by default), and whether auto runs such
+    /// candidates staged.
+    streaming_max_estimated_seconds: Option<f64>,
+    auto_scales: bool,
+    max_tasks: usize,
+    max_running_queries: usize,
+    /// Node `i`'s pool secret; none for nodes past the end.
+    secrets: Vec<&'static str>,
+    /// Staged execution, on every node but those in `unstaged`.
+    scales: Option<ScalesConfig>,
+    unstaged: Vec<usize>,
+}
+
+impl Default for PoolOptions {
+    fn default() -> Self {
+        Self {
+            nodes: 2,
+            single_max_estimated_seconds: 600.0,
+            streaming_max_estimated_seconds: None,
+            auto_scales: false,
+            max_tasks: 256,
+            max_running_queries: 4,
+            secrets: Vec::new(),
+            scales: None,
+            unstaged: Vec::new(),
+        }
+    }
+}
+
+struct Node {
+    id: String,
+    base: String,
+    service: QueryService,
+    opener: Arc<CountingOpener>,
+    http: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.http.abort();
+    }
+}
+
+struct Pool {
+    nodes: Vec<Node>,
+    members: Vec<PoolMember>,
+    options: PoolOptions,
+    client: reqwest::Client,
+    fixture: Fixture,
+}
+
+fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
+    let mut config = ServiceConfig::new(id);
+    config.maintenance_interval = Duration::from_millis(20);
+    config.max_running_queries = options.max_running_queries;
+    config.result_buffer_batches = 2;
+    config.ndjson_rows_per_record = 64;
+    config.routing.single_max_estimated_seconds = options.single_max_estimated_seconds;
+    config.routing.streaming_max_estimated_seconds = options
+        .streaming_max_estimated_seconds
+        .unwrap_or(options.single_max_estimated_seconds * 10.0);
+    config.routing.auto_scales = options.auto_scales;
+    // Tiny reference throughputs make the fixture's scans "large".
+    config.routing.reference.scan_bytes_per_second = 1.0;
+    config.routing.reference.operator_rows_per_second = 1.0;
+    config
+}
+
+fn pool_config(members: &[PoolMember], secret: Option<&str>) -> PoolConfig {
+    let mut config = PoolConfig::new(members.to_vec());
+    config.secret = secret.map(|secret| PoolSecret::new(secret).unwrap());
+    config.probe_interval = Duration::from_millis(100);
+    config.probe_timeout = Duration::from_millis(1000);
+    config.connect_timeout = Duration::from_millis(500);
+    config
+}
+
+fn streaming_config() -> StreamingConfig {
+    let mut config = StreamingConfig::default();
+    // One byte per task: every multi-fragment scan asks for one task per
+    // fragment, which the planner caps at the ready member count.
+    config.scan.bytes_per_task = 1;
+    config
+}
+
+async fn start_node(
+    fixture: &Fixture,
+    members: &[PoolMember],
+    index: usize,
+    http: tokio::net::TcpListener,
+    worker: std::net::TcpListener,
+    options: &PoolOptions,
+) -> Node {
+    let id = members[index].node_id.clone();
+    let opener = Arc::new(CountingOpener::new());
+    let secret = options.secrets.get(index).copied();
+    let pool = NodePool::new(&id, PROTOCOL_VERSION, pool_config(members, secret)).unwrap();
+    let setup = PoolSetup {
+        pool,
+        worker: WorkerConfig {
+            max_tasks: options.max_tasks,
+            ..Default::default()
+        },
+        streaming: streaming_config(),
+        scales: options
+            .scales
+            .clone()
+            .filter(|_| !options.unstaged.contains(&index)),
+        listener: worker,
+    };
+    let runtime = QueryRuntime::dedicated(&format!("pool-{id}"), 2).unwrap();
+    let service = QueryService::with_pool(
+        fixture.engine(Arc::clone(&opener)),
+        runtime,
+        service_config(&id, options),
+        setup,
+    )
+    .unwrap();
+    let base = format!("http://{}", http.local_addr().unwrap());
+    let app = lance_context_query::http::router::<()>(service.clone());
+    let http = tokio::spawn(async move {
+        axum::serve(http, app).await.unwrap();
+    });
+    Node {
+        id,
+        base,
+        service,
+        opener,
+        http,
+    }
+}
+
+impl Pool {
+    async fn start(options: PoolOptions) -> Self {
+        let pool = Self::start_unconverged(options).await;
+        pool.wait_until_ready(pool.nodes.len()).await;
+        pool
+    }
+
+    /// Start without waiting for the members to see each other.
+    async fn start_unconverged(options: PoolOptions) -> Self {
+        let fixture = Fixture::new().await;
+        let mut http = Vec::new();
+        let mut workers = Vec::new();
+        let mut members = Vec::new();
+        for index in 0..options.nodes {
+            let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let worker_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            members.push(
+                PoolMember::parse(&format!(
+                    "node-{index}=http://{},http://{}",
+                    http_listener.local_addr().unwrap(),
+                    worker_listener.local_addr().unwrap()
+                ))
+                .unwrap(),
+            );
+            http.push(http_listener);
+            workers.push(worker_listener);
+        }
+        let mut nodes = Vec::new();
+        for (index, (http, worker)) in http.into_iter().zip(workers).enumerate() {
+            nodes.push(start_node(&fixture, &members, index, http, worker, &options).await);
+        }
+        Self {
+            nodes,
+            members,
+            options,
+            client: reqwest::Client::new(),
+            fixture,
+        }
+    }
+
+    /// Waits until no node runs a task: a task's slot is returned when its
+    /// coordinator stream closes, which follows the query's end closely.
+    async fn wait_until_idle(&self) {
+        for node in &self.nodes {
+            let start = Instant::now();
+            while node.service.running_tasks() > 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "node {} kept {} tasks",
+                    node.id,
+                    node.service.running_tasks()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// Wait until every live node sees `ready` members ready.
+    async fn wait_until_ready(&self, ready: usize) {
+        let start = Instant::now();
+        loop {
+            let counts: Vec<usize> = self
+                .nodes
+                .iter()
+                .map(|node| {
+                    node.service
+                        .pool_status()
+                        .iter()
+                        .filter(|member| member.state == MemberState::Ready)
+                        .count()
+                })
+                .collect();
+            if counts.iter().all(|count| *count == ready) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "pool did not converge to {ready} ready members: {counts:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn node(&self, id: &str) -> &Node {
+        self.nodes.iter().find(|node| node.id == id).unwrap()
+    }
+}
+
+fn request(sql: &str, execution: ExecutionMode) -> SubmitRequest {
+    SubmitRequest {
+        query: QueryRequest {
+            sql: sql.to_string(),
+            ..Default::default()
+        },
+        execution,
+        timeout: Some(Duration::from_secs(60)),
+        ..Default::default()
+    }
+}
+
+/// Run `sql` on `node` and return the final status and the rows.
+async fn run(
+    node: &Node,
+    sql: &str,
+    execution: ExecutionMode,
+) -> std::result::Result<
+    (QueryInfo, Vec<arrow_array::RecordBatch>),
+    lance_context_query::error::QueryError,
+> {
+    run_request(node, request(sql, execution)).await
+}
+
+/// Submit `submitted` on `node` and return the final status and the rows.
+async fn run_request(
+    node: &Node,
+    submitted: SubmitRequest,
+) -> std::result::Result<
+    (QueryInfo, Vec<arrow_array::RecordBatch>),
+    lance_context_query::error::QueryError,
+> {
+    let info = node.service.submit(submitted).await?;
+    let (done, batches) = node
+        .service
+        .collect(&info.query_id, 1_000_000, 1 << 30)
+        .await?;
+    // The decision is fixed at submission.
+    assert_eq!(done.execution, info.execution);
+    assert_eq!(done.state, QueryState::Succeeded);
+    Ok((done, batches))
+}
+
+/// A query that ran on its owner alone reports no tasks and no exchange.
+fn assert_ran_locally(info: &QueryInfo) {
+    let stats = &info.stats;
+    assert_eq!(stats.execution_tasks, 0, "{stats:?}");
+    assert_eq!(stats.remote_execution_tasks, 0, "{stats:?}");
+    assert_eq!(stats.shuffle_bytes, Some(0), "{stats:?}");
+    assert!(stats.stages.is_empty(), "{stats:?}");
+}
+
+/// A distributed query's statistics agree with its plan: every stage it
+/// planned reports its tasks, and the stages' exchanged bytes add up.
+fn assert_ran_distributed(info: &QueryInfo) {
+    let stats = &info.stats;
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    let planned: Vec<(usize, usize)> = distribution
+        .stages
+        .iter()
+        .map(|stage| (stage.stage, stage.tasks))
+        .collect();
+    let reported: Vec<(usize, usize)> = stats
+        .stages
+        .iter()
+        .map(|stage| (stage.stage, stage.tasks))
+        .collect();
+    assert_eq!(reported, planned, "{stats:?}");
+    // Every planned task ran once. Stages of one task run on the owner; the
+    // others place a task on every member.
+    let tasks: usize = planned.iter().map(|(_, tasks)| tasks).sum();
+    assert_eq!(stats.execution_tasks, tasks as u64, "{stats:?}");
+    assert!(stats.remote_execution_tasks > 0, "{stats:?}");
+    assert!(
+        stats.remote_execution_tasks < stats.execution_tasks,
+        "{stats:?}"
+    );
+    let shuffle_bytes = stats.shuffle_bytes.expect("the task metrics arrived");
+    assert!(shuffle_bytes > 0, "{stats:?}");
+    assert_eq!(
+        stats
+            .stages
+            .iter()
+            .map(|stage| stage.shuffle_bytes)
+            .sum::<u64>(),
+        shuffle_bytes
+    );
+    for stage in &stats.stages {
+        assert!(stage.min_task_rows <= stage.max_task_rows, "{stage:?}");
+        assert!(stage.max_task_rows <= stage.output_rows, "{stage:?}");
+    }
+}
+
+async fn reference(sql: &str) -> Vec<arrow_array::RecordBatch> {
+    common::reference_context("t")
+        .sql(sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_queries_stay_local_and_large_ones_distribute_from_any_node() {
+    // dim (one small fragment) estimates below the threshold; t's scans
+    // (15 fragments, tens of KiB) estimate far above it.
+    let pool = Pool::start(PoolOptions {
+        single_max_estimated_seconds: 5_000.0,
+        ..Default::default()
+    })
+    .await;
+    let small = "SELECT k, label FROM dim WHERE weight > 1.0";
+    let large = "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k";
+    for receiver in &pool.nodes {
+        let before: Vec<usize> = pool.nodes.iter().map(|node| node.opener.opens()).collect();
+        let (info, actual) = run(receiver, small, ExecutionMode::Auto).await.unwrap();
+        assert_eq!(info.execution.mode, Backend::Single, "{:?}", info.execution);
+        assert!(info.execution.distribution.is_none());
+        assert_ran_locally(&info);
+        let seconds = info
+            .execution
+            .estimate
+            .as_ref()
+            .unwrap()
+            .single_node_seconds
+            .unwrap();
+        assert!(seconds < 5_000.0, "{seconds}");
+        assert_eq!(
+            common::row_multiset(&actual),
+            common::row_multiset(&reference(small).await)
+        );
+        // Only the receiving node read data.
+        for (node, before) in pool.nodes.iter().zip(&before) {
+            let read = node.opener.opens() - before;
+            if node.id == receiver.id {
+                assert!(read > 0);
+            } else {
+                assert_eq!(read, 0, "node {} ran a task for a local query", node.id);
+            }
+        }
+
+        let before: Vec<usize> = pool.nodes.iter().map(|node| node.opener.opens()).collect();
+        let (info, actual) = run(receiver, large, ExecutionMode::Auto).await.unwrap();
+        assert_eq!(
+            info.execution.mode,
+            Backend::Streaming,
+            "{:?}",
+            info.execution
+        );
+        assert!(
+            info.execution.reason.contains("at or above"),
+            "{}",
+            info.execution.reason
+        );
+        let distribution = info.execution.distribution.as_ref().unwrap();
+        assert!(distribution.distributed, "{distribution:?}");
+        assert_eq!(distribution.ready_workers, 2);
+        assert!(
+            distribution.stages.iter().any(|stage| stage.tasks == 2),
+            "{distribution:?}"
+        );
+        assert_ran_distributed(&info);
+        // Every stage (scans with partial aggregates, then final aggregates)
+        // produced rows on each of its tasks.
+        for stage in &info.stats.stages {
+            assert!(stage.min_task_rows > 0, "{stage:?}");
+        }
+        assert_eq!(
+            common::row_multiset(&actual),
+            common::row_multiset(&reference(large).await)
+        );
+        // Both nodes scanned part of the table.
+        for (node, before) in pool.nodes.iter().zip(&before) {
+            assert!(
+                node.opener.opens() > *before,
+                "node {} ran no task for a distributed query received by {}",
+                node.id,
+                receiver.id
+            );
+        }
+    }
+    // No task outlives its query.
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forced_streaming_matches_single_and_the_reference() {
+    let pool = Pool::start(PoolOptions::default()).await;
+    let receiver = &pool.nodes[1];
+    let queries = common::UNORDERED.iter().chain(common::JOINS);
+    let mut distributed = 0;
+    for sql in queries {
+        let expected = common::row_multiset(&reference(sql).await);
+        let (info, single) = run(receiver, sql, ExecutionMode::Single).await.unwrap();
+        assert_eq!(info.execution.mode, Backend::Single);
+        assert_ran_locally(&info);
+        assert_eq!(common::row_multiset(&single), expected, "single: {sql}");
+        let (info, streaming) = run(receiver, sql, ExecutionMode::Streaming)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(info.execution.mode, Backend::Streaming);
+        assert_eq!(info.execution.reason, "streaming execution was requested");
+        if info.execution.distribution.as_ref().unwrap().distributed {
+            distributed += 1;
+            assert_ran_distributed(&info);
+            if *sql == "SELECT * FROM t" {
+                // One scan stage, whose rows are the result.
+                let stages = &info.stats.stages;
+                assert_eq!(stages.len(), 1, "{stages:?}");
+                assert_eq!(stages[0].output_rows, info.stats.rows, "{stages:?}");
+            }
+        } else {
+            assert_ran_locally(&info);
+        }
+        assert_eq!(
+            common::row_multiset(&streaming),
+            expected,
+            "streaming: {sql}"
+        );
+    }
+    assert!(
+        distributed >= 20,
+        "only {distributed} queries were distributed"
+    );
+    for sql in common::ORDERED {
+        let expected = common::rendered_rows(&reference(sql).await);
+        let (_, streaming) = run(receiver, sql, ExecutionMode::Streaming).await.unwrap();
+        assert_eq!(
+            common::rendered_rows(&streaming),
+            expected,
+            "ordered: {sql}"
+        );
+    }
+    // Metadata statements cannot be forced into streaming mode.
+    let error = run(receiver, "SHOW TABLES", ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedMode);
+    // Without intermediate storage there is no staged execution.
+    let error = run(receiver, "SELECT count(*) FROM t", ExecutionMode::Scales)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedMode);
+    assert!(error.message.contains("intermediate storage"), "{error:?}");
+}
+
+impl Pool {
+    fn url(&self, node: &str, path: &str) -> String {
+        format!("{}{path}", self.node(node).base)
+    }
+
+    async fn get(
+        &self,
+        node: &str,
+        path: &str,
+    ) -> (StatusCode, reqwest::header::HeaderMap, String) {
+        let response = self.client.get(self.url(node, path)).send().await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        (status, headers, response.text().await.unwrap())
+    }
+}
+
+fn error_code(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("not JSON: {body}"));
+    value["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_results_and_cancel_are_forwarded_to_the_owner() {
+    let pool = Pool::start(PoolOptions::default()).await;
+    let sql = "SELECT id, s FROM t WHERE k < 20";
+    let info = pool
+        .node("node-0")
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    let id = info.query_id.clone();
+    assert!(id.starts_with("node-0."));
+
+    // Status through the other node.
+    let (status, headers, body) = pool.get("node-1", &format!("/api/v1/queries/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-lance-query-owner"], "node-0");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["query_id"], json!(id));
+    assert_eq!(body["owner"]["node"], json!("node-0"));
+
+    // NDJSON results through the other node, streamed from the owner.
+    let (status, headers, body) = pool
+        .get(
+            "node-1",
+            &format!("/api/v1/queries/{id}/results?format=ndjson"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/x-ndjson");
+    let records: Vec<Value> = body
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], json!("complete"), "{last}");
+    let rows: usize = records
+        .iter()
+        .filter(|record| record["type"] == json!("rows"))
+        .map(|record| record["rows"].as_array().unwrap().len())
+        .sum();
+    let expected = reference(sql)
+        .await
+        .iter()
+        .map(|b| b.num_rows())
+        .sum::<usize>();
+    assert_eq!(rows, expected);
+    assert_eq!(last["row_count"], json!(expected));
+    // Consumed once, wherever the second request arrives.
+    let (status, _, body) = pool
+        .get("node-0", &format!("/api/v1/queries/{id}/results"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&body), "results_consumed");
+
+    // Cancel through the other node.
+    let running = pool
+        .node("node-0")
+        .service
+        .submit(request(ENDLESS, ExecutionMode::Auto))
+        .await
+        .unwrap();
+    let response = pool
+        .client
+        .delete(pool.url("node-1", &format!("/api/v1/queries/{}", running.query_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["state"], json!("cancelled"), "{body}");
+    assert_eq!(
+        pool.node("node-0")
+            .service
+            .status(&running.query_id)
+            .unwrap()
+            .error
+            .unwrap()
+            .code,
+        ErrorCode::Cancelled
+    );
+
+    // A request forwarded once is never forwarded again.
+    let response = pool
+        .client
+        .get(pool.url("node-1", &format!("/api/v1/queries/{id}")))
+        .header("x-lance-query-forwarded-by", "node-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        error_code(&response.text().await.unwrap()),
+        "owner_unreachable"
+    );
+    // Owners outside the pool are not contacted.
+    let (status, _, body) = pool
+        .get(
+            "node-1",
+            "/api/v1/queries/node-7.000000000000.00000000000000000000000000000000",
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code(&body), "owner_unreachable");
+
+    // Pool diagnostics.
+    let (status, _, body) = pool.get("node-1", "/api/v1/sql/pool").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["node_id"], json!("node-1"));
+    let members = body["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(members
+        .iter()
+        .all(|member| member["state"] == json!("ready")));
+    assert!(members
+        .iter()
+        .any(|member| member["this_node"] == json!(true)));
+    let worker = &body["worker"];
+    assert!(worker["running_tasks"].is_u64(), "{body}");
+    assert!(worker["tasks_admitted"].is_u64(), "{body}");
+    assert_eq!(worker["tasks_rejected"], json!(0));
+    assert_eq!(worker["calls_refused"], json!(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owner_loss_is_explicit() {
+    let mut pool = Pool::start(PoolOptions::default()).await;
+    let info = pool.nodes[0]
+        .service
+        .submit(request("SELECT count(*) FROM t", ExecutionMode::Single))
+        .await
+        .unwrap();
+    let path = format!("/api/v1/queries/{}", info.query_id);
+
+    // The owner stops: its queries cannot be reached through other nodes.
+    let lost = pool.nodes.remove(0);
+    let http_addr = lost.base.trim_start_matches("http://").to_string();
+    lost.service.shutdown();
+    drop(lost);
+    let (status, _, body) = pool.get("node-1", &path).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(error_code(&body), "owner_unreachable");
+    assert!(body.contains("cannot be reached"), "{body}");
+
+    // The owner restarts as a new process instance at the same address: the
+    // old query is gone and is not re-executed.
+    let start = Instant::now();
+    let http = loop {
+        match tokio::net::TcpListener::bind(&http_addr).await {
+            Ok(listener) => break listener,
+            Err(error) => {
+                assert!(start.elapsed() < Duration::from_secs(10), "{error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let worker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut members = pool.members.clone();
+    members[0].worker_url = format!("http://{}", worker.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let restarted = start_node(&pool.fixture, &members, 0, http, worker, &pool.options).await;
+    pool.nodes.push(restarted);
+    for (status_path, method) in [
+        (path.clone(), "GET"),
+        (format!("{path}/results"), "GET"),
+        (path.clone(), "DELETE"),
+    ] {
+        let request = match method {
+            "GET" => pool.client.get(pool.url("node-1", &status_path)),
+            _ => pool.client.delete(pool.url("node-1", &status_path)),
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::GONE,
+            "{method} {status_path}"
+        );
+        assert_eq!(error_code(&response.text().await.unwrap()), "owner_lost");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_worker_fails_the_query_explicitly() {
+    let pool = Pool::start(PoolOptions::default()).await;
+    pool.nodes[1].opener.fail.store(true, Ordering::SeqCst);
+    let sql = "SELECT k, sum(v) FROM t GROUP BY k";
+    let error = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("injected: storage unavailable on this worker"),
+        "{error:?}"
+    );
+    assert!(pool.nodes[1].opener.opens() > 0);
+    // A local query on the same node is unaffected.
+    let (info, _) = run(&pool.nodes[0], sql, ExecutionMode::Single)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Single);
+    // NDJSON readers see a final error record.
+    let info = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    let (status, _, body) = pool
+        .get(
+            "node-0",
+            &format!("/api/v1/queries/{}/results?format=ndjson", info.query_id),
+        )
+        .await;
+    if status == StatusCode::OK {
+        let last: Value = serde_json::from_str(body.lines().last().unwrap()).unwrap();
+        assert_eq!(last["type"], json!("error"), "{last}");
+    } else {
+        // The query failed before the results request arrived.
+        assert!(!error_code(&body).is_empty(), "{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_worker_fails_queries_that_need_it() {
+    let mut pool = Pool::start(PoolOptions::default()).await;
+    // node-1's scans take long, so its tasks are running when it stops.
+    pool.nodes[1].opener.delay_ms.store(5_000, Ordering::SeqCst);
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    let info = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    assert!(info.execution.distribution.as_ref().unwrap().distributed);
+    let start = Instant::now();
+    while pool.nodes[1].opener.opens() == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "node-1 started no scan"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // node-1's process stops without a graceful shutdown.
+    let lost = pool.nodes.remove(1);
+    drop(lost);
+
+    let started = Instant::now();
+    let error = pool.nodes[0]
+        .service
+        .collect(&info.query_id, 1_000_000, 1 << 30)
+        .await
+        .unwrap_err();
+    // The failure is reported, not hidden behind the slow scan or a retry.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(error.code, ErrorCode::ExecutionFailed | ErrorCode::Internal),
+        "{error:?}"
+    );
+    let status = pool.nodes[0].service.status(&info.query_id).unwrap();
+    assert_eq!(status.error.unwrap().code, error.code);
+
+    // The surviving node stops placing tasks on the lost one and keeps
+    // running queries.
+    pool.wait_until_ready(1).await;
+    let (info, actual) = run(&pool.nodes[0], sql, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(info.execution.mode, Backend::Single);
+    assert!(
+        info.execution.reason.contains("1 pool member(s) ready"),
+        "{}",
+        info.execution.reason
+    );
+    assert_eq!(
+        common::row_multiset(&actual),
+        common::row_multiset(&reference(sql).await)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_task_limit_rejects_instead_of_queueing() {
+    let pool = Pool::start(PoolOptions {
+        max_tasks: 1,
+        ..Default::default()
+    })
+    .await;
+    // Two stages place two tasks on each node at once.
+    let sql = "SELECT a.k, count(*) FROM t a JOIN t b ON a.k = b.k GROUP BY a.k";
+    let error = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("maximum of 1 tasks"), "{error:?}");
+    let rejected: u64 = pool
+        .nodes
+        .iter()
+        .map(|node| node.service.worker_stats().unwrap().tasks_rejected)
+        .sum();
+    assert!(rejected > 0);
+    pool.wait_until_idle().await;
+    // Queries that fit still run.
+    let (_, actual) = run(
+        &pool.nodes[0],
+        "SELECT count(*) FROM t",
+        ExecutionMode::Single,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        common::rendered_rows(&actual),
+        vec![common::live_count().to_string()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_distributed_queries_release_their_tasks() {
+    let pool = Pool::start(PoolOptions::default()).await;
+    // Results are not read, so execution pauses with tasks open.
+    let sql = "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k";
+    let info = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    assert!(info.execution.distribution.as_ref().unwrap().distributed);
+    let start = Instant::now();
+    while pool
+        .nodes
+        .iter()
+        .map(|node| node.service.running_tasks())
+        .sum::<usize>()
+        == 0
+    {
+        assert!(start.elapsed() < Duration::from_secs(10), "no task started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    pool.nodes[0].service.cancel(&info.query_id).unwrap();
+    pool.wait_until_idle().await;
+}
+
+const SECRET: &str = "pool-secret-0123456789";
+
+/// A worker channel whose calls carry an `authorization` header.
+#[derive(Clone)]
+struct WithAuthorization {
+    inner: tonic::transport::Channel,
+    value: http::HeaderValue,
+}
+
+impl Service<http::Request<tonic::body::Body>> for WithAuthorization {
+    type Response = http::Response<tonic::body::Body>;
+    type Error = tonic::transport::Error;
+    type Future = <tonic::transport::Channel as Service<http::Request<tonic::body::Body>>>::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: http::Request<tonic::body::Body>) -> Self::Future {
+        request
+            .headers_mut()
+            .insert(http::header::AUTHORIZATION, self.value.clone());
+        self.inner.call(request)
+    }
+}
+
+/// Calls a member's worker directly, carrying `authorization` if given.
+async fn worker_version(member: &PoolMember, authorization: Option<&str>) -> Result<String> {
+    let channel = tonic::transport::Endpoint::from_shared(member.worker_url.to_string())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = match authorization {
+        None => create_worker_client(BoxCloneSyncChannel::new(channel)),
+        Some(value) => create_worker_client(BoxCloneSyncChannel::new(WithAuthorization {
+            inner: channel,
+            value: http::HeaderValue::from_str(value).unwrap(),
+        })),
+    };
+    Ok(client
+        .get_worker_info(GetWorkerInfoRequest {})
+        .await?
+        .version)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workers_refuse_calls_without_the_pool_secret() {
+    let pool = Pool::start(PoolOptions {
+        secrets: vec![SECRET, SECRET],
+        ..Default::default()
+    })
+    .await;
+    // Members with the secret distribute queries.
+    let large = "SELECT k, count(*) FROM t GROUP BY k";
+    let (info, actual) = run(&pool.nodes[0], large, ExecutionMode::Streaming)
+        .await
+        .unwrap();
+    assert!(info.execution.distribution.unwrap().distributed);
+    assert_eq!(
+        common::row_multiset(&actual),
+        common::row_multiset(&reference(large).await)
+    );
+    for node in &pool.nodes {
+        let stats = node.service.worker_stats().unwrap();
+        assert!(stats.tasks_admitted > 0, "{}: {stats:?}", node.id);
+        assert_eq!(stats.calls_refused, 0, "{}: {stats:?}", node.id);
+    }
+
+    // Anyone else is refused before any plan is read.
+    let member = &pool.members[1];
+    let bearer = format!("Bearer {SECRET}");
+    assert_eq!(
+        worker_version(member, Some(&bearer)).await.unwrap(),
+        PROTOCOL_VERSION
+    );
+    let refused = pool.nodes[1].service.worker_stats().unwrap().calls_refused;
+    for authorization in [None, Some("Bearer pool-secret-wrong-wrong"), Some(SECRET)] {
+        let error = worker_version(member, authorization).await.unwrap_err();
+        assert!(error.to_string().contains("query pool secret"), "{error}");
+    }
+    assert_eq!(
+        pool.nodes[1].service.worker_stats().unwrap().calls_refused,
+        refused + 3
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_with_another_secret_get_no_tasks() {
+    let pool = Pool::start_unconverged(PoolOptions {
+        secrets: vec![SECRET, "another-secret-0123456789"],
+        ..Default::default()
+    })
+    .await;
+    let start = Instant::now();
+    let status = loop {
+        let status = pool.nodes[0].service.pool_status();
+        if status[1].state == MemberState::Incompatible && status[0].state == MemberState::Ready {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{status:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        status[1].error.as_deref().unwrap().contains("secret"),
+        "{status:?}"
+    );
+    // Auto runs locally: this node is the only one it may place tasks on.
+    let large = "SELECT k, count(*) FROM t GROUP BY k";
+    let before = pool.nodes[1].opener.opens();
+    let (info, actual) = run(&pool.nodes[0], large, ExecutionMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Single);
+    assert!(
+        info.execution.reason.contains("1 pool member(s) ready"),
+        "{}",
+        info.execution.reason
+    );
+    assert_eq!(
+        common::row_multiset(&actual),
+        common::row_multiset(&reference(large).await)
+    );
+    assert_eq!(pool.nodes[1].opener.opens(), before);
+}
+
+/// The `(plan_type, plan)` rows of an EXPLAIN result.
+fn explain_rows(batches: &[arrow_array::RecordBatch]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let column = |index: usize| {
+            let array = datafusion::arrow::compute::cast(
+                batch.column(index),
+                &datafusion::arrow::datatypes::DataType::Utf8,
+            )
+            .unwrap();
+            array
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (kinds, plans) = (column(0), column(1));
+        for row in 0..batch.num_rows() {
+            rows.push((kinds.value(row).to_string(), plans.value(row).to_string()));
+        }
+    }
+    rows
+}
+
+fn plan_of<'a>(rows: &'a [(String, String)], kind: &str) -> Option<&'a str> {
+    rows.iter()
+        .find(|(plan_type, _)| plan_type == kind)
+        .map(|(_, plan)| plan.as_str())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_reports_the_routing_without_running_the_query() {
+    let pool = Pool::start(PoolOptions {
+        single_max_estimated_seconds: 5_000.0,
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[0];
+    let small = "SELECT k, label FROM dim WHERE weight > 1.0";
+    let large = "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k";
+
+    let (info, batches) = run(receiver, &format!("EXPLAIN {small}"), ExecutionMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Single, "{:?}", info.execution);
+    let rows = explain_rows(&batches);
+    let routing = plan_of(&rows, "routing").unwrap();
+    assert!(
+        routing.starts_with("mode: single (requested: auto)\nreason: auto: estimated"),
+        "{routing}"
+    );
+    assert!(plan_of(&rows, "distributed_plan").is_none(), "{rows:?}");
+
+    // EXPLAIN of a large query describes its distributed plan, and no task
+    // runs: the other member opens no dataset.
+    let other = pool.nodes[1].opener.opens();
+    let (info, batches) = run(receiver, &format!("EXPLAIN {large}"), ExecutionMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(
+        info.execution.mode,
+        Backend::Streaming,
+        "{:?}",
+        info.execution
+    );
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    assert!(distribution.distributed, "{distribution:?}");
+    assert_eq!(info.estimate.scans, 1);
+    assert_eq!(info.stats.execution_tasks, 0, "{:?}", info.stats);
+    assert_eq!(pool.nodes[1].opener.opens(), other);
+    let rows = explain_rows(&batches);
+    assert_eq!(rows.last().unwrap().0, "distributed_plan", "{rows:?}");
+    let routing = plan_of(&rows, "routing").unwrap();
+    assert!(
+        routing.starts_with("mode: streaming (requested: auto)\nreason: auto: estimated"),
+        "{routing}"
+    );
+    assert!(routing.contains("at or above"), "{routing}");
+    assert!(
+        routing.contains("\ndistribution: stage 1 with 2 tasks"),
+        "{routing}"
+    );
+    assert!(routing.ends_with("; 2 ready members"), "{routing}");
+    let distributed = plan_of(&rows, "distributed_plan").unwrap();
+    assert!(distributed.contains("DistributedExec"), "{distributed}");
+    for stage in &distribution.stages {
+        assert!(
+            distributed.contains(&format!("Stage {}", stage.stage)),
+            "{distributed}"
+        );
+    }
+    // Forcing a mode explains that mode.
+    let (info, batches) = run(receiver, &format!("EXPLAIN {large}"), ExecutionMode::Single)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Single);
+    let rows = explain_rows(&batches);
+    assert!(
+        plan_of(&rows, "routing")
+            .unwrap()
+            .starts_with("mode: single (requested: single)"),
+        "{rows:?}"
+    );
+    assert!(plan_of(&rows, "distributed_plan").is_none(), "{rows:?}");
+    let error = run(receiver, "EXPLAIN SHOW TABLES", ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedMode);
+
+    // EXPLAIN ANALYZE runs the query: distributed, with its metrics, and
+    // the routing after them.
+    let (info, batches) = run(
+        receiver,
+        &format!("EXPLAIN ANALYZE {large}"),
+        ExecutionMode::Auto,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        info.execution.mode,
+        Backend::Streaming,
+        "{:?}",
+        info.execution
+    );
+    assert_ran_distributed(&info);
+    let rows = explain_rows(&batches);
+    let (plan_type, routing) = rows.last().unwrap();
+    assert_eq!(plan_type, "routing", "{rows:?}");
+    assert!(
+        routing.starts_with("mode: streaming (requested: auto)"),
+        "{routing}"
+    );
+    let analyzed = rows[..rows.len() - 1]
+        .iter()
+        .map(|(_, plan)| plan.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(analyzed.contains("output_rows"), "{analyzed}");
+    pool.wait_until_idle().await;
+}
+
+/// Staged execution with its intermediate outputs in `dir`.
+fn scales_config(dir: &std::path::Path) -> ScalesConfig {
+    ScalesConfig::new(dir.to_str().unwrap())
+}
+
+/// Wait until the staged queries removed their intermediate outputs from
+/// `dir` (a query removes them in the background when it ends, and what
+/// attempts it stopped waiting for wrote late after [`LATE_WRITE_GRACE`]).
+async fn wait_until_removed(dir: &std::path::Path) {
+    wait_until_left(dir, &[]).await;
+}
+
+/// Wait until `dir` holds the intermediate outputs of the queries in
+/// `expected` (sorted) and no others.
+async fn wait_until_left(dir: &std::path::Path, expected: &[String]) {
+    let start = Instant::now();
+    loop {
+        let mut left: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        if left == expected {
+            return;
+        }
+        assert!(
+            start.elapsed() < LATE_WRITE_GRACE + Duration::from_secs(5),
+            "intermediate outputs left: {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A staged query's statistics agree with its plan: every planned stage
+/// committed the outputs of all its tasks, every attempt is counted, and
+/// the bytes the stages wrote add up.
+fn assert_ran_staged(info: &QueryInfo) {
+    let stats = &info.stats;
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    let planned: Vec<(usize, usize)> = distribution
+        .stages
+        .iter()
+        .map(|stage| (stage.stage, stage.tasks))
+        .collect();
+    let committed: Vec<(usize, usize)> = stats
+        .stages
+        .iter()
+        .map(|stage| (stage.stage, stage.tasks))
+        .collect();
+    assert_eq!(committed, planned, "{stats:?}");
+    let tasks: usize = planned.iter().map(|(_, tasks)| tasks).sum();
+    assert_eq!(
+        stats.execution_tasks,
+        tasks as u64 + stats.task_retries + stats.recomputed_tasks,
+        "{stats:?}"
+    );
+    assert!(stats.remote_execution_tasks > 0, "{stats:?}");
+    assert!(
+        stats.remote_execution_tasks < stats.execution_tasks,
+        "{stats:?}"
+    );
+    let written = stats
+        .shuffle_bytes
+        .expect("staged queries report their bytes");
+    assert!(written > 0, "{stats:?}");
+    assert_eq!(
+        stats
+            .stages
+            .iter()
+            .map(|stage| stage.shuffle_bytes)
+            .sum::<u64>(),
+        written
+    );
+    for stage in &stats.stages {
+        assert!(stage.min_task_rows <= stage.max_task_rows, "{stage:?}");
+        assert!(stage.max_task_rows <= stage.output_rows, "{stage:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forced_scales_matches_single_and_the_reference() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let mut staged = 0;
+    for sql in common::UNORDERED.iter().chain(common::JOINS) {
+        let expected = common::row_multiset(&reference(sql).await);
+        let (info, rows) = run(receiver, sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(info.execution.mode, Backend::Scales);
+        assert_eq!(info.execution.reason, "scales execution was requested");
+        if info.execution.distribution.as_ref().unwrap().distributed {
+            staged += 1;
+            assert_ran_staged(&info);
+            assert_eq!(info.stats.task_retries, 0, "{sql}: {:?}", info.stats);
+        } else {
+            assert_ran_locally(&info);
+        }
+        assert_eq!(common::row_multiset(&rows), expected, "scales: {sql}");
+    }
+    assert!(staged >= 20, "only {staged} queries were staged");
+    for sql in common::ORDERED {
+        let expected = common::rendered_rows(&reference(sql).await);
+        let (_, rows) = run(receiver, sql, ExecutionMode::Scales).await.unwrap();
+        assert_eq!(common::rendered_rows(&rows), expected, "ordered: {sql}");
+    }
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+    // Metadata statements are not staged.
+    let error = run(receiver, "SHOW TABLES", ExecutionMode::Scales)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedMode);
+}
+
+/// Ordered aggregates whose `ORDER BY`s are the reverse of each other each
+/// return their own order in every mode: DataFusion 54 runs some of them in
+/// reverse and merges their partial results wrongly (see
+/// `lance_context_query::functions`). The expected rows come from the
+/// fixture's definition, not from DataFusion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_aggregates_keep_their_own_order_in_every_mode() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, array_agg(id ORDER BY id), array_agg(id ORDER BY id DESC), \
+               string_agg(s, ',' ORDER BY id DESC) \
+               FROM t WHERE id < 400 AND k IS NOT NULL GROUP BY k";
+    // `k = id % 50` but where `id % 13 = 0`; `s = 's<id % 23>'` but where
+    // `id % 19 = 0`, which `string_agg` skips.
+    let mut expected: Vec<String> = (0..50)
+        .map(|k| {
+            let ids: Vec<i64> = (0..400)
+                .filter(|id| common::live(*id) && id % 13 != 0 && id % 50 == k)
+                .collect();
+            let list = |ids: &mut dyn Iterator<Item = &i64>| {
+                ids.map(i64::to_string).collect::<Vec<_>>().join(", ")
+            };
+            let strings: Vec<String> = ids
+                .iter()
+                .rev()
+                .filter(|id| *id % 19 != 0)
+                .map(|id| format!("s{}", id % 23))
+                .collect();
+            format!(
+                "{k}|[{}]|[{}]|{}",
+                list(&mut ids.iter()),
+                list(&mut ids.iter().rev()),
+                strings.join(",")
+            )
+        })
+        .collect();
+    expected.sort();
+    for mode in [
+        ExecutionMode::Single,
+        ExecutionMode::Streaming,
+        ExecutionMode::Scales,
+    ] {
+        let (info, rows) = run(&pool.nodes[1], sql, mode).await.unwrap();
+        assert_eq!(common::row_multiset(&rows), expected, "{mode:?}");
+        let distributed = info.execution.distribution.map(|d| d.distributed);
+        assert_eq!(
+            distributed,
+            (mode != ExecutionMode::Single).then_some(true),
+            "{mode:?}"
+        );
+    }
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Queries of `common::CROSS_STAGE` that run as one task in every mode.
+/// DataFusion plans `NOT IN (subquery)` as a null-aware anti join that
+/// collects its outer side into one table, which cannot be divided.
+const ONE_TASK: &[&str] = &[
+    "SELECT id FROM t WHERE k NOT IN (SELECT k FROM t WHERE id BETWEEN 10 AND 20)",
+    "SELECT id FROM t WHERE k NOT IN (SELECT k FROM t WHERE id BETWEEN 1 AND 6)",
+];
+
+/// Aggregates, joins, DISTINCT, windows, global order, LIMIT and OFFSET keep
+/// their meaning across stage boundaries: each query of
+/// `common::CROSS_STAGE` returns the reference's rows in every mode, and
+/// runs distributed in `streaming` and staged in `scales` (but those of
+/// `ONE_TASK`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_stage_queries_match_the_reference_in_every_mode() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let mut unexpected = Vec::new();
+    for (compare, sql) in common::CROSS_STAGE {
+        let expected = reference(sql).await;
+        for mode in [
+            ExecutionMode::Single,
+            ExecutionMode::Streaming,
+            ExecutionMode::Scales,
+        ] {
+            let context = format!("{mode:?}: {sql}");
+            let (info, rows) = run(receiver, sql, mode)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            common::assert_same_rows(*compare, &rows, &expected, &context);
+            if mode == ExecutionMode::Single {
+                assert_ran_locally(&info);
+                continue;
+            }
+            let distributed = info.execution.distribution.as_ref().unwrap().distributed;
+            if distributed == ONE_TASK.contains(sql) {
+                unexpected.push(format!("{context}: distributed {distributed}"));
+            }
+            if !distributed {
+                assert_ran_locally(&info);
+            } else if mode == ExecutionMode::Streaming {
+                assert_ran_distributed(&info);
+            } else {
+                assert_ran_staged(&info);
+                assert_eq!(info.stats.task_retries, 0, "{context}: {:?}", info.stats);
+            }
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_routes_three_ways_when_it_selects_scales() {
+    // dim's one small fragment estimates below the single threshold; t's
+    // scans estimate above the streaming threshold.
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        single_max_estimated_seconds: 5_000.0,
+        streaming_max_estimated_seconds: Some(5_001.0),
+        auto_scales: true,
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[0];
+    let small = "SELECT k, label FROM dim WHERE weight > 1.0";
+    let (info, rows) = run(receiver, small, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(info.execution.mode, Backend::Single, "{:?}", info.execution);
+    assert_ran_locally(&info);
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(small).await)
+    );
+    // Every mode this node can run was weighed.
+    let modes: Vec<Backend> = info
+        .execution
+        .candidates
+        .iter()
+        .map(|candidate| candidate.mode)
+        .collect();
+    assert_eq!(
+        modes,
+        [Backend::Single, Backend::Streaming, Backend::Scales],
+        "{:?}",
+        info.execution
+    );
+
+    let large = "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k";
+    let (info, rows) = run(receiver, large, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(info.execution.mode, Backend::Scales, "{:?}", info.execution);
+    assert!(
+        info.execution
+            .reason
+            .contains("at or above the 5001 s streaming threshold"),
+        "{}",
+        info.execution.reason
+    );
+    assert_ran_staged(&info);
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(large).await)
+    );
+    let estimate = info.execution.estimate.as_ref().unwrap();
+    let seconds = estimate.single_node_seconds.unwrap();
+    assert!(seconds >= 5_001.0, "{estimate:?}");
+    assert!(estimate.low_seconds.unwrap() <= seconds);
+    assert!(estimate.high_seconds.unwrap() >= seconds);
+    assert!(estimate.breakdown.as_ref().unwrap().scan > 0.0);
+    // The default deadline is far below estimates on the tiny reference
+    // throughputs: the decision warns.
+    assert!(
+        info.execution
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("before the deadline")),
+        "{:?}",
+        info.execution
+    );
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_staged_tasks_run_again_and_the_query_succeeds() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, count(*), sum(v) FROM t GROUP BY k";
+    let expected = common::row_multiset(&reference(sql).await);
+
+    // Streaming execution fails at the first failed task.
+    pool.nodes[1].opener.exhausted.store(1, Ordering::SeqCst);
+    let error = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+    pool.wait_until_idle().await;
+
+    // A staged task that fails the same way runs again, on the other
+    // member, and the query succeeds.
+    pool.nodes[1].opener.exhausted.store(1, Ordering::SeqCst);
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_eq!(pool.nodes[1].opener.exhausted.load(Ordering::SeqCst), 0);
+    assert_eq!(info.stats.task_retries, 1, "{:?}", info.stats);
+    assert_ran_staged(&info);
+    assert_eq!(common::row_multiset(&rows), expected);
+
+    // When every attempt fails, the query fails with the last failure.
+    for node in &pool.nodes {
+        node.opener.exhausted.store(1_000, Ordering::SeqCst);
+    }
+    let error = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap_err();
+    for node in &pool.nodes {
+        node.opener.exhausted.store(0, Ordering::SeqCst);
+    }
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+    assert!(error.message.contains("failed 3 attempt(s)"), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("injected: this worker is out of memory"),
+        "{error:?}"
+    );
+
+    // Other failures fail the query at once, without another attempt.
+    pool.nodes[1].opener.fail.store(true, Ordering::SeqCst);
+    let info = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Scales))
+        .await
+        .unwrap();
+    let error = pool.nodes[0]
+        .service
+        .collect(&info.query_id, 1_000_000, 1 << 30)
+        .await
+        .unwrap_err();
+    pool.nodes[1].opener.fail.store(false, Ordering::SeqCst);
+    assert!(
+        error
+            .message
+            .contains("injected: storage unavailable on this worker"),
+        "{error:?}"
+    );
+    let failed = pool.nodes[0].service.status(&info.query_id).unwrap();
+    assert_eq!(failed.state, QueryState::Failed);
+    assert_eq!(failed.stats.task_retries, 0, "{:?}", failed.stats);
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_worker_costs_a_staged_query_retries_not_its_result() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let mut pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    // node-1's scans take long, so its tasks are running when it stops.
+    pool.nodes[1].opener.delay_ms.store(5_000, Ordering::SeqCst);
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    let info = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Scales))
+        .await
+        .unwrap();
+    assert!(info.execution.distribution.as_ref().unwrap().distributed);
+    let start = Instant::now();
+    while pool.nodes[1].opener.opens() == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "node-1 started no scan"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // node-1's process stops without a graceful shutdown.
+    let lost = pool.nodes.remove(1);
+    drop(lost);
+
+    // Its tasks run again on node-0, without waiting for the slow scans.
+    let started = Instant::now();
+    let (done, rows) = pool.nodes[0]
+        .service
+        .collect(&info.query_id, 1_000_000, 1 << 30)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(done.state, QueryState::Succeeded);
+    assert!(done.stats.task_retries >= 1, "{:?}", done.stats);
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(sql).await)
+    );
+    wait_until_removed(intermediate.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_staged_queries_release_their_tasks_and_outputs() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    // Results are not read, so the head stage pauses once the stages below
+    // committed their outputs.
+    let sql = "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k";
+    let info = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Scales))
+        .await
+        .unwrap();
+    assert!(info.execution.distribution.as_ref().unwrap().distributed);
+    let start = Instant::now();
+    while std::fs::read_dir(intermediate.path()).unwrap().count() == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no stage wrote outputs"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cancelled = pool.nodes[0].service.cancel(&info.query_id).unwrap();
+    assert_eq!(cancelled.state, QueryState::Cancelled);
+    pool.wait_until_idle().await;
+    wait_until_removed(intermediate.path()).await;
+}
+
+/// A node that starts removes at once the intermediate outputs its earlier
+/// processes left (their queries ended with them), and leaves those of
+/// other nodes until they are older than the retention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_starts_removes_what_its_earlier_processes_left() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let earlier = [
+        QueryId::new("node-0", &new_instance_id()).to_string(),
+        QueryId::new("node-1", &new_instance_id()).to_string(),
+    ];
+    // A node outside the pool, and a name that is no query id.
+    let mut kept = vec![
+        QueryId::new("node-9", &new_instance_id()).to_string(),
+        "not-a-query".to_string(),
+    ];
+    kept.sort();
+    for query in earlier.iter().chain(&kept) {
+        let attempt = intermediate.path().join(query).join("s1/t0/a0");
+        std::fs::create_dir_all(&attempt).unwrap();
+        std::fs::write(attempt.join("p0.arrow"), b"left behind").unwrap();
+    }
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    wait_until_left(intermediate.path(), &kept).await;
+
+    // Staged queries run beside what is kept, and remove their own outputs.
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    let (info, _) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_ran_staged(&info);
+    pool.wait_until_idle().await;
+    wait_until_left(intermediate.path(), &kept).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_describes_staged_plans() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[0];
+    let large = "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k";
+
+    // EXPLAIN describes the stages and runs nothing.
+    let other = pool.nodes[1].opener.opens();
+    let (info, batches) = run(receiver, &format!("EXPLAIN {large}"), ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Scales);
+    assert_eq!(info.stats.execution_tasks, 0, "{:?}", info.stats);
+    assert_eq!(pool.nodes[1].opener.opens(), other);
+    let rows = explain_rows(&batches);
+    let routing = plan_of(&rows, "routing").unwrap();
+    assert!(
+        routing.starts_with("mode: scales (requested: scales)"),
+        "{routing}"
+    );
+    let described = plan_of(&rows, "distributed_plan").unwrap();
+    assert!(described.starts_with("ScalesExec: storage="), "{described}");
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    assert!(distribution.distributed, "{distribution:?}");
+    for stage in &distribution.stages {
+        assert!(
+            described.contains(&format!("Stage {}", stage.stage)),
+            "{described}"
+        );
+    }
+
+    // EXPLAIN ANALYZE runs the stages and shows what they did, and the head
+    // stage reading their committed outputs.
+    let (info, batches) = run(
+        receiver,
+        &format!("EXPLAIN ANALYZE {large}"),
+        ExecutionMode::Scales,
+    )
+    .await
+    .unwrap();
+    assert_eq!(info.execution.mode, Backend::Scales);
+    assert_ran_staged(&info);
+    let rows = explain_rows(&batches);
+    let (plan_type, routing) = rows.last().unwrap();
+    assert_eq!(plan_type, "routing", "{rows:?}");
+    assert!(routing.starts_with("mode: scales"), "{routing}");
+    let analyzed = rows[..rows.len() - 1]
+        .iter()
+        .map(|(_, plan)| plan.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(analyzed.contains("ScalesExec"), "{analyzed}");
+    assert!(analyzed.contains("attempts="), "{analyzed}");
+    assert!(analyzed.contains("MaterializedReadExec"), "{analyzed}");
+    assert!(analyzed.contains("output_rows"), "{analyzed}");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_without_intermediate_storage_fail_staged_tasks_explicitly() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        unstaged: vec![1],
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    // node-0 places staged tasks on node-1, which cannot run them.
+    let error = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal, "{error:?}");
+    assert!(
+        error.message.contains("no intermediate storage"),
+        "{error:?}"
+    );
+    // node-1 does not stage its own queries.
+    let error = run(&pool.nodes[1], sql, ExecutionMode::Scales)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedMode, "{error:?}");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Staged execution whose members inject `faults`.
+fn faulty_scales_config(dir: &std::path::Path, faults: &Arc<SeededFaults>) -> ScalesConfig {
+    ScalesConfig {
+        faults: Some(Arc::clone(faults) as Arc<dyn FaultInjector>),
+        ..scales_config(dir)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_intermediate_outputs_are_recomputed() {
+    let intermediate = tempfile::tempdir().unwrap();
+    // Once committed, every task of every stage loses an output.
+    let faults = Arc::new(SeededFaults::new(
+        1,
+        FaultRates {
+            lose: 1.0,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let pool = Pool::start(PoolOptions {
+        scales: Some(faulty_scales_config(intermediate.path(), &faults)),
+        ..Default::default()
+    })
+    .await;
+    let planned_tasks = |info: &QueryInfo| -> u64 {
+        let distribution = info.execution.distribution.as_ref().unwrap();
+        distribution
+            .stages
+            .iter()
+            .map(|stage| stage.tasks as u64)
+            .sum()
+    };
+
+    // Reproducible stages: consumer tasks keep what they already read, so
+    // exactly the tasks that lost outputs run again.
+    let sql = "SELECT k, count(*), min(v), max(id) FROM t GROUP BY k";
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(sql).await)
+    );
+    assert_ran_staged(&info);
+    assert_eq!(
+        info.stats.recomputed_tasks,
+        planned_tasks(&info),
+        "{:?}",
+        info.stats
+    );
+
+    // A volatile filter makes the scan stage not reproducible: consumer
+    // tasks that read its old outputs run again too.
+    let sql = "SELECT k, count(*), max(id) FROM t WHERE random() < 2 GROUP BY k";
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_eq!(
+        common::row_multiset(&rows),
+        common::row_multiset(&reference(sql).await)
+    );
+    assert_ran_staged(&info);
+    assert!(
+        info.stats.recomputed_tasks > planned_tasks(&info),
+        "{:?}",
+        info.execution.distribution
+    );
+    println!(
+        "volatile: {} planned tasks, {} recomputed",
+        planned_tasks(&info),
+        info.stats.recomputed_tasks
+    );
+    assert!(faults.injected().lost > 0, "{:?}", faults.injected());
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_queries_survive_faults_at_every_point() {
+    let intermediate = tempfile::tempdir().unwrap();
+    // The members share one injector: the same seeded choices everywhere.
+    let faults = Arc::new(SeededFaults::new(
+        11,
+        FaultRates {
+            before_task: 0.15,
+            while_writing: 0.15,
+            after_write: 0.15,
+            before_read: 0.15,
+            lose: 0.25,
+            duplicate: 0.15,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let pool = Pool::start(PoolOptions {
+        scales: Some(faulty_scales_config(intermediate.path(), &faults)),
+        ..Default::default()
+    })
+    .await;
+    let mut recovered = 0;
+    for sql in common::UNORDERED.iter().chain(common::JOINS) {
+        let expected = common::row_multiset(&reference(sql).await);
+        let (info, rows) = run(&pool.nodes[1], sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(common::row_multiset(&rows), expected, "{sql}");
+        if info.stats.task_retries + info.stats.recomputed_tasks > 0 {
+            recovered += 1;
+        }
+    }
+    for sql in common::ORDERED {
+        let expected = common::rendered_rows(&reference(sql).await);
+        let (_, rows) = run(&pool.nodes[1], sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(common::rendered_rows(&rows), expected, "ordered: {sql}");
+    }
+    let injected = faults.injected();
+    assert!(
+        injected.before_task > 0
+            && injected.while_writing > 0
+            && injected.after_write > 0
+            && injected.before_read > 0
+            && injected.lost > 0
+            && injected.duplicates > 0,
+        "{injected:?}"
+    );
+    assert!(
+        recovered >= 10,
+        "only {recovered} queries recovered from faults"
+    );
+    println!("injected faults: {injected:?}; {recovered} queries recovered");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_mode_reads_the_schema_of_the_version_it_binds() {
+    // `t` gains a column and loses rows in new versions. Queries of the
+    // latest version read the column, without those rows, in every mode;
+    // queries pinned to the version before read that version's schema and
+    // rows on every task, and the new column is unknown to them.
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let uri = pool.fixture.dir.path().join("t.lance");
+    let mut dataset = Dataset::open(uri.to_str().unwrap()).await.unwrap();
+    let before = dataset.version().version;
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("w".to_string(), "id * 2".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // A task that opened another version than its query bound would return
+    // other rows, not only other columns.
+    dataset.delete("id % 7 = 0").await.unwrap();
+    let after = dataset.version().version;
+    assert!(after > before);
+    let pinned = |sql: &str, mode: ExecutionMode| {
+        let mut submitted = request(sql, mode);
+        submitted.query.versions = vec![VersionPin {
+            catalog: None,
+            schema: None,
+            table: "t".to_string(),
+            version: before,
+        }];
+        submitted
+    };
+    let names = |batches: &[arrow_array::RecordBatch]| -> Vec<String> {
+        batches[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect()
+    };
+    let original: Vec<String> = common::schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    let latest = "SELECT k, count(*), sum(w) FROM t GROUP BY k";
+    let expected = common::row_multiset(
+        &reference("SELECT k, count(*), sum(id * 2) FROM t WHERE id % 7 <> 0 GROUP BY k").await,
+    );
+    let everything = common::row_multiset(&reference("SELECT * FROM t").await);
+    let ran_as_requested = |info: &QueryInfo, mode: ExecutionMode| match mode {
+        ExecutionMode::Single => assert_ran_locally(info),
+        ExecutionMode::Streaming => {
+            assert!(info.execution.distribution.as_ref().unwrap().distributed);
+            assert_ran_distributed(info);
+        }
+        _ => assert_ran_staged(info),
+    };
+    for mode in [
+        ExecutionMode::Single,
+        ExecutionMode::Streaming,
+        ExecutionMode::Scales,
+    ] {
+        // The latest version, with the new column, on every task.
+        let (info, rows) = run(&pool.nodes[0], latest, mode)
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
+        let binding = &info.bindings[0];
+        assert_eq!(
+            (binding.version, binding.pinned),
+            (after, false),
+            "{mode:?}"
+        );
+        ran_as_requested(&info, mode);
+        assert_eq!(common::row_multiset(&rows), expected, "{mode:?}");
+
+        // The version before, with the columns it had then, on every task.
+        let (info, rows) = run_request(&pool.nodes[1], pinned("SELECT * FROM t", mode))
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
+        let binding = &info.bindings[0];
+        assert_eq!(
+            (binding.version, binding.pinned),
+            (before, true),
+            "{mode:?}"
+        );
+        ran_as_requested(&info, mode);
+        assert_eq!(names(&rows), original, "{mode:?}");
+        assert_eq!(common::row_multiset(&rows), everything, "{mode:?}");
+        let error = run_request(&pool.nodes[1], pinned(latest, mode))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{mode:?}: {error:?}");
+    }
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}

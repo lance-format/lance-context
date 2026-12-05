@@ -1,0 +1,860 @@
+//! Transient per-query state held by the query's owner.
+//!
+//! A handle tracks one query from submission until its results have been
+//! delivered or discarded. Execution and result delivery are separate: the
+//! producer task runs the plan and pushes batches into a bounded channel, and
+//! one results request at a time reads them. Results are delivered at most
+//! once; a bounded (JSON) read that does not finish keeps the batches it
+//! received, so a later request can still read the complete result, but a
+//! streaming read consumes them.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use tokio::sync::{mpsc, OwnedMutexGuard, OwnedSemaphorePermit};
+use tokio_util::sync::CancellationToken;
+
+use super::id::QueryId;
+use super::routing::RoutingDecision;
+use crate::catalog::TableBinding;
+use crate::engine::WorkEstimate;
+use crate::error::{ErrorCode, QueryError};
+use crate::resources::QueryMemoryPool;
+use crate::result::SchemaInfo;
+use crate::sql::StatementKind;
+
+/// The result format a client prefers.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultFormat {
+    /// One bounded JSON document.
+    #[default]
+    Json,
+    /// Newline-delimited JSON records ending with `complete` or `error`.
+    Ndjson,
+}
+
+/// Where a query is in its lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryState {
+    /// Waiting for an execution slot.
+    Queued,
+    /// Executing.
+    Running,
+    /// Execution finished successfully; see `results` for delivery.
+    Succeeded,
+    /// Execution or delivery failed; see `error`.
+    Failed,
+    /// Cancelled by a client, a disconnect or node shutdown; see `error`.
+    Cancelled,
+    /// Reclaimed because its results were not fetched in time.
+    Expired,
+}
+
+impl QueryState {
+    /// No further execution will happen.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+/// What happened to a query's results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    /// Not yet read; a results request may read them.
+    Pending,
+    /// A bounded (JSON) results request is reading them.
+    Reading,
+    /// A streaming (NDJSON) results request took them.
+    Streaming,
+    /// Every row and the final state were delivered.
+    Delivered,
+    /// The results were dropped: the query failed, was cancelled or expired.
+    Discarded,
+}
+
+/// Timings and counters of one query. Durations are milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct QueryStats {
+    /// Parsing, binding and planning.
+    pub planning_ms: f64,
+    /// Waiting for an execution slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_ms: Option<f64>,
+    /// From the start of execution to the first non-empty batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_batch_ms: Option<f64>,
+    /// From the start to the end of execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<f64>,
+    /// Rows, batches and in-memory Arrow bytes the plan produced.
+    pub rows: u64,
+    pub batches: u64,
+    pub bytes: u64,
+    /// Rows handed to a results request.
+    pub rows_delivered: u64,
+    /// Distributed tasks the query ran, on any pool member.
+    pub execution_tasks: u64,
+    /// Those of them that ran on members other than the query's owner.
+    pub remote_execution_tasks: u64,
+    /// Task attempts that failed and ran again (staged execution only).
+    pub task_retries: u64,
+    /// Tasks that ran again because committed intermediate outputs were
+    /// lost: the tasks that wrote them, and consumer tasks whose inputs that
+    /// changed (staged execution only).
+    pub recomputed_tasks: u64,
+    /// Bytes the query's tasks exchanged over the network, or in staged
+    /// execution wrote to the intermediate storage. Absent until a
+    /// distributed query's task metrics arrive, and when some never do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shuffle_bytes: Option<u64>,
+    /// The stages of a distributed query, once its task metrics arrived.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageStats>,
+    /// The most memory the query's operators held at once in this node's
+    /// pool (for a distributed query, its part on the owner).
+    pub peak_memory_bytes: u64,
+}
+
+/// What the tasks of one stage of a distributed query did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StageStats {
+    pub stage: usize,
+    pub tasks: usize,
+    /// Rows the stage's tasks produced, in total and for the tasks that
+    /// produced the fewest and the most.
+    pub output_rows: u64,
+    pub min_task_rows: u64,
+    pub max_task_rows: u64,
+    /// Bytes the stage's consumers read from it over the network, or in
+    /// staged execution the bytes it wrote to the intermediate storage.
+    pub shuffle_bytes: u64,
+}
+
+/// Where a query's tasks ran and what they exchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutionCounters {
+    pub execution_tasks: u64,
+    pub remote_execution_tasks: u64,
+    pub task_retries: u64,
+    pub recomputed_tasks: u64,
+    pub shuffle_bytes: Option<u64>,
+    pub stages: Vec<StageStats>,
+}
+
+impl ExecutionCounters {
+    /// A query that runs on its owner alone.
+    pub fn local() -> Self {
+        Self {
+            shuffle_bytes: Some(0),
+            ..Default::default()
+        }
+    }
+}
+
+/// A table version a query is bound to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BindingInfo {
+    pub catalog: String,
+    pub schema: String,
+    pub table: String,
+    pub version: u64,
+    /// Whether the request pinned this version; otherwise it was the latest
+    /// committed version when the query was planned.
+    pub pinned: bool,
+}
+
+impl From<&TableBinding> for BindingInfo {
+    fn from(binding: &TableBinding) -> Self {
+        Self {
+            catalog: binding.table.catalog.clone(),
+            schema: binding.table.schema.clone(),
+            table: binding.table.table.clone(),
+            version: binding.version,
+            pinned: binding.pinned,
+        }
+    }
+}
+
+/// A classified error as reported to clients.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ErrorInfo {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl From<&QueryError> for ErrorInfo {
+    fn from(error: &QueryError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message.clone(),
+        }
+    }
+}
+
+/// The node process that owns a query.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OwnerInfo {
+    pub node: String,
+    pub instance: String,
+}
+
+/// A snapshot of one query, as reported by submit, status and cancel.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct QueryInfo {
+    pub query_id: String,
+    pub state: QueryState,
+    pub results: DeliveryState,
+    pub statement: StatementKind,
+    pub execution: RoutingDecision,
+    /// The format results are returned in when a request does not choose.
+    pub format: ResultFormat,
+    pub owner: OwnerInfo,
+    /// RFC 3339 times.
+    pub submitted_at: String,
+    pub deadline: String,
+    pub timeout_ms: u64,
+    pub schema: SchemaInfo,
+    pub bindings: Vec<BindingInfo>,
+    pub estimate: WorkEstimate,
+    pub stats: QueryStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorInfo>,
+}
+
+/// Immutable facts about a submitted query.
+#[derive(Debug, Clone)]
+pub(crate) struct QueryMeta {
+    pub id: QueryId,
+    pub kind: StatementKind,
+    pub schema: SchemaRef,
+    pub bindings: Vec<TableBinding>,
+    pub routing: RoutingDecision,
+    pub estimate: WorkEstimate,
+    pub format: ResultFormat,
+    pub submitted_at: SystemTime,
+    pub timeout: Duration,
+    pub planning: Duration,
+    /// The query's view of the node's memory pool.
+    pub memory: Arc<QueryMemoryPool>,
+}
+
+#[derive(Debug)]
+struct Progress {
+    state: QueryState,
+    error: Option<QueryError>,
+    delivery: DeliveryState,
+    last_activity: Instant,
+    /// When the query was admitted and started waiting for a slot.
+    queued: Instant,
+    started: Option<Instant>,
+    first_batch: Option<Instant>,
+    finished: Option<Instant>,
+    rows: u64,
+    batches: u64,
+    bytes: u64,
+    rows_delivered: u64,
+    counters: ExecutionCounters,
+    /// The node's open-query slot, released as soon as the query no longer
+    /// holds results.
+    open_slot: Option<OwnedSemaphorePermit>,
+}
+
+impl Progress {
+    /// Whether the query holds no more transient results.
+    fn settled(&self) -> bool {
+        self.state.is_terminal()
+            && matches!(
+                self.delivery,
+                DeliveryState::Delivered | DeliveryState::Discarded
+            )
+    }
+
+    fn release_if_settled(&mut self) {
+        if self.settled() {
+            self.open_slot = None;
+        }
+    }
+}
+
+/// Batches produced by a query and not yet delivered.
+#[derive(Debug)]
+pub(crate) struct ResultReader {
+    rx: mpsc::Receiver<RecordBatch>,
+    /// Batches received by bounded reads that did not complete, in order.
+    buffered: VecDeque<RecordBatch>,
+}
+
+impl ResultReader {
+    pub fn new(rx: mpsc::Receiver<RecordBatch>) -> Self {
+        Self {
+            rx,
+            buffered: VecDeque::new(),
+        }
+    }
+}
+
+/// One query's transient state.
+#[derive(Debug)]
+pub(crate) struct QueryHandle {
+    pub meta: QueryMeta,
+    pub submitted: Instant,
+    pub deadline: Instant,
+    pub cancel: CancellationToken,
+    progress: Mutex<Progress>,
+    results: Arc<tokio::sync::Mutex<Option<ResultReader>>>,
+}
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+fn rfc3339(time: SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+impl QueryHandle {
+    pub fn new(
+        meta: QueryMeta,
+        submitted: Instant,
+        reader: ResultReader,
+        open_slot: OwnedSemaphorePermit,
+    ) -> Self {
+        let deadline = submitted + meta.timeout;
+        let distributed = meta
+            .routing
+            .distribution
+            .as_ref()
+            .is_some_and(|distribution| distribution.distributed);
+        let counters = if distributed {
+            ExecutionCounters::default()
+        } else {
+            ExecutionCounters::local()
+        };
+        Self {
+            meta,
+            submitted,
+            deadline,
+            cancel: CancellationToken::new(),
+            progress: Mutex::new(Progress {
+                state: QueryState::Queued,
+                error: None,
+                delivery: DeliveryState::Pending,
+                last_activity: Instant::now(),
+                queued: Instant::now(),
+                started: None,
+                first_batch: None,
+                finished: None,
+                rows: 0,
+                batches: 0,
+                bytes: 0,
+                rows_delivered: 0,
+                counters,
+                open_slot: Some(open_slot),
+            }),
+            results: Arc::new(tokio::sync::Mutex::new(Some(reader))),
+        }
+    }
+
+    fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        // A panic while holding this lock leaves plain data behind; keep
+        // serving it rather than poisoning every later request.
+        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn info(&self) -> QueryInfo {
+        let progress = self.progress();
+        let since = |start: Instant, end: Option<Instant>| end.map(|end| ms(end - start));
+        let stats = QueryStats {
+            planning_ms: ms(self.meta.planning),
+            queued_ms: progress
+                .started
+                .map(|started| ms(started - progress.queued)),
+            first_batch_ms: progress
+                .started
+                .and_then(|started| since(started, progress.first_batch)),
+            execution_ms: progress
+                .started
+                .and_then(|started| since(started, progress.finished)),
+            rows: progress.rows,
+            batches: progress.batches,
+            bytes: progress.bytes,
+            rows_delivered: progress.rows_delivered,
+            execution_tasks: progress.counters.execution_tasks,
+            remote_execution_tasks: progress.counters.remote_execution_tasks,
+            task_retries: progress.counters.task_retries,
+            recomputed_tasks: progress.counters.recomputed_tasks,
+            shuffle_bytes: progress.counters.shuffle_bytes,
+            stages: progress.counters.stages.clone(),
+            peak_memory_bytes: self.meta.memory.peak() as u64,
+        };
+        QueryInfo {
+            query_id: self.meta.id.to_string(),
+            state: progress.state,
+            results: progress.delivery,
+            statement: self.meta.kind,
+            execution: self.meta.routing.clone(),
+            format: self.meta.format,
+            owner: OwnerInfo {
+                node: self.meta.id.node().to_string(),
+                instance: self.meta.id.instance().to_string(),
+            },
+            submitted_at: rfc3339(self.meta.submitted_at),
+            deadline: rfc3339(self.meta.submitted_at + self.meta.timeout),
+            timeout_ms: u64::try_from(self.meta.timeout.as_millis()).unwrap_or(u64::MAX),
+            schema: SchemaInfo::new(&self.meta.schema),
+            bindings: self.meta.bindings.iter().map(BindingInfo::from).collect(),
+            estimate: self.meta.estimate.clone(),
+            stats,
+            error: progress.error.as_ref().map(ErrorInfo::from),
+        }
+    }
+
+    /// Whether the handle can be dropped from the live set.
+    pub fn settled(&self) -> bool {
+        self.progress().settled()
+    }
+
+    pub fn touch(&self) {
+        self.progress().last_activity = Instant::now();
+    }
+
+    /// The error that ended the query, for a terminal unsuccessful state.
+    pub fn terminal_error(&self) -> QueryError {
+        let progress = self.progress();
+        progress
+            .error
+            .clone()
+            .unwrap_or_else(|| QueryError::new(ErrorCode::Cancelled, "the query was cancelled"))
+    }
+
+    pub fn deadline_error(&self) -> QueryError {
+        QueryError::new(
+            ErrorCode::DeadlineExceeded,
+            format!(
+                "the query did not complete within its {} ms deadline",
+                self.meta.timeout.as_millis()
+            ),
+        )
+    }
+
+    /// Move from queued to running; false if the query already ended.
+    pub fn start_running(&self) -> bool {
+        let mut progress = self.progress();
+        if progress.state != QueryState::Queued {
+            return false;
+        }
+        progress.state = QueryState::Running;
+        progress.started = Some(Instant::now());
+        true
+    }
+
+    /// Where the query is in its lifecycle.
+    pub fn state(&self) -> QueryState {
+        self.progress().state
+    }
+
+    /// Record where the query's tasks ran and what they exchanged.
+    pub fn record_counters(&self, counters: ExecutionCounters) {
+        self.progress().counters = counters;
+    }
+
+    pub fn record_batch(&self, batch: &RecordBatch) {
+        let mut progress = self.progress();
+        if progress.first_batch.is_none() {
+            progress.first_batch = Some(Instant::now());
+        }
+        progress.rows += batch.num_rows() as u64;
+        progress.batches += 1;
+        progress.bytes += batch.get_array_memory_size() as u64;
+    }
+
+    /// Record the end of execution. A failure discards the results.
+    pub fn finish_execution(&self, result: Result<(), QueryError>) {
+        let mut progress = self.progress();
+        if progress.finished.is_none() {
+            progress.finished = Some(Instant::now());
+        }
+        if progress.state.is_terminal() {
+            return;
+        }
+        match result {
+            Ok(()) => progress.state = QueryState::Succeeded,
+            Err(error) => {
+                Self::end(&mut progress, QueryState::Failed, error);
+                drop(progress);
+                self.cancel.cancel();
+                return;
+            }
+        }
+        progress.release_if_settled();
+    }
+
+    fn end(progress: &mut Progress, state: QueryState, error: QueryError) {
+        progress.state = state;
+        progress.error = Some(error);
+        if progress.delivery != DeliveryState::Delivered {
+            progress.delivery = DeliveryState::Discarded;
+        }
+        if progress.finished.is_none() {
+            progress.finished = Some(Instant::now());
+        }
+        progress.release_if_settled();
+    }
+
+    /// End the query unless it already ended or its results were delivered.
+    /// Returns whether this call ended it.
+    fn terminate(&self, state: QueryState, error: QueryError) -> bool {
+        let mut progress = self.progress();
+        let done = matches!(
+            progress.state,
+            QueryState::Failed | QueryState::Cancelled | QueryState::Expired
+        ) || progress.delivery == DeliveryState::Delivered;
+        if done {
+            return false;
+        }
+        Self::end(&mut progress, state, error);
+        drop(progress);
+        self.cancel.cancel();
+        true
+    }
+
+    pub fn fail(&self, error: QueryError) -> bool {
+        self.terminate(QueryState::Failed, error)
+    }
+
+    pub fn cancel(&self, error: QueryError) -> bool {
+        self.terminate(QueryState::Cancelled, error)
+    }
+
+    pub fn expire(&self, error: QueryError) -> bool {
+        self.terminate(QueryState::Expired, error)
+    }
+
+    /// Enforce the deadline and the result idle timeout.
+    pub fn maintain(&self, now: Instant, idle_timeout: Duration) {
+        if now >= self.deadline {
+            self.fail(self.deadline_error());
+            return;
+        }
+        let idle = {
+            let progress = self.progress();
+            progress.delivery == DeliveryState::Pending
+                && !progress.settled()
+                && now.saturating_duration_since(progress.last_activity) >= idle_timeout
+        };
+        if idle {
+            self.expire(QueryError::new(
+                ErrorCode::QueryExpired,
+                format!(
+                    "the query's results were not fetched within {} ms",
+                    idle_timeout.as_millis()
+                ),
+            ));
+        }
+    }
+
+    /// The error a results request gets for this query, if it cannot read.
+    fn unreadable(progress: &Progress, error: Option<QueryError>) -> Option<QueryError> {
+        match (progress.state, progress.delivery) {
+            (QueryState::Failed | QueryState::Cancelled | QueryState::Expired, _) => {
+                Some(error.unwrap_or_else(|| {
+                    QueryError::new(ErrorCode::Cancelled, "the query was cancelled")
+                }))
+            }
+            (_, DeliveryState::Delivered | DeliveryState::Streaming) => Some(QueryError::new(
+                ErrorCode::ResultsConsumed,
+                "the query's results were already consumed; results are delivered once",
+            )),
+            (_, DeliveryState::Reading) => Some(QueryError::new(
+                ErrorCode::ResultsBusy,
+                "another request is reading the query's results",
+            )),
+            (_, DeliveryState::Discarded) => Some(QueryError::new(
+                ErrorCode::QueryExpired,
+                "the query's results were discarded",
+            )),
+            (_, DeliveryState::Pending) => None,
+        }
+    }
+
+    /// Start reading the results: a bounded read that keeps what it receives,
+    /// or (`consume`) a stream that takes them.
+    fn claim(
+        self: &Arc<Self>,
+        consume: bool,
+    ) -> Result<OwnedMutexGuard<Option<ResultReader>>, QueryError> {
+        let guard = Arc::clone(&self.results).try_lock_owned();
+        let mut progress = self.progress();
+        progress.last_activity = Instant::now();
+        if let Some(error) = Self::unreadable(&progress, progress.error.clone()) {
+            return Err(error);
+        }
+        let guard = match guard {
+            Ok(guard) if guard.is_some() => guard,
+            Ok(_) => {
+                return Err(QueryError::new(
+                    ErrorCode::ResultsConsumed,
+                    "the query's results were already consumed; results are delivered once",
+                ))
+            }
+            Err(_) => {
+                return Err(QueryError::new(
+                    ErrorCode::ResultsBusy,
+                    "another request is reading the query's results",
+                ))
+            }
+        };
+        progress.delivery = if consume {
+            DeliveryState::Streaming
+        } else {
+            DeliveryState::Reading
+        };
+        Ok(guard)
+    }
+
+    /// Mark the results delivered once the producer has finished; fails if
+    /// the query did not succeed.
+    fn complete_delivery(&self, rows: usize) -> Result<QueryInfo, QueryError> {
+        {
+            let mut progress = self.progress();
+            match progress.state {
+                QueryState::Succeeded => {
+                    progress.rows_delivered += rows as u64;
+                    progress.delivery = DeliveryState::Delivered;
+                    progress.last_activity = Instant::now();
+                    progress.release_if_settled();
+                }
+                QueryState::Queued | QueryState::Running => {
+                    // The producer went away without recording an outcome.
+                    let error = QueryError::new(
+                        ErrorCode::Internal,
+                        "query execution ended without a final state",
+                    );
+                    Self::end(&mut progress, QueryState::Failed, error.clone());
+                    drop(progress);
+                    self.cancel.cancel();
+                    return Err(error);
+                }
+                QueryState::Failed | QueryState::Cancelled | QueryState::Expired => {
+                    return Err(progress.error.clone().unwrap_or_else(|| {
+                        QueryError::new(ErrorCode::Cancelled, "the query was cancelled")
+                    }))
+                }
+            }
+        }
+        Ok(self.info())
+    }
+
+    fn record_delivered(&self, rows: usize) {
+        let mut progress = self.progress();
+        progress.rows_delivered += rows as u64;
+        progress.last_activity = Instant::now();
+    }
+
+    /// A bounded read that ended without delivering the results.
+    fn release_read(&self) {
+        let mut progress = self.progress();
+        if progress.delivery == DeliveryState::Reading {
+            progress.delivery = DeliveryState::Pending;
+            progress.last_activity = Instant::now();
+        }
+    }
+}
+
+/// Wait for the next batch from the producer, honoring cancellation and the
+/// deadline. `Ok(None)` means the producer finished.
+async fn receive(
+    handle: &QueryHandle,
+    reader: &mut ResultReader,
+) -> Result<Option<RecordBatch>, QueryError> {
+    tokio::select! {
+        biased;
+        _ = handle.cancel.cancelled() => Err(handle.terminal_error()),
+        _ = tokio::time::sleep_until(handle.deadline.into()) => {
+            handle.fail(handle.deadline_error());
+            Err(handle.terminal_error())
+        }
+        batch = reader.rx.recv() => Ok(batch),
+    }
+}
+
+/// A bounded read of a query's results. Batches it receives stay buffered in
+/// the handle until the read completes, so an interrupted or rejected read
+/// (for example one over the JSON limits) loses nothing.
+pub(crate) struct BoundedRead {
+    handle: Arc<QueryHandle>,
+    guard: OwnedMutexGuard<Option<ResultReader>>,
+    cursor: usize,
+    completed: bool,
+}
+
+impl BoundedRead {
+    pub fn new(handle: &Arc<QueryHandle>) -> Result<Self, QueryError> {
+        let guard = handle.claim(false)?;
+        Ok(Self {
+            handle: Arc::clone(handle),
+            guard,
+            cursor: 0,
+            completed: false,
+        })
+    }
+
+    /// The next batch, or `None` once the producer finished.
+    pub async fn next(&mut self) -> Result<Option<RecordBatch>, QueryError> {
+        if self.handle.cancel.is_cancelled() {
+            return Err(self.handle.terminal_error());
+        }
+        let Some(reader) = self.guard.as_mut() else {
+            return Err(QueryError::new(
+                ErrorCode::ResultsConsumed,
+                "the query's results were already consumed",
+            ));
+        };
+        if let Some(batch) = reader.buffered.get(self.cursor) {
+            self.cursor += 1;
+            return Ok(Some(batch.clone()));
+        }
+        match receive(&self.handle, reader).await? {
+            Some(batch) => {
+                reader.buffered.push_back(batch.clone());
+                self.cursor += 1;
+                Ok(Some(batch))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Finish after `next` returned `None`: the results count as delivered
+    /// and their buffers are released.
+    pub fn complete(mut self) -> Result<QueryInfo, QueryError> {
+        let rows = self.guard.as_ref().map_or(0, |reader| {
+            reader.buffered.iter().map(|b| b.num_rows()).sum()
+        });
+        let info = self.handle.complete_delivery(rows)?;
+        *self.guard = None;
+        self.completed = true;
+        Ok(info)
+    }
+}
+
+impl Drop for BoundedRead {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.handle.release_read();
+        }
+    }
+}
+
+/// What a result stream yields.
+#[derive(Debug)]
+pub enum StreamEvent {
+    Batch(RecordBatch),
+    /// Every batch was delivered and the query succeeded.
+    Complete(Box<QueryInfo>),
+    /// The query failed, was cancelled or ran out of time; any rows already
+    /// yielded are not a valid result.
+    Failed(QueryError),
+}
+
+/// A streaming read that takes a query's results. Dropping it before it
+/// yields a terminal event cancels the query.
+#[derive(Debug)]
+pub struct ResultStream {
+    handle: Arc<QueryHandle>,
+    reader: ResultReader,
+    done: bool,
+}
+
+impl ResultStream {
+    pub(crate) fn new(handle: &Arc<QueryHandle>) -> Result<Self, QueryError> {
+        let mut guard = handle.claim(true)?;
+        let reader = guard.take().ok_or_else(|| {
+            QueryError::new(
+                ErrorCode::ResultsConsumed,
+                "the query's results were already consumed",
+            )
+        })?;
+        Ok(Self {
+            handle: Arc::clone(handle),
+            reader,
+            done: false,
+        })
+    }
+
+    pub fn query_id(&self) -> String {
+        self.handle.meta.id.to_string()
+    }
+
+    pub fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.handle.meta.schema)
+    }
+
+    /// The query's end-to-end deadline.
+    pub fn deadline(&self) -> Instant {
+        self.handle.deadline
+    }
+
+    /// The next event; `None` after a terminal event.
+    pub async fn next(&mut self) -> Option<StreamEvent> {
+        if self.done {
+            return None;
+        }
+        let next = if self.handle.cancel.is_cancelled() {
+            Err(self.handle.terminal_error())
+        } else if let Some(batch) = self.reader.buffered.pop_front() {
+            Ok(Some(batch))
+        } else {
+            receive(&self.handle, &mut self.reader).await
+        };
+        Some(match next {
+            Ok(Some(batch)) => {
+                self.handle.record_delivered(batch.num_rows());
+                StreamEvent::Batch(batch)
+            }
+            Ok(None) => {
+                self.done = true;
+                match self.handle.complete_delivery(0) {
+                    Ok(info) => StreamEvent::Complete(Box::new(info)),
+                    Err(error) => StreamEvent::Failed(error),
+                }
+            }
+            Err(error) => {
+                self.done = true;
+                StreamEvent::Failed(error)
+            }
+        })
+    }
+
+    /// Stop reading and cancel the query with `error`.
+    pub fn abandon(mut self, error: QueryError) {
+        self.done = true;
+        self.handle.cancel(error);
+    }
+
+    /// Stop reading and fail the query with `error`, unless it already
+    /// ended. Returns the error the query ended with.
+    pub fn fail(mut self, error: QueryError) -> QueryError {
+        self.done = true;
+        self.handle.fail(error);
+        self.handle.terminal_error()
+    }
+}
+
+impl Drop for ResultStream {
+    fn drop(&mut self) {
+        if !self.done {
+            self.handle.cancel(QueryError::new(
+                ErrorCode::Cancelled,
+                "the result stream was closed before the query completed",
+            ));
+        }
+    }
+}

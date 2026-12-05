@@ -1,6 +1,7 @@
 //! One leased controller discovers durable merge demand for all executors.
 //! Followers watch only the leader key. The leader lists at one revision, then
 //! maintains bounded state from resumable watches; executing tasks is unchanged.
+use crate::maintenance_metrics::Kind as MaintenanceKind;
 use lance_context_metrics::etcd::{ObserveEtcd, Operation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -198,7 +199,7 @@ struct Entry {
     active: Option<(TaskKind, String)>,
     policy: Option<Result<Policy, String>>,
     offered_target: Option<String>,
-    index_queued_since: Option<i64>,
+    maintenance_queued_since: Option<(MaintenanceKind, i64)>,
 }
 
 struct Cache {
@@ -213,7 +214,7 @@ struct Cache {
     offered_targets: BTreeMap<String, usize>,
     // Incremental queue observations: sampling never scans or re-decodes the
     // entire informer, and never performs another etcd request.
-    index_queue: BTreeSet<(i64, Vec<u8>)>,
+    maintenance_queues: BTreeMap<MaintenanceKind, BTreeSet<(i64, Vec<u8>)>>,
     unreadable_queue: BTreeSet<Vec<u8>>,
 }
 
@@ -240,7 +241,10 @@ impl Cache {
             active: BTreeMap::new(),
             placement: dispatch::Placement::default(),
             offered_targets: BTreeMap::new(),
-            index_queue: BTreeSet::new(),
+            maintenance_queues: MaintenanceKind::ALL
+                .into_iter()
+                .map(|kind| (kind, BTreeSet::new()))
+                .collect(),
             unreadable_queue: BTreeSet::new(),
         }
     }
@@ -272,8 +276,11 @@ impl Cache {
         self.placement.forget_queue_entry(key, value.is_none());
         self.unreadable_queue.remove(key);
         if let Some(old) = self.entries.remove(key) {
-            if let Some(since) = old.index_queued_since {
-                self.index_queue.remove(&(since, key.to_vec()));
+            if let Some((kind, since)) = old.maintenance_queued_since {
+                self.maintenance_queues
+                    .get_mut(&kind)
+                    .unwrap()
+                    .remove(&(since, key.to_vec()));
             }
             self.ready.remove(&(old.due, key.to_vec()));
             if let Some(target) = old.offered_target {
@@ -315,19 +322,21 @@ impl Cache {
                 (task.state == expected && location.is_some_and(|(_, id)| id == task.id))
                     .then_some(task)
             });
-            let index_queued_since = if task_state == Some(TaskState::Queued) {
+            let maintenance_queued_since = if task_state == Some(TaskState::Queued) {
                 if parsed_task.is_none() {
                     self.unreadable_queue.insert(key.to_vec());
                 }
-                parsed_task
-                    .as_ref()
-                    .filter(|task| task.kind == TaskKind::IndexId)
-                    .map(|task| task.enqueued_at)
+                parsed_task.as_ref().and_then(|task| {
+                    MaintenanceKind::from_task(task.kind).map(|kind| (kind, task.enqueued_at))
+                })
             } else {
                 None
             };
-            if let Some(since) = index_queued_since {
-                self.index_queue.insert((since, key.to_vec()));
+            if let Some((kind, since)) = maintenance_queued_since {
+                self.maintenance_queues
+                    .get_mut(&kind)
+                    .unwrap()
+                    .insert((since, key.to_vec()));
             }
             let active = parsed_task.and_then(|task| {
                 // A queued dependency chain must not absorb independent work.
@@ -358,7 +367,7 @@ impl Cache {
                     active,
                     policy,
                     offered_target,
-                    index_queued_since,
+                    maintenance_queued_since,
                 },
             );
             if !auxiliary {
@@ -368,17 +377,20 @@ impl Cache {
         Ok(())
     }
 
-    fn publish_index_queue(&self) {
+    fn publish_maintenance_queues(&self) {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let oldest = self.index_queue.first().map_or(0.0, |(since, _)| {
-            now_ms.saturating_sub(*since).max(0) as f64 / 1000.0
-        });
-        metrics::gauge!("master_index_queue_depth").set(self.index_queue.len() as f64);
-        metrics::gauge!("master_index_queue_oldest_age_seconds").set(oldest);
-        metrics::gauge!("master_index_queue_snapshot_available")
-            .set(f64::from(self.unreadable_queue.is_empty()));
-        metrics::gauge!("master_index_queue_observed_timestamp_seconds")
-            .set(now_ms as f64 / 1000.0);
+        for (kind, queue) in &self.maintenance_queues {
+            let prefix = format!("master_{}_queue", kind.label());
+            let oldest = queue.first().map_or(0.0, |(since, _)| {
+                now_ms.saturating_sub(*since).max(0) as f64 / 1000.0
+            });
+            metrics::gauge!(format!("{prefix}_depth")).set(queue.len() as f64);
+            metrics::gauge!(format!("{prefix}_oldest_age_seconds")).set(oldest);
+            metrics::gauge!(format!("{prefix}_snapshot_available"))
+                .set(f64::from(self.unreadable_queue.is_empty()));
+            metrics::gauge!(format!("{prefix}_observed_timestamp_seconds"))
+                .set(now_ms as f64 / 1000.0);
+        }
     }
 
     fn next_due(&self) -> Instant {
@@ -843,7 +855,7 @@ async fn lead(state: &Arc<MasterState>, session: &CoordinationGuard) -> Result<(
                 }
                 _ = tokio::time::sleep_until(recovery_due) => {
                     recovery_due = Instant::now() + Duration::from_secs(1);
-                    cache.publish_index_queue();
+                    cache.publish_maintenance_queues();
                     let Some(operation) = state.admission.try_admit_named("task_recovery") else { return Ok(()); };
                     operation.phase("recover_observed_orphan");
                     // No RPC unless the cache contains a running task with no
@@ -877,7 +889,7 @@ async fn lead(state: &Arc<MasterState>, session: &CoordinationGuard) -> Result<(
             metrics::gauge!("master_demand_controller_cache_bytes").set(cache.bytes as f64);
         };
         metrics::counter!("master_demand_controller_watch_reconnects_total").increment(1);
-        invalidate_index_queue_metrics();
+        invalidate_maintenance_queue_metrics();
         tracing::warn!(%failure, "demand watch reconnecting");
         tokio::time::sleep(RECONNECT).await;
         if failure == "compacted" || failure.contains("message length") {
@@ -1001,7 +1013,7 @@ pub(crate) fn spawn(state: &Arc<MasterState>) -> tokio::task::JoinHandle<()> {
         let store = &state.task_store;
         metrics::gauge!("master_demand_controller_leader").set(0.0);
         metrics::gauge!("master_task_queue_depth").set(0.0);
-        invalidate_index_queue_metrics();
+        invalidate_maintenance_queue_metrics();
         loop {
             if !state.admission.is_accepting() {
                 return;
@@ -1041,7 +1053,7 @@ pub(crate) fn spawn(state: &Arc<MasterState>) -> tokio::task::JoinHandle<()> {
             }
             metrics::gauge!("master_demand_controller_leader").set(0.0);
             metrics::gauge!("master_task_queue_depth").set(0.0);
-            invalidate_index_queue_metrics();
+            invalidate_maintenance_queue_metrics();
             metrics::gauge!("master_demand_controller_cache_keys").set(0.0);
             metrics::gauge!("master_demand_controller_cache_bytes").set(0.0);
             if let Err(error) = store.release_coordination_lock(session).await {
@@ -1052,10 +1064,16 @@ pub(crate) fn spawn(state: &Arc<MasterState>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-fn invalidate_index_queue_metrics() {
+fn invalidate_maintenance_queue_metrics() {
     // Followers and disconnected informers are unknown, not empty queues.
-    metrics::gauge!("master_index_queue_snapshot_available").set(0.0);
-    metrics::gauge!("master_index_queue_observed_timestamp_seconds").set(0.0);
+    for kind in MaintenanceKind::ALL {
+        metrics::gauge!(format!("master_{}_queue_snapshot_available", kind.label())).set(0.0);
+        metrics::gauge!(format!(
+            "master_{}_queue_observed_timestamp_seconds",
+            kind.label()
+        ))
+        .set(0.0);
+    }
 }
 
 #[cfg(test)]
@@ -1083,23 +1101,41 @@ mod tests {
         cache
             .apply(b"/test/queue/dependent", Some(&dependent), 1)
             .unwrap();
-        assert_eq!(cache.index_queue.len(), 1);
+        assert_eq!(cache.maintenance_queues[&MaintenanceKind::Index].len(), 1);
         assert!(
             cache.active.is_empty(),
             "telemetry must not change dependency deduplication"
         );
         let newer = index_queue_record("newer", 2000, vec![]);
         cache.apply(b"/test/queue/newer", Some(&newer), 2).unwrap();
-        assert_eq!(cache.index_queue.first().unwrap().0, 1000);
+        assert_eq!(
+            cache.maintenance_queues[&MaintenanceKind::Index]
+                .first()
+                .unwrap()
+                .0,
+            1000
+        );
         cache.apply(b"/test/queue/dependent", None, 3).unwrap();
-        assert_eq!(cache.index_queue.first().unwrap().0, 2000);
+        assert_eq!(
+            cache.maintenance_queues[&MaintenanceKind::Index]
+                .first()
+                .unwrap()
+                .0,
+            2000
+        );
         let replaced = index_queue_record("newer", 3000, vec![]);
         cache
             .apply(b"/test/queue/newer", Some(&replaced), 4)
             .unwrap();
         cache.apply(b"/test/queue/newer", Some(&newer), 2).unwrap();
-        assert_eq!(cache.index_queue.len(), 1);
-        assert_eq!(cache.index_queue.first().unwrap().0, 3000);
+        assert_eq!(cache.maintenance_queues[&MaintenanceKind::Index].len(), 1);
+        assert_eq!(
+            cache.maintenance_queues[&MaintenanceKind::Index]
+                .first()
+                .unwrap()
+                .0,
+            3000
+        );
         cache.apply(b"/test/queue/newer", None, 5).unwrap();
         let mut running: TaskRecord = serde_json::from_slice(&replaced).unwrap();
         running.state = TaskState::Running;
@@ -1110,7 +1146,7 @@ mod tests {
                 5,
             )
             .unwrap();
-        assert!(cache.index_queue.is_empty());
+        assert!(cache.maintenance_queues[&MaintenanceKind::Index].is_empty());
         assert_eq!(cache.active.len(), 1);
     }
 
@@ -1126,7 +1162,7 @@ mod tests {
             .apply(b"/test/queue/unknown", Some(&fixed), 2)
             .unwrap();
         assert!(cache.unreadable_queue.is_empty());
-        assert_eq!(cache.index_queue.len(), 1);
+        assert_eq!(cache.maintenance_queues[&MaintenanceKind::Index].len(), 1);
         let mut fresh = Cache::new();
         let current = index_queue_record("current", 2000, vec![]);
         fresh
@@ -1134,9 +1170,55 @@ mod tests {
             .unwrap();
         cache.replace_after_relist(fresh, "/test");
         assert_eq!(
-            cache.index_queue.into_iter().collect::<Vec<_>>(),
+            cache
+                .maintenance_queues
+                .remove(&MaintenanceKind::Index)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
             vec![(2000, b"/test/queue/current".to_vec())]
         );
+    }
+
+    #[test]
+    fn compaction_queue_tracks_kind_changes_and_claims_separately_from_indexing() {
+        let mut cache = Cache::new();
+        let index = index_queue_record("task", 1000, vec!["dependency"]);
+        cache.apply(b"/test/queue/task", Some(&index), 1).unwrap();
+        let mut compact: TaskRecord = serde_json::from_slice(&index).unwrap();
+        compact.kind = TaskKind::Compact;
+        let value = serde_json::to_vec(&compact).unwrap();
+        cache.apply(b"/test/queue/task", Some(&value), 2).unwrap();
+        assert!(cache.maintenance_queues[&MaintenanceKind::Index].is_empty());
+        assert_eq!(
+            cache.maintenance_queues[&MaintenanceKind::Compaction].len(),
+            1
+        );
+        assert_eq!(
+            cache.maintenance_queues[&MaintenanceKind::Compaction]
+                .first()
+                .unwrap()
+                .0,
+            1000
+        );
+        let independent = index_queue_record("index", 2000, vec![]);
+        cache
+            .apply(b"/test/queue/index", Some(&independent), 3)
+            .unwrap();
+        cache.apply(b"/test/queue/task", None, 4).unwrap();
+        compact.state = TaskState::Running;
+        cache
+            .apply(
+                b"/test/running/task",
+                Some(&serde_json::to_vec(&compact).unwrap()),
+                5,
+            )
+            .unwrap();
+        assert!(cache.maintenance_queues[&MaintenanceKind::Compaction].is_empty());
+        assert_eq!(cache.maintenance_queues[&MaintenanceKind::Index].len(), 1);
+        assert!(cache
+            .active
+            .contains_key(&(TaskKind::Compact, "private-table".into())));
     }
 
     #[test]

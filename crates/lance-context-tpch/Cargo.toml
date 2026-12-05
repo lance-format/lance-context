@@ -1,0 +1,48 @@
+[package]
+name = "lance-context-tpch"
+version = "0.6.7"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Lance Devs <dev@lancedb.com>"]
+repository = "https://github.com/lancedb/lance-context"
+description = "TPC-H fixtures, queries, answer checks and a REST benchmark runner for the lance-context SQL engine"
+keywords = ["tpch", "benchmark", "sql", "lance"]
+# A benchmark tool, built and tested with the workspace but never released.
+publish = false
+
+[[bin]]
+name = "lance-context-tpch"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+arrow-array = "58"
+arrow-schema = "58"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+lance = "14.0.3"
+lance-context-core = { version = "0.6.7", path = "../lance-context-core" }
+lance-context-query = { version = "0.6.7", path = "../lance-context-query" }
+lance-file = "14.0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+# Pinned exactly: the generated data, and so every recorded result, depends
+# on it. 4.0.0 also bundles the official TPC-H answers at scale factor 1.
+tpchgen = "=4.0.0"
+
+[dev-dependencies]
+arrow-select = "58"
+axum = "0.8"
+datafusion = { version = "54", default-features = false, features = [
+    "datetime_expressions",
+    "nested_expressions",
+    "regex_expressions",
+    "sql",
+    "string_expressions",
+    "unicode_expressions",
+] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

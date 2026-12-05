@@ -1,0 +1,446 @@
+//! The node's worker endpoint: executes distributed tasks for the queries of
+//! every pool member, itself included.
+//!
+//! Tasks run on the query runtime and share the node's DataFusion runtime
+//! (memory pool and spill budget) with local queries. A task can read any
+//! dataset this node's storage settings can open, so the endpoint must only
+//! be reachable from the pool's network; with a pool secret it also refuses
+//! every call that does not carry the secret.
+//!
+//! DataFusion Distributed opens one `CoordinatorChannel` call per task and
+//! keeps it open for the task's lifetime. A task admits itself by taking a
+//! permit when that call arrives and returns it when the call's response
+//! stream ends or is dropped; at the limit the task is rejected at once with
+//! `resources_exhausted`, never queued, so queries cannot wait on each
+//! other's tasks.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use datafusion_distributed::{LocalWorkerContext, Worker};
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::codegen::{http, BoxFuture, Bytes, Context, Pin, Poll, Service};
+use tonic::server::NamedService;
+use url::Url;
+
+use crate::codec::LanceQueryCodec;
+use crate::distributed::{LanceWorkerSessionBuilder, TASK_REJECTED_HEADER};
+use crate::engine::QueryEngine;
+use crate::error::{ErrorCode, QueryError};
+use crate::pool::{PoolChannels, PROTOCOL_VERSION};
+use crate::telemetry;
+
+/// Worker endpoint limits.
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    /// Version reported to other members; tasks are only exchanged between
+    /// members reporting the same version.
+    pub version: String,
+    /// Tasks this node runs at once for all queries. More are rejected.
+    pub max_tasks: usize,
+    /// Largest Arrow Flight message a task sends; larger batches are split.
+    pub max_message_bytes: usize,
+    /// Largest message the endpoint accepts (plans and work units).
+    pub max_request_bytes: usize,
+    /// Concurrent gRPC streams per connection.
+    pub max_concurrent_streams: u32,
+    /// HTTP/2 pings to idle callers; an unresponsive caller's streams end.
+    pub keepalive_interval: Duration,
+    pub keepalive_timeout: Duration,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            version: PROTOCOL_VERSION.to_string(),
+            max_tasks: 256,
+            max_message_bytes: 16 * 1024 * 1024,
+            max_request_bytes: 64 * 1024 * 1024,
+            max_concurrent_streams: 1024,
+            keepalive_interval: Duration::from_secs(10),
+            keepalive_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// What a worker endpoint has done since it started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct WorkerStats {
+    /// Tasks holding a slot now.
+    pub running_tasks: usize,
+    /// Tasks admitted, for any member's queries (this node's included).
+    pub tasks_admitted: u64,
+    /// Tasks rejected because every slot was taken.
+    pub tasks_rejected: u64,
+    /// Calls refused for want of the pool secret.
+    pub calls_refused: u64,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    admitted: AtomicU64,
+    rejected: AtomicU64,
+    refused: AtomicU64,
+}
+
+/// A DataFusion Distributed worker that runs Lance scans with this node's
+/// storage configuration.
+#[derive(Clone)]
+pub struct NodeWorker {
+    worker: Worker,
+    tasks: Arc<Semaphore>,
+    counters: Arc<Counters>,
+    /// Required on every call when the pool has a secret.
+    authorization: Option<http::HeaderValue>,
+    config: WorkerConfig,
+}
+
+impl std::fmt::Debug for NodeWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeWorker")
+            .field("config", &self.config)
+            .field("running_tasks", &self.running_tasks())
+            .finish()
+    }
+}
+
+impl NodeWorker {
+    /// A worker that opens datasets with `engine`'s opener and shares its
+    /// runtime. `channels` restricts the connections tasks make to other
+    /// workers, and their pool secret is required of every call.
+    pub fn new(
+        engine: &QueryEngine,
+        channels: Option<PoolChannels>,
+        config: WorkerConfig,
+    ) -> Result<Self, QueryError> {
+        let codec = Arc::new(LanceQueryCodec::new(Arc::clone(engine.opener())));
+        Self::with_codec(engine, channels, config, codec)
+    }
+
+    /// A worker that decodes plans with `codec`, which opens datasets (and
+    /// intermediate storage, for staged plans) with this node's settings.
+    pub fn with_codec(
+        engine: &QueryEngine,
+        channels: Option<PoolChannels>,
+        config: WorkerConfig,
+        codec: Arc<LanceQueryCodec>,
+    ) -> Result<Self, QueryError> {
+        if config.max_tasks == 0 || config.max_message_bytes == 0 || config.max_request_bytes == 0 {
+            return Err(QueryError::invalid_request(
+                "worker task and message limits must be positive",
+            ));
+        }
+        let tasks = Arc::new(Semaphore::new(config.max_tasks));
+        let authorization = channels
+            .as_ref()
+            .and_then(|channels| channels.authorization().cloned());
+        let mut builder = LanceWorkerSessionBuilder::new(codec).with_task_limit(config.max_tasks);
+        if let Some(channels) = channels {
+            builder = builder.with_channels(channels);
+        }
+        let worker = Worker::from_session_builder(builder)
+            .with_runtime_env(Arc::clone(engine.runtime()))
+            .with_max_message_size(config.max_message_bytes)
+            .with_version(config.version.clone());
+        Ok(Self {
+            worker,
+            tasks,
+            counters: Arc::default(),
+            authorization,
+            config,
+        })
+    }
+
+    pub fn config(&self) -> &WorkerConfig {
+        &self.config
+    }
+
+    /// Tasks currently holding a slot.
+    pub fn running_tasks(&self) -> usize {
+        self.config.max_tasks - self.tasks.available_permits()
+    }
+
+    pub fn stats(&self) -> WorkerStats {
+        WorkerStats {
+            running_tasks: self.running_tasks(),
+            tasks_admitted: self.counters.admitted.load(Ordering::Relaxed),
+            tasks_rejected: self.counters.rejected.load(Ordering::Relaxed),
+            calls_refused: self.counters.refused.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Lets coordinators on this node read their local tasks' output in
+    /// process. `self_url` is this node's worker URL as other members know it.
+    pub fn local_context(&self, self_url: Url) -> LocalWorkerContext {
+        self.worker.to_local_worker_context(self_url)
+    }
+
+    /// Serve the worker endpoint on `listener` until `shutdown` completes.
+    pub async fn serve(
+        &self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> Result<(), QueryError> {
+        let service = WorkerGuard {
+            inner: self
+                .worker
+                .clone()
+                .into_worker_server()
+                .max_decoding_message_size(self.config.max_request_bytes)
+                .max_encoding_message_size(self.config.max_message_bytes.saturating_mul(2)),
+            tasks: Arc::clone(&self.tasks),
+            counters: Arc::clone(&self.counters),
+            authorization: self.authorization.clone(),
+        };
+        tonic::transport::Server::builder()
+            .max_concurrent_streams(self.config.max_concurrent_streams)
+            .http2_keepalive_interval(Some(self.config.keepalive_interval))
+            .http2_keepalive_timeout(Some(self.config.keepalive_timeout))
+            .tcp_nodelay(true)
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+            .await
+            .map_err(|error| {
+                QueryError::new(
+                    ErrorCode::Internal,
+                    format!("the query worker endpoint failed: {error}"),
+                )
+            })
+    }
+}
+
+/// Refuses calls without the pool secret, and admits a task per
+/// `CoordinatorChannel` call while a permit is free, holding the permit until
+/// the call's response stream ends or is dropped. Calls beyond the limit are
+/// marked rejected; the task's session builder turns that into a
+/// `resources_exhausted` error the coordinator receives.
+#[derive(Clone)]
+struct WorkerGuard<S> {
+    inner: S,
+    tasks: Arc<Semaphore>,
+    counters: Arc<Counters>,
+    authorization: Option<http::HeaderValue>,
+}
+
+impl<S> WorkerGuard<S> {
+    fn authorized(&self, headers: &http::HeaderMap) -> bool {
+        let Some(expected) = &self.authorization else {
+            return true;
+        };
+        headers
+            .get(http::header::AUTHORIZATION)
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
+    }
+}
+
+/// Compares secrets without an early exit on the first differing byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+impl<S: NamedService> NamedService for WorkerGuard<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S, B> Service<http::Request<B>> for WorkerGuard<S>
+where
+    S: Service<http::Request<B>, Response = http::Response<tonic::body::Body>>,
+    S::Future: Send + 'static,
+{
+    type Response = http::Response<tonic::body::Body>;
+    type Error = S::Error;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        if !self.authorized(request.headers()) {
+            self.counters.refused.fetch_add(1, Ordering::Relaxed);
+            telemetry::worker_call_refused();
+            return Box::pin(async {
+                Ok(
+                    tonic::Status::unauthenticated("the call does not carry the query pool secret")
+                        .into_http(),
+                )
+            });
+        }
+        // Neither reaches the task: the secret is checked, and only this
+        // layer may mark a task rejected.
+        request.headers_mut().remove(http::header::AUTHORIZATION);
+        request.headers_mut().remove(TASK_REJECTED_HEADER);
+        if !request.uri().path().ends_with("/CoordinatorChannel") {
+            return Box::pin(self.inner.call(request));
+        }
+        let permit = Arc::clone(&self.tasks).try_acquire_owned().ok();
+        let counter = match permit {
+            Some(_) => &self.counters.admitted,
+            None => &self.counters.rejected,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        telemetry::worker_task(permit.is_some());
+        if permit.is_none() {
+            request
+                .headers_mut()
+                .insert(TASK_REJECTED_HEADER, http::HeaderValue::from_static("1"));
+        }
+        let response = self.inner.call(request);
+        Box::pin(async move {
+            let response = response.await?;
+            Ok(match permit {
+                Some(permit) => response.map(|body| {
+                    tonic::body::Body::new(PermitBody {
+                        body,
+                        _permit: permit,
+                        _running: telemetry::WorkerTask::start(),
+                    })
+                }),
+                None => response,
+            })
+        })
+    }
+}
+
+/// A response body that holds its task's permit.
+struct PermitBody {
+    body: tonic::body::Body,
+    _permit: OwnedSemaphorePermit,
+    _running: telemetry::WorkerTask,
+}
+
+impl http_body::Body for PermitBody {
+    type Data = Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::catalog::StaticDirectory;
+    use crate::engine::EngineConfig;
+    use crate::pool::{MemberState, NodePool, PoolConfig, PoolMember, PoolSecret};
+    use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+
+    const SECRET: &str = "worker-test-secret-0123";
+
+    fn engine() -> QueryEngine {
+        QueryEngine::new(
+            EngineConfig::default(),
+            Arc::new(StaticDirectory::new()),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        )
+    }
+
+    /// The pool of the one member at `worker_port`, as a node with `secret`
+    /// sees it.
+    fn pool(worker_port: u16, secret: Option<&str>) -> Arc<NodePool> {
+        let member = PoolMember::parse(&format!(
+            "n=http://127.0.0.1:1,http://127.0.0.1:{worker_port}"
+        ))
+        .unwrap();
+        let mut config = PoolConfig::new(vec![member]);
+        config.secret = secret.map(|secret| PoolSecret::new(secret).unwrap());
+        config.probe_timeout = Duration::from_secs(5);
+        NodePool::new("n", PROTOCOL_VERSION, config).unwrap()
+    }
+
+    /// Serve a worker that requires `secret` (when given) until the token is
+    /// cancelled.
+    fn serve(secret: Option<&str>) -> (u16, NodeWorker, CancellationToken) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let channels = pool(port, secret).channels();
+        let worker = NodeWorker::new(&engine(), Some(channels), WorkerConfig::default()).unwrap();
+        let stop = CancellationToken::new();
+        let server = worker.clone();
+        let shutdown = stop.clone().cancelled_owned();
+        tokio::spawn(async move {
+            let listener = TcpListener::from_std(listener).unwrap();
+            server.serve(listener, shutdown).await.unwrap();
+        });
+        (port, worker, stop)
+    }
+
+    async fn probe(pool: &NodePool) -> crate::pool::MemberStatus {
+        pool.probe().await;
+        pool.status().remove(0)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_answers_its_pool_and_refuses_other_callers() {
+        let (port, worker, stop) = serve(Some(SECRET));
+        // A member with the secret: ready, at this build's version.
+        let status = probe(&pool(port, Some(SECRET))).await;
+        assert_eq!(status.state, MemberState::Ready, "{status:?}");
+        assert_eq!(status.version.as_deref(), Some(PROTOCOL_VERSION));
+        assert_eq!(worker.stats().calls_refused, 0);
+
+        // A caller with another secret or none is refused, and sees why.
+        for secret in [Some("another-secret-0123456"), None] {
+            let status = probe(&pool(port, secret)).await;
+            assert_eq!(status.state, MemberState::Incompatible, "{status:?}");
+            assert!(
+                status.error.as_deref().unwrap().contains("secret"),
+                "{status:?}"
+            );
+        }
+        assert_eq!(worker.stats().calls_refused, 2);
+        // Probes are not tasks.
+        assert_eq!(worker.stats().tasks_admitted, 0);
+        assert_eq!(worker.running_tasks(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_without_a_secret_answers_everyone() {
+        let (port, worker, stop) = serve(None);
+        for secret in [None, Some(SECRET)] {
+            let status = probe(&pool(port, secret)).await;
+            assert_eq!(status.state, MemberState::Ready, "{status:?}");
+        }
+        assert_eq!(worker.stats().calls_refused, 0);
+        stop.cancel();
+    }
+
+    #[test]
+    fn secrets_compare_by_value() {
+        assert!(constant_time_eq(b"Bearer abc", b"Bearer abc"));
+        assert!(!constant_time_eq(b"Bearer abc", b"Bearer abx"));
+        assert!(!constant_time_eq(b"Bearer abc", b"Bearer ab"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn limits_must_be_positive() {
+        let config = WorkerConfig {
+            max_tasks: 0,
+            ..Default::default()
+        };
+        assert!(NodeWorker::new(&engine(), None, config).is_err());
+    }
+}
