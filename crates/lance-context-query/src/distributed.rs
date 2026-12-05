@@ -177,6 +177,7 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
         if let Some(channels) = &self.channels {
             builder = builder.with_distributed_channel_resolver(channels.clone());
         }
+        crate::functions::replace_in(&mut builder);
         let config = builder.config().get_or_insert_default();
         let options = config
             .options()

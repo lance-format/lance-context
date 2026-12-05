@@ -1374,6 +1374,65 @@ async fn forced_scales_matches_single_and_the_reference() {
     assert_eq!(error.code, ErrorCode::UnsupportedMode);
 }
 
+/// Ordered aggregates whose `ORDER BY`s are the reverse of each other each
+/// return their own order in every mode: DataFusion 54 runs some of them in
+/// reverse and merges their partial results wrongly (see
+/// `lance_context_query::functions`). The expected rows come from the
+/// fixture's definition, not from DataFusion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_aggregates_keep_their_own_order_in_every_mode() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, array_agg(id ORDER BY id), array_agg(id ORDER BY id DESC), \
+               string_agg(s, ',' ORDER BY id DESC) \
+               FROM t WHERE id < 400 AND k IS NOT NULL GROUP BY k";
+    // `k = id % 50` but where `id % 13 = 0`; `s = 's<id % 23>'` but where
+    // `id % 19 = 0`, which `string_agg` skips.
+    let mut expected: Vec<String> = (0..50)
+        .map(|k| {
+            let ids: Vec<i64> = (0..400)
+                .filter(|id| common::live(*id) && id % 13 != 0 && id % 50 == k)
+                .collect();
+            let list = |ids: &mut dyn Iterator<Item = &i64>| {
+                ids.map(i64::to_string).collect::<Vec<_>>().join(", ")
+            };
+            let strings: Vec<String> = ids
+                .iter()
+                .rev()
+                .filter(|id| *id % 19 != 0)
+                .map(|id| format!("s{}", id % 23))
+                .collect();
+            format!(
+                "{k}|[{}]|[{}]|{}",
+                list(&mut ids.iter()),
+                list(&mut ids.iter().rev()),
+                strings.join(",")
+            )
+        })
+        .collect();
+    expected.sort();
+    for mode in [
+        ExecutionMode::Single,
+        ExecutionMode::Streaming,
+        ExecutionMode::Scales,
+    ] {
+        let (info, rows) = run(&pool.nodes[1], sql, mode).await.unwrap();
+        assert_eq!(common::row_multiset(&rows), expected, "{mode:?}");
+        let distributed = info.execution.distribution.map(|d| d.distributed);
+        assert_eq!(
+            distributed,
+            (mode != ExecutionMode::Single).then_some(true),
+            "{mode:?}"
+        );
+    }
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_routes_three_ways_when_it_selects_scales() {
     // dim's one small fragment estimates below the single threshold; t's
