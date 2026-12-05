@@ -737,7 +737,7 @@ impl AppliedKeyCache {
                                 let family = db
                                     .cf_handle("default")
                                     .context("applied-key default column family absent")?;
-                                let lookups = db.batched_multi_get_cf(family, &encoded, false);
+                                let lookups = db.batched_multi_get_cf(&family, &encoded, false);
                                 let mut hit = Vec::new();
                                 for (&i, value) in chunk.iter().zip(lookups) {
                                     if value?.is_some() {
