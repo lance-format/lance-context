@@ -353,6 +353,12 @@ impl Publisher {
         // An empty-source maintenance completion changes neither the source
         // checkpoint nor the in-memory result snapshot or active source window.
         self.catalog.finish_pending().await?;
+        if self.options.compaction_recovery_only {
+            // The retained transaction is durable; subsequent data/index plans
+            // must never start another small-file rewrite.
+            self.options.compaction = None;
+            self.catalog.disable_compaction();
+        }
         self.maintenance_deferred_for_pressure = false;
         Ok(true)
     }
