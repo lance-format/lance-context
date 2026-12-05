@@ -33,8 +33,8 @@ use lance_context_query::scales::{
     FaultInjector, FaultRates, ScalesConfig, SeededFaults, LATE_WRITE_GRACE,
 };
 use lance_context_query::service::{
-    Backend, ExecutionMode, PoolSetup, QueryInfo, QueryRuntime, QueryService, QueryState,
-    ServiceConfig, StreamingConfig, SubmitRequest,
+    new_instance_id, Backend, ExecutionMode, PoolSetup, QueryId, QueryInfo, QueryRuntime,
+    QueryService, QueryState, ServiceConfig, StreamingConfig, SubmitRequest,
 };
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
@@ -1270,13 +1270,20 @@ fn scales_config(dir: &std::path::Path) -> ScalesConfig {
 /// `dir` (a query removes them in the background when it ends, and what
 /// attempts it stopped waiting for wrote late after [`LATE_WRITE_GRACE`]).
 async fn wait_until_removed(dir: &std::path::Path) {
+    wait_until_left(dir, &[]).await;
+}
+
+/// Wait until `dir` holds the intermediate outputs of the queries in
+/// `expected` (sorted) and no others.
+async fn wait_until_left(dir: &std::path::Path, expected: &[String]) {
     let start = Instant::now();
     loop {
-        let left: Vec<_> = std::fs::read_dir(dir)
+        let mut left: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
-        if left.is_empty() {
+        left.sort();
+        if left == expected {
             return;
         }
         assert!(
@@ -1659,6 +1666,44 @@ async fn cancelled_staged_queries_release_their_tasks_and_outputs() {
     assert_eq!(cancelled.state, QueryState::Cancelled);
     pool.wait_until_idle().await;
     wait_until_removed(intermediate.path()).await;
+}
+
+/// A node that starts removes at once the intermediate outputs its earlier
+/// processes left (their queries ended with them), and leaves those of
+/// other nodes until they are older than the retention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_starts_removes_what_its_earlier_processes_left() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let earlier = [
+        QueryId::new("node-0", &new_instance_id()).to_string(),
+        QueryId::new("node-1", &new_instance_id()).to_string(),
+    ];
+    // A node outside the pool, and a name that is no query id.
+    let mut kept = vec![
+        QueryId::new("node-9", &new_instance_id()).to_string(),
+        "not-a-query".to_string(),
+    ];
+    kept.sort();
+    for query in earlier.iter().chain(&kept) {
+        let attempt = intermediate.path().join(query).join("s1/t0/a0");
+        std::fs::create_dir_all(&attempt).unwrap();
+        std::fs::write(attempt.join("p0.arrow"), b"left behind").unwrap();
+    }
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    wait_until_left(intermediate.path(), &kept).await;
+
+    // Staged queries run beside what is kept, and remove their own outputs.
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    let (info, _) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_ran_staged(&info);
+    pool.wait_until_idle().await;
+    wait_until_left(intermediate.path(), &kept).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

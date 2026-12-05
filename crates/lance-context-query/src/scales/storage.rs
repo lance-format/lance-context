@@ -14,9 +14,10 @@
 //! commits exactly one attempt per task, and consumers only read the objects
 //! of committed attempts. When committed outputs are lost and their tasks
 //! run again, the stage commits its next generation, which names the new
-//! attempts. A query's prefix is removed when the query ends;
-//! prefixes left by owners that died are removed by [`ScalesStorage::sweep`]
-//! once they are older than the retention.
+//! attempts. A query's prefix is removed when the query ends. Prefixes
+//! that owners which stopped left behind are removed by
+//! [`ScalesStorage::sweep`]: by the owner's node when it starts again, or by
+//! any member once they are older than the retention.
 //!
 //! Objects are written as they are produced (multipart uploads), in chunks
 //! of about [`WRITE_CHUNK_BYTES`], and read back in ranges of at most
@@ -455,13 +456,13 @@ impl ScalesStorage {
         }
     }
 
-    /// Remove the prefixes of queries whose newest object is older than
-    /// `retention`, except those of `active` queries. Returns the queries
-    /// removed.
+    /// Remove the prefixes of queries as `rule` says: at once, once their
+    /// newest object is older than `retention`, or not at all. Returns the
+    /// queries removed.
     pub async fn sweep(
         &self,
         retention: Duration,
-        active: &(dyn Fn(&str) -> bool + Sync),
+        rule: &(dyn Fn(&str) -> Sweep + Sync),
     ) -> Result<Vec<String>, QueryError> {
         let listing = self
             .store
@@ -479,32 +480,48 @@ impl ScalesStorage {
             let Some(query) = prefix.filename().map(str::to_string) else {
                 continue;
             };
-            if active(&query) {
-                continue;
-            }
-            let newest = self
-                .store
-                .list(Some(prefix.clone()))
-                .try_fold(None::<SystemTime>, |newest, meta| async move {
-                    let modified: SystemTime = meta.last_modified.into();
-                    Ok(Some(newest.map_or(modified, |newest| newest.max(modified))))
-                })
-                .await
-                .map_err(|error| {
-                    QueryError::new(
-                        ErrorCode::IntermediateUnavailable,
-                        format!("cannot list intermediate objects under {prefix}: {error}"),
-                    )
-                })?;
-            let expired = newest
-                .is_none_or(|newest| now.duration_since(newest).is_ok_and(|age| age >= retention));
-            if expired {
+            let remove = match rule(&query) {
+                Sweep::Keep => false,
+                Sweep::Remove => true,
+                Sweep::Expire => {
+                    let newest = self
+                        .store
+                        .list(Some(prefix.clone()))
+                        .try_fold(None::<SystemTime>, |newest, meta| async move {
+                            let modified: SystemTime = meta.last_modified.into();
+                            Ok(Some(newest.map_or(modified, |newest| newest.max(modified))))
+                        })
+                        .await
+                        .map_err(|error| {
+                            QueryError::new(
+                                ErrorCode::IntermediateUnavailable,
+                                format!("cannot list intermediate objects under {prefix}: {error}"),
+                            )
+                        })?;
+                    newest.is_none_or(|newest| {
+                        now.duration_since(newest).is_ok_and(|age| age >= retention)
+                    })
+                }
+            };
+            if remove {
                 self.remove_prefix(prefix).await?;
                 removed.push(query);
             }
         }
         Ok(removed)
     }
+}
+
+/// What [`ScalesStorage::sweep`] does with the objects of one query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sweep {
+    /// Keep them: the query runs.
+    Keep,
+    /// Remove them once the newest is older than the retention, which
+    /// exceeds every query's deadline: the query may run elsewhere.
+    Expire,
+    /// Remove them now: the query ended.
+    Remove,
 }
 
 /// Decode an Arrow IPC stream from its bytes, as they arrive.
@@ -829,19 +846,64 @@ mod tests {
         }
         storage.remove_query("done").await.unwrap();
         let removed = storage
-            .sweep(Duration::from_secs(3600), &|_| false)
+            .sweep(Duration::from_secs(3600), &|_| Sweep::Expire)
             .await
             .unwrap();
         assert!(removed.is_empty(), "nothing is an hour old: {removed:?}");
-        let removed = storage
-            .sweep(Duration::ZERO, &|query| query == "running")
-            .await
-            .unwrap();
+        let running = |query: &str| {
+            if query == "running" {
+                Sweep::Keep
+            } else {
+                Sweep::Expire
+            }
+        };
+        let removed = storage.sweep(Duration::ZERO, &running).await.unwrap();
         assert_eq!(removed, ["old"]);
         let left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(left, ["running"]);
+    }
+
+    #[tokio::test]
+    async fn ended_queries_are_removed_whatever_their_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = storage(dir.path()).await;
+        for query in ["ended", "elsewhere", "running"] {
+            let id = AttemptId {
+                query: query.into(),
+                stage: 1,
+                task: 0,
+                attempt: 0,
+            };
+            let path = storage.partition_path(&id, 0);
+            storage
+                .write_partition(
+                    &path,
+                    schema(),
+                    stream(vec![batch(0, 1)]),
+                    ObjectCompression::Lz4,
+                )
+                .await
+                .unwrap();
+        }
+        let rule = |query: &str| match query {
+            "ended" => Sweep::Remove,
+            "running" => Sweep::Keep,
+            _ => Sweep::Expire,
+        };
+        // Nothing is an hour old, but the ended query goes.
+        let removed = storage
+            .sweep(Duration::from_secs(3600), &rule)
+            .await
+            .unwrap();
+        assert_eq!(removed, ["ended"]);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["elsewhere", "running"]);
     }
 }

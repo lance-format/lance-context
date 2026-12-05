@@ -57,7 +57,7 @@ use crate::codec::LanceQueryCodec;
 use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{MemberStatus, NodePool};
-use crate::scales::{ScalesConfig, ScalesRuntime};
+use crate::scales::{ScalesConfig, ScalesRuntime, Sweep};
 use crate::sql::StatementKind;
 use crate::telemetry;
 use crate::worker::{NodeWorker, WorkerConfig, WorkerStats};
@@ -913,37 +913,55 @@ fn start_distribution(
     })
 }
 
-/// Remove the intermediate outputs staged queries left behind (when their
-/// owner stopped before cleaning up), once they are older than the
-/// retention, which exceeds every query's deadline. Every member sweeps the
-/// shared storage; a query this node still runs is never swept.
+/// Remove the intermediate outputs staged queries left behind when their
+/// owner stopped before removing them. A query ends with its owner's
+/// process, so a node that starts removes at once what its earlier processes
+/// left (until its first sweep succeeds). Every member removes the rest once
+/// it is older than the retention, which exceeds every query's deadline. A
+/// query this node still runs is never swept.
 async fn sweep_intermediate(inner: Weak<Inner>, runtime: Arc<ScalesRuntime>, config: ScalesConfig) {
     let every = (config.retention / 4).clamp(Duration::from_secs(60), Duration::from_secs(3600));
     let mut interval = tokio::time::interval(every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut starting = true;
     loop {
         interval.tick().await;
-        let live: HashSet<String> = match inner.upgrade() {
+        let (live, node, instance): (HashSet<String>, String, String) = match inner.upgrade() {
             None => return,
-            Some(inner) => inner
-                .registry()
-                .live
-                .values()
-                .map(|handle| handle.meta.id.to_string())
-                .collect(),
+            Some(inner) => (
+                inner
+                    .registry()
+                    .live
+                    .values()
+                    .map(|handle| handle.meta.id.to_string())
+                    .collect(),
+                inner.config.node_id.clone(),
+                inner.instance.clone(),
+            ),
+        };
+        let rule = |query: &str| {
+            if live.contains(query) {
+                return Sweep::Keep;
+            }
+            match QueryId::parse(query) {
+                // A query of an earlier process of this node.
+                Ok(id) if starting && id.node() == node && id.instance() != instance => {
+                    Sweep::Remove
+                }
+                _ => Sweep::Expire,
+            }
         };
         let swept = match runtime.storage(&config.storage_uri).await {
-            Ok(storage) => {
-                storage
-                    .sweep(config.retention, &|query| live.contains(query))
-                    .await
-            }
+            Ok(storage) => storage.sweep(config.retention, &rule).await,
             Err(error) => Err(error),
         };
+        if swept.is_ok() {
+            starting = false;
+        }
         match swept {
             Ok(removed) if !removed.is_empty() => tracing::info!(
                 queries = removed.len(),
-                "removed expired intermediate outputs of staged queries"
+                "removed the intermediate outputs staged queries left behind"
             ),
             Ok(_) => {}
             Err(error) => tracing::warn!(

@@ -47,8 +47,9 @@
 //! [`LATE_WRITE_GRACE`]: attempts the query stopped waiting for (cancelled,
 //! or running when another task failed the query) can still create objects
 //! or, on a local file system, directories until their workers see the
-//! cancellation. Whatever is left after that, members sweep once it is
-//! older than the retention.
+//! cancellation. Whatever is left after that, or when the owner stopped
+//! first, is swept: by the owner's node when it starts again, or by every
+//! member once it is older than the retention.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
