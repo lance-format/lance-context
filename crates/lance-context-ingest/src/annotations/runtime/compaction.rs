@@ -142,13 +142,25 @@ impl Publisher {
                 view.progress.minimum_read_version,
             )
             .await?;
-            let Some(descriptors) = self
+            let finished = self
                 .index_preparation
                 .take()
                 .unwrap()
                 .finish(&current)
-                .await?
-            else {
+                .await;
+            let finished = match finished {
+                Err(error) if preparation_backpressure(error.as_ref()) => {
+                    // This native job has no publication plan or selected
+                    // descriptors. Its failed workspace has unwound; keep
+                    // data publication and sibling owners running. Uncovered
+                    // fragments remain eligible for a later index attempt.
+                    self.maintenance_deferred_for_pressure = false;
+                    eprintln!("background index preparation backpressure; continuing publication");
+                    return Ok(false);
+                }
+                result => result?,
+            };
+            let Some(descriptors) = finished else {
                 // Every status fragment changed while the job was preparing.
                 // Its unselected files may be collected; leave the latest
                 // uncovered fragments eligible for the next maintenance turn.
