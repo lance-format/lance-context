@@ -721,15 +721,23 @@ impl AppliedKeyCache {
         if let Some(db) = &self.disk {
             let missing: Vec<usize> = (0..keys.len()).filter(|&i| !found[i]).collect();
             if !missing.is_empty() {
-                // Probe RocksDB in parallel chunks: one multi_get per chunk
+                // Probe RocksDB in parallel chunks: one batched MultiGet per chunk
                 // on scoped threads, so a large miss set uses several cores
-                // and PVC queue depth instead of one serial batch.
+                // and PVC queue depth instead of one serial batch. The batched
+                // API groups block-table reads; false keeps arbitrary input order.
                 let hits: Vec<Result<Vec<usize>>> = std::thread::scope(|scope| {
                     missing
                         .chunks(DISK_PROBE_CHUNK)
                         .map(|chunk| {
                             scope.spawn(move || -> Result<Vec<usize>> {
-                                let lookups = db.multi_get(chunk.iter().map(|&i| keys[i].to_be_bytes()));
+                                let encoded: Vec<_> = chunk
+                                    .iter()
+                                    .map(|&i| keys[i].to_be_bytes())
+                                    .collect();
+                                let family = db
+                                    .cf_handle("default")
+                                    .context("applied-key default column family absent")?;
+                                let lookups = db.batched_multi_get_cf(family, &encoded, false);
                                 let mut hit = Vec::new();
                                 for (&i, value) in chunk.iter().zip(lookups) {
                                     if value?.is_some() {
