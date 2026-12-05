@@ -376,8 +376,8 @@ mod tests {
         maintain_test_indexes(&mut store, KeyIndexType::Btree, prepared)
             .await
             .unwrap();
-        // With no remapping, a segment merge retains its source version. A
-        // full rebuild would stamp before_extension, despite returning the same rows.
+        // Consolidated BTree pages describe the preparation snapshot. Actual
+        // reuse (rather than a full scan) is checked by native_btree_reuse.
         for index in store
             .dataset()
             .load_indices()
@@ -391,9 +391,9 @@ mod tests {
                     .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
             })
         {
-            assert!(
-                index.dataset_version < before_extension,
-                "reuse existing sorted BTree segments"
+            assert_eq!(
+                index.dataset_version, before_extension,
+                "merged BTree coverage must name its preparation snapshot"
             );
         }
         assert!(!index_work(&store, KeyIndexType::Btree)
@@ -483,9 +483,9 @@ mod tests {
             );
         }
 
-        // Native incremental optimization retains its source build version.
-        // Cleanup must keep the history it still needs, without changing
-        // indexed reads through the current or retained pre-update snapshot.
+        // A no-op keeps the mapping needed by the old pages. The next actual
+        // merge materializes it, so cleanup can trim it while retained
+        // snapshots still read through their own history.
         for value in 4..7 {
             let retained = store.dataset().clone();
             assert!(!retained
@@ -511,16 +511,13 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                !store
+                store
                     .dataset()
                     .frag_reuse_index()
                     .await
                     .unwrap()
-                    .unwrap()
-                    .details
-                    .versions
-                    .is_empty(),
-                "native reuse must retain history required by its source build version"
+                    .is_none_or(|fri| fri.details.versions.is_empty()),
+                "merged BTree pages no longer need the old remapping history"
             );
             assert!(
                 !index_work(&store, KeyIndexType::Btree)
