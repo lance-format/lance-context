@@ -18,12 +18,14 @@ use super::metrics::Metrics;
 enum Entry {
     Ram {
         seq: u64,
+        stamp: Option<super::CommitStamp>,
         batch: RecordBatch,
         bytes: usize,
         _charge: Box<dyn Reservation>,
     },
     Spilled {
         seq: u64,
+        stamp: Option<super::CommitStamp>,
         path: PathBuf,
         rows: usize,
         bytes: usize,
@@ -95,6 +97,7 @@ pub(super) struct Pulled {
     pub rows: usize,
     /// Lowest admission sequence in this record; pass it to `done`.
     pub min_seq: u64,
+    pub stamps: Vec<super::CommitStamp>,
 }
 
 impl Buffer {
@@ -136,7 +139,16 @@ impl Buffer {
         self.state.lock().unwrap().queues.contains_key(&bucket)
     }
 
-    pub async fn push(&self, bucket: u32, batch: RecordBatch) -> Result<()> {
+    pub fn commit_stamp(&self) -> Result<Option<super::CommitStamp>> {
+        // Receipt backing, Arc header and the handles in the outstanding map and buffer.
+        let bytes = std::mem::size_of::<super::CommitObservation>() + 6 * std::mem::size_of::<usize>();
+        Ok(self.memory.try_reserve(bytes)?.map(|mut charge| {
+            charge.set_backed_bytes(bytes);
+            Arc::new(super::CommitObservation { time: Default::default(), _charge: charge })
+        }))
+    }
+
+    pub async fn push_tracked(&self, bucket: u32, batch: RecordBatch, stamp: Option<super::CommitStamp>) -> Result<()> {
         let bytes = batch.get_array_memory_size();
         let rows = batch.num_rows();
         loop {
@@ -159,6 +171,7 @@ impl Buffer {
                             .context("unregistered shard")?
                             .push_back(Entry::Ram {
                                 seq,
+                                stamp,
                                 batch,
                                 bytes,
                                 _charge: charge,
@@ -201,6 +214,7 @@ impl Buffer {
                     .context("unregistered shard")?
                     .push_back(Entry::Spilled {
                         seq,
+                        stamp,
                         path,
                         rows,
                         bytes,
@@ -292,23 +306,26 @@ impl Buffer {
             let mut batches = Vec::with_capacity(taken.len());
             let mut rows = 0;
             let mut error = None;
+            let mut stamps = Vec::new();
             for entry in taken {
                 rows += entry.rows();
                 match entry {
                     Entry::Ram {
                         batch,
                         bytes,
-                        _charge,
+                        _charge, stamp,
                         ..
                     } => {
+                        stamps.extend(stamp);
                         // The lane slot now covers these bytes.
                         self.state.lock().unwrap().ram_bytes -= bytes;
                         drop(_charge);
                         batches.push(batch);
                     }
                     Entry::Spilled {
-                        path, file_bytes, ..
+                        path, file_bytes, stamp, ..
                     } => {
+                        stamps.extend(stamp);
                         let read = if error.is_none() {
                             Some(read_spill(path.clone()).await)
                         } else {
@@ -338,6 +355,7 @@ impl Buffer {
                 batches,
                 rows,
                 min_seq,
+                stamps,
             }));
         }
     }

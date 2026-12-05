@@ -69,6 +69,7 @@ pub(super) async fn run(
                 return;
             }
         };
+        let all_rows_encoded = parts.iter().map(|part| part.1).sum::<usize>() == pulled.rows;
         let (shared2, slot2) = (shared.clone(), slot.clone());
         inflight = Some(tokio::spawn(async move {
             let mut result = Ok(());
@@ -82,6 +83,12 @@ pub(super) async fn run(
             // never delays the fence's view of this record.
             match result {
                 Ok(()) => {
+                    let committed_at = Instant::now();
+                    if all_rows_encoded {
+                        for stamp in pulled.stamps {
+                            let _ = stamp.time.set(committed_at);
+                        }
+                    }
                     shared2.buffer.done(min_seq);
                     true
                 }
