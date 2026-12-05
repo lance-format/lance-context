@@ -21,7 +21,8 @@ use crate::catalog::{
 use crate::error::QueryError;
 use crate::resources::{query_runtime_env, QueryMemoryPool};
 use crate::source::{
-    DatasetOpener, LanceScanExec, NullEqualJoinFilters, RuntimeFilterOptions, ScanConfig,
+    DatasetOpener, LanceScanExec, NullEqualJoinFilters, RuntimeFilterCarry, RuntimeFilterOptions,
+    ScanConfig,
 };
 use crate::sql::{parse_read_only, QueryParams, StatementKind, ValidatedStatement};
 
@@ -434,7 +435,8 @@ impl QueryEngine {
         // Joins and top-k sorts make runtime filters only for scans that take
         // them: Lance scans do in sessions that ask, which run
         // `NullEqualJoinFilters` to take those of joins that need NULL keys
-        // back off. Those of `min`/`max` aggregations stay off: in DataFusion
+        // back off, and `RuntimeFilterCarry` to tell the scans what the rows
+        // their filters remove would cost before reaching the joins. Those of `min`/`max` aggregations stay off: in DataFusion
         // 54 a partition whose accumulator has no value yet (it saw no rows,
         // or only nulls) resets the shared `min` bound to null, and the
         // filter then leaves that aggregate out, dropping rows that change
@@ -457,7 +459,8 @@ impl QueryEngine {
             .with_runtime_env(runtime)
             .with_catalog_list(Arc::new(catalogs))
             .with_default_features()
-            .with_physical_optimizer_rule(Arc::new(NullEqualJoinFilters));
+            .with_physical_optimizer_rule(Arc::new(NullEqualJoinFilters))
+            .with_physical_optimizer_rule(Arc::new(RuntimeFilterCarry));
         if self.config.cost_based_joins {
             builder = builder.with_statistics_registry(crate::cost::statistics_registry());
         }

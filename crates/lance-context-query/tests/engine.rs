@@ -1025,6 +1025,8 @@ async fn joins_filter_the_scans_of_their_probe_side_at_runtime() {
             .indent(true)
             .to_string();
         assert!(plan.contains("runtime_filters=["), "{plan}");
+        // The planner told the scan what its filter saves a row.
+        assert!(plan.contains("runtime_filter_carry_ns=["), "{plan}");
     }
 }
 

@@ -67,6 +67,11 @@ tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
+# The CPU time of a thread evaluating runtime filters; already in the build
+# through tempfile.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [dev-dependencies]
 arrow-select = "58"
 lance-index = "14.0.3"
