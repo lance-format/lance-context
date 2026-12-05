@@ -1954,6 +1954,7 @@ class AsyncContext:
         retired_at: datetime | str | None = None,
         retired_reason: str | None = None,
         *,
+        state_metadata: Mapping[str, Any] | None = None,
         key: str = "external_id",
     ) -> dict[str, Any]:
         loop = asyncio.get_running_loop()
@@ -1970,6 +1971,7 @@ class AsyncContext:
                 tenant=tenant,
                 source=source,
                 external_id=external_id,
+                state_metadata=state_metadata,
                 metadata=metadata,
                 relationships=relationships,
                 expires_at=expires_at,
@@ -2254,6 +2256,7 @@ class RemoteContext:
         bot_id: str | None = None,
         session_id: str | None = None,
         external_id: str | None = None,
+        state_metadata: Mapping[str, Any] | None = None,
         metadata: Any = None,
         expires_at: datetime | str | None = None,
         retention_policy: str | None = None,
@@ -2267,6 +2270,7 @@ class RemoteContext:
         """Upsert a record by external_id."""
         payload, data_type = _normalize_content(content, content_type)
         emb = _coerce_vector(embedding) if embedding is not None else None
+        sm = _normalize_state_metadata(state_metadata)
         meta_json = _json_dumps(metadata, "metadata")
         rel_list = list(relationships) if relationships else None
         rel_json = _json_dumps(rel_list, "relationships")
@@ -2283,6 +2287,7 @@ class RemoteContext:
                 bot_id=bot_id,
                 session_id=session_id,
                 external_id=external_id,
+                state_metadata=sm,
                 metadata_json=meta_json,
                 expires_at=exp,
                 retention_policy=retention_policy,
