@@ -38,8 +38,7 @@ impl ManifestObject {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
                 && !name.contains("..")
-                && self.bytes > 0
-                && self.bytes <= 64 * 1024 * 1024,
+                && self.bytes > 0,
             "invalid manifest path or size"
         );
         let number = if self.v2_names {
