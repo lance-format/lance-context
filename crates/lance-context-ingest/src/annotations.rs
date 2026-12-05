@@ -142,6 +142,8 @@ pub struct Service {
     apply_budget: Arc<MergeMemoryBudget>,
     lookup_budget: Option<Arc<MergeMemoryBudget>>,
     body_lookup_parallelism: Option<crate::turn_ingestion::TurnLookupParallelism>,
+    /// Skip the historical base scan; dedup only against staged/cached keys.
+    skip_history_lookup: bool,
 }
 
 struct Pending {
@@ -584,6 +586,7 @@ impl Service {
             apply_budget,
             lookup_budget,
             body_lookup_parallelism: None,
+            skip_history_lookup: false,
             shared: Arc::new(Shared {
                 #[cfg(feature = "http")]
                 owner_fence: tokio::sync::Mutex::new(None),
