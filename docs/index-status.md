@@ -49,6 +49,21 @@ Coverage applies only to that base version. Pending WAL and subsequent appends
 are outside this snapshot. Neither a large gap between index and base versions
 nor the existence of an index proves that queries are fully covered.
 
+`snapshot.fragment_reuse_history` distinguishes an absent system-index entry,
+an empty history left by cleanup, retained history, and unknown history. Its
+`state` is `absent`, `empty`, `retained`, or `unknown`; `metadata_present` reports
+the entry's presence independently. `retained_steps` counts inline legacy
+compaction versions plus tagged transitions. External, missing, malformed,
+unsupported or oversized details return `null` with an `unknown_reason`;
+external details and row-address maps are never loaded. Inline decoding is
+limited to 256 KiB.
+
+An absent or known-empty history does not obscure otherwise known coverage.
+`fragment_reuse_translation_required` stays conservatively true for retained or
+unknown history. This does not prove that every index needs translation, that a
+query scans compacted data, or that remapping caused its latency. Logical full
+coverage and removal of read-side remapping are separate conditions.
+
 ## Maintenance
 
 `maintenance` reads exact per-target keys and bounded queue pages in one
