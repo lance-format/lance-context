@@ -92,6 +92,9 @@ pub struct Options {
     /// Compact small published fragments between appends or after the WAL scan catches up.
     /// All table publishers must support compaction before enabling this.
     pub compaction: Option<SmallFileCompaction>,
+    /// Streaming annotation owners only: finish maintenance retained at acquisition,
+    /// then disable small-file compaction before selecting any new plan.
+    pub compaction_recovery_only: bool,
     /// Build bounded native rollout_id index segments between append publications.
     /// All catalog voters and table publishers must support index maintenance.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,6 +135,7 @@ impl Default for Options {
             scan_pages_per_group: 4,
             retained_manifest_versions: 64,
             compaction: None,
+            compaction_recovery_only: false,
             session_index: None,
             turn_id_index: None,
             status_index: None,
@@ -263,6 +267,10 @@ pub struct Publisher {
 }
 
 impl Publisher {
+    pub(crate) fn disable_compaction(&mut self) {
+        self.options.compaction = None;
+    }
+
     pub async fn acquire(
         ingress: Ingress,
         storage: Storage,

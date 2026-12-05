@@ -581,6 +581,18 @@ impl Runtime {
             publisher.service = service.clone();
             view = publisher.catalog.state().await?;
         }
+        // Only a maintenance plan acquired from the predecessor may use the old
+        // limits. Prepared work above reuses its durable descriptors unchanged.
+        if c.publication.compaction_recovery_only
+            && !view
+                .progress
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.plan.is_maintenance())
+        {
+            publisher.options.compaction = None;
+            publisher.catalog.disable_compaction();
+        }
         if c.publication.turn_id_index.is_some() || c.publication.status_index.is_some() {
             // Before the first advance, minimum_read_version is still the
             // protocol floor (1). Bootstrap can select a later native version.
