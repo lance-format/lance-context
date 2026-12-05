@@ -27,12 +27,14 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use arrow_buffer::Buffer;
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_ipc::reader::StreamDecoder;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_ipc::CompressionType;
+use datafusion::arrow::array::{make_array, ArrayData};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -524,6 +526,7 @@ where
             loop {
                 if !buffer.is_empty() {
                     if let Some(batch) = decoder.decode(&mut buffer)? {
+                        let batch = own_buffers(batch)?;
                         return Ok(Some((batch, (chunks, decoder, buffer, ended))));
                     }
                     continue;
@@ -539,6 +542,84 @@ where
             }
         },
     )
+}
+
+/// `batch`, with buffers that hold only its own bytes.
+///
+/// The IPC decoder returns a buffer stored without compression (every one
+/// with `none`, and with lz4 those it would not shrink) as a slice of the
+/// chunk the object was read in. Memory accounting charges a batch for the
+/// whole allocation behind each of its buffers, so such a batch was charged
+/// the whole chunk, up to [`READ_CHUNK_BYTES`] for a batch of a few
+/// kilobytes, and operators that keep their input, like the build side of a
+/// hash join, ran out of memory they did not use; the slice also kept the
+/// chunk alive. Each buffer in an allocation of more than twice the batch's
+/// bytes is copied; buffers the decoder decompressed have allocations of
+/// their own and stay as they are.
+fn own_buffers(batch: RecordBatch) -> Result<RecordBatch, ArrowError> {
+    let data: Vec<ArrayData> = batch.columns().iter().map(|c| c.to_data()).collect();
+    let limit = data.iter().map(data_bytes).sum::<usize>().saturating_mul(2);
+    if !data.iter().any(|data| borrows(data, limit)) {
+        return Ok(batch);
+    }
+    let columns = data
+        .into_iter()
+        .map(|data| Ok(make_array(owned(data, limit)?)))
+        .collect::<Result<Vec<_>, ArrowError>>()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(batch.schema(), columns, &options)
+}
+
+/// The bytes of the buffers of `data` and of its children.
+fn data_bytes(data: &ArrayData) -> usize {
+    data.buffers().iter().map(Buffer::len).sum::<usize>()
+        + data.nulls().map_or(0, |nulls| nulls.buffer().len())
+        + data.child_data().iter().map(data_bytes).sum::<usize>()
+}
+
+/// Whether a buffer of `data` or of its children lies in an allocation of
+/// more than `limit` bytes.
+fn borrows(data: &ArrayData, limit: usize) -> bool {
+    data.buffers()
+        .iter()
+        .any(|buffer| buffer.capacity() > limit)
+        || data
+            .nulls()
+            .is_some_and(|nulls| nulls.buffer().capacity() > limit)
+        || data.child_data().iter().any(|child| borrows(child, limit))
+}
+
+/// `data` with a copy of each buffer that lies in an allocation of more
+/// than `limit` bytes.
+fn owned(data: ArrayData, limit: usize) -> Result<ArrayData, ArrowError> {
+    if !borrows(&data, limit) {
+        return Ok(data);
+    }
+    let copy = |buffer: &Buffer| {
+        if buffer.capacity() > limit {
+            Buffer::from_slice_ref(buffer.as_slice())
+        } else {
+            buffer.clone()
+        }
+    };
+    let buffers = data.buffers().iter().map(copy).collect();
+    let nulls = data.nulls().map(|nulls| {
+        NullBuffer::new(BooleanBuffer::new(
+            copy(nulls.buffer()),
+            nulls.offset(),
+            nulls.len(),
+        ))
+    });
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| owned(child.clone(), limit))
+        .collect::<Result<Vec<_>, _>>()?;
+    data.into_builder()
+        .buffers(buffers)
+        .nulls(nulls)
+        .child_data(children)
+        .build()
 }
 
 /// A failed read of an intermediate object. When the object is missing or
@@ -568,6 +649,7 @@ fn write_failure(path: &Path, error: impl fmt::Display) -> DataFusionError {
 mod tests {
     use datafusion::arrow::array::{Int64Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::utils::memory::get_record_batch_memory_size;
     use datafusion::physical_plan::common::collect;
 
     use super::*;
@@ -615,6 +697,66 @@ mod tests {
             stage: 2,
             task,
             attempt,
+        }
+    }
+
+    /// Batches read back are charged for their own bytes, not for the
+    /// chunk they were read in (lz4 stores values it cannot shrink as they
+    /// are, and `none` stores every value so).
+    #[tokio::test]
+    async fn read_batches_are_charged_for_their_own_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let mut state = 42u64;
+        let mut random = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 11
+        };
+        let batches: Vec<RecordBatch> = (0..200)
+            .map(|_| {
+                let keys: Int64Array = (0..273)
+                    .map(|i| (i % 50 != 0).then(|| random() as i64))
+                    .collect();
+                let names: StringArray = (0..273)
+                    .map(|_| Some(format!("Customer#{:09}", random() % 15_000_000)))
+                    .collect();
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys), Arc::new(names)])
+                    .unwrap()
+            })
+            .collect();
+        for compression in [
+            ObjectCompression::Lz4,
+            ObjectCompression::Zstd,
+            ObjectCompression::None,
+        ] {
+            let storage = storage(dir.path()).await;
+            let path = storage.partition_path(&attempt(0, 0), 7);
+            let written = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter(batches.clone().into_iter().map(Ok)),
+            ));
+            let object = storage
+                .write_partition(&path, Arc::clone(&schema), written, compression)
+                .await
+                .unwrap();
+            assert!((object.bytes as usize) < READ_CHUNK_BYTES, "one chunk");
+            let read = collect(storage.read_partition(&object, Arc::clone(&schema)))
+                .await
+                .unwrap();
+            assert_eq!(read, batches, "{compression:?}");
+            for (read, written) in read.iter().zip(&batches) {
+                let charged = get_record_batch_memory_size(read);
+                let own = get_record_batch_memory_size(written);
+                assert!(
+                    charged <= 2 * own + 1024,
+                    "{compression:?}: a batch of {own} bytes was charged {charged}"
+                );
+            }
         }
     }
 
