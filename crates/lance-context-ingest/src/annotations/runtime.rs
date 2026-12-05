@@ -777,6 +777,28 @@ impl Publisher {
                 self.idle = true;
                 return Ok(());
             }
+            // One structured line per freeze so operators can see which
+            // threshold cut the publication window (fragment sizing).
+            {
+                let pressure = self.service.apply_backpressure();
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "operation": "annotation_publication_trigger",
+                        "source_bytes": source.bytes,
+                        "source_records": source.records,
+                        "min_source_bytes": self.options.min_source_bytes,
+                        "max_records": self.options.max_records,
+                        "bytes_reached": source.bytes >= self.options.min_source_bytes as u64,
+                        "records_reached": source.records >= self.options.max_records,
+                        "write_batch_full": self.service.write_batch_full(),
+                        "backpressure": pressure.map(|kind| format!("{kind:?}")),
+                        "waited_seconds": started.elapsed().as_secs_f64(),
+                        "max_batch_wait_seconds": self.options.max_batch_wait.as_secs_f64(),
+                        "retirement_demanded": self.service.retirement_demanded(),
+                    })
+                );
+            }
             // Clear before freezing: a later demand targets a later tail.
             self.service.clear_retirement_demand();
             self.catalog.retire_history(&view).await?;
