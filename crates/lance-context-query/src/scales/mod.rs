@@ -31,5 +31,5 @@ pub use exec::{
 pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
 pub use storage::{
     AttemptId, CommittedTask, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
-    READ_CHUNK_BYTES, WRITE_CHUNK_BYTES,
+    Sweep, READ_CHUNK_BYTES, WRITE_CHUNK_BYTES,
 };

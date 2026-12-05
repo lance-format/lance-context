@@ -182,11 +182,11 @@ coordinates its tasks across the ready members, and holds its results.
 | `SQL_ROUTING_UNCERTAINTY` | `expected` | Which end of an estimate's plausible range `auto` compares with the thresholds, the memory pool and the deadline: `expected`, `low` or `high`. |
 | `SQL_COST_PROFILE` | unset | A JSON file describing the reference node: `cores`, throughputs (`scan_bytes_per_second`, `operator_rows_per_second`, `spill_bytes_per_second`, `network_bytes_per_second`, `storage_bytes_per_second`, `output_bytes_per_second`), stage overheads (`streaming_stage_seconds`, `scales_stage_seconds`) and operator `weights`. Fields it leaves out keep their defaults. `lance-context-tpch calibrate` fits one to measured runs (see [Calibrating routing](sql-tpch.md#calibrating-routing)). |
 | `SQL_REFERENCE_SCAN_BYTES_PER_SECOND` / `SQL_REFERENCE_ROWS_PER_SECOND` | 1 GiB/s / 100 M rows/s | Throughputs of the reference node: stored bytes scanned, and rows probing a hash join (the unit of operator work). They override `SQL_COST_PROFILE`. |
-| `SQL_SCALES_STORAGE` | unset | Intermediate storage of staged (`scales`) execution: an object store URI (`s3://bucket/prefix`, ...) or a directory every member reads and writes, the same on every member, opened with the member's storage credentials from its environment. Unset: `scales` is unavailable on this node. |
+| `SQL_SCALES_STORAGE` | unset | Intermediate storage of staged (`scales`) execution: an object store URI (`s3://bucket/prefix`, ...) or a directory every member reads and writes, the same on every member and used by no other pool, opened with the member's storage credentials from its environment. Unset: `scales` is unavailable on this node. |
 | `SQL_SCALES_COMPRESSION` | `lz4` | Compression of intermediate outputs: `lz4`, `zstd` or `none`. |
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
 | `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member. |
-| `SQL_SCALES_RETENTION_SECONDS` | `86400` | Intermediate outputs a staged query left behind (its owner stopped before removing them) are removed once this old; must exceed `SQL_MAX_TIMEOUT_MS`. |
+| `SQL_SCALES_RETENTION_SECONDS` | `86400` | Intermediate outputs a staged query left behind (its owner stopped before removing them, and its node did not start again) are removed once this old; must exceed `SQL_MAX_TIMEOUT_MS`. |
 | `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed output is deleted) and `duplicate` (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
 A task can read anything the member's storage settings can open, so the worker
@@ -295,9 +295,13 @@ before it returned rows; an output lost after that fails the query with
 `SQL_SCALES_TASK_ATTEMPTS` like retries, and never extend the deadline.
 
 When the query ends, however it ends, its intermediate outputs are removed
-(and once more a few seconds later, for attempts that were still running),
-and every member removes those older than `SQL_SCALES_RETENTION_SECONDS`
-that a stopped owner left behind. Stages run to completion before the next
+(and once more a few seconds later, for attempts that were still running).
+A query does not outlive its owner's process: when an owner stops before
+removing them, its node removes them as soon as it starts again, and every
+member removes what is still left once it is older than
+`SQL_SCALES_RETENTION_SECONDS`. Since a node that starts removes what every
+earlier process with its node ID left, give each pool its own intermediate
+storage. Stages run to completion before the next
 starts, so a staged query is slower than a streaming one, in exchange for
 surviving the loss of a member, a failed task or lost intermediate outputs.
 `auto` selects `scales` only with `SQL_AUTO_SCALES` on.
