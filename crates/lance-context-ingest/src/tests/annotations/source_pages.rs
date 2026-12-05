@@ -44,7 +44,9 @@ async fn source_pages_preserve_apply_order_pressure_and_concurrent_publication()
     let stale_initial = stale.observation().await.0.applied;
     let producer = producer(&service, 1).await?;
     let mut indices = Vec::new();
-    for sequence in 1..=67 {
+    const PAGE_RECORDS: usize = 128;
+    let records = 2 * PAGE_RECORDS + 3;
+    for sequence in 1..=records as u64 {
         let status = format!("status-{sequence}");
         let input = request(
             &service,
@@ -52,7 +54,11 @@ async fn source_pages_preserve_apply_order_pressure_and_concurrent_publication()
             sequence,
             wire(
                 &limits,
-                &[if sequence == 33 { "missing" } else { "T" }],
+                &[if sequence == PAGE_RECORDS as u64 + 1 {
+                    "missing"
+                } else {
+                    "T"
+                }],
                 1,
                 Some(&status),
                 u8::from(sequence == 1),
@@ -125,11 +131,14 @@ async fn source_pages_preserve_apply_order_pressure_and_concurrent_publication()
     drop((stale_driver, stale));
 
     for (offset, index) in indices.iter().enumerate().skip(2) {
-        if offset == 32 {
+        if offset == PAGE_RECORDS {
             let held = budget.reserve(budget.limit()).await;
             driver.step_for_test().await?;
-            assert_eq!(service.observation().await.0.applied, indices[31]);
-            assert_eq!(completed(&service, "annotation_fetch"), 32);
+            assert_eq!(
+                service.observation().await.0.applied,
+                indices[PAGE_RECORDS - 1]
+            );
+            assert_eq!(completed(&service, "annotation_fetch"), PAGE_RECORDS as u64);
             assert_eq!(completed(&service, "annotation_observe"), 2);
             drop(held);
         }
@@ -141,17 +150,17 @@ async fn source_pages_preserve_apply_order_pressure_and_concurrent_publication()
         assert!((offset + 1..=(offset + 8).min(indices.len())).contains(&fetched));
         assert_eq!(
             completed(&service, "annotation_observe"),
-            offset as u64 / 32 + 1
+            (offset / PAGE_RECORDS + 1) as u64
         );
     }
     // The final page also contains publication control entries. Apply their
-    // boundary only after all 67 data records, including the rejected patch.
+    // boundary only after all data records, including the rejected patch.
     driver.step_for_test().await?;
     let value = service.get("T", Duration::from_secs(5)).await?.unwrap();
-    assert_eq!(value.status.as_deref(), Some("status-67"));
+    assert_eq!(value.status, Some(format!("status-{records}")));
     assert_eq!(value.score, Some(0.9));
     assert_eq!(service.observation().await.0.materialized, indices[0]);
-    assert_eq!(completed(&service, "annotation_fetch"), 67);
+    assert_eq!(completed(&service, "annotation_fetch"), records as u64);
     assert_eq!(completed(&service, "annotation_observe"), 3);
     assert_eq!(budget.reserved(), 0);
     drop(driver);
