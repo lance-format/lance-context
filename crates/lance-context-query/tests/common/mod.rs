@@ -186,6 +186,334 @@ pub const JOINS: &[&str] = &[
     "SELECT id FROM t FULL OUTER JOIN dim ON t.k = dim.k AND t.id < 5 WHERE dim.k IS NULL AND t.id < 40",
 ];
 
+/// How a query's rows are compared with the reference's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compare {
+    /// As multisets of rendered rows.
+    Multiset,
+    /// Row by row, in order.
+    Ordered,
+    /// As multisets, with floating-point cells equal within a relative
+    /// 1e-9: their last digits depend on the order rows were added in.
+    Approximate,
+}
+
+/// Queries over `t` and `dim` whose results depend on how rows cross stage
+/// boundaries: aggregates whose partial states differ from their results,
+/// joins, DISTINCT and set operations, windows, global order, LIMIT and
+/// OFFSET, over NULLs, duplicate and skewed keys, and empty inputs or
+/// partitions. Each query is compared as its `Compare` says.
+pub const CROSS_STAGE: &[(Compare, &str)] = &[
+    // Aggregates.
+    (
+        Compare::Multiset,
+        "SELECT k, avg(v), count(v), count(*) FROM t GROUP BY k",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k, sum(CAST(v AS DECIMAL(12, 2))), avg(CAST(v AS DECIMAL(12, 2))) FROM t GROUP BY k",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k, count(DISTINCT s), count(DISTINCT \"order\") FROM t GROUP BY k",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT count(DISTINCT k), count(DISTINCT s), count(*) FROM t",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT \"Mixed Case\", median(v), min(s), max(s), bool_or(k IS NULL) FROM t GROUP BY \"Mixed Case\"",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k, array_agg(id ORDER BY id), string_agg(s, ',' ORDER BY id DESC) FROM t WHERE id < 400 GROUP BY k",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT \"order\", count(*) FILTER (WHERE v > 300), sum(v) FILTER (WHERE k IS NULL) FROM t GROUP BY \"order\"",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k % 3, \"order\", count(*), sum(v) FROM t GROUP BY CUBE (k % 3, \"order\")",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k FROM t GROUP BY k HAVING sum(v) > 9000 AND count(DISTINCT s) > 10",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id FROM t WHERE v > (SELECT avg(v) FROM t b WHERE b.k = t.k)",
+    ),
+    // Skew: one group holds nine rows in ten.
+    (
+        Compare::Multiset,
+        "SELECT CASE WHEN id % 10 = 0 THEN id ELSE -1 END AS g, count(*), sum(v) FROM t GROUP BY 1",
+    ),
+    // Empty inputs, and inputs empty in all but a few partitions.
+    (
+        Compare::Multiset,
+        "SELECT k, count(*) FROM t WHERE id < 0 GROUP BY k",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT min(id), max(id), count(*), sum(v) FROM t WHERE id >= 1480",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k, count(*), max(v) FROM t WHERE id >= 1450 GROUP BY k",
+    ),
+    // DISTINCT and set operations.
+    (Compare::Multiset, "SELECT DISTINCT s FROM t"),
+    (
+        Compare::Multiset,
+        "SELECT DISTINCT k, \"order\" FROM t WHERE id < 700",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT count(*) FROM (SELECT DISTINCT k, s FROM t)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k, count(*) FROM (SELECT k FROM t WHERE id < 500 UNION ALL SELECT k FROM dim) GROUP BY k",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k FROM t WHERE id < 300 INTERSECT ALL SELECT k FROM t WHERE id > 1200",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k FROM t EXCEPT ALL SELECT k FROM dim",
+    ),
+    // Joins: duplicate, skewed and NULL keys; outer, semi and anti joins.
+    (
+        Compare::Multiset,
+        "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k WHERE a.id < 150 AND b.id < 150",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT count(*), sum(a.v) FROM t a JOIN t b ON a.\"order\" = b.\"order\" WHERE a.id < 300",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT count(*) FROM t a JOIN t b ON a.k IS NOT DISTINCT FROM b.k WHERE a.id < 100",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT t.id, dim.k, dim.label FROM dim RIGHT JOIN t ON t.k = dim.k AND dim.weight > 5 WHERE t.id < 200",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT a.k, b.k FROM (SELECT DISTINCT k FROM t WHERE id < 500) a FULL JOIN (SELECT k FROM dim WHERE k % 2 = 0) b ON a.k = b.k",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT t.id, d2.label FROM t LEFT JOIN dim d1 ON t.k = d1.k LEFT JOIN dim d2 ON d1.k + 1 = d2.k WHERE t.id < 400",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT t.id, dim.label FROM t JOIN dim ON t.k = dim.k AND t.v < dim.weight * 40",
+    ),
+    // `NOT IN` over a subquery with a NULL is never true.
+    (
+        Compare::Multiset,
+        "SELECT id FROM t WHERE k NOT IN (SELECT k FROM t WHERE id BETWEEN 10 AND 20)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id FROM t WHERE k NOT IN (SELECT k FROM t WHERE id BETWEEN 1 AND 6)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT dim.k, dim.label FROM dim WHERE dim.k IN (SELECT k FROM t WHERE v > 700)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM dim WHERE dim.k = t.k AND dim.weight IS NULL)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id FROM t WHERE k IN (SELECT k FROM dim WHERE weight > 10) OR v < 20",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT t.id, dim.k FROM t CROSS JOIN dim WHERE t.id < 30 AND dim.k < 3",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT t.id, x.name FROM t JOIN (VALUES (1, 'one'), (2, 'two'), (NULL, 'none')) AS x(k, name) ON t.k = x.k",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT t.id FROM t JOIN dim ON t.k = dim.k WHERE dim.k > 100",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT t.id, x.k FROM t LEFT JOIN (SELECT k FROM dim WHERE k > 100) x ON t.k = x.k WHERE t.id < 50",
+    ),
+    // Windows: global and partitioned, ranks with ties, frames, offsets.
+    (
+        Compare::Multiset,
+        "SELECT id, rank() OVER (ORDER BY k NULLS FIRST), dense_rank() OVER (ORDER BY k NULLS FIRST) FROM t",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, sum(v) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, lag(v) OVER (PARTITION BY \"order\" ORDER BY id), lead(s, 2) OVER (PARTITION BY \"order\" ORDER BY id) FROM t",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, count(*) OVER (), sum(v) OVER (PARTITION BY \"Mixed Case\") FROM t",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, row_number() OVER (PARTITION BY k ORDER BY id), sum(v) OVER (PARTITION BY \"order\" ORDER BY id) FROM t",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k, n, rank() OVER (ORDER BY n DESC, k) FROM (SELECT k, count(*) AS n FROM t GROUP BY k)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, ntile(4) OVER (ORDER BY id), first_value(id) OVER (PARTITION BY k ORDER BY v DESC NULLS LAST, id), last_value(id) OVER (PARTITION BY k ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, k FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY v DESC NULLS LAST, id) AS r FROM t) WHERE r <= 2",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, row_number() OVER (ORDER BY id) FROM t WHERE id < 0",
+    ),
+    // LIMIT and OFFSET without an order over a join or an aggregation: only
+    // how many rows is fixed.
+    (
+        Compare::Multiset,
+        "SELECT count(*) FROM (SELECT t.id FROM t JOIN dim ON t.k = dim.k LIMIT 5 OFFSET 1000)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT count(*) FROM (SELECT k, count(*) FROM t GROUP BY k OFFSET 45)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT count(*) FROM (SELECT DISTINCT s FROM t LIMIT 1000)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT sum(v) FROM (SELECT v FROM t ORDER BY id DESC LIMIT 100)",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT x.id, dim.label FROM (SELECT id, k FROM t ORDER BY id LIMIT 40) x JOIN dim USING (k)",
+    ),
+    // Global order.
+    (Compare::Ordered, "SELECT * FROM t ORDER BY id"),
+    (
+        Compare::Ordered,
+        "SELECT id, k, s FROM t ORDER BY k NULLS FIRST, s DESC NULLS LAST, id",
+    ),
+    (
+        Compare::Ordered,
+        "SELECT id, v FROM t ORDER BY v NULLS FIRST, id OFFSET 1220",
+    ),
+    (
+        Compare::Ordered,
+        "SELECT id FROM t WHERE id >= 1480 ORDER BY id DESC",
+    ),
+    (
+        Compare::Ordered,
+        "SELECT dim.label, sum(t.v) AS total FROM t JOIN dim USING (k) GROUP BY dim.label ORDER BY total DESC, dim.label LIMIT 3",
+    ),
+    (
+        Compare::Ordered,
+        "SELECT s, count(*) FROM t GROUP BY s ORDER BY count(*) DESC, s NULLS FIRST LIMIT 5 OFFSET 2",
+    ),
+    (
+        Compare::Ordered,
+        "SELECT DISTINCT ON (k) k, id, v FROM t ORDER BY k NULLS FIRST, id DESC",
+    ),
+    (
+        Compare::Ordered,
+        "SELECT id, row_number() OVER (ORDER BY v DESC NULLS LAST, id) AS r FROM t ORDER BY r LIMIT 10",
+    ),
+    // Floating-point results.
+    (
+        Compare::Approximate,
+        "SELECT k, sum(v * 0.1), avg(v * 0.3) FROM t GROUP BY k",
+    ),
+    (
+        Compare::Approximate,
+        "SELECT \"order\", stddev(v), var_pop(v), corr(v, CAST(id AS DOUBLE)) FROM t GROUP BY \"order\"",
+    ),
+    (
+        Compare::Approximate,
+        "SELECT sum(t.v * dim.weight / 3) FROM t JOIN dim USING (k)",
+    ),
+];
+
+/// Assert that `actual` has the rows of `expected`, compared as `compare`
+/// says, and the same column types.
+pub fn assert_same_rows(
+    compare: Compare,
+    actual: &[RecordBatch],
+    expected: &[RecordBatch],
+    context: &str,
+) {
+    let types = |batches: &[RecordBatch]| {
+        batches.first().map(|batch| {
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    if let (Some(actual), Some(expected)) = (types(actual), types(expected)) {
+        assert_eq!(actual, expected, "column types: {context}");
+    }
+    match compare {
+        Compare::Multiset => {
+            assert_eq!(row_multiset(actual), row_multiset(expected), "{context}")
+        }
+        Compare::Ordered => {
+            assert_eq!(rendered_rows(actual), rendered_rows(expected), "{context}")
+        }
+        Compare::Approximate => {
+            let (actual, expected) = (row_multiset(actual), row_multiset(expected));
+            assert_eq!(actual.len(), expected.len(), "{context}");
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert!(
+                    rows_close(actual, expected),
+                    "{context}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// Whether two rendered rows are equal but for floating-point cells within a
+/// relative 1e-9 of each other.
+fn rows_close(actual: &str, expected: &str) -> bool {
+    let actual: Vec<&str> = actual.split('|').collect();
+    let expected: Vec<&str> = expected.split('|').collect();
+    actual.len() == expected.len()
+        && actual.iter().zip(&expected).all(|(actual, expected)| {
+            actual == expected
+                || match (actual.parse::<f64>(), expected.parse::<f64>()) {
+                    (Ok(actual), Ok(expected)) => {
+                        let scale = actual.abs().max(expected.abs()).max(1.0);
+                        (actual - expected).abs() <= 1e-9 * scale
+                    }
+                    _ => false,
+                }
+        })
+}
+
 pub fn dim_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
@@ -229,9 +557,15 @@ pub fn reference_batches() -> Vec<RecordBatch> {
     vec![arrow_select::filter::filter_record_batch(&all, &mask).unwrap()]
 }
 
-/// An in-memory reference: the fixture's live rows as `table`, plus `dim`.
+/// An in-memory reference: the fixture's live rows as `table`, plus `dim`,
+/// with the engine's replacements for DataFusion functions that DataFusion 54
+/// gets wrong (`lance_context_query::functions`, which its own tests check
+/// against literal results).
 pub fn reference_context(table: &str) -> SessionContext {
     let ctx = SessionContext::new();
+    for function in lance_context_query::functions::replacements() {
+        ctx.register_udaf(function.as_ref().clone());
+    }
     let table_provider = MemTable::try_new(schema(), vec![reference_batches()]).unwrap();
     ctx.register_table(table, Arc::new(table_provider)).unwrap();
     let dim = MemTable::try_new(dim_schema(), vec![vec![dim_batch()]]).unwrap();
