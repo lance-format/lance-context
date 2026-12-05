@@ -785,6 +785,8 @@ impl Publisher {
                     "{}",
                     serde_json::json!({
                         "operation": "annotation_publication_trigger",
+                        "table": self.service.ingress().scope.contract.qualified_table,
+                        "bucket": self.service.bucket(),
                         "source_bytes": source.bytes,
                         "source_records": source.records,
                         "min_source_bytes": self.options.min_source_bytes,
