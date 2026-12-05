@@ -464,6 +464,7 @@ impl QueryEngine {
         if self.config.cost_based_joins {
             builder = builder.with_statistics_registry(crate::cost::statistics_registry());
         }
+        crate::functions::replace_in(&mut builder);
         let mut state = builder.build();
         // Fix the query start time so `now()` and related functions fold to
         // one constant during planning, as `SessionContext::state` would.

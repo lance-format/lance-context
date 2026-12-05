@@ -17,6 +17,8 @@
 //! - [`catalog`]: the SQL catalog over the store registries, with
 //!   query-scoped version bindings.
 //! - [`sql`]: read-only statement validation and typed parameters.
+//! - [`functions`]: the engine's replacements for DataFusion functions with
+//!   defects in the DataFusion version it runs.
 //! - [`cost`]: estimates of what plan nodes produce, which the optimizer
 //!   chooses join build sides from.
 //! - [`engine`]: per-query sessions, planning and local execution.
@@ -36,6 +38,7 @@ pub mod cost;
 pub mod distributed;
 pub mod engine;
 pub mod error;
+pub mod functions;
 pub mod http;
 pub mod pool;
 pub mod resources;

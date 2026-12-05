@@ -359,6 +359,11 @@ Writes, DDL, transactions and session statements are rejected with
 as `TABLESAMPLE`, `FOR UPDATE` or `GROUP BY ... WITH ROLLUP`, are rejected with
 `unsupported_sql` rather than silently changing the result.
 
+Functions are DataFusion's, except that `array_agg` and `string_agg` with
+`ORDER BY` always sort their own rows. DataFusion runs one of two aggregates
+whose orders are the reverse of each other in reverse, to share one sort, and
+its version 54 returns such an `array_agg` or `string_agg` out of order.
+
 ## API
 
 | Endpoint | Behavior |
