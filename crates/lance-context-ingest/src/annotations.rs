@@ -157,6 +157,8 @@ pub struct Service {
     apply_budget: Arc<MergeMemoryBudget>,
     lookup_budget: Option<Arc<MergeMemoryBudget>>,
     body_lookup_parallelism: Option<crate::turn_ingestion::TurnLookupParallelism>,
+    /// Skip the historical base scan; dedup only against staged/cached keys.
+    skip_history_lookup: bool,
     /// Maximum speculative full-body windows queued after the foreground.
     body_lookup_depth: usize,
 }
@@ -663,6 +665,7 @@ impl Service {
             apply_budget,
             lookup_budget,
             body_lookup_parallelism: None,
+            skip_history_lookup: false,
             body_lookup_depth: DEFAULT_BODY_LOOKUP_DEPTH,
             shared: Arc::new(Shared {
                 published_fragment_observer: OnceLock::new(),
