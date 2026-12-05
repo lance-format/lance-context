@@ -49,6 +49,7 @@ async fn owner(
         body.clone(),
         Configuration {
             limits: fixture::limits(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(64 << 20),
             apply_budget: MergeMemoryBudget::new(64 << 20),
             publication_budget: MergeMemoryBudget::new(128 << 20),

@@ -395,6 +395,7 @@ async fn annotation_projection_application_config_routes_bootstrap_and_rejects_b
         apply_memory_bytes: 8 << 20,
         index_cache_bytes: None,
         staging: limits(),
+        staging_capacity: None,
         source: Some(source.snapshot.clone()),
         projection: Some(source),
         body: None,

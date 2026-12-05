@@ -361,6 +361,7 @@ pub async fn serve_owner(
         let read_io = annotations::read_io::Scope::install(&storage, body.as_ref(), read_providers)?;
         let configuration = runtime::Configuration {
                 limits: a.staging.clone(),
+                staging_capacity: a.staging_capacity,
                 upload_budget: ingress.budget.clone(),
                 apply_budget: MergeMemoryBudget::new(a.apply_memory_bytes),
                 publication_budget: MergeMemoryBudget::new(config.materializer_memory_bytes),

@@ -61,6 +61,7 @@ async fn foreground(low_traffic: bool) -> Result<()> {
         storage.clone(),
         Configuration {
             limits: fixture::limits(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(64 << 20),
             apply_budget: MergeMemoryBudget::new(64 << 20),
             publication_budget: MergeMemoryBudget::new(8 << 20),

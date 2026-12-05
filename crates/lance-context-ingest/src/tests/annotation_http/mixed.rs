@@ -88,6 +88,7 @@ async fn frontend_with_settings(
         apply_memory_bytes: 8 << 20,
         index_cache_bytes: None,
         staging: settings.limits,
+        staging_capacity: None,
         source: None,
         projection: None,
         body: Some(config::Body {

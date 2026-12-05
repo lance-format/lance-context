@@ -274,6 +274,7 @@ async fn annotation_http_batch_load_preserves_values_and_drains() -> Result<()> 
         storage.clone(),
         Configuration {
             limits: limits.clone(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(16 << 20),
             apply_budget: MergeMemoryBudget::new(16 << 20),
             publication_budget: MergeMemoryBudget::new(64 << 20),

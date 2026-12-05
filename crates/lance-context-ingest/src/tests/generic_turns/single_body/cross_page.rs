@@ -107,6 +107,7 @@ async fn exercise(cancel: bool, mode: BodyMode, publish_prefix: bool) -> Result<
             storage.clone(),
             Configuration {
                 limits: fixture::limits(),
+                staging_capacity: None,
                 // Each retained request charges whole MiB permits. The
                 // initial owner holds all twelve prepared requests.
                 upload_budget: MergeMemoryBudget::new(apply_bytes),

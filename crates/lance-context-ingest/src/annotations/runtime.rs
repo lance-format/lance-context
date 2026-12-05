@@ -44,6 +44,10 @@ pub(super) fn publication_write_error(error: lance::Error) -> anyhow::Error {
 
 pub struct Configuration {
     pub limits: Limits,
+    /// Local staging window override (backpressure / publication size only).
+    /// Never fingerprinted; `limits` still decides rejection. None keeps the
+    /// window equal to `limits`.
+    pub staging_capacity: Option<StagingCapacity>,
     pub upload_budget: Arc<MergeMemoryBudget>,
     pub apply_budget: Arc<MergeMemoryBudget>,
     pub publication_budget: Arc<MergeMemoryBudget>,
@@ -408,7 +412,8 @@ impl Runtime {
         let publication = &mut configuration.publication;
         if publication.turn_id_index.is_none()
             && configuration.publication_budget.limit() >= materializer::INDEX_WORKSPACE
-            && configuration.limits.retained_entries <= materializer::turn_id_index::MAX_BUILD_ROWS
+            && StagingCapacity::effective(&configuration.limits, configuration.staging_capacity)
+                .is_ok_and(|w| w.retained_entries <= materializer::turn_id_index::MAX_BUILD_ROWS)
         {
             publication.turn_id_index = Some(materializer::TurnIdIndex {
                 index_type: materializer::TurnIdIndexType::Bloomfilter,
@@ -445,17 +450,17 @@ impl Runtime {
         spec: Option<&crate::turn_ingestion::TurnIngestionSpec>,
     ) -> Result<(Service, Self)> {
         let c = configuration;
+        let window = StagingCapacity::effective(&c.limits, c.staging_capacity)?;
         ensure!(
             c.publication.session_index.is_none() && !c.publication.pipeline_preparation,
             "annotation runtime does not support session indexing or remote preparation"
         );
         ensure!(
             (c.publication.turn_id_index.is_none() && c.publication.status_index.is_none())
-                || c.limits.retained_entries <= materializer::turn_id_index::MAX_BUILD_ROWS,
+                || window.retained_entries <= materializer::turn_id_index::MAX_BUILD_ROWS,
             "annotation indexing requires at most 1048576 retained annotation entries"
         );
-        let workspace = c
-            .limits
+        let workspace = window
             .retained_bytes
             .checked_mul(2)
             .and_then(|n| n.checked_add(2 * MAX_RESULTS_BYTES))
@@ -484,6 +489,7 @@ impl Runtime {
                 &storage,
                 body.clone(),
                 c.limits.clone(),
+                c.staging_capacity,
                 c.apply_budget.clone(),
             )
         };

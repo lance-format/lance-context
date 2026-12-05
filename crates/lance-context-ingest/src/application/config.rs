@@ -107,6 +107,10 @@ pub struct Annotations {
     pub index_cache_bytes: Option<usize>,
     #[serde(default)]
     pub staging: lance_context_core::annotation_staging::Limits,
+    /// Owner-local staging window (backpressure/publication size only). Not
+    /// fingerprinted; rejection keeps using `staging`. Must be >= `staging`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_capacity: Option<lance_context_core::annotation_staging::StagingCapacity>,
     /// Fixed, quiesced source snapshot for the explicit annotation-bootstrap role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<bootstrap::annotations::Snapshot>,

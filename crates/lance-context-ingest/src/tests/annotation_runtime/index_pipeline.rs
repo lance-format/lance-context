@@ -20,6 +20,7 @@ async fn owner(
                 value_bytes: 4096,
                 readers: 16,
             },
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(8 << 20),
             apply_budget: MergeMemoryBudget::new(8 << 20),
             publication_budget: MergeMemoryBudget::new(1024 << 20),

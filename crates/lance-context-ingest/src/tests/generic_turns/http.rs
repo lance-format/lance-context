@@ -247,6 +247,7 @@ async fn exercise() -> Result<()> {
         body,
         Configuration {
             limits: fixture::limits(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(8 << 20),
             apply_budget: MergeMemoryBudget::new(8 << 20),
             publication_budget: MergeMemoryBudget::new(8 << 20),

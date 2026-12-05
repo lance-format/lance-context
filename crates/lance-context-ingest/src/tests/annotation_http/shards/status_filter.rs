@@ -31,6 +31,7 @@ async fn indexed_owner(
         physical.body.clone(),
         annotations::runtime::Configuration {
             limits: fixture::limits(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(8 << 20),
             apply_budget: MergeMemoryBudget::new(8 << 20),
             publication_budget: MergeMemoryBudget::new(512 << 20),

@@ -536,6 +536,7 @@ async fn two_windows_with_late_tail(
         storage.clone(),
         Configuration {
             limits: fixture::limits(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(64 << 20),
             apply_budget: MergeMemoryBudget::new(64 << 20),
             publication_budget: MergeMemoryBudget::new(8 << 20),

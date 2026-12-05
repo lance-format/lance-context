@@ -74,6 +74,7 @@ async fn exercise() -> Result<()> {
         storage.clone(),
         Configuration {
             limits: limits.clone(),
+            staging_capacity: None,
             upload_budget: upload_budget.clone(),
             apply_budget: MergeMemoryBudget::new(32 << 20),
             publication_budget: MergeMemoryBudget::new(64 << 20),
