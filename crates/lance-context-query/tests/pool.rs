@@ -1433,6 +1433,64 @@ async fn ordered_aggregates_keep_their_own_order_in_every_mode() {
     pool.wait_until_idle().await;
 }
 
+/// Queries of `common::CROSS_STAGE` that run as one task in every mode.
+/// DataFusion plans `NOT IN (subquery)` as a null-aware anti join that
+/// collects its outer side into one table, which cannot be divided.
+const ONE_TASK: &[&str] = &[
+    "SELECT id FROM t WHERE k NOT IN (SELECT k FROM t WHERE id BETWEEN 10 AND 20)",
+    "SELECT id FROM t WHERE k NOT IN (SELECT k FROM t WHERE id BETWEEN 1 AND 6)",
+];
+
+/// Aggregates, joins, DISTINCT, windows, global order, LIMIT and OFFSET keep
+/// their meaning across stage boundaries: each query of
+/// `common::CROSS_STAGE` returns the reference's rows in every mode, and
+/// runs distributed in `streaming` and staged in `scales` (but those of
+/// `ONE_TASK`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_stage_queries_match_the_reference_in_every_mode() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let mut unexpected = Vec::new();
+    for (compare, sql) in common::CROSS_STAGE {
+        let expected = reference(sql).await;
+        for mode in [
+            ExecutionMode::Single,
+            ExecutionMode::Streaming,
+            ExecutionMode::Scales,
+        ] {
+            let context = format!("{mode:?}: {sql}");
+            let (info, rows) = run(receiver, sql, mode)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            common::assert_same_rows(*compare, &rows, &expected, &context);
+            if mode == ExecutionMode::Single {
+                assert_ran_locally(&info);
+                continue;
+            }
+            let distributed = info.execution.distribution.as_ref().unwrap().distributed;
+            if distributed == ONE_TASK.contains(sql) {
+                unexpected.push(format!("{context}: distributed {distributed}"));
+            }
+            if !distributed {
+                assert_ran_locally(&info);
+            } else if mode == ExecutionMode::Streaming {
+                assert_ran_distributed(&info);
+            } else {
+                assert_ran_staged(&info);
+                assert_eq!(info.stats.task_retries, 0, "{context}: {:?}", info.stats);
+            }
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_routes_three_ways_when_it_selects_scales() {
     // dim's one small fragment estimates below the single threshold; t's
