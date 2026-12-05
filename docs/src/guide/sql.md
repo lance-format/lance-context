@@ -241,9 +241,10 @@ exchanges over the network (streaming) or through intermediate storage
 (staged), and the per-stage overheads:
 
 - A mode is infeasible when it needs more state that cannot spill per member
-  than the memory pool holds, more spill than the spill space left (or any
-  spill with spilling disabled), or, for distributed modes, fewer than two
-  ready members. An infeasible candidate gives way to the next feasible mode
+  than seven eighths of the memory pool (the budget admission gives such
+  state, see [Admission](#admission)), more spill than the spill space left
+  (or any spill with spilling disabled), or, for distributed modes, fewer
+  than two ready members. An infeasible candidate gives way to the next feasible mode
   (`single` to `streaming`, then `scales`; `streaming` to `scales`, then
   `single`; `scales` to `streaming`, then `single`), and `scales` only with
   `SQL_AUTO_SCALES` on.
