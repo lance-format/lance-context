@@ -18,12 +18,25 @@ impl Publisher {
         {
             return Ok(false);
         }
-        phases
+        let prepared = phases
             .measure(
                 Phase::AnnotationMaintenancePrepare,
                 self.prepare_compaction(),
             )
-            .await?;
+            .await;
+        if let Err(error) = prepared {
+            if !preparation_backpressure(error.as_ref()) {
+                return Err(error);
+            }
+            // The failed preparation has released its native stream and
+            // workspace. Keep this durable plan and the other owners alive;
+            // the next turn re-reads authority and any recorded preparation.
+            // Never retry selection/commit here or drop a completed sibling.
+            // Runtime shutdown cancels this wait through the existing driver.
+            eprintln!("maintenance preparation backpressure; retaining owner and plan");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return Ok(true);
+        }
         phases
             .measure(
                 Phase::AnnotationMaintenancePublish,
@@ -361,5 +374,24 @@ impl Publisher {
         }
         self.maintenance_deferred_for_pressure = false;
         Ok(true)
+    }
+}
+
+fn preparation_backpressure(mut cause: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(error) = cause.downcast_ref::<lance_core::Error>() {
+            if error.is_backpressure() {
+                return true;
+            }
+            // Transparent External skips its wrapped value in source().
+            if let Some(source) = error.external_source() {
+                cause = source.as_ref();
+                continue;
+            }
+        }
+        let Some(source) = cause.source() else {
+            return false;
+        };
+        cause = source;
     }
 }
