@@ -247,6 +247,9 @@ struct CacheMetrics {
     promoted_keys: AtomicU64,
     cleared_keys: AtomicU64,
     pending_full: AtomicU64,
+    ram_probe_nanos: AtomicU64,
+    disk_probe_nanos: AtomicU64,
+    promotion_nanos: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -278,6 +281,10 @@ pub struct CacheSnapshot {
     pub evictions: u64,
     pub ram_keys: u64,
     pub disk_enabled: bool,
+    /// Accumulated lookup wall times, including lock/worker waits; calls may overlap.
+    pub ram_probe_seconds: f64,
+    pub disk_probe_seconds: f64,
+    pub promotion_seconds: f64,
     pub warm_rows: u64,
     pub warm_bytes: u64,
     pub warm_fragments: u64,
@@ -709,10 +716,15 @@ impl AppliedKeyCache {
     /// Per-key membership. Blocking when the disk tier is enabled; call from
     /// a blocking context.
     pub fn contains_many(&self, keys: &[Key]) -> Result<Vec<bool>> {
+        let ram_started = std::time::Instant::now();
         let mut found: Vec<bool> = keys
             .iter()
             .map(|key| self.ram[shard_of(key)].lock().unwrap().map.contains_key(key))
             .collect();
+        self.metrics.ram_probe_nanos.fetch_add(
+            ram_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Relaxed,
+        );
         let ram_hits = found.iter().filter(|hit| **hit).count() as u64;
         self.metrics.ram_hits.fetch_add(ram_hits, Relaxed);
         #[allow(unused_mut)]
@@ -721,6 +733,7 @@ impl AppliedKeyCache {
         if let Some(db) = &self.disk {
             let missing: Vec<usize> = (0..keys.len()).filter(|&i| !found[i]).collect();
             if !missing.is_empty() {
+                let disk_started = std::time::Instant::now();
                 // Probe RocksDB in parallel chunks: one multi_get per chunk
                 // on scoped threads, so a large miss set uses several cores
                 // and PVC queue depth instead of one serial batch.
@@ -744,6 +757,10 @@ impl AppliedKeyCache {
                         .map(|h| h.join().map_err(|_| anyhow::anyhow!("applied-key disk probe panicked"))?)
                         .collect()
                 });
+                self.metrics.disk_probe_nanos.fetch_add(
+                    disk_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    Relaxed,
+                );
                 let mut promoted = Vec::new();
                 for chunk in hits {
                     for i in chunk? {
@@ -756,7 +773,12 @@ impl AppliedKeyCache {
                 // RAM tier starts empty and replayed keys always probe the
                 // PVC (MAPI: 0 RAM / 791,620 disk hits in 64 s). Promote disk
                 // hits into the RAM tier so the next replay hits RAM.
+                let promotion_started = std::time::Instant::now();
                 self.promote(&promoted);
+                self.metrics.promotion_nanos.fetch_add(
+                    promotion_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    Relaxed,
+                );
             }
         }
         self.metrics.disk_hits.fetch_add(disk_hits, Relaxed);
@@ -783,6 +805,9 @@ impl AppliedKeyCache {
             evictions: m.evictions.load(Relaxed),
             ram_keys: self.ram.iter().map(|s| s.lock().unwrap().map.len() as u64).sum(),
             disk_enabled: self.disk_enabled(),
+            ram_probe_seconds: m.ram_probe_nanos.load(Relaxed) as f64 / 1e9,
+            disk_probe_seconds: m.disk_probe_nanos.load(Relaxed) as f64 / 1e9,
+            promotion_seconds: m.promotion_nanos.load(Relaxed) as f64 / 1e9,
             warm_rows: m.warm_rows.load(Relaxed),
             warm_bytes: m.warm_bytes.load(Relaxed),
             warm_fragments: m.warm_fragments.load(Relaxed),

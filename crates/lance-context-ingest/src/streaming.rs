@@ -479,11 +479,25 @@ impl StreamingProducer {
         std::thread::Builder::new()
             .name("applied-key-probe".into())
             .spawn(move || {
-                let _ = done.send(cache.contains_many(&probe));
+                let started = std::time::Instant::now();
+                let result = cache.contains_many(&probe);
+                let _ = done.send((result, started, std::time::Instant::now()));
             })
             .context("spawn applied-key probe worker")?;
-        let found = found.await.context("applied-key probe worker stopped")??;
+        let (found, started, completed) = found.await.context("applied-key probe worker stopped")?;
+        self.shared.metrics.send_stage(
+            metrics::SendStage::CacheDispatch,
+            started.duration_since(t),
+        );
+        self.shared.metrics.send_stage(
+            metrics::SendStage::CacheWork,
+            completed.duration_since(started),
+        );
+        self.shared
+            .metrics
+            .send_stage(metrics::SendStage::CacheResume, completed.elapsed());
         self.shared.metrics.send_stage(metrics::SendStage::CacheLookup, t.elapsed());
+        let found = found?;
         let applied_hits = found.iter().filter(|hit| **hit).count();
         self.shared
             .metrics
