@@ -386,7 +386,7 @@ impl Runtime {
         spec: &crate::turn_ingestion::TurnIngestionSpec,
     ) -> Result<(Service, Self)> {
         let mut configuration = configuration;
-        Self::turn_defaults(&mut configuration, spec, &binding);
+        Self::turn_defaults(&mut configuration, spec);
         // Address-domain BTree remaps and status indexes stay with the
         // consumer. Managed skipping indexes (ZoneMap, Bloom filter) are
         // withdrawn by a rewrite and rebuilt here.
@@ -423,28 +423,8 @@ impl Runtime {
     fn turn_defaults(
         configuration: &mut Configuration,
         spec: &crate::turn_ingestion::TurnIngestionSpec,
-        binding: &TableBinding,
     ) {
         let publication = &mut configuration.publication;
-        // Compact small publications into large fragments (target 256-512 MiB)
-        // when the publication budget can hold the compaction workspace
-        // (6 x target + 12 x record). Never shrink an explicit larger target.
-        if let Some(compaction) = publication.compaction.as_mut() {
-            let budget = configuration.publication_budget.limit();
-            let record = binding.max_record_bytes as usize;
-            for target in [512usize << 20, 384 << 20, 256 << 20, 128 << 20] {
-                if target <= compaction.target_file_bytes {
-                    break;
-                }
-                let workspace = target
-                    .saturating_mul(6)
-                    .saturating_add(record.saturating_mul(12));
-                if workspace <= budget {
-                    compaction.target_file_bytes = target;
-                    break;
-                }
-            }
-        }
         if publication.turn_id_index.is_none()
             && configuration.publication_budget.limit() >= materializer::INDEX_WORKSPACE
             && configuration.limits.retained_entries <= materializer::turn_id_index::MAX_BUILD_ROWS
@@ -533,6 +513,41 @@ impl Runtime {
             let batch = super::owner_batch::Options::default();
             c.publication.streamed_workspace = Some(batch.spill_bytes);
             widen_streamed_source_window(&mut c, &ingress)?;
+        }
+        if spec.is_some() && body.is_none() && c.publication.compaction.is_some() {
+            let contract = &ingress.scope.contract;
+            let publication = c
+                .publication
+                .workspace(
+                    contract,
+                    c.publication.max_source_bytes,
+                    c.publication.max_records,
+                )?
+                .max(c.publication_budget.limit() / 2);
+            let output = usize::try_from(ingress.client.max_descriptor_bytes())
+                .context("compaction output path budget exceeds address space")?;
+            // Compact small publications into large fragments (target 256-512 MiB)
+            // only when compaction (6 x target + 12 x record), output tracking,
+            // and the effective streaming publication workspace fit together.
+            // Probe both real reservations to include independent permit rounding.
+            // Never shrink an explicit larger target; release probes before any await.
+            if let Some(_headroom) = c.publication_budget.try_reserve(publication) {
+                if let Some(compaction) = c.publication.compaction.as_mut() {
+                    for target in [512usize << 20, 384 << 20, 256 << 20, 128 << 20] {
+                        if target <= compaction.target_file_bytes {
+                            break;
+                        }
+                        let workspace = target
+                            .saturating_mul(6)
+                            .saturating_add((contract.max_record_bytes as usize).saturating_mul(12))
+                            .saturating_add(output);
+                        if let Some(_workspace) = c.publication_budget.try_reserve(workspace) {
+                            compaction.target_file_bytes = target;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         let connect = || {
             Service::open_mode(
