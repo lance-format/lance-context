@@ -38,8 +38,9 @@ impl ManifestObject {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
                 && !name.contains("..")
-                && self.bytes > 0
-                && self.bytes <= 64 * 1024 * 1024,
+                // Any nonzero size: a staged manifest grows with fragment
+                // count (CLI v647 is ~68 MB). Readers bound their own workspace.
+                && self.bytes > 0,
             "invalid manifest path or size"
         );
         let number = if self.v2_names {
