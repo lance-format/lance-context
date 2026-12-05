@@ -138,7 +138,7 @@ impl Service {
             Some(spec),
         )
         .await?;
-        Self::open_mode(ingress, storage, Some(body), limits, apply_budget).await
+        Self::open_mode(ingress, storage, Some(body), limits, None, apply_budget).await
     }
 
     /// Read the managed selected version, never the body URI's latest version.
@@ -224,7 +224,7 @@ impl Service {
             None,
         )
         .await?;
-        Self::open_mode(ingress, storage, Some(body), limits, apply_budget).await
+        Self::open_mode(ingress, storage, Some(body), limits, None, apply_budget).await
     }
 
     /// Active/frozen window only. Retired reader-held frames still charge the

@@ -53,6 +53,7 @@ async fn ready_annotations_publish_after_one_maintenance_then_idle_indexes_catch
         storage.clone(),
         Configuration {
             limits: limits.clone(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(8 << 20),
             apply_budget: MergeMemoryBudget::new(8 << 20),
             publication_budget: MergeMemoryBudget::new(512 << 20),

@@ -937,6 +937,26 @@ async fn equal_values_do_not_retire_newer_application_progress_and_clear_is_pres
 }
 
 #[tokio::test]
+async fn staging_capacity_can_grow_but_cannot_shrink() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let base = fixture(&root.path().join("turns.lance")).await?;
+    let limits = Limits::default();
+    let capacity = StagingCapacity {
+        retained_entries: limits.retained_entries + 1,
+        retained_bytes: limits.retained_bytes + 1,
+    };
+    let staging =
+        AnnotationStaging::new(base, scope(), 0, limits)?.with_capacity(Some(capacity))?;
+    assert_eq!(
+        staging.entries.available_permits(),
+        capacity.retained_entries
+    );
+    assert_eq!(staging.bytes.available_permits(), capacity.retained_bytes);
+    assert!(staging.with_capacity(None).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn retained_generation_and_reader_admission_bound_memory_until_released() -> Result<()> {
     let root = tempfile::tempdir()?;
     let base = fixture(&root.path().join("turns.lance")).await?;

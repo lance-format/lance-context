@@ -45,6 +45,7 @@ async fn compact_owner_budget(
         body.clone(),
         service::runtime::Configuration {
             limits: limits(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(8 << 20),
             apply_budget: MergeMemoryBudget::new(8 << 20),
             publication_budget: MergeMemoryBudget::new(publication_bytes),

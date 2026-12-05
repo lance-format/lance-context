@@ -92,6 +92,7 @@ async fn exercise(failure: Failure) -> Result<()> {
         apply_memory_bytes: 8 << 20,
         index_cache_bytes: None,
         staging: fixture::limits(),
+        staging_capacity: None,
         source: None,
         projection: None,
         body: Some(config::Body {

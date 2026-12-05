@@ -172,6 +172,7 @@ async fn annotation_executable_two_ingresses_restart_owner_and_fence_lost_lease(
         apply_memory_bytes: 8 << 20,
         index_cache_bytes: None,
         staging: limits.clone(),
+        staging_capacity: None,
         source: Some(source),
         projection: None,
         body: None,

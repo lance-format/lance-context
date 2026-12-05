@@ -73,6 +73,7 @@ impl Physical {
             self.storage.clone(),
             Configuration {
                 limits,
+                staging_capacity: None,
                 upload_budget: uploads,
                 apply_budget: MergeMemoryBudget::new(8 << 20),
                 publication_budget: MergeMemoryBudget::new(8 << 20),

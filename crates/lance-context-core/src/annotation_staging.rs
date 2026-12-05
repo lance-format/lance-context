@@ -83,6 +83,37 @@ impl Limits {
     }
 }
 
+/// Local staging window that only sizes the retained byte/entry semaphores,
+/// i.e. when writers see backpressure and the owner publishes. It is never
+/// part of the wire schema or ingest contract: batch rejection keeps using the
+/// fingerprinted [`Limits`], so a larger window changes neither a table's
+/// fingerprint nor which batches are rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingCapacity {
+    pub retained_bytes: usize,
+    pub retained_entries: usize,
+}
+impl StagingCapacity {
+    /// The effective window: `limits` itself when no override is configured.
+    pub fn effective(limits: &Limits, capacity: Option<Self>) -> Result<Self> {
+        let Some(capacity) = capacity else {
+            return Ok(Self {
+                retained_bytes: limits.retained_bytes,
+                retained_entries: limits.retained_entries,
+            });
+        };
+        if capacity.retained_bytes < limits.retained_bytes
+            || capacity.retained_entries < limits.retained_entries
+            || capacity.retained_bytes > u32::MAX as usize
+            || capacity.retained_entries > 1_000_000
+        {
+            return Err(invalid("invalid annotation staging capacity"));
+        }
+        Ok(capacity)
+    }
+}
+
 /// Each position is scoped to one table instance and one shard in one group.
 /// It is not a proof that every other shard in this group has been published.
 #[derive(Clone, Debug, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize)]
@@ -162,6 +193,7 @@ pub struct AnnotationStaging {
     immutable_body: bool,
     scope: Scope,
     limits: Limits,
+    capacity: StagingCapacity,
     // Writers queue here before requesting exclusive state access. Cold apply
     // holds only shared state access, so installed values remain readable even
     // when another mutation or publication is waiting behind that IO.
@@ -296,6 +328,29 @@ impl AnnotationStaging {
         Self::new_inner(base, scope, materialized, limits, false)
     }
 
+    /// Widen the retained window beyond the fingerprinted limits. Call before
+    /// any value is staged. `None` requests the original limits.
+    /// Returns an error if either requested limit would shrink the window.
+    pub fn with_capacity(mut self, capacity: Option<StagingCapacity>) -> Result<Self> {
+        let capacity = StagingCapacity::effective(&self.limits, capacity)?;
+        if capacity.retained_bytes < self.capacity.retained_bytes
+            || capacity.retained_entries < self.capacity.retained_entries
+        {
+            return Err(invalid("annotation staging capacity cannot shrink"));
+        }
+        if self.bytes.available_permits() != self.capacity.retained_bytes
+            || self.entries.available_permits() != self.capacity.retained_entries
+        {
+            return Err(invalid("annotation staging capacity changed after staging"));
+        }
+        self.bytes
+            .add_permits(capacity.retained_bytes - self.capacity.retained_bytes);
+        self.entries
+            .add_permits(capacity.retained_entries - self.capacity.retained_entries);
+        self.capacity = capacity;
+        Ok(self)
+    }
+
     fn new_inner(
         base: Arc<Dataset>,
         scope: Scope,
@@ -323,6 +378,7 @@ impl AnnotationStaging {
             metadata: Arc::new(Semaphore::new(publication::METADATA_BUDGET)),
             root_snapshot: Arc::new(Semaphore::new(1)),
             published_values,
+            capacity: StagingCapacity::effective(&limits, None)?,
             limits,
             mutation: Mutex::new(()),
             state: RwLock::new(State {
@@ -752,8 +808,8 @@ impl AnnotationStaging {
             },
             active_entries: state.active.len(),
             frozen_entries: state.frozen.as_ref().map_or(0, |f| f.values.len()),
-            retained_bytes: self.limits.retained_bytes - self.bytes.available_permits(),
-            retained_entries: self.limits.retained_entries - self.entries.available_permits(),
+            retained_bytes: self.capacity.retained_bytes - self.bytes.available_permits(),
+            retained_entries: self.capacity.retained_entries - self.entries.available_permits(),
             retained_metadata_bytes: publication::METADATA_BUDGET
                 - self.metadata.available_permits(),
             readers: self.limits.readers - self.readers.available_permits(),

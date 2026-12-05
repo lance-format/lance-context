@@ -74,6 +74,7 @@ async fn pressured_publication_defers_one_maintenance_turn_without_starving_inde
         storage.clone(),
         Configuration {
             limits: limits.clone(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(8 << 20),
             apply_budget: MergeMemoryBudget::new(8 << 20),
             publication_budget: MergeMemoryBudget::new(512 << 20),

@@ -12,7 +12,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance_context_api::annotation::TurnAnnotation;
 use lance_context_core::annotation_staging::{
     AnnotationStaging, ApplyOutcome, Limits, Mutation, PatchLookup, RegistrationLookup, Rejection,
-    Scope as StagingScope,
+    Scope as StagingScope, StagingCapacity,
 };
 use lance_context_wal::replication::publication::lance::ManagedManifest;
 use lance_context_wal::replication::source_read;
@@ -502,7 +502,7 @@ impl Service {
         limits: Limits,
         apply_budget: Arc<MergeMemoryBudget>,
     ) -> Result<(Self, Driver)> {
-        Self::open_mode(ingress, storage, None, limits, apply_budget).await
+        Self::open_mode(ingress, storage, None, limits, None, apply_budget).await
     }
 
     async fn open_mode(
@@ -510,6 +510,7 @@ impl Service {
         storage: &Storage,
         body: Option<Storage>,
         limits: Limits,
+        capacity: Option<StagingCapacity>,
         apply_budget: Arc<MergeMemoryBudget>,
     ) -> Result<(Self, Driver)> {
         let shard = Shard::from_ingress(&ingress)?;
@@ -567,7 +568,8 @@ impl Service {
             },
             through,
             limits.clone(),
-        )?;
+        )?
+        .with_capacity(capacity)?;
         let (progress, _) = watch::channel(Progress {
             through,
             stopped: false,

@@ -142,6 +142,7 @@ async fn retained_full_body_rewrite_publishes_after_enabling_bloom() -> Result<(
         storage.clone(),
         Configuration {
             limits,
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(8 << 20),
             apply_budget: MergeMemoryBudget::new(8 << 20),
             publication_budget: MergeMemoryBudget::new(512 << 20),
@@ -227,6 +228,7 @@ async fn compact_owner(
         storage.clone(),
         Configuration {
             limits: fixture::limits(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(8 << 20),
             apply_budget: MergeMemoryBudget::new(8 << 20),
             publication_budget: MergeMemoryBudget::new(8 << 20),

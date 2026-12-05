@@ -25,6 +25,7 @@ async fn collecting_owner(
         storage.clone(),
         Configuration {
             limits: limits.clone(),
+            staging_capacity: None,
             upload_budget: MergeMemoryBudget::new(32 << 20),
             apply_budget: MergeMemoryBudget::new(16 << 20),
             publication_budget: MergeMemoryBudget::new(32 << 20),

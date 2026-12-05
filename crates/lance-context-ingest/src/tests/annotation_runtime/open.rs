@@ -3,6 +3,7 @@ use super::*;
 fn configuration(limits: &Limits) -> Configuration {
     Configuration {
         limits: limits.clone(),
+        staging_capacity: None,
         upload_budget: MergeMemoryBudget::new(8 << 20),
         apply_budget: MergeMemoryBudget::new(8 << 20),
         publication_budget: MergeMemoryBudget::new(8 << 20),
