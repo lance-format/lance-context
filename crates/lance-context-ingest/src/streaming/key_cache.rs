@@ -895,7 +895,13 @@ fn open_db(dir: &std::path::Path, config: &Config) -> Result<rocksdb::DB> {
     options.set_max_background_jobs(8);
     options.set_max_subcompactions(4);
     options.set_level_zero_file_num_compaction_trigger(4);
-    Ok(rocksdb::DB::open(&options, dir)?)
+    // Batched MultiGet needs the explicit default-family handle. Reuse the
+    // same options so existing PVC data, cache, Bloom filters and pinning stay intact.
+    Ok(rocksdb::DB::open_cf_with_opts(
+        &options,
+        dir,
+        [("default", options.clone())],
+    )?)
 }
 
 /// Fragments scanned concurrently by one shard's warm (consumed in order).
