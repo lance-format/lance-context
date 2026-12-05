@@ -472,7 +472,17 @@ impl StreamingProducer {
         }
         let probe: Vec<_> = lookup.iter().map(|&i| keys[i]).collect();
         let t = std::time::Instant::now();
-        let found = tokio::task::spawn_blocking(move || cache.contains_many(&probe)).await??;
+        // Applied-key hits must let the writer drain while ingress spill writes
+        // occupy Tokio's blocking workers. Keep the cache/probe owned by this
+        // worker until its synchronous PVC lookup finishes, even on cancellation.
+        let (done, found) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("applied-key-probe".into())
+            .spawn(move || {
+                let _ = done.send(cache.contains_many(&probe));
+            })
+            .context("spawn applied-key probe worker")?;
+        let found = found.await.context("applied-key probe worker stopped")??;
         self.shared.metrics.send_stage(metrics::SendStage::CacheLookup, t.elapsed());
         let applied_hits = found.iter().filter(|hit| **hit).count();
         self.shared
