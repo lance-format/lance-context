@@ -329,9 +329,15 @@ impl AnnotationStaging {
     }
 
     /// Widen the retained window beyond the fingerprinted limits. Call before
-    /// any value is staged. `None` keeps the window equal to the limits.
+    /// any value is staged. `None` requests the original limits.
+    /// Returns an error if either requested limit would shrink the window.
     pub fn with_capacity(mut self, capacity: Option<StagingCapacity>) -> Result<Self> {
         let capacity = StagingCapacity::effective(&self.limits, capacity)?;
+        if capacity.retained_bytes < self.capacity.retained_bytes
+            || capacity.retained_entries < self.capacity.retained_entries
+        {
+            return Err(invalid("annotation staging capacity cannot shrink"));
+        }
         if self.bytes.available_permits() != self.capacity.retained_bytes
             || self.entries.available_permits() != self.capacity.retained_entries
         {
