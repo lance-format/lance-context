@@ -556,7 +556,9 @@ A query id names the node and process that own the query
 (`<node>.<instance>.<token>`). Status, results and cancellation must reach
 that process; pool members forward them to it. A request for a query owned by
 a process that has since restarted fails with `owner_lost` rather than
-re-running anything.
+re-running anything. No other process takes over a lost owner's queries;
+[SQL query owner recovery](../design/sql-owner-recovery.md) records what that
+would take and when it would pay.
 
 A query ends when its results have been delivered, or when it fails, is
 cancelled, passes its deadline, or its results go unread for
