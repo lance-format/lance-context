@@ -16,8 +16,8 @@
 //! otherwise, and says so). The thresholds are starting heuristics to
 //! calibrate, not measured crossover points. A candidate this node cannot
 //! run (too few ready members, more state that cannot spill than the
-//! memory pool holds, more spill than the spill space left) gives way to
-//! the next feasible mode, and a mode estimated to finish before the
+//! memory budget admission gives such state, more spill than the spill
+//! space left) gives way to the next feasible mode, and a mode estimated to finish before the
 //! deadline is preferred to one that is not. Every estimate has a plausible
 //! range; `uncertainty` says which end of it auto routes on. Decisions
 //! report the estimates, every candidate with its feasibility, the reasons
@@ -32,6 +32,7 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
+use super::admission::memory_budget;
 use super::handle::{ExecutionCounters, StageStats};
 use super::streaming::{self, TaskPlacements};
 pub use crate::cost::ReferenceBudget;
@@ -824,11 +825,15 @@ fn candidate(
         ));
     } else if let Some(pool) = capacity
         .memory_pool_bytes
-        .filter(|pool| memory.required_bytes > *pool as f64)
+        .filter(|pool| memory.required_bytes > memory_budget(*pool) as f64)
     {
+        // Admission's budget: the rest of the pool stays for operators
+        // that spill and for estimates that fall short.
         infeasible = Some(format!(
-            "is estimated to need {} per member that cannot spill, more than the {} memory pool",
+            "is estimated to need {} per member that cannot spill, more than the {} budget \
+             (seven eighths of the {} memory pool)",
             format_bytes(memory.required_bytes),
+            format_bytes(memory_budget(pool) as f64),
             format_bytes(pool as f64)
         ));
     } else if let Some(spill) = capacity
@@ -1091,19 +1096,21 @@ mod tests {
     fn infeasible_candidates_give_way_to_feasible_ones() {
         let capacity = capacity();
         let policy = RoutingPolicy::default();
-        // Single needs more state that cannot spill than the pool holds; a
-        // member of two needs exactly the pool.
+        // Single needs more state that cannot spill than the memory budget
+        // (seven eighths of the pool) holds, though less than the pool; a
+        // member of two needs exactly the budget.
         let modes = [
-            (Backend::Single, cost(100.0, 2000.0, 0.0)),
-            (Backend::Streaming, cost(60.0, 1000.0, 0.0)),
-            (Backend::Scales, cost(80.0, 1000.0, 0.0)),
+            (Backend::Single, cost(100.0, 900.0, 0.0)),
+            (Backend::Streaming, cost(60.0, 875.0, 0.0)),
+            (Backend::Scales, cost(80.0, 875.0, 0.0)),
         ];
         let (mode, reason) = auto(modes.clone(), &capacity, &policy, None);
         assert_eq!(mode, Backend::Streaming);
         assert!(
             reason.contains(
-                "; single is estimated to need 2.0 KiB per member that cannot spill, more than \
-                 the 1000 B memory pool, so the query runs in streaming mode"
+                "; single is estimated to need 900 B per member that cannot spill, more than \
+                 the 875 B budget (seven eighths of the 1000 B memory pool), so the query runs \
+                 in streaming mode"
             ),
             "{reason}"
         );
