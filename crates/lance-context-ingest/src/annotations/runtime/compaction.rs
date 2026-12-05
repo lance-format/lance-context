@@ -257,7 +257,27 @@ impl Publisher {
             // finish, but after that pending annotations get the next turn.
             self.compaction_started
                 .get_or_insert_with(tokio::time::Instant::now);
-            if !body_preferred {
+            // Under sustained ingestion every publication leaves new
+            // unindexed fragments, so index work is always available and an
+            // index-first order starves small-file compaction (live MAPI: 49
+            // maintenance turns, 49 turn_id_index, 0 compactions; fragments
+            // stuck at publication size). On compaction-first versions, use
+            // the same durable rotation as serial maintenance: try background
+            // compaction, else record the serial plan, whose materialize()
+            // prefers compaction on this parity. Index work takes the next turn.
+            let compaction_turn = !body_preferred
+                && materializer::Publisher::compaction_first(plan.read_version)
+                && materializer::compaction::has_work(&self.catalog, plan.read_version).await?;
+            if compaction_turn && !self.compaction_retry_serial {
+                if let Some(job) =
+                    materializer::annotation_compaction::start(&self.catalog, plan.read_version)
+                        .await?
+                {
+                    self.compaction_preparation = Some(job);
+                    return Ok(false);
+                }
+            }
+            if !body_preferred && !compaction_turn {
                 if let Some(job) =
                     materializer::annotation_index::start(&self.catalog, plan.read_version).await?
                 {
