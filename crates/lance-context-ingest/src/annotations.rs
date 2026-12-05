@@ -159,6 +159,8 @@ pub struct Service {
     body_lookup_parallelism: Option<crate::turn_ingestion::TurnLookupParallelism>,
     /// Maximum speculative full-body windows queued after the foreground.
     body_lookup_depth: usize,
+    /// Skip the historical base scan; dedup only against staged/cached keys.
+    skip_history_lookup: bool,
 }
 
 /// One new data fragment in a confirmed native publication.
@@ -664,6 +666,7 @@ impl Service {
             lookup_budget,
             body_lookup_parallelism: None,
             body_lookup_depth: DEFAULT_BODY_LOOKUP_DEPTH,
+            skip_history_lookup: false,
             shared: Arc::new(Shared {
                 published_fragment_observer: OnceLock::new(),
                 owner_fence: tokio::sync::Mutex::new(None),
