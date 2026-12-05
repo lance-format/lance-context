@@ -4450,6 +4450,7 @@ dependencies = [
  "object_store 0.14.2",
  "prost",
  "reqwest 0.12.28",
+ "rustix",
  "ryu",
  "serde",
  "serde_json",

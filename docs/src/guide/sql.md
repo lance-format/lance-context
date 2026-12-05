@@ -107,10 +107,26 @@ most 150, otherwise a lookup in the table). With `SQL_RUNTIME_FILTERS` (the
 default) the join hands that filter to the Lance scans below its other
 input, which apply it before the rows go further: comparisons with constants
 and lists of keys join the scan's own Lance filter, so Lance decodes the
-scan's other columns only for the rows that pass; the rest is evaluated on
-each batch the scan returns, until it keeps nine rows in ten or more over
-the first 65,536, when the scan stops evaluating it. A join whose table is
-empty lets its scans return nothing. A top-k sort (`ORDER BY ... LIMIT`)
+scan's other columns only for the rows that pass. The rest (lookups in the
+join's table) is evaluated on each batch the scan returns, one filter at a
+time on the rows the ones before it kept, and only while it pays. A scan
+judges a filter on each 65,536 rows it evaluates: if the rows it removed
+would not have cost more on their way to the join, and in it, than the CPU
+time evaluating it took, the scan suspends it for its next 65,536 rows,
+twice as many each further time in a row (up to 64 times as many), then
+tries it again. What a filter costs varies along a scan, and its first
+batches can cost several times its later ones while every partition starts
+at once. The planner estimates what a row costs
+between the scan and the join from the operators in between: routing it to
+a partition (2.5 nanoseconds and 0.5 a byte), another join's lookup (25) or
+table (60), an aggregation (30). The join's own lookup counts as half of
+what the filter costs a row, which also routes the row and checks its
+partition's bounds. So a filter whose rows only pass a repartition on their
+way to the join pays only for wide rows of which it removes nearly all,
+while one that keeps rows out of another join's table, or out of an
+aggregation, pays for far less. A partitioned join's filter is evaluated by
+partition, each row against its own partition's table only. A join whose
+table is empty lets its scans return nothing. A top-k sort (`ORDER BY ... LIMIT`)
 hands down the bound a row must beat to enter its top rows, which it
 tightens as rows arrive: scans evaluate it as it stands on each batch.
 Runtime filters only remove rows the operator that built them would
@@ -122,8 +138,13 @@ with NULL keys filter their scans, since a join's filter rejects every such
 row: joins that match NULL to NULL (`EXCEPT`, `INTERSECT`,
 `IS NOT DISTINCT FROM`) and the anti joins of `NOT IN`, which return nothing
 when the list holds a NULL. `EXPLAIN` shows a scan's filters as
-`runtime_filters=[...]` (their current value under `EXPLAIN ANALYZE`, with
-`runtime_filtered_rows`, the rows removed after Lance returned them).
+`runtime_filters=[...]` and, in the same order, what a row costs on its way
+to each filter's join as `runtime_filter_carry_ns=[...]` (their current
+value under `EXPLAIN ANALYZE`, with `runtime_filtered_rows`, the rows
+removed after Lance returned them, `runtime_filter_time`, the CPU time
+spent removing them, `runtime_filters_suspended`, the times scan partitions
+suspended a filter, and `runtime_filter_skipped_rows`, the scan's rows while
+one was, summed over the filters).
 Distributed queries do not use them yet: the tasks their workers run are
 encoded without them.
 

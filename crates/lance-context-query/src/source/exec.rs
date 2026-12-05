@@ -1,5 +1,6 @@
 //! The version-bound Lance scan leaf.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -98,6 +99,10 @@ pub struct LanceScanExec {
     opener: Arc<dyn DatasetOpener>,
     work: Option<Arc<ScanWork>>,
     runtime_filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// What a row a runtime filter removes would cost on its way to the
+    /// join that built the filter, by the filter's expression id, in
+    /// nanoseconds ([`super::RuntimeFilterCarry`]).
+    runtime_filter_carry: HashMap<u64, f64>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -108,6 +113,7 @@ impl fmt::Debug for LanceScanExec {
             .field("spec", &self.spec)
             .field("work", &self.work)
             .field("runtime_filters", &self.runtime_filters)
+            .field("runtime_filter_carry", &self.runtime_filter_carry)
             .finish()
     }
 }
@@ -136,6 +142,7 @@ impl LanceScanExec {
             opener,
             work: work.map(Arc::new),
             runtime_filters: Vec::new(),
+            runtime_filter_carry: HashMap::new(),
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -164,6 +171,34 @@ impl LanceScanExec {
                 .filter(|filter| !remove(filter))
                 .cloned()
                 .collect(),
+            runtime_filter_carry: self.runtime_filter_carry.clone(),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    /// This scan with the carry of each of its runtime filters `carry`
+    /// holds (by expression id), if that changes any.
+    pub(crate) fn with_runtime_filter_carry(&self, carry: &HashMap<u64, f64>) -> Option<Self> {
+        let mut known = self.runtime_filter_carry.clone();
+        for id in self
+            .runtime_filters
+            .iter()
+            .filter_map(|f| f.expression_id())
+        {
+            if let Some(value) = carry.get(&id) {
+                known.insert(id, *value);
+            }
+        }
+        if known == self.runtime_filter_carry {
+            return None;
+        }
+        Some(LanceScanExec {
+            spec: Arc::clone(&self.spec),
+            opener: Arc::clone(&self.opener),
+            work: self.work.clone(),
+            runtime_filters: self.runtime_filters.clone(),
+            runtime_filter_carry: known,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -282,6 +317,19 @@ impl DisplayAs for LanceScanExec {
         if !self.runtime_filters.is_empty() {
             let filters: Vec<String> = self.runtime_filters.iter().map(|f| f.to_string()).collect();
             write!(f, ", runtime_filters=[{}]", filters.join(", "))?;
+            if !self.runtime_filter_carry.is_empty() {
+                let carry: Vec<String> = self
+                    .runtime_filters
+                    .iter()
+                    .map(|filter| {
+                        filter
+                            .expression_id()
+                            .and_then(|id| self.runtime_filter_carry.get(&id))
+                            .map_or_else(|| "-".to_string(), |carry| format!("{carry:.0}"))
+                    })
+                    .collect();
+                write!(f, ", runtime_filter_carry_ns=[{}]", carry.join(", "))?;
+            }
         }
         if matches!(t, DisplayFormatType::Verbose) {
             write!(f, ", uri={}", spec.dataset.uri)?;
@@ -337,11 +385,24 @@ impl ExecutionPlan for LanceScanExec {
             MetricBuilder::new(&self.metrics).counter("fragments_scanned", partition);
         let runtime_filtered =
             MetricBuilder::new(&self.metrics).counter("runtime_filtered_rows", partition);
+        let filter_metrics = if self.runtime_filters.is_empty() {
+            runtime_filter::FilterMetrics::default()
+        } else {
+            runtime_filter::FilterMetrics {
+                time: MetricBuilder::new(&self.metrics)
+                    .subset_time("runtime_filter_time", partition),
+                suspended: MetricBuilder::new(&self.metrics)
+                    .counter("runtime_filters_suspended", partition),
+                skipped_rows: MetricBuilder::new(&self.metrics)
+                    .counter("runtime_filter_skipped_rows", partition),
+            }
+        };
         if fragment_ids.is_empty() {
             baseline.done();
             return Ok(Box::pin(EmptyRecordBatchStream::new(schema)));
         }
         let runtime_filters = self.runtime_filters.clone();
+        let runtime_filter_carry = self.runtime_filter_carry.clone();
         // Set when the scan opens, before its first batch.
         let residual = Arc::new(std::sync::OnceLock::<std::sync::Mutex<ResidualFilter>>::new());
         let opened_residual = Arc::clone(&residual);
@@ -355,13 +416,15 @@ impl ExecutionPlan for LanceScanExec {
         let open = async move {
             // The joins above completed their filters before polling this
             // scan; an empty build side leaves nothing to read.
-            let runtime = runtime_filter::open(&runtime_filters, &spec.schema)?;
+            let runtime =
+                runtime_filter::open(&runtime_filters, &runtime_filter_carry, &spec.schema)?;
             if runtime.empty {
                 let empty: SendableRecordBatchStream =
                     Box::pin(EmptyRecordBatchStream::new(Arc::clone(&spec.schema)));
                 return Ok(empty);
             }
-            let _ = opened_residual.set(std::sync::Mutex::new(ResidualFilter::new(&runtime)));
+            let residual = ResidualFilter::new(&runtime, filter_metrics)?;
+            let _ = opened_residual.set(std::sync::Mutex::new(residual));
             let dataset = opener.open(&spec.table, &spec.dataset).await?;
             let fragments = select_fragments(&spec, &dataset, &fragment_ids)?;
             fragments_scanned.add(fragments.len());
@@ -477,6 +540,7 @@ impl ExecutionPlan for LanceScanExec {
             opener: Arc::clone(&self.opener),
             work: self.work.clone(),
             runtime_filters: self.runtime_filters.clone(),
+            runtime_filter_carry: self.runtime_filter_carry.clone(),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
         };
