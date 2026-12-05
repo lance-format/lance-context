@@ -156,6 +156,8 @@ pub const UNORDERED: &[&str] = &[
     "SELECT DISTINCT k FROM t",
     "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k AND a.id < b.id WHERE a.id < 100",
     "SELECT a.id FROM t a LEFT JOIN t b ON a.k = b.k + 100 WHERE b.id IS NULL",
+    // The join projects no columns, and its stage returns none.
+    "SELECT count(*) FROM (SELECT a.id FROM t a JOIN t b ON a.k = b.k LIMIT 10)",
     "SELECT id FROM t WHERE k IN (SELECT k FROM t WHERE id = 33)",
     "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.k = t.k AND b.id < t.id)",
     "SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) FROM t",
