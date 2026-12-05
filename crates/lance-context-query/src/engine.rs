@@ -18,6 +18,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use crate::catalog::{
     LanceCatalog, ListingScope, QueryBindings, TableBinding, TableDirectory, TableKey,
 };
+use crate::codec::EmptyJoinProjections;
 use crate::error::QueryError;
 use crate::resources::{query_runtime_env, QueryMemoryPool};
 use crate::source::{
@@ -460,7 +461,10 @@ impl QueryEngine {
             .with_catalog_list(Arc::new(catalogs))
             .with_default_features()
             .with_physical_optimizer_rule(Arc::new(NullEqualJoinFilters))
-            .with_physical_optimizer_rule(Arc::new(RuntimeFilterCarry));
+            .with_physical_optimizer_rule(Arc::new(RuntimeFilterCarry))
+            // Tasks decode the plan: keep joins that project no columns
+            // encodable.
+            .with_physical_optimizer_rule(Arc::new(EmptyJoinProjections));
         if self.config.cost_based_joins {
             builder = builder.with_statistics_registry(crate::cost::statistics_registry());
         }

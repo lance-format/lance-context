@@ -9,10 +9,17 @@
 use std::sync::Arc;
 
 use arrow_schema::Schema;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{internal_err, Result};
+use datafusion::config::ConfigOptions;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Expr;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::joins::{
+    HashJoinExec, NestedLoopJoinExec, NestedLoopJoinExecBuilder,
+};
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::bytes::Serializeable;
 use datafusion_proto::physical_plan::from_proto::parse_protobuf_partitioning;
@@ -381,4 +388,148 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<String> {
 fn from_json<T: serde::de::DeserializeOwned>(text: &str, node: &str) -> Result<T> {
     serde_json::from_str(text)
         .map_err(|error| DataFusionError::Internal(format!("cannot decode {node}: {error}")))
+}
+
+/// Moves the empty projection of each hash join and nested-loop join into a
+/// projection of no columns above it, so that tasks run the join as planned.
+///
+/// A join projects no columns when only its row count is needed:
+/// `SELECT count(*) FROM (SELECT a.id FROM a JOIN b ON a.k = b.k LIMIT 10)`.
+/// DataFusion's plan encoding (`datafusion-proto` 54) writes a join's
+/// projection as a list of column indices and reads an empty list back as no
+/// projection, so a task decoding such a join would return every column of
+/// its inputs, and the stage reading them, which expects none, would fail. A
+/// projection of no columns encodes as it is. The rule runs after
+/// DataFusion's own, which embed projections in joins.
+#[derive(Debug, Default)]
+pub struct EmptyJoinProjections;
+
+impl PhysicalOptimizerRule for EmptyJoinProjections {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let empty = |projection: Option<&[usize]>| projection.is_some_and(<[usize]>::is_empty);
+        plan.transform_up(|node| {
+            let hash = node
+                .downcast_ref::<HashJoinExec>()
+                .filter(|join| empty(join.projection.as_deref()));
+            let nested = node
+                .downcast_ref::<NestedLoopJoinExec>()
+                .filter(|join| empty(join.projection().as_deref()));
+            let join: Arc<dyn ExecutionPlan> = match (hash, nested) {
+                (Some(join), _) => join.builder().with_projection_ref(None).build_exec()?,
+                (None, Some(join)) => Arc::new(
+                    NestedLoopJoinExecBuilder::from(join)
+                        .with_projection_ref(None)
+                        .build()?,
+                ),
+                (None, None) => return Ok(Transformed::no(node)),
+            };
+            let nothing: Vec<ProjectionExpr> = Vec::new();
+            Ok(Transformed::yes(
+                Arc::new(ProjectionExec::try_new(nothing, join)?) as Arc<dyn ExecutionPlan>,
+            ))
+        })
+        .map(|transformed| transformed.data)
+    }
+
+    fn name(&self) -> &str {
+        "empty_join_projections"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field};
+    use datafusion::common::NullEquality;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::logical_expr::JoinType;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::joins::PartitionMode;
+    use datafusion::prelude::SessionContext;
+    use datafusion_proto::physical_plan::AsExecutionPlan;
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+
+    use super::*;
+
+    fn keys(values: Vec<i32>) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(values))],
+        )
+        .unwrap();
+        MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    }
+
+    /// A plan after an encoding round trip.
+    fn round_trip(plan: Arc<dyn ExecutionPlan>, ctx: &SessionContext) -> Arc<dyn ExecutionPlan> {
+        let codec = DefaultPhysicalExtensionCodec {};
+        let bytes = PhysicalPlanNode::try_from_physical_plan(plan, &codec)
+            .unwrap()
+            .encode_to_vec();
+        PhysicalPlanNode::try_decode(&bytes)
+            .unwrap()
+            .try_into_physical_plan(&ctx.task_ctx(), &codec)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn joins_that_project_nothing_keep_projecting_nothing_once_encoded() {
+        let ctx = SessionContext::new();
+        let on = vec![(
+            Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+            Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+        )];
+        let hash = Arc::new(
+            HashJoinExec::try_new(
+                keys(vec![1, 2, 2]),
+                keys(vec![2, 3]),
+                on,
+                None,
+                &JoinType::Inner,
+                Some(vec![]),
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let nested = Arc::new(
+            NestedLoopJoinExec::try_new(
+                keys(vec![1, 2, 2]),
+                keys(vec![2, 3]),
+                None,
+                &JoinType::Inner,
+                Some(vec![]),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        for (join, rows) in [(hash, 2), (nested, 6)] {
+            assert_eq!(join.schema().fields().len(), 0);
+            // Encoded as it is, the join comes back with every column.
+            assert_eq!(
+                round_trip(Arc::clone(&join), &ctx).schema().fields().len(),
+                2
+            );
+            let rewritten = EmptyJoinProjections
+                .optimize(join, ctx.state().config_options())
+                .unwrap();
+            let decoded = round_trip(rewritten, &ctx);
+            assert_eq!(decoded.schema().fields().len(), 0, "{decoded:?}");
+            let batches = collect(decoded, ctx.task_ctx()).await.unwrap();
+            let counted: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(counted, rows);
+            assert!(batches.iter().all(|batch| batch.num_columns() == 0));
+        }
+    }
 }
