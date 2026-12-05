@@ -100,6 +100,20 @@ impl Runtime {
         Ok(self)
     }
 
+    /// Skip the historical base scan for full-body dedup. Keys are checked
+    /// only against staged (unpublished) and session-cached membership, so a
+    /// turn already published in an earlier generation may be written again.
+    /// For throughput-first ingestion where callers dedup upstream (applied-key
+    /// cache) or tolerate duplicates. Configure before running this owner.
+    pub fn without_body_history_lookup(mut self) -> Result<Self> {
+        ensure!(
+            self.driver.service.is_single_body(),
+            "skipping body history lookup requires full-body ingestion"
+        );
+        self.driver.service.skip_history_lookup = true;
+        Ok(self)
+    }
+
     /// Opt in to bounded coalescing of underfilled full-body lookup windows.
     /// This gives producer lanes released by Applied time to submit their next
     /// record. It can add up to `wait` of intentional delay per short window;
