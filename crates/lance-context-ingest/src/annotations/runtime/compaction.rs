@@ -379,7 +379,7 @@ impl Publisher {
 
 fn preparation_backpressure(mut cause: &(dyn std::error::Error + 'static)) -> bool {
     loop {
-        if let Some(error) = cause.downcast_ref::<lance_core::Error>() {
+        if let Some(error) = cause.downcast_ref::<lance::Error>() {
             if error.is_backpressure() {
                 return true;
             }
