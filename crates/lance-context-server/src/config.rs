@@ -399,6 +399,10 @@ mod tests {
             env("sql_max_open_queries").as_deref(),
             Some("SQL_MAX_OPEN_QUERIES")
         );
+        assert_eq!(
+            env("sql_drain_timeout_ms").as_deref(),
+            Some("SQL_DRAIN_TIMEOUT_MS")
+        );
         let config = ServerConfig::try_parse_from([
             "lance-context-server",
             "--sql-enabled",
@@ -413,6 +417,7 @@ mod tests {
         assert_eq!(config.sql.sql_json_max_rows, 10);
         assert_eq!(config.sql.sql_catalog, "lance");
         assert_eq!(config.sql.sql_default_schema, "generic");
+        assert_eq!(config.sql.sql_drain_timeout_ms, 20_000);
     }
 
     #[test]

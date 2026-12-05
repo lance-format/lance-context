@@ -17,6 +17,10 @@
 //! the order and classes of [`admission`], within the node's memory pool),
 //! concurrent planning, per-query deadlines (`max_timeout`), an idle timeout
 //! for results nobody fetches, and the batches buffered per query.
+//!
+//! A node stops in two steps ([`NodeState`]): `drain` takes no new queries but
+//! lets the open ones, and the tasks its worker runs for other members,
+//! finish until a deadline; `shutdown` cancels whatever is still open.
 
 pub mod admission;
 mod explain;
@@ -29,7 +33,7 @@ pub mod streaming;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -266,7 +270,8 @@ struct Inner {
     admission: Arc<Semaphore>,
     queue: Arc<Admission>,
     planning: Arc<Semaphore>,
-    shutting_down: AtomicBool,
+    /// [`NodeState`] as `READY`, `DRAINING` or `STOPPED`; it only advances.
+    state: AtomicU8,
     // Last, so queries are dropped before their runtime shuts down.
     runtime: QueryRuntime,
 }
@@ -353,7 +358,7 @@ impl QueryService {
             )),
             queue,
             planning: Arc::new(Semaphore::new(config.max_concurrent_planning)),
-            shutting_down: AtomicBool::new(false),
+            state: AtomicU8::new(READY),
             config,
             runtime,
         });
@@ -408,6 +413,16 @@ impl QueryService {
             .distribution
             .as_ref()
             .map_or(0, |d| d.worker.running_tasks())
+    }
+
+    /// Removals of the intermediate outputs of staged queries that ended on
+    /// this node, still to finish.
+    pub fn pending_removals(&self) -> usize {
+        self.inner
+            .distribution
+            .as_ref()
+            .and_then(|d| d.scales.as_ref())
+            .map_or(0, |staged| staged.runtime.pending_removals())
     }
 
     /// This node's worker endpoint activity; `None` without a pool.
@@ -737,12 +752,82 @@ impl QueryService {
             .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))?
     }
 
+    /// Whether this node takes queries.
+    pub fn state(&self) -> NodeState {
+        match self.inner.state.load(Ordering::SeqCst) {
+            READY => NodeState::Ready,
+            DRAINING => NodeState::Draining,
+            _ => NodeState::Stopped,
+        }
+    }
+
+    /// Stop taking queries, give the open ones until `timeout` to finish,
+    /// then [`shutdown`](Self::shutdown).
+    ///
+    /// While the node drains, submissions fail with `shutting_down`, open
+    /// queries keep running and their results can be read, and the worker
+    /// endpoint keeps running the tasks it has for any member's queries but
+    /// answers the members' probes that it is draining, so they place no new
+    /// tasks on it. The drain ends early once no query is open, no task runs
+    /// and the intermediate outputs of the staged queries that ended are
+    /// removed; whatever is still open then is cancelled with
+    /// `shutting_down`.
+    pub async fn drain(&self, timeout: Duration) {
+        let started = Instant::now();
+        if self.begin_drain() {
+            tracing::info!(
+                open_queries = self.open_queries(),
+                running_tasks = self.running_tasks(),
+                pending_removals = self.pending_removals(),
+                timeout_ms = timeout.as_millis() as u64,
+                "SQL service draining"
+            );
+            while self.open_queries() > 0 || self.running_tasks() > 0 || self.pending_removals() > 0
+            {
+                let Some(left) = timeout.checked_sub(started.elapsed()) else {
+                    break;
+                };
+                tokio::time::sleep(left.min(DRAIN_POLL_INTERVAL)).await;
+            }
+        }
+        let (open, tasks, removals) = (
+            self.open_queries(),
+            self.running_tasks(),
+            self.pending_removals(),
+        );
+        self.shutdown();
+        tracing::info!(
+            cancelled_queries = open,
+            unfinished_tasks = tasks,
+            unfinished_removals = removals,
+            drained_ms = started.elapsed().as_millis() as u64,
+            "SQL service stopped"
+        );
+    }
+
+    /// Stop taking queries and answer probes that this node is draining;
+    /// open queries continue. False once the node has stopped.
+    pub fn begin_drain(&self) -> bool {
+        let inner = &self.inner;
+        let stopped = inner
+            .state
+            .compare_exchange(READY, DRAINING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err_and(|state| state == STOPPED);
+        if stopped {
+            return false;
+        }
+        if let Some(distribution) = &inner.distribution {
+            distribution.worker.drain();
+        }
+        true
+    }
+
     /// Stop accepting queries and cancel every open one.
     pub fn shutdown(&self) {
         let inner = &self.inner;
         let handles: Vec<_> = {
             let registry = inner.registry();
-            inner.shutting_down.store(true, Ordering::SeqCst);
+            inner.state.store(STOPPED, Ordering::SeqCst);
             registry.live.values().cloned().collect()
         };
         for handle in handles {
@@ -807,6 +892,26 @@ fn admission_demand(
 fn shutting_down() -> QueryError {
     QueryError::new(ErrorCode::ShuttingDown, "the node is shutting down")
 }
+
+/// Whether a node takes queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeState {
+    /// Takes queries.
+    Ready,
+    /// Takes no new queries; finishes its open queries, and the tasks it runs
+    /// for any member's queries, until the drain's deadline.
+    Draining,
+    /// Takes no queries and runs none.
+    Stopped,
+}
+
+const READY: u8 = 0;
+const DRAINING: u8 = 1;
+const STOPPED: u8 = 2;
+
+/// How often a drain checks whether queries and tasks are still open.
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Start this node's worker endpoint and the probe of the pool members.
 fn start_distribution(
@@ -995,10 +1100,10 @@ impl Inner {
     }
 
     fn check_accepting(&self) -> Result<(), QueryError> {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            Err(shutting_down())
-        } else {
+        if self.state.load(Ordering::SeqCst) == READY {
             Ok(())
+        } else {
+            Err(shutting_down())
         }
     }
 

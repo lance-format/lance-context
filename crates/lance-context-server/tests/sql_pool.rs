@@ -3,8 +3,8 @@
 //! execution). Each process originates distributed queries, streaming and
 //! staged, whose tasks run in both processes; results match single-node
 //! execution, staged queries remove their intermediate outputs, requests for
-//! a query reach its owner through either process, and losing a process is
-//! explicit.
+//! a query reach its owner through either process, losing a process is
+//! explicit, and SIGTERM drains a process before it stops.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -525,6 +525,133 @@ async fn two_processes_share_distributed_queries() {
     assert_ran_locally(&actual);
     let (_, expected) = run(&client, &nodes[0], QUERIES[0], "single").await;
     assert_eq!(actual["rows"], expected["rows"]);
+}
+
+/// SIGTERM drains a member: it takes no new queries and tells the other
+/// member, which places no new tasks on it, while the query it owns keeps
+/// running with its result stream open. At the drain's deadline the query is
+/// cancelled, its stream ends with a `shutting_down` record, and the process
+/// exits cleanly.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_drains_a_member_before_it_stops() {
+    // Longer than a probe interval (5 s) and its timeout (2 s), so the other
+    // member sees the drain.
+    const DRAIN: Duration = Duration::from_secs(12);
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(dir.path().join("intermediate")).unwrap();
+    let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let pool = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            format!("node-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let client = reqwest::Client::new();
+    let drain_ms = DRAIN.as_millis().to_string();
+    let mut nodes = vec![
+        Node::spawn("node-0", &data_dir, ports[0].0, ports[0].1, &pool),
+        Node::spawn_with(
+            "node-1",
+            &data_dir,
+            ports[1].0,
+            ports[1].1,
+            &pool,
+            &[("SQL_DRAIN_TIMEOUT_MS", drain_ms.as_str())],
+        ),
+    ];
+    for node in &mut nodes {
+        node.wait_healthy(&client).await;
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    let (status, body) = send(client.get(nodes[1].url("/api/v1/sql/ready"))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "ready", "{body}");
+
+    // node-1 owns a query that would run for minutes, and its NDJSON result
+    // stream is open when the signal arrives.
+    let (status, submitted) = send(client.post(nodes[1].url("/api/v1/sql")).json(&json!({
+        "sql": "SELECT count(*) FROM generate_series(1, 1000000000000)",
+        "execution": "single",
+    })))
+    .await;
+    assert_eq!(status, 202, "{submitted}");
+    let results = format!(
+        "{}?format=ndjson",
+        submitted["results_url"].as_str().unwrap()
+    );
+    let response = client.get(nodes[1].url(&results)).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let stream = tokio::spawn(async move { response.text().await.unwrap() });
+
+    let pid = nodes[1].child.as_ref().unwrap().id().to_string();
+    let signal = Command::new("kill")
+        .args(["-TERM", pid.as_str()])
+        .status()
+        .unwrap();
+    assert!(signal.success());
+    let signalled = Instant::now();
+
+    // Draining: not ready and no new queries, but HTTP serves, and the open
+    // query runs on.
+    loop {
+        let (status, body) = send(client.get(nodes[1].url("/api/v1/sql/ready"))).await;
+        if status == 503 {
+            assert_eq!(body["state"], "draining", "{body}");
+            break;
+        }
+        assert!(signalled.elapsed() < DRAIN / 2, "{status} {body}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (status, body) = send(
+        client
+            .post(nodes[1].url("/api/v1/sql"))
+            .json(&json!({"sql": "SELECT 1"})),
+    )
+    .await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "shutting_down", "{body}");
+    let status_url = submitted["status_url"].as_str().unwrap();
+    let (status, body) = send(client.get(nodes[0].url(status_url))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "running", "{body}");
+    // The other member's probe learns that node-1 drains.
+    loop {
+        let body = pool_status(&client, &nodes[0]).await;
+        if body["members"][1]["state"] == "draining" {
+            break;
+        }
+        assert!(signalled.elapsed() < DRAIN, "{body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The deadline cancels the query, and its stream says so.
+    let text = tokio::time::timeout(Duration::from_secs(120), stream)
+        .await
+        .expect("the stream ends at the drain's deadline")
+        .unwrap();
+    assert!(signalled.elapsed() >= DRAIN, "{:?}", signalled.elapsed());
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["type"], "error", "{text}");
+    assert_eq!(last["error"]["code"], "shutting_down", "{last}");
+    // Then the process exits cleanly.
+    let start = Instant::now();
+    let exit = loop {
+        if let Some(exit) = nodes[1].child.as_mut().unwrap().try_wait().unwrap() {
+            break exit;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{}",
+            nodes[1].log_tail()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(exit.success(), "{exit}: {}", nodes[1].log_tail());
 }
 
 /// Staged queries across OS processes survive faults at every point and a

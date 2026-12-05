@@ -1,7 +1,8 @@
 //! The REST SQL API end to end, over a real TCP listener with an ordinary HTTP
 //! client: submission, status, JSON and NDJSON results, single consumption,
 //! JSON bounds, error codes and HTTP statuses, owner checks, cancellation,
-//! client disconnects, deadlines, idle expiry, admission limits and shutdown.
+//! client disconnects, deadlines, idle expiry, admission limits, readiness,
+//! draining and shutdown.
 
 mod common;
 
@@ -14,7 +15,7 @@ use futures::StreamExt;
 use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::result::RowEncoder;
-use lance_context_query::service::{QueryRuntime, QueryService, ServiceConfig};
+use lance_context_query::service::{NodeState, QueryRuntime, QueryService, ServiceConfig};
 use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -900,6 +901,100 @@ async fn shutdown_cancels_open_queries_and_rejects_new_ones() {
     let (code, body) = server.post(json!({"sql": "SELECT 1"})).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(error_code(&body), "shutting_down");
+}
+
+/// Drain `server`'s service for `timeout` in the background, returning how
+/// long the drain took, once the node is draining.
+async fn start_drain(server: &Server, timeout: Duration) -> tokio::task::JoinHandle<Duration> {
+    let service = server.service.clone();
+    let drain = tokio::spawn(async move {
+        let started = Instant::now();
+        service.drain(timeout).await;
+        started.elapsed()
+    });
+    let start = Instant::now();
+    while server.service.state() == NodeState::Ready {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the drain never began"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drain
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draining_node_serves_its_open_queries_then_cancels_the_rest() {
+    let server = Server::start(config()).await;
+    let (status, ready) = server.get("/api/v1/sql/ready").await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["node_id"], "node-a");
+    // A query whose results nobody has read yet, and one that runs until it
+    // is cancelled.
+    let finished = server
+        .submit(json!({"sql": "SELECT id FROM t WHERE id < 5"}))
+        .await;
+    server
+        .wait_for(&finished, |s| s["state"] == "succeeded")
+        .await;
+    let running = server.submit(json!({"sql": ENDLESS})).await;
+    server.wait_for(&running, |s| s["state"] == "running").await;
+
+    let drain = start_drain(&server, Duration::from_secs(2)).await;
+    // Load balancers see the node is not ready, and new queries are refused.
+    let (status, ready) = server.get("/api/v1/sql/ready").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["state"], "draining");
+    let (code, body) = server.post(json!({"sql": "SELECT 1"})).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&body), "shutting_down");
+    // Open queries go on: results can be read, and execution continues.
+    let (status, body) = server.get(finished["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The fixture deletes id 0.
+    assert_eq!(body["rows"], json!([["1"], ["2"], ["3"], ["4"]]), "{body}");
+    assert_eq!(server.status(&running).await["state"], "running");
+
+    // At the deadline, what is still open is cancelled.
+    let drained = drain.await.unwrap();
+    assert!(drained >= Duration::from_secs(2), "{drained:?}");
+    let status = server.status(&running).await;
+    assert_eq!(status["state"], "cancelled", "{status}");
+    assert_eq!(status["error"]["code"], "shutting_down");
+    let (status, ready) = server.get("/api/v1/sql/ready").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready["state"], "stopped");
+    assert_eq!(server.service.state(), NodeState::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_ends_once_no_query_is_open() {
+    let server = Server::start(config()).await;
+    let submitted = server
+        .submit(json!({"sql": "SELECT id FROM t WHERE id < 5"}))
+        .await;
+    server
+        .wait_for(&submitted, |s| s["state"] == "succeeded")
+        .await;
+    let drain = start_drain(&server, Duration::from_secs(600)).await;
+    assert!(
+        !drain.is_finished(),
+        "unread results keep the drain waiting"
+    );
+    // Reading the last open query's results ends the drain.
+    let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let drained = tokio::time::timeout(Duration::from_secs(60), drain)
+        .await
+        .expect("the drain ends once no query is open")
+        .unwrap();
+    assert!(drained < Duration::from_secs(60), "{drained:?}");
+    assert_eq!(server.service.state(), NodeState::Stopped);
+    assert_eq!(server.status(&submitted).await["state"], "succeeded");
+    // Draining a stopped node does nothing more.
+    server.service.drain(Duration::from_secs(600)).await;
+    assert_eq!(server.service.state(), NodeState::Stopped);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

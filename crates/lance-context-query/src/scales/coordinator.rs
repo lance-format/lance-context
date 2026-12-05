@@ -1158,7 +1158,11 @@ impl Drop for RemoveOnDrop {
         let runtime = Arc::clone(&self.runtime);
         let uri = std::mem::take(&mut self.uri);
         let query = std::mem::take(&mut self.query);
+        // The guard moves into the task, so a task dropped before it runs
+        // (when the runtime shuts down) is not counted any more.
+        let pending = runtime.removal();
         handle.spawn(async move {
+            let _pending = pending;
             // The second pass runs even when the first failed: removing a
             // directory an attempt still writes into is what fails (a
             // local directory is not empty any more), and that is the case

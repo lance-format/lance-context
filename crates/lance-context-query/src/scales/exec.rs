@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -55,6 +56,17 @@ pub struct ScalesRuntime {
     /// Faults to inject (tests and fault drills only).
     faults: Option<Arc<dyn FaultInjector>>,
     stores: tokio::sync::Mutex<HashMap<String, ScalesStorage>>,
+    /// Removals of ended queries' intermediate objects still to finish.
+    removals: Arc<AtomicUsize>,
+}
+
+/// A pending removal of intermediate objects, counted until dropped.
+pub(crate) struct PendingRemoval(Arc<AtomicUsize>);
+
+impl Drop for PendingRemoval {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl fmt::Debug for ScalesRuntime {
@@ -78,7 +90,20 @@ impl ScalesRuntime {
             allowed_uri: None,
             faults: None,
             stores: tokio::sync::Mutex::new(HashMap::new()),
+            removals: Arc::default(),
         }
+    }
+
+    /// How many removals of ended queries' intermediate objects are still to
+    /// finish (a node that drains waits for them).
+    pub fn pending_removals(&self) -> usize {
+        self.removals.load(Ordering::SeqCst)
+    }
+
+    /// Count a removal until the returned guard is dropped.
+    pub(crate) fn removal(&self) -> PendingRemoval {
+        self.removals.fetch_add(1, Ordering::SeqCst);
+        PendingRemoval(Arc::clone(&self.removals))
     }
 
     /// Inject `faults` into the staged plans this node runs and coordinates.

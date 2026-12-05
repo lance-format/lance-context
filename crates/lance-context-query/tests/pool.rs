@@ -6,7 +6,8 @@
 //! distributed whichever node receives them), forced modes, results equal to
 //! the in-memory reference, tasks on every node, forwarding of status,
 //! results and cancellation to the owner, owner loss, worker failures and
-//! loss, the per-node task limit, and task cleanup after cancellation; for
+//! loss, the per-node task limit, task cleanup after cancellation, and
+//! draining members; for
 //! staged (`scales`) execution, results, statistics, retries of failed and
 //! lost tasks, and the removal of intermediate outputs.
 
@@ -33,8 +34,8 @@ use lance_context_query::scales::{
     FaultInjector, FaultRates, ScalesConfig, SeededFaults, LATE_WRITE_GRACE,
 };
 use lance_context_query::service::{
-    new_instance_id, Backend, ExecutionMode, PoolSetup, QueryId, QueryInfo, QueryRuntime,
-    QueryService, QueryState, ServiceConfig, StreamingConfig, SubmitRequest,
+    new_instance_id, Backend, ExecutionMode, NodeState, PoolSetup, QueryId, QueryInfo,
+    QueryRuntime, QueryService, QueryState, ServiceConfig, StreamingConfig, SubmitRequest,
 };
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
@@ -1118,6 +1119,137 @@ async fn members_with_another_secret_get_no_tasks() {
         common::row_multiset(&reference(large).await)
     );
     assert_eq!(pool.nodes[1].opener.opens(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draining_member_finishes_its_queries_and_gets_no_new_tasks() {
+    let pool = Pool::start(PoolOptions::default()).await;
+    let draining = &pool.nodes[1];
+    // node-1 owns a query whose results nobody has read when it drains.
+    let open = draining
+        .service
+        .submit(request(
+            "SELECT id FROM t WHERE id < 5",
+            ExecutionMode::Single,
+        ))
+        .await
+        .unwrap();
+    let start = Instant::now();
+    while draining.service.status(&open.query_id).unwrap().state != QueryState::Succeeded {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(draining.service.begin_drain());
+    assert_eq!(draining.service.state(), NodeState::Draining);
+
+    // The other member learns it from its probe, and so does node-1 itself.
+    let start = Instant::now();
+    for node in &pool.nodes {
+        while node.service.pool_status()[1].state != MemberState::Draining {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{:?}",
+                node.service.pool_status()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let (status, _, body) = pool.get("node-0", "/api/v1/sql/pool").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["state"], "ready", "{body}");
+    assert_eq!(body["members"][1]["state"], "draining", "{body}");
+    let (status, _, body) = pool.get("node-1", "/api/v1/sql/pool").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["state"], "draining", "{body}");
+    let (status, _, _) = pool.get("node-1", "/api/v1/sql/ready").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // New queries on node-0 place no task on node-1: auto runs locally, and
+    // forced streaming runs on node-0 alone.
+    let large = "SELECT k, count(*) FROM t GROUP BY k";
+    let expected = common::row_multiset(&reference(large).await);
+    let before = draining.opener.opens();
+    let (info, actual) = run(&pool.nodes[0], large, ExecutionMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Single);
+    assert!(
+        info.execution.reason.contains("1 pool member(s) ready"),
+        "{}",
+        info.execution.reason
+    );
+    assert_eq!(common::row_multiset(&actual), expected);
+    let (info, actual) = run(&pool.nodes[0], large, ExecutionMode::Streaming)
+        .await
+        .unwrap();
+    assert_eq!(info.stats.remote_execution_tasks, 0, "{:?}", info.stats);
+    assert_eq!(common::row_multiset(&actual), expected);
+    assert_eq!(draining.opener.opens(), before);
+
+    // node-1 takes no new query, but its open one is still served.
+    let refused = draining
+        .service
+        .submit(request("SELECT 1", ExecutionMode::Single))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ShuttingDown);
+    let (done, batches) = draining
+        .service
+        .collect(&open.query_id, 1_000, 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(done.state, QueryState::Succeeded);
+    // The fixture deletes id 0.
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+    // With nothing open, the drain ends at once.
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        draining.service.drain(Duration::from_secs(600)),
+    )
+    .await
+    .expect("nothing is open");
+    assert_eq!(draining.service.state(), NodeState::Stopped);
+}
+
+/// A node that drains stops once the intermediate outputs of the staged
+/// queries that ended are removed: a query removes them in the background
+/// when it ends, and once more [`LATE_WRITE_GRACE`] later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_waits_for_the_removal_of_ended_staged_queries() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let node = &pool.nodes[0];
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    let submitted = Instant::now();
+    let (info, _) = run(node, sql, ExecutionMode::Scales).await.unwrap();
+    assert_ran_staged(&info);
+    let ended = Instant::now();
+    while node.service.pending_removals() == 0 {
+        assert!(
+            ended.elapsed() < Duration::from_secs(5),
+            "the ended query's removal never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    node.service.drain(Duration::from_secs(60)).await;
+    assert_eq!(node.service.state(), NodeState::Stopped);
+    assert_eq!(node.service.pending_removals(), 0);
+    // Without the removals, nothing would hold the drain.
+    assert!(
+        submitted.elapsed() >= LATE_WRITE_GRACE,
+        "the drain ended before the second removal"
+    );
+    let left: Vec<_> = std::fs::read_dir(intermediate.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "intermediate outputs left: {left:?}");
 }
 
 /// The `(plan_type, plan)` rows of an EXPLAIN result.

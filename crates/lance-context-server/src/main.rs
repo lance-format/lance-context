@@ -36,6 +36,7 @@ async fn main() {
     let instance_id = config.resolved_instance_id();
     let body_idle_timeout = std::time::Duration::from_secs(config.request_body_idle_timeout_secs);
     let response_idle = std::time::Duration::from_secs(config.http_shutdown_response_idle_secs);
+    let sql_drain_timeout = std::time::Duration::from_millis(config.sql.sql_drain_timeout_ms);
     let addr = format!("{}:{}", config.host, config.port);
 
     if let Err(e) = create_local_dir_if_needed(&config.data_dir) {
@@ -118,12 +119,16 @@ async fn main() {
     let shutdown_sql = sql_service.clone();
     let result = drain::serve(listener, app, response_idle, async move {
         wait_for_shutdown_signal().await;
-        // Queries end with an explicit `shutting_down` error, so their result
-        // streams finish before the HTTP drain deadline.
-        if let Some(service) = &shutdown_sql {
-            service.shutdown();
-        }
+        // Merge executors stop at the signal, SQL or not.
         shutdown_state.merge_executions.begin_shutdown().await;
+        // HTTP keeps serving while SQL drains: no new queries, but clients
+        // read the results of open ones until they finish or the drain's
+        // deadline. Queries still open then end with an explicit
+        // `shutting_down` error, so their result streams finish before the
+        // HTTP drain deadline.
+        if let Some(service) = &shutdown_sql {
+            service.drain(sql_drain_timeout).await;
+        }
     })
     .await;
 

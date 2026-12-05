@@ -196,6 +196,15 @@ pub struct SqlArgs {
         default_value_t = 300_000
     )]
     pub sql_result_idle_timeout_ms: u64,
+    /// On SIGTERM or Ctrl+C, how long open queries, and the tasks this node
+    /// runs for other members' queries, may finish before they are
+    /// cancelled. The node takes no new queries meanwhile.
+    #[arg(
+        long = "sql-drain-timeout-ms",
+        env = "SQL_DRAIN_TIMEOUT_MS",
+        default_value_t = 20_000
+    )]
+    pub sql_drain_timeout_ms: u64,
     /// Bounds of JSON results; larger results must be read as NDJSON.
     #[arg(
         long = "sql-json-max-rows",
