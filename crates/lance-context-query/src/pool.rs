@@ -10,8 +10,9 @@
 //! Distributed plans place tasks only on members whose last answer was this
 //! node's exact version, so every task reaches a compatible worker at a
 //! concrete address; a member that stops answering is left out of new plans
-//! until it answers again. A query already running on a member that fails is
-//! not retried: it fails with an explicit error.
+//! until it answers again, and so is a member that answers it is draining
+//! while it finishes the tasks it has. A query already running on a member
+//! that fails is not retried: it fails with an explicit error.
 //!
 //! Worker connections are only made to member addresses. A plan received from
 //! another node cannot make this node connect anywhere else. With a pool
@@ -164,6 +165,9 @@ pub enum MemberState {
     Ready,
     /// Answered with another version; no tasks are placed on it.
     Incompatible,
+    /// Answered that it is draining: it finishes the tasks it runs, and no
+    /// new tasks are placed on it.
+    Draining,
     /// Did not answer the last probe.
     Unreachable,
 }
@@ -359,6 +363,12 @@ impl NodePool {
                     error: Some("refuses this node's query pool secret".to_string()),
                     checked_at: Some(SystemTime::now()),
                 },
+                Ok(Err(error)) if is_draining(&error) => Probe {
+                    state: MemberState::Draining,
+                    version: None,
+                    error: None,
+                    checked_at: Some(SystemTime::now()),
+                },
                 Ok(Err(error)) => Probe {
                     state: MemberState::Unreachable,
                     version: None,
@@ -451,6 +461,15 @@ fn is_unauthenticated(error: &DataFusionError) -> bool {
         DataFusionError::External(error) => error
             .downcast_ref::<tonic::Status>()
             .is_some_and(|status| status.code() == tonic::Code::Unauthenticated),
+        _ => false,
+    }
+}
+
+fn is_draining(error: &DataFusionError) -> bool {
+    match error.find_root() {
+        DataFusionError::External(error) => error
+            .downcast_ref::<tonic::Status>()
+            .is_some_and(crate::worker::is_draining),
         _ => false,
     }
 }

@@ -13,9 +13,13 @@
 //! stream ends or is dropped; at the limit the task is rejected at once with
 //! `resources_exhausted`, never queued, so queries cannot wait on each
 //! other's tasks.
+//!
+//! A draining worker answers the members' probes that it is draining
+//! (`Unavailable`, marked with [`DRAINING_HEADER`]), so they place no new
+//! tasks on it, and keeps running the tasks it was given.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +37,11 @@ use crate::engine::QueryEngine;
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{PoolChannels, PROTOCOL_VERSION};
 use crate::telemetry;
+
+/// Marks a draining worker's answer to a probe. Members that know it treat
+/// the worker as draining; older ones as unreachable. Either way they place
+/// no new tasks on it.
+pub const DRAINING_HEADER: &str = "x-lance-query-draining";
 
 /// Worker endpoint limits.
 #[derive(Debug, Clone)]
@@ -96,6 +105,8 @@ pub struct NodeWorker {
     counters: Arc<Counters>,
     /// Required on every call when the pool has a secret.
     authorization: Option<http::HeaderValue>,
+    /// Set once the node drains; never cleared.
+    draining: Arc<AtomicBool>,
     config: WorkerConfig,
 }
 
@@ -151,12 +162,24 @@ impl NodeWorker {
             tasks,
             counters: Arc::default(),
             authorization,
+            draining: Arc::default(),
             config,
         })
     }
 
     pub fn config(&self) -> &WorkerConfig {
         &self.config
+    }
+
+    /// Answer probes that this node is draining from now on. Tasks keep
+    /// running, and tasks still arriving (from plans made before the members
+    /// noticed) are admitted as before.
+    pub fn drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
     }
 
     /// Tasks currently holding a slot.
@@ -195,6 +218,7 @@ impl NodeWorker {
             tasks: Arc::clone(&self.tasks),
             counters: Arc::clone(&self.counters),
             authorization: self.authorization.clone(),
+            draining: Arc::clone(&self.draining),
         };
         tonic::transport::Server::builder()
             .max_concurrent_streams(self.config.max_concurrent_streams)
@@ -217,13 +241,15 @@ impl NodeWorker {
 /// `CoordinatorChannel` call while a permit is free, holding the permit until
 /// the call's response stream ends or is dropped. Calls beyond the limit are
 /// marked rejected; the task's session builder turns that into a
-/// `resources_exhausted` error the coordinator receives.
+/// `resources_exhausted` error the coordinator receives. While the node
+/// drains, it answers probes (`GetWorkerInfo`) that it is draining.
 #[derive(Clone)]
 struct WorkerGuard<S> {
     inner: S,
     tasks: Arc<Semaphore>,
     counters: Arc<Counters>,
     authorization: Option<http::HeaderValue>,
+    draining: Arc<AtomicBool>,
 }
 
 impl<S> WorkerGuard<S> {
@@ -240,6 +266,23 @@ impl<S> WorkerGuard<S> {
 /// Compares secrets without an early exit on the first differing byte.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// A draining worker's answer to a probe.
+fn draining_status() -> tonic::Status {
+    let mut status = tonic::Status::unavailable(
+        "this node is draining: it finishes the tasks it runs and takes no new ones",
+    );
+    status.metadata_mut().insert(
+        DRAINING_HEADER,
+        tonic::metadata::MetadataValue::from_static("1"),
+    );
+    status
+}
+
+/// Whether a probe's error is a draining worker's answer.
+pub fn is_draining(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unavailable && status.metadata().contains_key(DRAINING_HEADER)
 }
 
 impl<S: NamedService> NamedService for WorkerGuard<S> {
@@ -274,6 +317,10 @@ where
         // layer may mark a task rejected.
         request.headers_mut().remove(http::header::AUTHORIZATION);
         request.headers_mut().remove(TASK_REJECTED_HEADER);
+        if self.draining.load(Ordering::SeqCst) && request.uri().path().ends_with("/GetWorkerInfo")
+        {
+            return Box::pin(async { Ok(draining_status().into_http()) });
+        }
         if !request.uri().path().ends_with("/CoordinatorChannel") {
             return Box::pin(self.inner.call(request));
         }
@@ -424,6 +471,25 @@ mod tests {
             assert_eq!(status.state, MemberState::Ready, "{status:?}");
         }
         assert_eq!(worker.stats().calls_refused, 0);
+        stop.cancel();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_draining_worker_tells_the_members_that_probe_it() {
+        let (port, worker, stop) = serve(Some(SECRET));
+        let member = pool(port, Some(SECRET));
+        assert_eq!(probe(&member).await.state, MemberState::Ready);
+        worker.drain();
+        assert!(worker.is_draining());
+        let status = probe(&member).await;
+        assert_eq!(status.state, MemberState::Draining, "{status:?}");
+        assert_eq!(status.version, None);
+        // Draining is no reason to answer callers without the secret.
+        let status = probe(&pool(port, None)).await;
+        assert_eq!(status.state, MemberState::Incompatible, "{status:?}");
+        assert_eq!(worker.stats().calls_refused, 1);
+        // A draining member is no ready worker: plans leave it out.
+        assert!(member.ready_workers().is_empty());
         stop.cancel();
     }
 

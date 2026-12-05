@@ -7,6 +7,7 @@
 //! | `GET /api/v1/queries/{id}/results` | The results, once: bounded JSON by default, or NDJSON with `format=ndjson`. |
 //! | `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
 //! | `GET /api/v1/sql/pool` | Diagnostics: this node and the state of every query pool member. |
+//! | `GET /api/v1/sql/ready` | Readiness: `200` while the node takes queries, `503` once it drains or has stopped. |
 //!
 //! Every node accepts every request. A status, results or cancel request for
 //! a query owned by another pool member is forwarded to that member's HTTP
@@ -43,8 +44,8 @@ use crate::error::{ErrorCode, QueryError};
 use crate::pool::MemberStatus;
 use crate::result::{RowEncoder, SchemaInfo};
 use crate::service::{
-    ErrorInfo, ExecutionMode, Owner, QueryInfo, QueryService, ResultFormat, ResultStream,
-    StreamEvent, SubmitRequest,
+    ErrorInfo, ExecutionMode, NodeState, Owner, QueryInfo, QueryService, ResultFormat,
+    ResultStream, StreamEvent, SubmitRequest,
 };
 use crate::sql::QueryParams;
 use crate::worker::WorkerStats;
@@ -72,6 +73,7 @@ where
     Router::new()
         .route("/api/v1/sql", post(submit))
         .route("/api/v1/sql/pool", get(pool))
+        .route("/api/v1/sql/ready", get(ready))
         .route("/api/v1/queries/{id}", get(status).delete(cancel))
         .route("/api/v1/queries/{id}/results", get(results))
         .with_state(Api { service, forwarder })
@@ -364,6 +366,8 @@ async fn submit(
 struct PoolResponse {
     node_id: String,
     instance: String,
+    /// Whether this node takes queries.
+    state: NodeState,
     /// This node's worker endpoint: tasks it runs for any member's queries.
     worker: WorkerStats,
     members: Vec<MemberStatus>,
@@ -373,13 +377,42 @@ async fn pool(State(Api { service, .. }): State<Api>) -> Response {
     let body = PoolResponse {
         node_id: service.node_id().to_string(),
         instance: service.instance_id().to_string(),
+        state: service.state(),
         worker: service.worker_stats().unwrap_or_default(),
         members: service.pool_status(),
     };
+    json_response(StatusCode::OK, &body)
+}
+
+/// `GET /api/v1/sql/ready` response.
+#[derive(serde::Serialize)]
+struct ReadyResponse {
+    node_id: String,
+    instance: String,
+    state: NodeState,
+}
+
+/// Readiness for load balancers: `200` while the node takes queries, `503`
+/// once it drains (it still serves the queries it has) or has stopped.
+async fn ready(State(Api { service, .. }): State<Api>) -> Response {
+    let state = service.state();
+    let status = match state {
+        NodeState::Ready => StatusCode::OK,
+        NodeState::Draining | NodeState::Stopped => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let body = ReadyResponse {
+        node_id: service.node_id().to_string(),
+        instance: service.instance_id().to_string(),
+        state,
+    };
+    json_response(status, &body)
+}
+
+fn json_response(status: StatusCode, body: &impl serde::Serialize) -> Response {
     (
-        StatusCode::OK,
+        status,
         [(header::CONTENT_TYPE, "application/json")],
-        serde_json::to_vec(&body).unwrap_or_default(),
+        serde_json::to_vec(body).unwrap_or_default(),
     )
         .into_response()
 }

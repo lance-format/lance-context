@@ -36,6 +36,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_MAX_OPEN_QUERIES` | `256` | Queries holding state (queued, running, or with unread results); more are rejected. |
 | `SQL_DEFAULT_TIMEOUT_MS` / `SQL_MAX_TIMEOUT_MS` | 5 min / 6 h | Deadline of requests without `timeout_ms`, and the largest allowed. |
 | `SQL_RESULT_IDLE_TIMEOUT_MS` | 5 min | A query whose results nobody reads or polls for this long expires. |
+| `SQL_DRAIN_TIMEOUT_MS` | 20 s | On SIGTERM or Ctrl+C, how long open queries, and the tasks this node runs for other members' queries, may finish before they are cancelled (see [Draining](#draining)). |
 | `SQL_JSON_MAX_ROWS` / `SQL_JSON_MAX_BYTES` | 100 000 / 64 MiB | Bounds of JSON results. |
 | `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
 | `SQL_RUNTIME_FILTERS` | `true` | Lance scans apply the filters hash joins and top-k sorts derive while a query runs (see [Runtime filters](#runtime-filters)); `false` turns them off. |
@@ -197,9 +198,13 @@ client that can reach it, and the server logs a warning at startup.
 
 Members probe each other's worker endpoints every few seconds. A member that
 does not answer, answers with another build, or refuses this node's secret is
-not ready, and new queries place no tasks on it until it answers again.
-`GET /api/v1/sql/pool` reports each member's state and this node's worker
-activity (running, admitted and rejected tasks, refused calls).
+not ready, and new queries place no tasks on it until it answers again. A
+member that answers it is draining (see [Draining](#draining)) gets no new
+tasks either, and finishes those it has. `GET /api/v1/sql/pool` reports this
+node's state (`ready`, `draining` or `stopped`), each member's state
+(`unknown`, `ready`, `incompatible`, `draining` or `unreachable`) and this
+node's worker activity (running, admitted and rejected tasks, refused
+calls).
 
 **Routing.** `auto` estimates how long a query would take on one reference
 node, described by the defaults below or by `SQL_COST_PROFILE`: 16 cores,
@@ -377,6 +382,8 @@ its version 54 returns such an `array_agg` or `string_agg` out of order.
 | `GET /api/v1/queries/{id}` | Status, error and statistics. |
 | `GET /api/v1/queries/{id}/results` | The results, once: JSON by default, NDJSON with `?format=ndjson`. |
 | `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
+| `GET /api/v1/sql/ready` | Readiness: `200` while the node takes queries, `503` once it drains or has stopped (see [Draining](#draining)). |
+| `GET /api/v1/sql/pool` | This node's state and the state of every query pool member (see [Query pools](#query-pools)). |
 
 ### Submitting
 
@@ -558,6 +565,35 @@ so an unread query holds no more than a few batches. Cancelling, a client that
 disconnects from an NDJSON stream, and node shutdown all stop the query's scans
 and release its resources. Finished queries keep their final status for an
 hour (up to 10 000 queries) so clients can still read it.
+
+### Draining
+
+On SIGTERM (or Ctrl+C) a node drains before it stops:
+
+- It takes no new queries. `POST /api/v1/sql` answers `503 shutting_down`,
+  and `GET /api/v1/sql/ready` answers `503` with `"state": "draining"`, so a
+  load balancer that probes it stops sending requests. While the node takes
+  queries, that endpoint answers `200` with `"state": "ready"`.
+- The queries it has keep running, and HTTP keeps serving: clients read
+  their status and results directly or through other members.
+- Its worker endpoint answers the other members' probes that it is draining.
+  They place no new tasks on it, and it finishes the tasks it has for their
+  queries.
+- Once no query is open, no task runs and the intermediate outputs of the
+  staged queries that ended are removed (a few seconds after the last one
+  ended), or after `SQL_DRAIN_TIMEOUT_MS`, it stops: queries still open are
+  cancelled with `shutting_down`. What their intermediate outputs leave
+  behind, the node removes when it starts again. Tasks still
+  running for other members' queries end with the process, and those queries
+  fail with an explicit error, or, in `scales` mode, retry the task on
+  another member.
+
+A query whose results nobody reads stays open until the drain's deadline, so
+an idle node stops at once and a busy one within `SQL_DRAIN_TIMEOUT_MS`. Give
+the process manager a longer grace period than the drain, for example a
+Kubernetes `terminationGracePeriodSeconds` above it (the default 30 s fits
+the default 20 s drain). Merges stop at the signal as before, and storage
+requests HTTP accepts meanwhile complete.
 
 ### Admission
 
