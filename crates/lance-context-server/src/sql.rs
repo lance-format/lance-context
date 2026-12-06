@@ -33,7 +33,9 @@ use lance_context_query::catalog::{DirectoryEntry, DirectoryResult, TableDirecto
 use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::error::{ErrorCode, QueryError};
 use lance_context_query::pool::{NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION};
-use lance_context_query::resources::{default_memory_limit, runtime_env, ResourceConfig};
+use lance_context_query::resources::{
+    default_memory_limit, default_native_memory_limit, runtime_env, ResourceConfig,
+};
 use lance_context_query::scales::{ObjectCompression, ScalesConfig};
 use lance_context_query::service::{
     validate_node_id, Compression, PoolSetup, QueryRuntime, QueryService, ServiceConfig,
@@ -108,6 +110,15 @@ pub struct SqlArgs {
         default_value_t = 0
     )]
     pub sql_query_memory_limit_bytes: usize,
+    /// Native Lance read, decode and index admission shared by SQL queries
+    /// and worker tasks; 0 means one eighth of effective memory. Separate
+    /// from SQL_MEMORY_LIMIT_BYTES and not a process RSS limit.
+    #[arg(
+        long = "sql-native-memory-limit-bytes",
+        env = "SQL_NATIVE_MEMORY_LIMIT_BYTES",
+        default_value_t = 0
+    )]
+    pub sql_native_memory_limit_bytes: usize,
     /// Directory for spill files; the OS temporary directory by default.
     #[arg(long = "sql-spill-dir", env = "SQL_SPILL_DIR")]
     pub sql_spill_dir: Option<String>,
@@ -570,7 +581,13 @@ pub fn start(
             directory.kinds()
         ));
     }
+    let native_memory_limit = if args.sql_native_memory_limit_bytes == 0 {
+        default_native_memory_limit()
+    } else {
+        args.sql_native_memory_limit_bytes
+    };
     let opener = LanceDatasetOpener::new(DatasetOpenerConfig {
+        native_memory_limit,
         index_cache_bytes: args.sql_index_cache_bytes,
         metadata_cache_bytes: args.sql_metadata_cache_bytes,
         ..Default::default()
@@ -641,6 +658,7 @@ pub fn start(
         instance = service.instance_id(),
         threads,
         memory_limit = resources.memory_limit,
+        native_memory_limit,
         pool_members = members,
         "SQL query service enabled"
     );
@@ -888,6 +906,37 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = call(&app, "GET", "/api/v1/health", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_native_memory_limit_is_enforced_without_limiting_store_writes() {
+        let (state, _dir) = test_state().await;
+        let service = start(
+            &args(&[
+                "--sql-enabled",
+                "--sql-threads",
+                "2",
+                "--sql-native-memory-limit-bytes",
+                "1",
+            ]),
+            &state,
+            Some("pod-0".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        create_store(&state, "s1").await;
+        // SQL reads committed snapshots, so publish the rows from the WAL
+        // through the existing maintenance path before exercising the scan.
+        let _ = routes::generic::merge_generic_wal(State(state.clone()), Path("s1".to_string()))
+            .await
+            .unwrap();
+        let app = mount(routes::router().with_state(state.clone()), Some(&service));
+        let (status, body) = query(&app, "SELECT id, user FROM s1").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "resources_exhausted", "{body}");
+        let (status, body) = query(&app, "SELECT 1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        service.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

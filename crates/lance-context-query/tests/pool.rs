@@ -41,6 +41,7 @@ use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
 };
 use lance_context_query::worker::WorkerConfig;
+use lance_core::memory::{NativeMemoryKind, NativeMemoryPool};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -873,6 +874,50 @@ async fn a_failing_worker_fails_the_query_explicitly() {
         // The query failed before the results request arrived.
         assert!(!error_code(&body).is_empty(), "{body}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_worker_pressure_is_classified_and_scales_can_retry_elsewhere() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let native = pool.nodes[1].opener.inner.native_memory().clone();
+    let occupied = native
+        .try_reserve(NativeMemoryKind::Read, native.limit() - native.reserved())
+        .unwrap();
+    let sql = "SELECT k, count(*), sum(v) FROM t GROUP BY k";
+    let error = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert!(
+        pool.nodes[1].opener.opens() > 0,
+        "the remote node must scan"
+    );
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+    assert!(error.message.contains("SQL_NATIVE_MEMORY_LIMIT_BYTES"));
+    pool.wait_until_idle().await;
+
+    // Native admission has the same recovery contract as other worker
+    // resource pressure: scales may retry eligible work on another member.
+    let (info, actual) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert!(info.stats.task_retries > 0, "{:?}", info.stats);
+    assert_ran_staged(&info);
+    let expected = common::row_multiset(&reference(sql).await);
+    assert_eq!(common::row_multiset(&actual), expected);
+    pool.wait_until_idle().await;
+    wait_until_removed(intermediate.path()).await;
+
+    drop(occupied);
+    let (_, actual) = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap();
+    assert_eq!(common::row_multiset(&actual), expected);
+    pool.wait_until_idle().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
