@@ -822,14 +822,16 @@ async fn two_processes_share_distributed_queries() {
     }
 }
 
-/// A remote owner cannot bypass a worker's operator or native allocation
+/// A remote owner cannot bypass a worker's query or native allocation
 /// budget. Streaming reports the refusal; replayable staged tasks can move
 /// to the other process without duplicating output or leaking reservations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_memory_limits_are_enforced_across_processes() {
-    for limit in [
-        "SQL_QUERY_MEMORY_LIMIT_BYTES",
-        "SQL_NATIVE_MEMORY_LIMIT_BYTES",
+    for (limit, allowance) in [
+        // The small recovery query needs room for its encoded [["1"]] rows.
+        // Its eight-byte capacity still cannot hold the distributed aggregate.
+        ("SQL_QUERY_MEMORY_LIMIT_BYTES", "8"),
+        ("SQL_NATIVE_MEMORY_LIMIT_BYTES", "1"),
     ] {
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
@@ -853,7 +855,11 @@ async fn worker_memory_limits_are_enforced_across_processes() {
             .iter()
             .enumerate()
             .map(|(i, (http, worker))| {
-                let env = if i == 1 { vec![(limit, "1")] } else { vec![] };
+                let env = if i == 1 {
+                    vec![(limit, allowance)]
+                } else {
+                    vec![]
+                };
                 Node::spawn_with(&format!("node-{i}"), &data_dir, *http, *worker, &pool, &env)
             })
             .collect();
@@ -894,7 +900,8 @@ async fn worker_memory_limits_are_enforced_across_processes() {
         assert_eq!(submitted["execution"]["mode"], "scales");
         assert_eq!(staged["rows"], expected["rows"], "{limit}: {staged}");
         assert!(staged["stats"]["task_retries"].as_u64().unwrap() > 0);
-        run(&client, &nodes[1], "SELECT 1", "single").await;
+        let (_, recovered) = run(&client, &nodes[1], "SELECT 1", "single").await;
+        assert_eq!(recovered["rows"], json!([["1"]]), "{limit}: {recovered}");
 
         let start = Instant::now();
         loop {

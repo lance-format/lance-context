@@ -27,7 +27,7 @@
 //! `NULL` is always JSON `null`. Rows are arrays in schema field order, so
 //! duplicate column names are preserved.
 
-use std::io::Write as _;
+use std::io::{self, Write};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
@@ -39,7 +39,6 @@ use arrow_array::{
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::{ArrowError, DataType, Field, IntervalUnit, Schema, TimeUnit};
-use base64::Engine as _;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 
 /// How one field's values appear in JSON. See the module documentation.
@@ -168,21 +167,30 @@ impl<'a> RowEncoder<'a> {
 
     /// Append row `row` as a JSON array to `out`.
     pub fn write_row(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        out.push(b'[');
+        self.write_row_to(row, out)
+    }
+
+    /// The HTTP adapter supplies a buffer that admits capacity before growth.
+    pub(crate) fn write_row_to(
+        &mut self,
+        row: usize,
+        out: &mut dyn Write,
+    ) -> Result<(), ArrowError> {
+        out.write_all(b"[")?;
         for (index, column) in self.columns.iter_mut().enumerate() {
             if index > 0 {
-                out.push(b',');
+                out.write_all(b",")?;
             }
             column.write(row, out)?;
         }
-        out.push(b']');
+        out.write_all(b"]")?;
         Ok(())
     }
 }
 
 trait ValueEncoder {
     /// Write the value at `row`, which the caller has checked is not null.
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError>;
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError>;
 }
 
 /// Writes `null` for null slots and delegates the rest.
@@ -192,9 +200,9 @@ struct Nullable<'a> {
 }
 
 impl ValueEncoder for Nullable<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
         if self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
-            out.extend_from_slice(b"null");
+            out.write_all(b"null")?;
             Ok(())
         } else {
             self.inner.write(row, out)
@@ -266,14 +274,20 @@ fn make_encoder<'a>(array: &'a dyn Array) -> Result<Box<dyn ValueEncoder + 'a>, 
         DataType::Dictionary(..) => {
             let dictionary = array.as_any_dictionary();
             Box::new(DictionaryEncoder {
-                keys: dictionary.normalized_keys(),
+                keys: dictionary.keys(),
                 values: make_encoder(dictionary.values().as_ref())?,
             })
         }
         _ => Box::new(FormattedEncoder::try_new(array)?),
     };
     Ok(Box::new(Nullable {
-        nulls: array.logical_nulls(),
+        // Dictionary values have their own nullable encoder. Borrowing the
+        // physical key nulls avoids allocating a batch-sized logical mask.
+        nulls: if matches!(array.data_type(), DataType::Dictionary(..)) {
+            array.nulls().cloned()
+        } else {
+            array.logical_nulls()
+        },
         inner,
     }))
 }
@@ -281,8 +295,8 @@ fn make_encoder<'a>(array: &'a dyn Array) -> Result<Box<dyn ValueEncoder + 'a>, 
 struct NullEncoder;
 
 impl ValueEncoder for NullEncoder {
-    fn write(&mut self, _row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        out.extend_from_slice(b"null");
+    fn write(&mut self, _row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        out.write_all(b"null")?;
         Ok(())
     }
 }
@@ -290,8 +304,8 @@ impl ValueEncoder for NullEncoder {
 struct BooleanEncoder<'a>(&'a BooleanArray);
 
 impl ValueEncoder for BooleanEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        out.extend_from_slice(if self.0.value(row) { b"true" } else { b"false" });
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        out.write_all(if self.0.value(row) { b"true" } else { b"false" })?;
         Ok(())
     }
 }
@@ -303,8 +317,8 @@ where
     T: ArrowPrimitiveType,
     T::Native: itoa::Integer,
 {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        out.extend_from_slice(itoa::Buffer::new().format(self.0.value(row)).as_bytes());
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        out.write_all(itoa::Buffer::new().format(self.0.value(row)).as_bytes())?;
         Ok(())
     }
 }
@@ -316,46 +330,49 @@ where
     T: ArrowPrimitiveType,
     T::Native: itoa::Integer,
 {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        out.push(b'"');
-        out.extend_from_slice(itoa::Buffer::new().format(self.0.value(row)).as_bytes());
-        out.push(b'"');
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        out.write_all(b"\"")?;
+        out.write_all(itoa::Buffer::new().format(self.0.value(row)).as_bytes())?;
+        out.write_all(b"\"")?;
         Ok(())
     }
 }
 
-fn write_f64(value: f64, out: &mut Vec<u8>) {
+fn write_f64(value: f64, out: &mut dyn Write) -> Result<(), ArrowError> {
     if value.is_finite() {
-        out.extend_from_slice(ryu::Buffer::new().format_finite(value).as_bytes());
+        out.write_all(ryu::Buffer::new().format_finite(value).as_bytes())?;
     } else {
-        write_non_finite(value.is_nan(), value > 0.0, out);
+        write_non_finite(value.is_nan(), value > 0.0, out)?;
     }
+    Ok(())
 }
 
-fn write_f32(value: f32, out: &mut Vec<u8>) {
+fn write_f32(value: f32, out: &mut dyn Write) -> Result<(), ArrowError> {
     if value.is_finite() {
-        out.extend_from_slice(ryu::Buffer::new().format_finite(value).as_bytes());
+        out.write_all(ryu::Buffer::new().format_finite(value).as_bytes())?;
     } else {
-        write_non_finite(value.is_nan(), value > 0.0, out);
+        write_non_finite(value.is_nan(), value > 0.0, out)?;
     }
+    Ok(())
 }
 
-fn write_non_finite(nan: bool, positive: bool, out: &mut Vec<u8>) {
-    out.extend_from_slice(if nan {
+fn write_non_finite(nan: bool, positive: bool, out: &mut dyn Write) -> Result<(), ArrowError> {
+    out.write_all(if nan {
         b"\"NaN\""
     } else if positive {
         b"\"Infinity\""
     } else {
         b"\"-Infinity\""
-    });
+    })?;
+    Ok(())
 }
 
 struct Float16Encoder<'a>(&'a PrimitiveArray<Float16Type>);
 
 impl ValueEncoder for Float16Encoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
         // Every half-precision value is exactly representable as an f32.
-        write_f32(self.0.value(row).to_f32(), out);
+        write_f32(self.0.value(row).to_f32(), out)?;
         Ok(())
     }
 }
@@ -363,8 +380,8 @@ impl ValueEncoder for Float16Encoder<'_> {
 struct Float32Encoder<'a>(&'a PrimitiveArray<Float32Type>);
 
 impl ValueEncoder for Float32Encoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        write_f32(self.0.value(row), out);
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        write_f32(self.0.value(row), out)?;
         Ok(())
     }
 }
@@ -372,23 +389,66 @@ impl ValueEncoder for Float32Encoder<'_> {
 struct Float64Encoder<'a>(&'a PrimitiveArray<Float64Type>);
 
 impl ValueEncoder for Float64Encoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        write_f64(self.0.value(row), out);
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        write_f64(self.0.value(row), out)?;
         Ok(())
     }
 }
 
 /// Append `value` as a JSON string literal.
 pub fn write_json_string(value: &str, out: &mut Vec<u8>) {
-    // Serializing a `str` into a `Vec` cannot fail.
-    let _ = serde_json::to_writer(&mut *out, value);
+    // Vec's writes are infallible; fallible HTTP writers use write_string.
+    let _ = write_string(value, out);
+}
+
+fn write_string(value: &str, out: &mut dyn Write) -> io::Result<()> {
+    out.write_all(b"\"")?;
+    write_string_contents(value, out)?;
+    out.write_all(b"\"")
+}
+
+/// Escape fragments directly into the destination, also allowing Arrow's
+/// display formatter to stream without allocating a second value-sized String.
+fn write_string_contents(value: &str, out: &mut dyn Write) -> io::Result<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escaped: &[u8] = match byte {
+            b'"' => br#"\""#,
+            b'\\' => br"\\",
+            b'\n' => br"\n",
+            b'\r' => br"\r",
+            b'\t' => br"\t",
+            8 => br"\b",
+            12 => br"\f",
+            0..=31 => {
+                out.write_all(&bytes[start..index])?;
+                out.write_all(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(byte >> 4) as usize],
+                    HEX[(byte & 15) as usize],
+                ])?;
+                start = index + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.write_all(&bytes[start..index])?;
+        out.write_all(escaped)?;
+        start = index + 1;
+    }
+    out.write_all(&bytes[start..])
 }
 
 struct StringEncoder<'a, O: OffsetSizeTrait>(&'a GenericStringArray<O>);
 
 impl<O: OffsetSizeTrait> ValueEncoder for StringEncoder<'_, O> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        write_json_string(self.0.value(row), out);
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        write_string(self.0.value(row), out)?;
         Ok(())
     }
 }
@@ -396,31 +456,31 @@ impl<O: OffsetSizeTrait> ValueEncoder for StringEncoder<'_, O> {
 struct StringViewEncoder<'a>(&'a StringViewArray);
 
 impl ValueEncoder for StringViewEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        write_json_string(self.0.value(row), out);
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        write_string(self.0.value(row), out)?;
         Ok(())
     }
 }
 
-fn write_base64(bytes: &[u8], out: &mut Vec<u8>) {
-    out.push(b'"');
-    let start = out.len();
-    out.resize(
-        start + base64::encoded_len(bytes.len(), true).unwrap_or(0),
-        0,
-    );
-    let written = base64::engine::general_purpose::STANDARD
-        .encode_slice(bytes, &mut out[start..])
-        .unwrap_or(0);
-    out.truncate(start + written);
-    out.push(b'"');
+fn write_base64(bytes: &[u8], out: &mut dyn Write) -> Result<(), ArrowError> {
+    out.write_all(b"\"")?;
+    {
+        let mut encoder = base64::write::EncoderWriter::new(
+            &mut *out,
+            &base64::engine::general_purpose::STANDARD,
+        );
+        encoder.write_all(bytes)?;
+        encoder.finish()?;
+    }
+    out.write_all(b"\"")?;
+    Ok(())
 }
 
 struct BinaryEncoder<'a, O: OffsetSizeTrait>(&'a GenericBinaryArray<O>);
 
 impl<O: OffsetSizeTrait> ValueEncoder for BinaryEncoder<'_, O> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        write_base64(self.0.value(row), out);
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        write_base64(self.0.value(row), out)?;
         Ok(())
     }
 }
@@ -428,8 +488,8 @@ impl<O: OffsetSizeTrait> ValueEncoder for BinaryEncoder<'_, O> {
 struct BinaryViewEncoder<'a>(&'a BinaryViewArray);
 
 impl ValueEncoder for BinaryViewEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        write_base64(self.0.value(row), out);
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        write_base64(self.0.value(row), out)?;
         Ok(())
     }
 }
@@ -437,8 +497,8 @@ impl ValueEncoder for BinaryViewEncoder<'_> {
 struct FixedSizeBinaryEncoder<'a>(&'a FixedSizeBinaryArray);
 
 impl ValueEncoder for FixedSizeBinaryEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        write_base64(self.0.value(row), out);
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        write_base64(self.0.value(row), out)?;
         Ok(())
     }
 }
@@ -447,7 +507,6 @@ impl ValueEncoder for FixedSizeBinaryEncoder<'_> {
 /// for temporal types, and the display fallback for anything else.
 struct FormattedEncoder<'a> {
     formatter: ArrayFormatter<'a>,
-    text: String,
 }
 
 impl<'a> FormattedEncoder<'a> {
@@ -455,28 +514,47 @@ impl<'a> FormattedEncoder<'a> {
         let options = FormatOptions::default().with_display_error(false);
         Ok(Self {
             formatter: ArrayFormatter::try_new(array, &options)?,
-            text: String::new(),
         })
     }
 }
 
 impl ValueEncoder for FormattedEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        self.text.clear();
-        self.formatter
-            .value(row)
-            .write(&mut self.text)
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        out.write_all(b"\"")?;
+        let mut writer = FormattedString { out, error: None };
+        let result = self.formatter.value(row).write(&mut writer);
+        if let Some(error) = writer.error {
+            return Err(error.into());
+        }
+        result
             .map_err(|error| ArrowError::ComputeError(format!("cannot encode value: {error}")))?;
-        write_json_string(&self.text, out);
+        writer.out.write_all(b"\"")?;
         Ok(())
+    }
+}
+
+struct FormattedString<'a> {
+    out: &'a mut dyn Write,
+    error: Option<io::Error>,
+}
+
+impl std::fmt::Write for FormattedString<'_> {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        match write_string_contents(value, self.out) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.error = Some(error);
+                Err(std::fmt::Error)
+            }
+        }
     }
 }
 
 struct IntervalYearMonthEncoder<'a>(&'a PrimitiveArray<IntervalYearMonthType>);
 
 impl ValueEncoder for IntervalYearMonthEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        let _ = write!(out, "{{\"months\":{}}}", self.0.value(row));
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        write!(out, "{{\"months\":{}}}", self.0.value(row))?;
         Ok(())
     }
 }
@@ -484,13 +562,13 @@ impl ValueEncoder for IntervalYearMonthEncoder<'_> {
 struct IntervalDayTimeEncoder<'a>(&'a PrimitiveArray<IntervalDayTimeType>);
 
 impl ValueEncoder for IntervalDayTimeEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
         let value = self.0.value(row);
-        let _ = write!(
+        write!(
             out,
             "{{\"days\":{},\"milliseconds\":{}}}",
             value.days, value.milliseconds
-        );
+        )?;
         Ok(())
     }
 }
@@ -498,13 +576,13 @@ impl ValueEncoder for IntervalDayTimeEncoder<'_> {
 struct IntervalMonthDayNanoEncoder<'a>(&'a PrimitiveArray<IntervalMonthDayNanoType>);
 
 impl ValueEncoder for IntervalMonthDayNanoEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
         let value = self.0.value(row);
-        let _ = write!(
+        write!(
             out,
             "{{\"months\":{},\"days\":{},\"nanoseconds\":\"{}\"}}",
             value.months, value.days, value.nanoseconds
-        );
+        )?;
         Ok(())
     }
 }
@@ -524,7 +602,7 @@ impl<'a, O: OffsetSizeTrait> ListEncoder<'a, O> {
 }
 
 impl<O: OffsetSizeTrait> ValueEncoder for ListEncoder<'_, O> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
         let offsets = self.array.value_offsets();
         let (start, end) = (offsets[row].as_usize(), offsets[row + 1].as_usize());
         write_elements(self.values.as_mut(), start..end, out)
@@ -549,7 +627,7 @@ impl<'a> FixedSizeListEncoder<'a> {
 }
 
 impl ValueEncoder for FixedSizeListEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
         let start = (self.offset + row) * self.size;
         write_elements(self.values.as_mut(), start..start + self.size, out)
     }
@@ -558,21 +636,21 @@ impl ValueEncoder for FixedSizeListEncoder<'_> {
 fn write_elements(
     values: &mut dyn ValueEncoder,
     range: std::ops::Range<usize>,
-    out: &mut Vec<u8>,
+    out: &mut dyn Write,
 ) -> Result<(), ArrowError> {
-    out.push(b'[');
+    out.write_all(b"[")?;
     for (position, index) in range.enumerate() {
         if position > 0 {
-            out.push(b',');
+            out.write_all(b",")?;
         }
         values.write(index, out)?;
     }
-    out.push(b']');
+    out.write_all(b"]")?;
     Ok(())
 }
 
 struct StructEncoder<'a> {
-    names: Vec<Vec<u8>>,
+    names: Vec<&'a str>,
     members: Vec<Box<dyn ValueEncoder + 'a>>,
 }
 
@@ -581,12 +659,7 @@ impl<'a> StructEncoder<'a> {
         let names = array
             .fields()
             .iter()
-            .map(|field| {
-                let mut name = Vec::new();
-                write_json_string(field.name(), &mut name);
-                name.push(b':');
-                name
-            })
+            .map(|field| field.name().as_str())
             .collect();
         let members = array
             .columns()
@@ -598,16 +671,17 @@ impl<'a> StructEncoder<'a> {
 }
 
 impl ValueEncoder for StructEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        out.push(b'{');
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        out.write_all(b"{")?;
         for (index, (name, member)) in self.names.iter().zip(&mut self.members).enumerate() {
             if index > 0 {
-                out.push(b',');
+                out.write_all(b",")?;
             }
-            out.extend_from_slice(name);
+            write_string(name, out)?;
+            out.write_all(b":")?;
             member.write(row, out)?;
         }
-        out.push(b'}');
+        out.write_all(b"}")?;
         Ok(())
     }
 }
@@ -629,33 +703,44 @@ impl<'a> MapEncoder<'a> {
 }
 
 impl ValueEncoder for MapEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
         let offsets = self.array.value_offsets();
         let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-        out.push(b'[');
+        out.write_all(b"[")?;
         for (position, index) in (start..end).enumerate() {
             if position > 0 {
-                out.push(b',');
+                out.write_all(b",")?;
             }
-            out.push(b'[');
+            out.write_all(b"[")?;
             self.keys.write(index, out)?;
-            out.push(b',');
+            out.write_all(b",")?;
             self.values.write(index, out)?;
-            out.push(b']');
+            out.write_all(b"]")?;
         }
-        out.push(b']');
+        out.write_all(b"]")?;
         Ok(())
     }
 }
 
 struct DictionaryEncoder<'a> {
-    keys: Vec<usize>,
+    keys: &'a dyn Array,
     values: Box<dyn ValueEncoder + 'a>,
 }
 
 impl ValueEncoder for DictionaryEncoder<'_> {
-    fn write(&mut self, row: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
-        self.values.write(self.keys[row], out)
+    fn write(&mut self, row: usize, out: &mut dyn Write) -> Result<(), ArrowError> {
+        let key = match self.keys.data_type() {
+            DataType::Int8 => self.keys.as_primitive::<Int8Type>().value(row) as usize,
+            DataType::Int16 => self.keys.as_primitive::<Int16Type>().value(row) as usize,
+            DataType::Int32 => self.keys.as_primitive::<Int32Type>().value(row) as usize,
+            DataType::Int64 => self.keys.as_primitive::<Int64Type>().value(row) as usize,
+            DataType::UInt8 => self.keys.as_primitive::<UInt8Type>().value(row) as usize,
+            DataType::UInt16 => self.keys.as_primitive::<UInt16Type>().value(row) as usize,
+            DataType::UInt32 => self.keys.as_primitive::<UInt32Type>().value(row) as usize,
+            DataType::UInt64 => self.keys.as_primitive::<UInt64Type>().value(row) as usize,
+            _ => unreachable!("Arrow dictionaries require integer keys"),
+        };
+        self.values.write(key, out)
     }
 }
 
@@ -736,6 +821,87 @@ mod tests {
             ["\"AAH/\""]
         );
         assert_eq!(encode(Arc::new(NullArray::new(2))), ["null", "null"]);
+    }
+
+    #[test]
+    fn streamed_strings_match_serde_for_controls_unicode_and_display_fragments() {
+        let controls = (0..=127).map(char::from).collect::<String>();
+        let unicode =
+            "é中🙂\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}\u{2028}\u{2029}";
+        let values = [
+            String::new(),
+            controls,
+            format!("\"\\{unicode}\n"),
+            "x\"\n中".repeat(1025),
+        ];
+        for value in values {
+            let expected = serde_json::to_string(&value).unwrap();
+            assert_eq!(
+                encode(Arc::new(StringArray::from(vec![value.as_str()]))),
+                std::slice::from_ref(&expected)
+            );
+            assert_eq!(
+                encode(Arc::new(LargeStringArray::from(vec![value.as_str()]))),
+                std::slice::from_ref(&expected)
+            );
+            assert_eq!(
+                encode(Arc::new(StringViewArray::from(vec![value.as_str()]))),
+                std::slice::from_ref(&expected)
+            );
+
+            // Arrow's fallback formatter can deliver the value through many
+            // write_str calls. Every valid UTF-8 split must escape identically.
+            for boundary in value
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain(std::iter::once(value.len()))
+            {
+                let mut out = vec![b'"'];
+                let mut writer = FormattedString {
+                    out: &mut out,
+                    error: None,
+                };
+                std::fmt::Write::write_str(&mut writer, &value[..boundary]).unwrap();
+                std::fmt::Write::write_str(&mut writer, &value[boundary..]).unwrap();
+                out.push(b'"');
+                assert_eq!(out, expected.as_bytes());
+            }
+            let array = StringArray::from(vec![value.as_str()]);
+            let mut formatter = FormattedEncoder::try_new(&array).unwrap();
+            let mut out = Vec::new();
+            formatter.write(0, &mut out).unwrap();
+            assert_eq!(out, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn streamed_binary_matches_base64_at_chunk_and_padding_boundaries() {
+        use base64::Engine;
+        let bytes = (0..4097)
+            .map(|index| (index % 256) as u8)
+            .collect::<Vec<_>>();
+        for length in (0..=8).chain([1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097]) {
+            let value = &bytes[..length];
+            let expected =
+                serde_json::to_string(&base64::engine::general_purpose::STANDARD.encode(value))
+                    .unwrap();
+            assert_eq!(
+                encode(Arc::new(BinaryArray::from(vec![value]))),
+                std::slice::from_ref(&expected)
+            );
+            assert_eq!(
+                encode(Arc::new(LargeBinaryArray::from(vec![value]))),
+                std::slice::from_ref(&expected)
+            );
+            assert_eq!(
+                encode(Arc::new(BinaryViewArray::from(vec![value]))),
+                std::slice::from_ref(&expected)
+            );
+            if length > 0 {
+                let array = FixedSizeBinaryArray::try_from_iter([value].into_iter()).unwrap();
+                assert_eq!(encode(Arc::new(array)), [expected]);
+            }
+        }
     }
 
     #[test]
@@ -847,6 +1013,36 @@ mod tests {
         // Slices encode the rows they show.
         let sliced = Int64Array::from(vec![1, 2, 3]).slice(1, 2);
         assert_eq!(encode(Arc::new(sliced)), ["\"2\"", "\"3\""]);
+    }
+
+    #[test]
+    fn dictionary_keys_borrow_values_and_preserve_nulls() {
+        macro_rules! check {
+            ($key:ty) => {{
+                let keys = PrimitiveArray::<$key>::from(vec![Some(0), None, Some(1), Some(0)]);
+                let values = Arc::new(StringArray::from(vec![Some("\n中\""), None]));
+                let dictionary = DictionaryArray::<$key>::try_new(keys, values).unwrap();
+                assert_eq!(
+                    encode(Arc::new(dictionary.slice(1, 3))),
+                    ["null", "null", "\"\\n中\\\"\""]
+                );
+                let keys = PrimitiveArray::<$key>::from(vec![None, None]);
+                let dictionary = DictionaryArray::<$key>::try_new(
+                    keys,
+                    Arc::new(StringArray::from(Vec::<&str>::new())),
+                )
+                .unwrap();
+                assert_eq!(encode(Arc::new(dictionary)), ["null", "null"]);
+            }};
+        }
+        check!(Int8Type);
+        check!(Int16Type);
+        check!(Int32Type);
+        check!(Int64Type);
+        check!(UInt8Type);
+        check!(UInt16Type);
+        check!(UInt32Type);
+        check!(UInt64Type);
     }
 
     #[test]

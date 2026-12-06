@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use datafusion::execution::memory_pool::MemoryPool;
 use tokio::sync::{mpsc, OwnedMutexGuard, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
@@ -808,6 +809,10 @@ impl BoundedRead {
         })
     }
 
+    pub(crate) fn memory_pool(&self) -> Arc<dyn MemoryPool> {
+        self.handle.meta.memory.clone()
+    }
+
     /// The next batch, or `None` once the producer finished.
     pub async fn next(&mut self) -> Result<Option<RecordBatch>, QueryError> {
         if self.handle.cancel.is_cancelled() {
@@ -896,6 +901,14 @@ impl ResultStream {
 
     pub fn schema(&self) -> SchemaRef {
         Arc::clone(&self.handle.meta.schema)
+    }
+
+    pub(crate) fn memory_pool(&self) -> Arc<dyn MemoryPool> {
+        self.handle.meta.memory.clone()
+    }
+
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.handle.cancel.clone()
     }
 
     /// The query's end-to-end deadline.

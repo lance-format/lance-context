@@ -718,6 +718,13 @@ A result over `SQL_JSON_MAX_ROWS` or `SQL_JSON_MAX_BYTES` fails with `422
 result_too_large` instead of being truncated. Nothing is lost: the same
 results can then be read as NDJSON.
 
+The byte bound applies to the encoded `rows` array, including its brackets,
+commas and escaped values; query metadata is separate. Encoding checks the
+bound before growing the row buffer. Both JSON and NDJSON row buffers also
+reserve capacity from the query and node memory pools before allocation.
+An insufficient memory allowance returns `resources_exhausted`; a failed
+bounded JSON read leaves the same results available for another read.
+
 **NDJSON** (`?format=ndjson`, `application/x-ndjson`) streams one JSON object
 per line:
 
@@ -733,6 +740,15 @@ failure. Only a `complete` record means the result is complete: an HTTP 200
 response that ends without one (for example because the connection broke) is
 not a successful result. Rows arrive in the order of the query's final plan, so
 `ORDER BY` order is preserved.
+
+NDJSON encodes records incrementally, with a soft byte target as well as a
+row target. A single row may exceed that target if it fits the memory budget.
+The server retains the memory charge until the last body-buffer reference is
+released. If a slow reader still owns earlier buffers, encoding waits for
+their release, honoring cancellation and the original deadline. A row that
+cannot fit reports an error terminal. These reservations cover encoded row
+buffers; schema/status envelopes, encoder metadata, HTTP transport allocations
+and total process RSS need separate accounting.
 
 ### Value encodings
 
