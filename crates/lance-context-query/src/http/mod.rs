@@ -252,6 +252,7 @@ pub fn http_status(code: ErrorCode) -> StatusCode {
         ErrorCode::QueryExpired | ErrorCode::OwnerLost => StatusCode::GONE,
         ErrorCode::ResultTooLarge => StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::CatalogUnavailable
+        | ErrorCode::PoolUnavailable
         | ErrorCode::ResourcesExhausted
         | ErrorCode::Overloaded
         | ErrorCode::IntermediateMissing
@@ -380,6 +381,8 @@ struct PoolResponse {
     /// This node's worker endpoint: tasks it runs for any member's queries.
     worker: WorkerStats,
     members: Vec<MemberStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration: Option<crate::pool_registration::RegistrationStatus>,
 }
 
 async fn pool(State(Api { service, .. }): State<Api>) -> Response {
@@ -389,6 +392,7 @@ async fn pool(State(Api { service, .. }): State<Api>) -> Response {
         state: service.state(),
         worker: service.worker_stats().unwrap_or_default(),
         members: service.pool_status(),
+        registration: service.pool().and_then(|pool| pool.registration_status()),
     };
     json_response(StatusCode::OK, &body)
 }
@@ -404,7 +408,8 @@ struct ReadyResponse {
 }
 
 /// Readiness for load balancers: `200` while the node takes queries, `503`
-/// once it drains (it still serves the queries it has) or has stopped.
+/// while registration is unavailable, once it drains (it still serves the
+/// queries it has), or after it stops.
 async fn ready(State(Api { service, .. }): State<Api>) -> Response {
     let state = service.state();
     let history = service.history().ok().map(|history| {
@@ -417,7 +422,9 @@ async fn ready(State(Api { service, .. }): State<Api>) -> Response {
     let status = match state {
         NodeState::Ready if history == Some("unavailable") => StatusCode::SERVICE_UNAVAILABLE,
         NodeState::Ready => StatusCode::OK,
-        NodeState::Draining | NodeState::Stopped => StatusCode::SERVICE_UNAVAILABLE,
+        NodeState::Draining | NodeState::Stopped | NodeState::Unavailable => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     };
     let body = ReadyResponse {
         node_id: service.node_id().to_string(),

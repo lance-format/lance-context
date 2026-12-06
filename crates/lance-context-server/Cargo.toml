@@ -19,6 +19,7 @@ lance-io-metrics = ["lance-context-core/lance-io-metrics"]
 sql-fault-injection = []
 
 [dependencies]
+etcd-client = { version = "0.19", features = ["tls"] }
 lance-context-merge = { version = "0.1.0", path = "../lance-context-merge" }
 lance-context-core = { version = "0.6.7", path = "../lance-context-core" }
 lance-context-api = { version = "0.6.7", path = "../lance-context-api" }
@@ -46,7 +47,6 @@ tokio = { version = "1", features = ["test-util", "io-util"] }
 lance = "14.0.3"
 tower = { version = "0.5", features = ["util"] }
 lance-context-client = { version = "0.6.7", path = "../lance-context-client" }
-etcd-client = { version = "0.19", features = ["tls"] }
 # Snapshotting recorder so tests can assert which metric series an operation
 # emitted, without installing a process-global Prometheus exporter.
 metrics-util = { version = "0.19", default-features = false, features = [

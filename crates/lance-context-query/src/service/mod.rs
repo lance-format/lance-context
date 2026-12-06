@@ -236,6 +236,7 @@ struct Distribution {
     streaming: Arc<dyn ExecutionBackend>,
     scales: Option<Staged>,
     stop_worker: CancellationToken,
+    registration_stopped: CancellationToken,
     _tasks: Vec<AbortOnDrop<()>>,
 }
 
@@ -825,6 +826,9 @@ impl QueryService {
     /// Whether this node takes queries.
     pub fn state(&self) -> NodeState {
         match self.inner.state.load(Ordering::SeqCst) {
+            READY if self.pool().is_some_and(|pool| !pool.registration_ready()) => {
+                NodeState::Unavailable
+            }
             READY => NodeState::Ready,
             DRAINING => NodeState::Draining,
             _ => NodeState::Stopped,
@@ -871,6 +875,23 @@ impl QueryService {
             self.pending_removals(),
         );
         self.shutdown();
+        if let Some(distribution) = &self.inner.distribution {
+            if let Some(config) = &distribution.pool.config().registration {
+                // Give the existing registration loop its bounded release
+                // opportunity before the caller drops the query runtime.
+                if tokio::time::timeout(
+                    config.request_timeout,
+                    distribution.registration_stopped.cancelled(),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::warn!(
+                        "SQL worker registration release timed out; its lease will expire"
+                    );
+                }
+            }
+        }
         if let Some(history) = &self.inner.history {
             if let Err(error) = history.flush().await {
                 tracing::error!(
@@ -986,6 +1007,8 @@ pub enum NodeState {
     /// Takes no new queries; finishes its open queries, and the tasks it runs
     /// for any member's queries, until the drain's deadline.
     Draining,
+    /// Leased registration is not ready; existing queries may still finish.
+    Unavailable,
     /// Takes no queries and runs none.
     Stopped,
 }
@@ -1072,9 +1095,16 @@ fn start_distribution(
             }
         }
     };
+    let registration_stopped = CancellationToken::new();
+    let registration = pool.register_forever(worker.instance_id(), stop_worker.clone());
+    let finished = registration_stopped.clone();
     let tasks = vec![
         runtime.spawn_scoped(serve),
         runtime.spawn_scoped(pool.probe_forever()),
+        runtime.spawn_scoped(async move {
+            let _finished = finished.drop_guard();
+            registration.await;
+        }),
     ];
     let context = PoolContext {
         pool: Arc::clone(&pool),
@@ -1099,6 +1129,7 @@ fn start_distribution(
         streaming,
         scales,
         stop_worker,
+        registration_stopped,
         _tasks: tasks,
     })
 }
@@ -1186,6 +1217,16 @@ impl Inner {
 
     fn check_accepting(&self) -> Result<(), QueryError> {
         if self.state.load(Ordering::SeqCst) == READY {
+            if self
+                .distribution
+                .as_ref()
+                .is_some_and(|d| !d.pool.registration_ready())
+            {
+                return Err(QueryError::new(
+                    ErrorCode::PoolUnavailable,
+                    "query worker registration is unavailable or expired",
+                ));
+            }
             if let Some(history) = &self.history {
                 history.check_health()?;
             }

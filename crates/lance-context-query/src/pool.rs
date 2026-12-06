@@ -1,7 +1,7 @@
 //! The pool of homogeneous query nodes.
 //!
-//! Membership is static: every node is configured with the same member list,
-//! itself included. Each member serves the public SQL API over HTTP, which
+//! Membership is either a configured list or an opt-in leased registry.
+//! Each node advertises its own addresses. Each member serves the public SQL API over HTTP, which
 //! other members forward requests to when the member owns the query, and an
 //! internal worker endpoint (gRPC) that executes distributed tasks for any
 //! member's queries.
@@ -18,7 +18,8 @@
 //! another node cannot make this node connect anywhere else. With a pool
 //! secret, every worker call carries it and workers refuse calls without it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -30,16 +31,23 @@ use datafusion_distributed::{
     ChannelResolver, GetWorkerInfoRequest, WorkerChannel, WorkerResolver,
 };
 use futures::future::join_all;
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 use tonic::codegen::{http, BoxFuture, Context, Poll, Service};
 use tonic::transport::{Channel, Endpoint};
 use url::Url;
+use uuid::Uuid;
 
 use crate::error::{ErrorCode, QueryError};
+use crate::pool_registration::{
+    registry_error, MembershipSnapshot, RegistrationConfig, RegistrationGate, RegistrationStatus,
+    WorkerRegistration,
+};
 use crate::service::validate_node_id;
 use crate::telemetry;
 use crate::worker_protocol::{
     instance_header, pin_worker_url, split_worker_url, WorkerHeartbeat, INSTANCE_HEADER,
-    PROTOCOL_HEADER,
+    MEMBERSHIP_HEADER, PROTOCOL_HEADER,
 };
 use crate::worker_reservations::{
     reservation_call, Operation, ReservationReply, ReservationRequest, MAX_QUEUE_WAIT,
@@ -142,6 +150,8 @@ impl std::fmt::Debug for PoolSecret {
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
     pub members: Vec<PoolMember>,
+    /// Optional leased discovery. Initially configure only this node.
+    pub registration: Option<RegistrationConfig>,
     /// Required on every worker call between members when set.
     pub secret: Option<PoolSecret>,
     /// Bound on establishing a worker connection.
@@ -159,6 +169,7 @@ impl PoolConfig {
     pub fn new(members: Vec<PoolMember>) -> Self {
         Self {
             members,
+            registration: None,
             secret: None,
             connect_timeout: Duration::from_secs(2),
             keepalive_interval: Duration::from_secs(10),
@@ -176,6 +187,8 @@ pub enum MemberState {
     /// Not probed yet.
     #[default]
     Unknown,
+    /// Compatible process, but it has not observed this membership snapshot.
+    Synchronizing,
     /// Has a fresh compatible heartbeat; tasks may be placed on it.
     Ready,
     /// Answered with another version; no tasks are placed on it.
@@ -206,6 +219,9 @@ pub struct MemberStatus {
     /// Process selected by the last successful heartbeat.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    /// Member-list fingerprint observed on the worker, for leased discovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub membership_id: Option<String>,
     /// Total task slots reported by that process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_slots: Option<usize>,
@@ -223,6 +239,7 @@ struct Probe {
     checked_at: Option<SystemTime>,
     observed_at: Option<Instant>,
     heartbeat: Option<WorkerHeartbeat>,
+    membership_id: Option<String>,
 }
 
 impl Probe {
@@ -239,13 +256,23 @@ impl Probe {
     }
 }
 
+#[derive(Debug)]
+struct Membership {
+    members: BTreeMap<String, PoolMember>,
+    registrations: BTreeMap<String, WorkerRegistration>,
+    fingerprint: Option<String>,
+    revision: Option<u64>,
+}
+
 /// The pool as seen by one node.
 #[derive(Debug)]
 pub struct NodePool {
     self_id: String,
     version: String,
     config: PoolConfig,
-    members: BTreeMap<String, PoolMember>,
+    self_member: PoolMember,
+    members: RwLock<Membership>,
+    registry_error: Mutex<Option<String>>,
     probes: RwLock<BTreeMap<String, Probe>>,
     next_probe: AtomicU64,
     channels: PoolChannels,
@@ -263,6 +290,14 @@ impl NodePool {
             return Err(QueryError::invalid_request(
                 "worker probe intervals must be positive",
             ));
+        }
+        if let Some(registration) = &config.registration {
+            registration.validate()?;
+            if config.members.len() != 1 || config.members[0].node_id != self_id {
+                return Err(QueryError::invalid_request(
+                    "a registered pool initially configures only this node's addresses",
+                ));
+            }
         }
         let version = version.into();
         let mut members = BTreeMap::new();
@@ -302,12 +337,20 @@ impl NodePool {
                 members.keys().collect::<Vec<_>>()
             )));
         }
+        let self_member = members[self_id].clone();
         let channels = PoolChannels::new(&config, worker_urls, &version)?;
         Ok(Arc::new(Self {
             self_id: self_id.to_string(),
             version,
             config,
-            members,
+            self_member,
+            members: RwLock::new(Membership {
+                members,
+                registrations: BTreeMap::new(),
+                fingerprint: None,
+                revision: None,
+            }),
+            registry_error: Mutex::new(None),
             probes: RwLock::new(BTreeMap::new()),
             next_probe: AtomicU64::new(1),
             channels,
@@ -328,19 +371,68 @@ impl NodePool {
     }
 
     pub fn self_member(&self) -> &PoolMember {
-        &self.members[&self.self_id]
+        &self.self_member
     }
 
-    pub fn member(&self, node_id: &str) -> Option<&PoolMember> {
-        self.members.get(node_id)
+    pub fn member(&self, node_id: &str) -> Option<PoolMember> {
+        self.membership().members.get(node_id).cloned()
     }
 
-    pub fn members(&self) -> impl Iterator<Item = &PoolMember> {
-        self.members.values()
+    /// An owned snapshot; membership may change after this call.
+    pub fn members(&self) -> impl Iterator<Item = PoolMember> {
+        self.membership()
+            .members
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     pub fn size(&self) -> usize {
-        self.members.len()
+        self.membership().members.len()
+    }
+
+    fn membership(&self) -> std::sync::RwLockReadGuard<'_, Membership> {
+        self.members.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn registration_ready(&self) -> bool {
+        self.channels.registration().is_none_or(|gate| gate.ready())
+    }
+
+    pub fn registration_status(&self) -> Option<RegistrationStatus> {
+        let config = self.config.registration.as_ref()?;
+        let membership = self.membership();
+        Some(RegistrationStatus {
+            ready: self.registration_ready(),
+            revision: membership.revision,
+            membership_id: membership.fingerprint.clone(),
+            max_members: config.max_members,
+            error: self
+                .registry_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        })
+    }
+
+    /// Servers may wait before exposing HTTP readiness. Static pools return
+    /// immediately and do not contact a registry.
+    pub async fn wait_registered(&self, timeout: Duration) -> Result<(), QueryError> {
+        if let Some(gate) = self.channels.registration() {
+            if let Err(mut error) = gate.wait_ready(timeout).await {
+                if let Some(reason) = self
+                    .registry_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    error.message = format!("{}: {reason}", error.message);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn probes(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, Probe>> {
@@ -368,10 +460,15 @@ impl NodePool {
     /// Capacity snapshots are placement hints. Only the worker's reservation
     /// response grants capacity; another coordinator may race this observation.
     pub(crate) fn ready_worker_capacity(&self) -> Vec<(Url, usize, usize)> {
+        if !self.registration_ready() {
+            return Vec::new();
+        }
+        let membership = self.membership();
         let probes = self.probes();
         let now = Instant::now();
         let max_age = self.heartbeat_lifetime();
-        self.members
+        membership
+            .members
             .values()
             .filter_map(|member| {
                 let probe = probes.get(&member.node_id)?;
@@ -390,14 +487,21 @@ impl NodePool {
 
     /// Every member's last probe.
     pub fn status(&self) -> Vec<MemberStatus> {
+        let membership = self.membership();
         let probes = self.probes();
         let now = Instant::now();
         let max_age = self.heartbeat_lifetime();
-        self.members
+        let registered = self.registration_ready();
+        membership
+            .members
             .values()
             .map(|member| {
                 let probe = probes.get(&member.node_id).cloned().unwrap_or_default();
-                let state = probe.state_at(now, max_age);
+                let state = if !registered && probe.state == MemberState::Ready {
+                    MemberState::Unreachable
+                } else {
+                    probe.state_at(now, max_age)
+                };
                 MemberStatus {
                     node_id: member.node_id.clone(),
                     http_url: member.http_url.to_string(),
@@ -406,7 +510,14 @@ impl NodePool {
                     state,
                     version: probe.version,
                     error: if state != probe.state {
-                        Some("last worker heartbeat expired".to_string())
+                        Some(
+                            if registered {
+                                "last worker heartbeat expired"
+                            } else {
+                                "worker registration snapshot expired"
+                            }
+                            .to_string(),
+                        )
                     } else {
                         probe.error
                     },
@@ -416,6 +527,7 @@ impl NodePool {
                     instance_id: probe
                         .heartbeat
                         .map(|heartbeat| heartbeat.instance_id.to_string()),
+                    membership_id: probe.membership_id,
                     task_slots: probe.heartbeat.map(|heartbeat| heartbeat.task_slots),
                     available_slots: probe.heartbeat.and_then(|heartbeat| {
                         (state == MemberState::Ready).then_some(heartbeat.available_slots)
@@ -429,67 +541,115 @@ impl NodePool {
     /// replace a result from a later round.
     pub async fn probe(&self) {
         let revision = self.next_probe.fetch_add(1, Ordering::Relaxed);
-        let results = join_all(self.members.values().map(|member| async move {
-            let outcome = tokio::time::timeout(
-                self.config.probe_timeout,
-                self.channels.worker_info(&member.worker_url),
-            )
-            .await;
-            let mut probe = Probe {
-                revision,
-                checked_at: Some(SystemTime::now()),
-                observed_at: Some(Instant::now()),
-                ..Default::default()
-            };
-            match outcome {
-                Ok(Ok((version, headers))) => {
-                    if version != self.version {
-                        probe.state = MemberState::Incompatible;
-                        probe.error = Some(format!(
-                            "reports version {version:?}, this node runs {:?}",
-                            self.version
-                        ));
-                    } else {
-                        match WorkerHeartbeat::from_headers(&headers) {
-                            Ok(heartbeat) => {
-                                probe.state = MemberState::Ready;
-                                probe.heartbeat = Some(heartbeat);
-                            }
-                            Err(error) => {
-                                probe.state = MemberState::Incompatible;
-                                probe.error = Some(error.message);
+        let members: Vec<_> = {
+            let membership = self.membership();
+            membership
+                .members
+                .values()
+                .map(|member| {
+                    (
+                        member.clone(),
+                        membership.registrations.get(&member.node_id).cloned(),
+                        membership.fingerprint.clone(),
+                    )
+                })
+                .collect()
+        };
+        let results = join_all(members.into_iter().map(
+            |(member, expected, fingerprint)| async move {
+                let outcome = tokio::time::timeout(
+                    self.config.probe_timeout,
+                    self.channels.worker_info(&member.worker_url),
+                )
+                .await;
+                let mut probe = Probe {
+                    revision,
+                    checked_at: Some(SystemTime::now()),
+                    observed_at: Some(Instant::now()),
+                    ..Default::default()
+                };
+                match outcome {
+                    Ok(Ok((version, headers))) => {
+                        probe.membership_id = headers
+                            .get(MEMBERSHIP_HEADER)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string);
+                        if version != self.version {
+                            probe.state = MemberState::Incompatible;
+                            probe.error = Some(format!(
+                                "reports version {version:?}, this node runs {:?}",
+                                self.version
+                            ));
+                        } else {
+                            match WorkerHeartbeat::from_headers(&headers) {
+                                Ok(heartbeat) => {
+                                    if expected.as_ref().is_some_and(|registration| {
+                                        registration.instance_id != heartbeat.instance_id
+                                            || registration.version != version
+                                    }) {
+                                        probe.state = MemberState::Incompatible;
+                                        probe.error = Some(
+                                        "worker process or protocol differs from its registration"
+                                            .to_string(),
+                                    );
+                                    } else if fingerprint.is_some()
+                                        && probe.membership_id != fingerprint
+                                    {
+                                        probe.state = MemberState::Synchronizing;
+                                        probe.error = Some(
+                                            "worker has not observed the current membership".into(),
+                                        );
+                                        probe.heartbeat = Some(heartbeat);
+                                    } else {
+                                        probe.state = MemberState::Ready;
+                                        probe.heartbeat = Some(heartbeat);
+                                    }
+                                }
+                                Err(error) => {
+                                    probe.state = MemberState::Incompatible;
+                                    probe.error = Some(error.message);
+                                }
                             }
                         }
+                        probe.version = Some(version);
                     }
-                    probe.version = Some(version);
+                    Ok(Err(error)) if is_unauthenticated(&error) => {
+                        probe.state = MemberState::Incompatible;
+                        probe.error = Some("refuses this node's query pool secret".to_string());
+                    }
+                    Ok(Err(error)) if is_draining(&error) => {
+                        probe.state = MemberState::Draining;
+                    }
+                    Ok(Err(error)) => {
+                        probe.state = MemberState::Unreachable;
+                        probe.error = Some(error.to_string());
+                    }
+                    Err(_) => {
+                        probe.state = MemberState::Unreachable;
+                        probe.error = Some(format!(
+                            "no answer within {} ms",
+                            self.config.probe_timeout.as_millis()
+                        ));
+                    }
                 }
-                Ok(Err(error)) if is_unauthenticated(&error) => {
-                    probe.state = MemberState::Incompatible;
-                    probe.error = Some("refuses this node's query pool secret".to_string());
-                }
-                Ok(Err(error)) if is_draining(&error) => {
-                    probe.state = MemberState::Draining;
-                }
-                Ok(Err(error)) => {
-                    probe.state = MemberState::Unreachable;
-                    probe.error = Some(error.to_string());
-                }
-                Err(_) => {
-                    probe.state = MemberState::Unreachable;
-                    probe.error = Some(format!(
-                        "no answer within {} ms",
-                        self.config.probe_timeout.as_millis()
-                    ));
-                }
-            }
-            (member.node_id.clone(), probe)
-        }))
+                (member, expected, fingerprint, probe)
+            },
+        ))
         .await;
+        let membership = self.membership();
         let mut probes = self
             .probes
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (node_id, probe) in results {
+        for (member, expected, fingerprint, probe) in results {
+            let node_id = member.node_id.clone();
+            // An in-flight old probe cannot restore a removed/replaced process.
+            if membership.members.get(&node_id) != Some(&member)
+                || membership.registrations.get(&node_id) != expected.as_ref()
+                || membership.fingerprint != fingerprint
+            {
+                continue;
+            }
             if probes
                 .get(&node_id)
                 .is_some_and(|previous| previous.revision > revision)
@@ -513,6 +673,7 @@ impl NodePool {
             probes.insert(node_id, probe);
         }
         drop(probes);
+        drop(membership);
         telemetry::pool_probed(self.ready_workers().len());
     }
 
@@ -535,6 +696,183 @@ impl NodePool {
         }
     }
 
+    /// Apply a complete registry snapshot atomically. Keep heartbeat state
+    /// only for unchanged records; endpoints never acquire an old incarnation's
+    /// readiness. Existing transports are owned by their active task streams.
+    fn apply_registration(
+        &self,
+        local: &WorkerRegistration,
+        snapshot: MembershipSnapshot,
+        started: Instant,
+    ) -> Result<(), QueryError> {
+        let config = self
+            .config
+            .registration
+            .as_ref()
+            .ok_or_else(|| registry_error("this pool uses static membership"))?;
+        if snapshot.revision == 0
+            || snapshot.members.is_empty()
+            || snapshot.members.len() > config.max_members
+        {
+            return Err(registry_error(
+                "worker registry returned an empty, oversized or unversioned snapshot",
+            ));
+        }
+        let deadline = snapshot
+            .valid_until
+            .min(started + config.refresh_interval + config.request_timeout);
+        if deadline <= Instant::now() {
+            return Err(registry_error(
+                "worker registry returned an expired snapshot",
+            ));
+        }
+        let mut members = BTreeMap::new();
+        let mut registrations = BTreeMap::new();
+        let mut http_urls = HashSet::new();
+        let mut worker_urls = HashSet::new();
+        let mut instances = HashSet::new();
+        for registration in snapshot.members {
+            let member = &registration.member;
+            if member.http_url.as_str().len() > 2048
+                || member.worker_url.as_str().len() > 2048
+                || registration.version.len() > 1024
+                || registration.version.is_empty()
+                || !registration
+                    .version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+                || registration.instance_id.is_nil()
+            {
+                return Err(registry_error("worker registry returned an invalid record"));
+            }
+            let parsed = PoolMember::parse(&format!(
+                "{}={},{}",
+                member.node_id, member.http_url, member.worker_url
+            ))?;
+            if parsed != *member
+                || member.http_url.fragment().is_some()
+                || !member.http_url.username().is_empty()
+                || member.http_url.password().is_some()
+                || !member.worker_url.username().is_empty()
+                || member.worker_url.password().is_some()
+            {
+                return Err(registry_error(
+                    "worker registry returned invalid endpoint addresses",
+                ));
+            }
+            if !http_urls.insert(member.http_url.clone())
+                || !worker_urls.insert(member.worker_url.clone())
+                || !instances.insert(registration.instance_id)
+                || members
+                    .insert(member.node_id.clone(), member.clone())
+                    .is_some()
+            {
+                return Err(registry_error(
+                    "worker registry has duplicate node IDs, endpoints or processes",
+                ));
+            }
+            registrations.insert(member.node_id.clone(), registration);
+        }
+        if registrations.get(&self.self_id) != Some(local) {
+            return Err(registry_error(
+                "this process no longer owns its worker registration",
+            ));
+        }
+        let mut current = self.members.write().unwrap_or_else(|p| p.into_inner());
+        if current.revision.is_some_and(|revision| {
+            snapshot.revision < revision
+                || (snapshot.revision == revision && registrations != current.registrations)
+        }) {
+            return Err(registry_error(
+                "worker registry snapshot revision moved backwards or changed content",
+            ));
+        }
+        let fingerprint = membership_fingerprint(&registrations);
+        let mut probes = self.probes.write().unwrap_or_else(|p| p.into_inner());
+        if current.fingerprint.as_ref() != Some(&fingerprint) {
+            probes.clear();
+        }
+        self.channels.replace_allowed(worker_urls);
+        *current = Membership {
+            members,
+            registrations,
+            fingerprint: Some(fingerprint.clone()),
+            revision: Some(snapshot.revision),
+        };
+        self.channels
+            .registration()
+            .expect("registered pool has a gate")
+            .refresh(deadline, &fingerprint);
+        *self
+            .registry_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        Ok(())
+    }
+
+    pub(crate) fn register_forever(
+        self: &Arc<Self>,
+        instance_id: Uuid,
+        stop: CancellationToken,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let weak = Arc::downgrade(self);
+        let config = self.config.registration.clone();
+        let local = WorkerRegistration {
+            member: self.self_member.clone(),
+            instance_id,
+            version: self.version.clone(),
+        };
+        async move {
+            let Some(config) = config else {
+                return;
+            };
+            loop {
+                let started = Instant::now();
+                let result = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    result = tokio::time::timeout(config.request_timeout, config.registry.refresh(&local)) =>
+                        result.unwrap_or_else(|_| Err(registry_error("worker registry refresh timed out"))),
+                };
+                let Some(pool) = weak.upgrade() else {
+                    break;
+                };
+                if let Err(error) =
+                    result.and_then(|snapshot| pool.apply_registration(&local, snapshot, started))
+                {
+                    pool.channels
+                        .registration()
+                        .expect("registered pool has a gate")
+                        .close();
+                    let mut last = pool
+                        .registry_error
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if last.as_deref() != Some(&error.message) {
+                        tracing::warn!(error = %error.message, "query worker registration is not ready");
+                    }
+                    *last = Some(error.message.chars().take(2048).collect());
+                }
+                drop(pool);
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(config.refresh_interval) => {},
+                }
+            }
+            if let Some(pool) = weak.upgrade() {
+                pool.channels
+                    .registration()
+                    .expect("registered pool has a gate")
+                    .close();
+            }
+            // Only our lease is released. If shutdown interrupts this RPC,
+            // the registry's TTL still bounds the abandoned registration.
+            let _ =
+                tokio::time::timeout(config.request_timeout, config.registry.unregister(&local))
+                    .await;
+        }
+    }
+
     /// The pool's worker connections.
     pub fn channels(&self) -> PoolChannels {
         self.channels.clone()
@@ -544,6 +882,26 @@ impl NodePool {
     pub fn resolver(self: &Arc<Self>) -> PoolResolver {
         PoolResolver(Arc::clone(self))
     }
+}
+
+/// Hash the actual membership, not etcd's global read revision: unrelated
+/// catalog writes must not invalidate worker compatibility. Length delimiters
+/// and node-id ordering make the representation unambiguous and stable.
+fn membership_fingerprint(records: &BTreeMap<String, WorkerRegistration>) -> String {
+    let mut digest = Sha256::new();
+    for record in records.values() {
+        for field in [
+            record.member.node_id.as_bytes(),
+            record.member.http_url.as_str().as_bytes(),
+            record.member.worker_url.as_str().as_bytes(),
+            record.instance_id.as_bytes(),
+            record.version.as_bytes(),
+        ] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field);
+        }
+    }
+    format!("{:x}", digest.finalize())
 }
 
 /// Whether a worker refused a call for want of the pool secret.
@@ -588,24 +946,34 @@ impl WorkerResolver for PoolResolver {
 pub struct PoolChannels {
     inner: Arc<ChannelsInner>,
     reservations: Option<ReservationTokens>,
+    retained: Option<Arc<HashSet<Url>>>,
 }
 
 pub(crate) type ReservationTokens = Arc<Mutex<HashMap<Url, http::HeaderValue>>>;
 
 struct ChannelsInner {
-    allowed: std::collections::HashSet<Url>,
+    allowed: RwLock<Arc<HashSet<Url>>>,
+    registration: Option<RegistrationGate>,
     authorization: Option<http::HeaderValue>,
     protocol: http::HeaderValue,
     connect_timeout: Duration,
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
-    channels: Mutex<HashMap<Url, Channel>>,
+    channels: Mutex<lru::LruCache<Url, Channel>>,
 }
 
 impl std::fmt::Debug for PoolChannels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolChannels")
-            .field("members", &self.inner.allowed.len())
+            .field(
+                "members",
+                &self
+                    .inner
+                    .allowed
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .len(),
+            )
             .finish()
     }
 }
@@ -620,16 +988,68 @@ impl PoolChannels {
             .map_err(|_| QueryError::invalid_request("invalid worker protocol version"))?;
         Ok(Self {
             inner: Arc::new(ChannelsInner {
-                allowed,
+                channels: Mutex::new(lru::LruCache::new(
+                    NonZeroUsize::new(
+                        config
+                            .registration
+                            .as_ref()
+                            .map_or(allowed.len(), |config| config.max_members),
+                    )
+                    .unwrap_or(NonZeroUsize::MIN),
+                )),
+                allowed: RwLock::new(Arc::new(allowed)),
+                registration: config
+                    .registration
+                    .as_ref()
+                    .map(|_| RegistrationGate::new()),
                 authorization: config.secret.as_ref().map(PoolSecret::authorization),
                 protocol,
                 connect_timeout: config.connect_timeout,
                 keepalive_interval: config.keepalive_interval,
                 keepalive_timeout: config.keepalive_timeout,
-                channels: Mutex::new(HashMap::new()),
             }),
             reservations: None,
+            retained: None,
         })
+    }
+
+    pub(crate) fn registration(&self) -> Option<RegistrationGate> {
+        self.inner.registration.clone()
+    }
+
+    /// A task retains the addresses authorized at registration. Eviction or
+    /// membership churn does not close its existing transports. New retry
+    /// placements may additionally use the current membership.
+    pub(crate) fn snapshot(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            reservations: self.reservations.clone(),
+            retained: Some(Arc::clone(
+                &self.inner.allowed.read().unwrap_or_else(|p| p.into_inner()),
+            )),
+        }
+    }
+
+    fn replace_allowed(&self, allowed: HashSet<Url>) {
+        let mut current = self
+            .inner
+            .allowed
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut channels = self
+            .inner
+            .channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let removed: Vec<_> = channels
+            .iter()
+            .filter(|(url, _)| !allowed.contains(*url))
+            .map(|(url, _)| url.clone())
+            .collect();
+        for url in removed {
+            channels.pop(&url);
+        }
+        *current = Arc::new(allowed);
     }
 
     /// The `authorization` value calls carry, when the pool has a secret.
@@ -641,6 +1061,7 @@ impl PoolChannels {
         Self {
             inner: Arc::clone(&self.inner),
             reservations: Some(tokens),
+            retained: self.retained.clone(),
         }
     }
 
@@ -702,7 +1123,17 @@ impl PoolChannels {
     fn channel(&self, url: &Url) -> Result<Channel, DataFusionError> {
         let (address, _) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
         let url = &address;
-        if !self.inner.allowed.contains(url) {
+        if !self
+            .retained
+            .as_ref()
+            .is_some_and(|allowed| allowed.contains(url))
+            && !self
+                .inner
+                .allowed
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(url)
+        {
             return Err(QueryError::new(
                 ErrorCode::Internal,
                 format!("refusing to connect to {url}: not a query pool worker"),
@@ -732,7 +1163,7 @@ impl PoolChannels {
             .tcp_nodelay(true);
         // Connects on first use and reconnects after failures.
         let channel = endpoint.connect_lazy();
-        channels.insert(url.clone(), channel.clone());
+        channels.put(url.clone(), channel.clone());
         Ok(channel)
     }
 
@@ -945,3 +1376,7 @@ mod tests {
         assert!(pool.channels().channel(&malformed).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "pool_registration_tests.rs"]
+mod registration_tests;

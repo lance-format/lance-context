@@ -22,6 +22,10 @@ const BATCHES: usize = 4;
 const ROWS_PER_BATCH: usize = 500;
 const GROUPS: [&str; 3] = ["a", "b", "c"];
 
+#[cfg(unix)]
+#[path = "sql_pool_registration/mod.rs"]
+mod registration;
+
 /// Queries both nodes originate; ordered, so results compare as rows.
 const QUERIES: &[&str] = &[
     "SELECT count(*), sum(v), min(id), max(id) FROM events",
@@ -140,6 +144,13 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "{} process log before cleanup:\n{}",
+                self.id,
+                self.log_tail()
+            );
+        }
         self.kill();
     }
 }

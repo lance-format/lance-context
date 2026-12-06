@@ -42,6 +42,7 @@ pub mod functions;
 pub mod history;
 pub mod http;
 pub mod pool;
+pub mod pool_registration;
 pub mod resources;
 pub mod result;
 pub mod scales;

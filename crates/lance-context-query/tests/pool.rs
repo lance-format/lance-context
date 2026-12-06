@@ -163,6 +163,7 @@ impl Fixture {
 /// Settings shared by every node of a test pool.
 #[derive(Clone)]
 struct PoolOptions {
+    registry: Option<Arc<dyn lance_context_query::pool_registration::WorkerRegistry>>,
     nodes: usize,
     /// Estimated seconds below which auto runs a query locally.
     single_max_estimated_seconds: f64,
@@ -189,6 +190,7 @@ struct PoolOptions {
 impl Default for PoolOptions {
     fn default() -> Self {
         Self {
+            registry: None,
             nodes: 2,
             single_max_estimated_seconds: 600.0,
             streaming_max_estimated_seconds: None,
@@ -427,7 +429,17 @@ async fn start_node(
     let id = members[index].node_id.clone();
     let opener = Arc::new(CountingOpener::new());
     let secret = options.secrets.get(index).copied();
-    let pool = NodePool::new(&id, PROTOCOL_VERSION, pool_config(members, secret)).unwrap();
+    let mut config = pool_config(members, secret);
+    if let Some(registry) = &options.registry {
+        config.members = vec![members[index].clone()];
+        let mut registration =
+            lance_context_query::pool_registration::RegistrationConfig::new(Arc::clone(registry));
+        registration.max_members = 3;
+        registration.refresh_interval = Duration::from_millis(25);
+        registration.request_timeout = Duration::from_secs(1);
+        config.registration = Some(registration);
+    }
+    let pool = NodePool::new(&id, PROTOCOL_VERSION, config).unwrap();
     let setup = PoolSetup {
         pool,
         worker: WorkerConfig {
@@ -2908,3 +2920,6 @@ async fn every_mode_reads_the_schema_of_the_version_it_binds() {
     wait_until_removed(intermediate.path()).await;
     pool.wait_until_idle().await;
 }
+
+#[path = "pool_registration/mod.rs"]
+mod registration;

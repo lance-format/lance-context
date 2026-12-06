@@ -594,7 +594,7 @@ mod tests {
         second.pool = NodePool::new(
             "n1",
             PROTOCOL_VERSION,
-            PoolConfig::new(workers.pool.members().cloned().collect()),
+            PoolConfig::new(workers.pool.members().collect()),
         )
         .unwrap();
         second.pool.probe().await;
@@ -667,7 +667,7 @@ mod tests {
 
         // Sorting these configured names yields the reverse physical member
         // order. Discovery still identifies the same two worker processes.
-        let mut members: Vec<_> = workers.pool.members().cloned().collect();
+        let mut members: Vec<_> = workers.pool.members().collect();
         members.reverse();
         for (index, member) in members.iter_mut().enumerate() {
             member.node_id = format!("other-{index}");
