@@ -9,23 +9,23 @@
 //! be reachable from the pool's network; with a pool secret it also refuses
 //! every call that does not carry the secret.
 //!
-//! DataFusion Distributed opens one `CoordinatorChannel` call per task and
-//! keeps it open for the task's lifetime. A task admits itself by taking a
-//! permit when that call arrives and returns it when the call's response
-//! stream ends or is dropped; at the limit the task is rejected at once with
-//! `resources_exhausted`, never queued, so queries cannot wait on each
-//! other's tasks.
+//! Streaming owners reserve the slots of their entire live graph before
+//! registering any tasks. DataFusion Distributed opens one coordinator call
+//! per task; registration transfers a reserved permit to that call's response
+//! stream. Unreserved tasks (for example staged attempts) acquire a free slot
+//! immediately or fail; no worker task waits for another task's capacity.
 //!
 //! A draining worker answers the members' probes that it is draining
 //! (`Unavailable`, marked with [`DRAINING_HEADER`]), so they place no new
-//! tasks on it, and keeps running the tasks it was given.
+//! reservations on it. It finishes existing tasks and admits the remaining
+//! tasks of pipelines it already reserved.
 //!
 //! Discovery reports the worker incarnation and task capacity. Every other
 //! RPC must name this incarnation and its compatible protocol before it can
 //! register work, take a task slot, or wait for a task's plan.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,6 +47,9 @@ use crate::resources::{QueryMemoryPool, QueryMemoryRegistry};
 use crate::telemetry;
 use crate::worker_protocol::{
     instance_header, pin_worker_url, WorkerHeartbeat, INSTANCE_HEADER, PROTOCOL_HEADER,
+};
+use crate::worker_reservations::{
+    ReservationServer, WorkerReservations, QUERY_ID_HEADER, RESERVATION_HEADER,
 };
 
 /// Marks a draining worker's answer to a probe. Members that know it treat
@@ -71,6 +74,9 @@ pub struct WorkerConfig {
     /// HTTP/2 pings to idle callers; an unresponsive caller's streams end.
     pub keepalive_interval: Duration,
     pub keepalive_timeout: Duration,
+    /// Unused pipeline slots expire unless the owner renews this lease.
+    /// Running tasks retain their own permits until their streams end.
+    pub reservation_lease: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -83,6 +89,7 @@ impl Default for WorkerConfig {
             max_concurrent_streams: 1024,
             keepalive_interval: Duration::from_secs(10),
             keepalive_timeout: Duration::from_secs(20),
+            reservation_lease: Duration::from_secs(15),
         }
     }
 }
@@ -92,6 +99,10 @@ impl Default for WorkerConfig {
 pub struct WorkerStats {
     /// Tasks holding a slot now.
     pub running_tasks: usize,
+    /// Slots reserved for accepted pipelines but not registered yet.
+    pub reserved_tasks: usize,
+    /// Unexpired leases, including leases with all slots claimed.
+    pub reservations: usize,
     /// Tasks admitted, for any member's queries (this node's included).
     pub tasks_admitted: u64,
     /// Tasks rejected because every slot was taken.
@@ -102,6 +113,7 @@ pub struct WorkerStats {
 
 #[derive(Debug, Default)]
 struct Counters {
+    running: AtomicUsize,
     admitted: AtomicU64,
     rejected: AtomicU64,
     refused: AtomicU64,
@@ -116,6 +128,7 @@ pub struct NodeWorker {
     instance_id: Uuid,
     protocol: http::HeaderValue,
     tasks: Arc<Semaphore>,
+    reservations: Arc<WorkerReservations>,
     counters: Arc<Counters>,
     /// Required on every call when the pool has a secret.
     authorization: Option<http::HeaderValue>,
@@ -161,9 +174,24 @@ impl NodeWorker {
                 "worker task and message limits must be positive",
             ));
         }
+        if config.max_tasks > u32::MAX as usize
+            || config.reservation_lease < Duration::from_millis(100)
+            || config.reservation_lease > Duration::from_secs(300)
+        {
+            return Err(QueryError::invalid_request(
+                "worker task slots must fit u32 and the reservation lease must be 100 ms to 5 minutes",
+            ));
+        }
         let protocol = http::HeaderValue::try_from(config.version.as_str())
             .map_err(|_| QueryError::invalid_request("invalid worker protocol version"))?;
         let tasks = Arc::new(Semaphore::new(config.max_tasks));
+        let draining = Arc::new(AtomicBool::new(false));
+        let reservations = Arc::new(WorkerReservations::new(
+            Arc::clone(&tasks),
+            config.max_tasks,
+            config.reservation_lease,
+            Arc::clone(&draining),
+        ));
         let authorization = channels
             .as_ref()
             .and_then(|channels| channels.authorization().cloned());
@@ -186,9 +214,10 @@ impl NodeWorker {
             instance_id: Uuid::new_v4(),
             protocol,
             tasks,
+            reservations,
             counters: Arc::default(),
             authorization,
-            draining: Arc::default(),
+            draining,
             memory,
             config,
         })
@@ -215,11 +244,10 @@ impl NodeWorker {
         self.memory.register(query_id, memory)
     }
 
-    /// Answer probes that this node is draining from now on. Tasks keep
-    /// running, and tasks still arriving (from plans made before the members
-    /// noticed) are admitted as before.
+    /// Stop new reservations and unreserved tasks. Existing tasks and the
+    /// remaining tasks of already-reserved pipelines may finish.
     pub fn drain(&self) {
-        self.draining.store(true, Ordering::SeqCst);
+        self.reservations.drain();
     }
 
     pub fn is_draining(&self) -> bool {
@@ -228,12 +256,15 @@ impl NodeWorker {
 
     /// Tasks currently holding a slot.
     pub fn running_tasks(&self) -> usize {
-        self.config.max_tasks - self.tasks.available_permits()
+        self.counters.running.load(Ordering::Acquire)
     }
 
     pub fn stats(&self) -> WorkerStats {
+        let (reservations, reserved_tasks) = self.reservations.snapshot();
         WorkerStats {
             running_tasks: self.running_tasks(),
+            reserved_tasks,
+            reservations,
             tasks_admitted: self.counters.admitted.load(Ordering::Relaxed),
             tasks_rejected: self.counters.rejected.load(Ordering::Relaxed),
             calls_refused: self.counters.refused.load(Ordering::Relaxed),
@@ -253,35 +284,48 @@ impl NodeWorker {
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), QueryError> {
-        let service = WorkerGuard {
-            inner: self
-                .worker
+        let service = self.guard(
+            self.worker
                 .clone()
                 .into_worker_server()
                 .max_decoding_message_size(self.config.max_request_bytes)
                 .max_encoding_message_size(self.config.max_message_bytes.saturating_mul(2)),
+        );
+        let reservations = self.guard(ReservationServer::new(Arc::clone(&self.reservations)));
+        let server = tonic::transport::Server::builder()
+            .max_concurrent_streams(self.config.max_concurrent_streams)
+            .http2_keepalive_interval(Some(self.config.keepalive_interval))
+            .http2_keepalive_timeout(Some(self.config.keepalive_timeout))
+            .tcp_nodelay(true)
+            .add_service(service)
+            .add_service(reservations)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown);
+        tokio::pin!(server);
+        let mut reaper = tokio::time::interval(self.reservations.reap_interval());
+        reaper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                result = &mut server => return result.map_err(|error| QueryError::new(
+                    ErrorCode::Internal,
+                    format!("the query worker endpoint failed: {error}"),
+                )),
+                _ = reaper.tick() => self.reservations.expire(),
+            }
+        }
+    }
+
+    fn guard<S>(&self, inner: S) -> WorkerGuard<S> {
+        WorkerGuard {
+            inner,
             tasks: Arc::clone(&self.tasks),
+            reservations: Arc::clone(&self.reservations),
             counters: Arc::clone(&self.counters),
             authorization: self.authorization.clone(),
             draining: Arc::clone(&self.draining),
             instance_id: self.instance_id,
             protocol: self.protocol.clone(),
             max_tasks: self.config.max_tasks,
-        };
-        tonic::transport::Server::builder()
-            .max_concurrent_streams(self.config.max_concurrent_streams)
-            .http2_keepalive_interval(Some(self.config.keepalive_interval))
-            .http2_keepalive_timeout(Some(self.config.keepalive_timeout))
-            .tcp_nodelay(true)
-            .add_service(service)
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-            .await
-            .map_err(|error| {
-                QueryError::new(
-                    ErrorCode::Internal,
-                    format!("the query worker endpoint failed: {error}"),
-                )
-            })
+        }
     }
 }
 
@@ -295,6 +339,7 @@ impl NodeWorker {
 struct WorkerGuard<S> {
     inner: S,
     tasks: Arc<Semaphore>,
+    reservations: Arc<WorkerReservations>,
     counters: Arc<Counters>,
     authorization: Option<http::HeaderValue>,
     draining: Arc<AtomicBool>,
@@ -369,6 +414,7 @@ where
         request.headers_mut().remove(http::header::AUTHORIZATION);
         request.headers_mut().remove(TASK_REJECTED_HEADER);
         if request.uri().path().ends_with("/GetWorkerInfo") {
+            self.reservations.expire();
             if self.draining.load(Ordering::SeqCst) {
                 return Box::pin(async { Ok(draining_status().into_http()) });
             }
@@ -407,10 +453,38 @@ where
         }
         request.headers_mut().remove(PROTOCOL_HEADER);
         request.headers_mut().remove(INSTANCE_HEADER);
+        let reservation = request.headers_mut().remove(RESERVATION_HEADER);
         if !request.uri().path().ends_with("/CoordinatorChannel") {
             return Box::pin(self.inner.call(request));
         }
-        let permit = Arc::clone(&self.tasks).try_acquire_owned().ok();
+        let reason;
+        let permit = if let Some(reservation) = reservation {
+            reason = "reservation";
+            reservation.to_str().ok().and_then(|token| {
+                self.reservations
+                    .claim(
+                        token,
+                        request
+                            .headers()
+                            .get(QUERY_ID_HEADER)
+                            .and_then(|value| value.to_str().ok()),
+                    )
+                    .ok()
+            })
+        } else if self.draining.load(Ordering::SeqCst) {
+            reason = "draining";
+            None
+        } else {
+            reason = "1";
+            let permit = Arc::clone(&self.tasks).try_acquire_owned().ok();
+            // Close the admission race with drain. Reserved pipelines use
+            // the table's linearized drain boundary instead.
+            if self.draining.load(Ordering::SeqCst) {
+                None
+            } else {
+                permit
+            }
+        };
         let counter = match permit {
             Some(_) => &self.counters.admitted,
             None => &self.counters.rejected,
@@ -420,8 +494,9 @@ where
         if permit.is_none() {
             request
                 .headers_mut()
-                .insert(TASK_REJECTED_HEADER, http::HeaderValue::from_static("1"));
+                .insert(TASK_REJECTED_HEADER, http::HeaderValue::from_static(reason));
         }
+        let permit = permit.map(|permit| RunningTask::new(permit, Arc::clone(&self.counters)));
         let response = self.inner.call(request);
         Box::pin(async move {
             let response = response.await?;
@@ -430,7 +505,6 @@ where
                     tonic::body::Body::new(PermitBody {
                         body,
                         _permit: permit,
-                        _running: telemetry::WorkerTask::start(),
                     })
                 }),
                 None => response,
@@ -442,8 +516,30 @@ where
 /// A response body that holds its task's permit.
 struct PermitBody {
     body: tonic::body::Body,
+    _permit: RunningTask,
+}
+
+struct RunningTask {
     _permit: OwnedSemaphorePermit,
-    _running: telemetry::WorkerTask,
+    counters: Arc<Counters>,
+    _metric: telemetry::WorkerTask,
+}
+
+impl RunningTask {
+    fn new(permit: OwnedSemaphorePermit, counters: Arc<Counters>) -> Self {
+        counters.running.fetch_add(1, Ordering::AcqRel);
+        Self {
+            _permit: permit,
+            counters,
+            _metric: telemetry::WorkerTask::start(),
+        }
+    }
+}
+
+impl Drop for RunningTask {
+    fn drop(&mut self) {
+        self.counters.running.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl http_body::Body for PermitBody {
@@ -504,11 +600,18 @@ mod tests {
     /// Serve a worker that requires `secret` (when given) until the token is
     /// cancelled.
     fn serve(secret: Option<&str>) -> (u16, NodeWorker, CancellationToken) {
+        serve_config(secret, WorkerConfig::default())
+    }
+
+    fn serve_config(
+        secret: Option<&str>,
+        config: WorkerConfig,
+    ) -> (u16, NodeWorker, CancellationToken) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let channels = pool(port, secret).channels();
-        let worker = NodeWorker::new(&engine(), Some(channels), WorkerConfig::default()).unwrap();
+        let worker = NodeWorker::new(&engine(), Some(channels), config).unwrap();
         let stop = CancellationToken::new();
         let server = worker.clone();
         let shutdown = stop.clone().cancelled_owned();
@@ -576,6 +679,128 @@ mod tests {
         assert_eq!(worker.stats().calls_refused, 1);
         // A draining member is no ready worker: plans leave it out.
         assert!(member.ready_workers().is_empty());
+        stop.cancel();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reservation_rpc_uses_capacity_and_preserves_existing_leases_during_drain() {
+        use crate::worker_reservations::{Operation, ReservationRequest};
+        let (port, worker, stop) = serve_config(
+            Some(SECRET),
+            WorkerConfig {
+                max_tasks: 4,
+                ..Default::default()
+            },
+        );
+        let member = pool(port, Some(SECRET));
+        assert_eq!(probe(&member).await.state, MemberState::Ready);
+        let url = member.ready_workers().remove(0);
+        let channels = member.channels();
+        let request = ReservationRequest {
+            operation: Operation::Reserve as i32,
+            request_id: Uuid::new_v4().to_string(),
+            query_id: "q".to_string(),
+            slots: 3,
+            ..Default::default()
+        };
+        let granted = channels.reservation(&url, request.clone()).await.unwrap();
+        let duplicate = channels.reservation(&url, request).await.unwrap();
+        assert_eq!(granted.token, duplicate.token);
+        assert_eq!(worker.stats().reserved_tasks, 3);
+        assert_eq!(worker.running_tasks(), 0);
+        assert_eq!(probe(&member).await.available_slots, Some(1));
+        let another = ReservationRequest {
+            operation: Operation::Reserve as i32,
+            request_id: Uuid::new_v4().to_string(),
+            query_id: "other".to_string(),
+            slots: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            channels
+                .reservation(&url, another.clone())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourcesExhausted
+        );
+        let unauthorized = pool(port, None)
+            .channels()
+            .reservation(&url, another.clone())
+            .await;
+        assert!(unauthorized.is_err());
+        worker.drain();
+        assert!(channels.reservation(&url, another).await.is_err());
+        let control = |operation| ReservationRequest {
+            operation: operation as i32,
+            query_id: "q".to_string(),
+            token: granted.token.clone(),
+            ..Default::default()
+        };
+        channels
+            .reservation(&url, control(Operation::Renew))
+            .await
+            .unwrap();
+        channels
+            .reservation(&url, control(Operation::Release))
+            .await
+            .unwrap();
+        assert_eq!(worker.stats().reserved_tasks, 0);
+        assert_eq!(worker.tasks.available_permits(), 4);
+        stop.cancel();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoned_reservation_expires_without_another_request_or_probe() {
+        use crate::worker_reservations::{Operation, ReservationRequest};
+        let (port, worker, stop) = serve_config(
+            None,
+            WorkerConfig {
+                max_tasks: 2,
+                reservation_lease: Duration::from_millis(300),
+                ..Default::default()
+            },
+        );
+        let member = pool(port, None);
+        assert_eq!(probe(&member).await.state, MemberState::Ready);
+        let url = member.ready_workers().remove(0);
+        let channels = member.channels();
+        let granted = channels
+            .reservation(
+                &url,
+                ReservationRequest {
+                    operation: Operation::Reserve as i32,
+                    request_id: Uuid::new_v4().to_string(),
+                    query_id: "lost-owner".to_string(),
+                    slots: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker.tasks.available_permits(), 0);
+        // Inspect the raw semaphore: stats and probes must not be what
+        // triggers expiry. No request is made during this wait.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.tasks.available_permits() != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle worker did not reap the lost owner's reservation");
+        assert!(channels
+            .reservation(
+                &url,
+                ReservationRequest {
+                    operation: Operation::Renew as i32,
+                    query_id: "lost-owner".to_string(),
+                    token: granted.token,
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+        assert_eq!(worker.stats().reservations, 0);
         stop.cancel();
     }
 

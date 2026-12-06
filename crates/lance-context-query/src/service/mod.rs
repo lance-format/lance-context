@@ -26,6 +26,7 @@ pub mod admission;
 mod explain;
 pub mod handle;
 pub mod id;
+mod pipeline;
 pub mod routing;
 pub mod runtime;
 mod scales;
@@ -415,6 +416,11 @@ impl QueryService {
             .map_or(0, |d| d.worker.running_tasks())
     }
 
+    /// Accepted pipeline slots that have not registered their tasks yet.
+    pub fn reserved_tasks(&self) -> usize {
+        self.worker_stats().map_or(0, |stats| stats.reserved_tasks)
+    }
+
     /// Removals of the intermediate outputs of staged queries that ended on
     /// this node, still to finish.
     pub fn pending_removals(&self) -> usize {
@@ -778,11 +784,15 @@ impl QueryService {
             tracing::info!(
                 open_queries = self.open_queries(),
                 running_tasks = self.running_tasks(),
+                reserved_tasks = self.reserved_tasks(),
                 pending_removals = self.pending_removals(),
                 timeout_ms = timeout.as_millis() as u64,
                 "SQL service draining"
             );
-            while self.open_queries() > 0 || self.running_tasks() > 0 || self.pending_removals() > 0
+            while self.open_queries() > 0
+                || self.running_tasks() > 0
+                || self.reserved_tasks() > 0
+                || self.pending_removals() > 0
             {
                 let Some(left) = timeout.checked_sub(started.elapsed()) else {
                     break;
@@ -790,15 +800,17 @@ impl QueryService {
                 tokio::time::sleep(left.min(DRAIN_POLL_INTERVAL)).await;
             }
         }
-        let (open, tasks, removals) = (
+        let (open, tasks, reserved, removals) = (
             self.open_queries(),
             self.running_tasks(),
+            self.reserved_tasks(),
             self.pending_removals(),
         );
         self.shutdown();
         tracing::info!(
             cancelled_queries = open,
             unfinished_tasks = tasks,
+            unfinished_reserved_tasks = reserved,
             unfinished_removals = removals,
             drained_ms = started.elapsed().as_millis() as u64,
             "SQL service stopped"

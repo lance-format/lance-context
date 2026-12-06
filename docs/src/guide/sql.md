@@ -229,13 +229,32 @@ does not answer, answers with an incompatible protocol, or refuses this
 node's secret is not ready, and new queries place no tasks on it until it
 answers again. A
 member that answers it is draining (see [Draining](#draining)) gets no new
-tasks either, and finishes those it has. `GET /api/v1/sql/pool` reports this
+reservations or unreserved tasks, and finishes accepted pipelines. `GET /api/v1/sql/pool` reports this
 node's state (`ready`, `draining` or `stopped`), each member's state
 (`unknown`, `ready`, `incompatible`, `draining` or `unreachable`) and this
 node's worker activity (running, admitted and rejected tasks, refused
-calls). Successful member probes also report `instance_id`, `task_slots`
+calls, unused `reserved_tasks` and outstanding `reservations`). Successful member probes also report `instance_id`, `task_slots`
 and `available_slots`. Free slots are a heartbeat snapshot, not a reservation;
 `available_slots` is omitted after expiry.
+
+Before a streaming query registers any task, it reserves real worker slots
+for all stages of its live execution graph. Every worker must grant its
+share; a refusal releases the partial reservation set and fails the query
+explicitly without starting partial work. Workers do not queue tasks while
+holding capacity needed by their dependencies. Placement uses capacity
+snapshots as hints; the worker's response is the authority. A graph larger
+than the pool's total slots cannot run in streaming mode. `scales` can run
+stages in bounded waves instead; an explicit mode never changes silently.
+
+Reservations are bound to a logical query and the selected worker process.
+The owner renews them during execution. Unused slots expire after 15 seconds
+without renewal, using a monotonic clock and an independent worker reaper;
+this bounds abandoned admission state after owner loss. Registered tasks
+keep their own slots until their coordinator streams end. Cancellation,
+completion and acquisition failure release unused reservations. A failed
+renewal fails a live streaming query explicitly. This first policy reserves
+the whole static graph; fair waiting across owners and dynamic stage sizing
+remain separate work. The existing bounded owner queue still applies.
 
 Each worker startup gets a new process identity. Task registration and
 execution pin the identity selected by the coordinator, including when a
@@ -247,7 +266,7 @@ Configured worker URLs must not contain fragments; the engine adds its own
 process marker to internal task URLs. The REST API and configured network
 addresses are unchanged.
 
-Worker protocol revision 2 requires lifecycle metadata and checks the wire
+Worker protocol revision 3 requires lifecycle and reservation support and checks the wire
 version on every task call, not just during discovery. It includes the query
 crate, plan codec and pinned execution dependency versions. Older workers
 cannot participate in the same distributed query pool; update all members
@@ -628,9 +647,10 @@ On SIGTERM (or Ctrl+C) a node drains before it stops:
 - The queries it has keep running, and HTTP keeps serving: clients read
   their status and results directly or through other members.
 - Its worker endpoint answers the other members' probes that it is draining.
-  They place no new tasks on it, and it finishes the tasks it has for their
-  queries.
-- Once no query is open, no task runs and the intermediate outputs of the
+  It rejects new reservations and unreserved tasks. Existing reservations
+  may renew and register their remaining tasks, so a partially started
+  streaming pipeline can finish.
+- Once no query is open, no task runs, no unused reservation remains and the intermediate outputs of the
   staged queries that ended are removed (a few seconds after the last one
   ended), or after `SQL_DRAIN_TIMEOUT_MS`, it stops: queries still open are
   cancelled with `shutting_down`. What their intermediate outputs leave

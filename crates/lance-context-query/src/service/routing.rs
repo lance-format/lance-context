@@ -104,6 +104,7 @@ pub struct PlannedExecution {
     distribution: Option<DistributionInfo>,
     placements: Option<Arc<TaskPlacements>>,
     staged: Option<Arc<ScalesProgress>>,
+    pipeline: Option<Arc<super::pipeline::PipelineAdmission>>,
 }
 
 impl PlannedExecution {
@@ -118,12 +119,21 @@ impl PlannedExecution {
             distribution,
             placements: None,
             staged: None,
+            pipeline: None,
         }
     }
 
     /// Record where the plan's distributed tasks are placed.
     pub(crate) fn with_placements(mut self, placements: Arc<TaskPlacements>) -> Self {
         self.placements = Some(placements);
+        self
+    }
+
+    pub(crate) fn with_pipeline_admission(
+        mut self,
+        pipeline: Option<Arc<super::pipeline::PipelineAdmission>>,
+    ) -> Self {
+        self.pipeline = pipeline;
         self
     }
 
@@ -183,6 +193,9 @@ impl PlannedExecution {
 
     /// Start executing, streaming batches in the plan's output order.
     pub fn execute(&self) -> Result<SendableRecordBatchStream, QueryError> {
+        if let Some(pipeline) = &self.pipeline {
+            return Ok(pipeline.execute(Arc::clone(&self.plan), Arc::clone(&self.task_ctx)));
+        }
         execute_stream(Arc::clone(&self.plan), Arc::clone(&self.task_ctx)).map_err(QueryError::from)
     }
 }

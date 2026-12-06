@@ -170,6 +170,8 @@ struct PoolOptions {
     streaming_max_estimated_seconds: Option<f64>,
     auto_scales: bool,
     max_tasks: usize,
+    /// Node `i`'s task limit; the shared limit applies past the end.
+    task_limits: Vec<usize>,
     max_running_queries: usize,
     /// Node `i`'s per-query operator limit; none for nodes past the end.
     query_memory_limits: Vec<Option<usize>>,
@@ -188,6 +190,7 @@ impl Default for PoolOptions {
             streaming_max_estimated_seconds: None,
             auto_scales: false,
             max_tasks: 256,
+            task_limits: Vec::new(),
             max_running_queries: 4,
             query_memory_limits: Vec::new(),
             secrets: Vec::new(),
@@ -268,7 +271,11 @@ async fn start_node(
     let setup = PoolSetup {
         pool,
         worker: WorkerConfig {
-            max_tasks: options.max_tasks,
+            max_tasks: options
+                .task_limits
+                .get(index)
+                .copied()
+                .unwrap_or(options.max_tasks),
             ..Default::default()
         },
         streaming: streaming_config(),
@@ -348,7 +355,12 @@ impl Pool {
     async fn wait_until_idle(&self) {
         for node in &self.nodes {
             let start = Instant::now();
-            while node.service.running_tasks() > 0 {
+            while node.service.running_tasks() > 0
+                || node
+                    .service
+                    .worker_stats()
+                    .is_some_and(|stats| stats.reservations > 0)
+            {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
                     "node {} kept {} tasks",
@@ -1044,6 +1056,33 @@ async fn a_lost_worker_fails_queries_that_need_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streaming_reserves_all_pipeline_slots_before_registering_tasks() {
+    let pool = Pool::start(PoolOptions {
+        max_tasks: 1,
+        ..Default::default()
+    })
+    .await;
+    // The complete live pipeline cannot fit in these two slots. Starting
+    // some tasks first consumes capacity needed by their own dependencies
+    // and by concurrent owners, even though the query cannot make progress.
+    let sql = "SELECT a.k, count(*) FROM t a JOIN t b ON a.k = b.k GROUP BY a.k";
+    let error = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+    pool.wait_until_idle().await;
+    let admitted: u64 = pool
+        .nodes
+        .iter()
+        .map(|node| node.service.worker_stats().unwrap().tasks_admitted)
+        .sum();
+    assert_eq!(
+        admitted, 0,
+        "streaming must reserve its whole pipeline before registering any task"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_task_limit_rejects_instead_of_queueing() {
     let pool = Pool::start(PoolOptions {
         max_tasks: 1,
@@ -1055,13 +1094,17 @@ async fn the_task_limit_rejects_instead_of_queueing() {
     let error = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
         .await
         .unwrap_err();
-    assert!(error.message.contains("maximum of 1 tasks"), "{error:?}");
-    let rejected: u64 = pool
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+    assert!(error.message.contains("pipeline"), "{error:?}");
+    let admitted: u64 = pool
         .nodes
         .iter()
-        .map(|node| node.service.worker_stats().unwrap().tasks_rejected)
+        .map(|node| node.service.worker_stats().unwrap().tasks_admitted)
         .sum();
-    assert!(rejected > 0);
+    assert_eq!(
+        admitted, 0,
+        "an infeasible pipeline must not start partial work"
+    );
     pool.wait_until_idle().await;
     // Queries that fit still run.
     let (_, actual) = run(
@@ -1075,6 +1118,35 @@ async fn the_task_limit_rejects_instead_of_queueing() {
         common::rendered_rows(&actual),
         vec![common::live_count().to_string()]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streaming_can_place_the_final_stage_away_from_a_full_owner() {
+    let pool = Pool::start(PoolOptions {
+        task_limits: vec![1, 32],
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT a.k, count(*) FROM t a JOIN t b ON a.k = b.k \
+               GROUP BY a.k ORDER BY a.k NULLS FIRST";
+    let (_, expected) = run(&pool.nodes[0], sql, ExecutionMode::Single)
+        .await
+        .unwrap();
+    let (info, actual) = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap();
+    assert_eq!(
+        common::rendered_rows(&actual),
+        common::rendered_rows(&expected)
+    );
+    let owner = pool.nodes[0].service.worker_stats().unwrap();
+    assert_eq!(owner.tasks_admitted, 1, "{owner:?}");
+    assert!(info.stats.remote_execution_tasks > 0, "{:?}", info.stats);
+    assert_eq!(
+        info.stats.remote_execution_tasks + 1,
+        info.stats.execution_tasks
+    );
+    pool.wait_until_idle().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

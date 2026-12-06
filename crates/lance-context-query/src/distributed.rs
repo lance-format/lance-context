@@ -170,7 +170,16 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
         &self,
         ctx: WorkerQueryContext,
     ) -> Result<SessionState, DataFusionError> {
-        if ctx.headers.contains_key(TASK_REJECTED_HEADER) {
+        if let Some(reason) = ctx.headers.get(TASK_REJECTED_HEADER) {
+            if reason == "reservation" || reason == "draining" {
+                return Err(DataFusionError::ResourcesExhausted(
+                    if reason == "reservation" {
+                        "the worker rejected a missing, expired, exhausted or mismatched pipeline reservation"
+                    } else {
+                        "the worker is draining and rejects new unreserved tasks"
+                    }.to_string(),
+                ));
+            }
             let limit = self.max_tasks.map_or_else(
                 || "its maximum number of".to_string(),
                 |max| format!("its maximum of {max}"),
