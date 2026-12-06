@@ -24,9 +24,12 @@ use object_store::path::Path;
 use std::{fmt::Debug, sync::Arc};
 use uuid::Uuid;
 
+mod diagnostics;
 mod pinned;
 mod reservation;
 mod transaction;
+pub use diagnostics::ReservationFailure;
+pub(crate) use diagnostics::UnexpectedCatalogReply;
 pub use pinned::PinnedManifest;
 
 /// A trusted, bounded transport adapter. A local replica read is not sufficient.
@@ -37,7 +40,7 @@ pub trait ManifestCatalog: Debug + Send + Sync {
 }
 
 /// Immutable publication identity; retries cannot move to a later version.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ManifestCommit {
     pub authority: Authority,
     pub incarnation: Uuid,
@@ -196,6 +199,13 @@ impl ManagedManifest {
         })
     }
     async fn read(&self, version: Option<u64>) -> ::lance::Result<Option<Arc<ManifestRecord>>> {
+        self.read_observed(version, None).await
+    }
+    async fn read_observed(
+        &self,
+        version: Option<u64>,
+        mut observation: Option<&mut serde_json::Value>,
+    ) -> ::lance::Result<Option<Arc<ManifestRecord>>> {
         if version.is_some_and(|v| v == 0 || v >= 1u64 << 63) {
             return Err(::lance::Error::invalid_input(
                 "invalid attached manifest version",
@@ -205,10 +215,21 @@ impl ManagedManifest {
             .catalog
             .read_manifest(self.binding.table, version)
             .await
-            .map_err(error)?
+            .map_err(|cause| {
+                if let Some(observation) = &mut observation {
+                    **observation = diagnostics::error_class(&cause);
+                }
+                error(cause)
+            })?
         else {
+            if let Some(observation) = &mut observation {
+                **observation = serde_json::json!({"outcome":"unknown"});
+            }
             return Err(error("manifest quorum read outcome unknown"));
         };
+        if let Some(observation) = &mut observation {
+            **observation = serde_json::json!({"outcome":"observed", "cut":cut, "validated":false});
+        }
         let a = &self.binding;
         if cut.cluster != a.cluster
             || cut.layout != a.layout
@@ -221,16 +242,36 @@ impl ManagedManifest {
         }
         match value {
             query::Value::Manifest(record) => {
+                if let Some(observation) = &mut observation {
+                    observation["value"] = serde_json::json!(if record.is_some() {
+                        "manifest_some"
+                    } else {
+                        "manifest_none"
+                    });
+                }
                 if let Some(record) = &record {
                     self.validate_record(record).map_err(error)?;
                     if record.index > cut.applied || version.is_some_and(|v| v != record.version) {
                         return Err(error("manifest record differs from requested cut/version"));
                     }
                 }
+                if let Some(observation) = &mut observation {
+                    observation["validated"] = serde_json::json!(true);
+                }
                 Ok(record)
             }
-            query::Value::ManifestRetired(_) => Err(error("managed manifest version was retired")),
-            _ => Err(error("unexpected manifest query response")),
+            query::Value::ManifestRetired(_) => {
+                if let Some(observation) = &mut observation {
+                    observation["value"] = serde_json::json!("manifest_retired");
+                }
+                Err(error("managed manifest version was retired"))
+            }
+            _ => {
+                if let Some(observation) = &mut observation {
+                    observation["value"] = serde_json::json!("unexpected_variant");
+                }
+                Err(error("unexpected manifest query response"))
+            }
         }
     }
 }
