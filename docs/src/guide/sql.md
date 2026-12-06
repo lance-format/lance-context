@@ -26,6 +26,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_BATCH_SIZE` | `8192` | Target rows per batch. |
 | `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill do so at the limit; others fail with `resources_exhausted`. |
 | `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory of the pool one query may hold; it spills, or fails with `resources_exhausted`, at this limit too. |
+| `SQL_NATIVE_MEMORY_LIMIT_BYTES` | 12.5% of the effective memory limit | Separate admission for Lance read, decode and index allocations across this node's SQL queries and worker tasks; `0` selects the default. Required allocations fail with `resources_exhausted` when they do not fit. |
 | `SQL_SPILL_DIR` / `SQL_SPILL_LIMIT_BYTES` | OS temp dir / 10 GiB | Spill location and budget across all queries; `0` disables spilling. |
 | `SQL_INDEX_CACHE_BYTES` / `SQL_METADATA_CACHE_BYTES` | 512 MiB / 256 MiB | Lance caches shared by all queries. |
 | `SQL_MAX_RUNNING_QUERIES` | CPUs, at most 8 | Queries executing at once. |
@@ -55,6 +56,21 @@ scans, caches and the allocator need room besides. That is why the default
 pool is a quarter of the memory limit. A hash join's build side cannot spill:
 a query whose build sides together exceed the pool fails with
 `resources_exhausted`, while aggregations and sorts spill to `SQL_SPILL_DIR`.
+
+SQL's shared Lance session also admits instrumented native read, decode and
+index allocations against `SQL_NATIVE_MEMORY_LIMIT_BYTES`. Pending reads
+reserve capacity before I/O, and reservations follow backing buffers through
+clones, slices and cache retention. Required allocations fail immediately at
+the limit; optional cache admission can be refused without failing a query.
+Cancellation or failure releases reservations when the last buffer owner is
+dropped. Cached backing remains charged while retained. The default is at
+least 128 MiB, or 1 GiB if effective memory is unknown.
+
+This budget is independent of the DataFusion pool and the per-query limit:
+DataFusion operators can also account for batches retaining native buffers.
+Neither budget is an RSS cap. Uninstrumented Lance allocations, cache metadata,
+network buffers, allocator overhead and other server work still need headroom.
+Size both pools and the cache limits for the node's complete workload.
 
 ### Join planning
 

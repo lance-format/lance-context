@@ -18,7 +18,8 @@ use lance::io::ObjectStoreRegistry;
 use lance::session::Session;
 use lance::Dataset;
 
-use crate::error::SourceError;
+use crate::error::{find_error, wire_error, QueryError, SourceError};
+use crate::resources::{default_native_memory_limit, LanceNativeMemoryPool};
 
 /// One committed Lance dataset version selected for a query.
 ///
@@ -112,7 +113,7 @@ pub trait DatasetOpener: fmt::Debug + Send + Sync {
     async fn bind(&self, table: &str, uri: &str, version: Option<u64>) -> Result<BoundDataset>;
 }
 
-/// Bounds for [`LanceDatasetOpener`]'s caches.
+/// Bounds for [`LanceDatasetOpener`]'s native allocations and caches.
 #[derive(Debug, Clone)]
 pub struct DatasetOpenerConfig {
     /// Node-local storage options (credentials, endpoints). Never serialized.
@@ -125,6 +126,9 @@ pub struct DatasetOpenerConfig {
     pub index_cache_bytes: usize,
     /// Lance metadata cache budget in bytes, shared by all queries on this node.
     pub metadata_cache_bytes: usize,
+    /// Native read, decode and index admission shared by all queries and
+    /// worker tasks using this opener. Separate from DataFusion's pool.
+    pub native_memory_limit: usize,
 }
 
 impl Default for DatasetOpenerConfig {
@@ -135,6 +139,7 @@ impl Default for DatasetOpenerConfig {
             cached_version_idle: Duration::from_secs(600),
             index_cache_bytes: 512 * 1024 * 1024,
             metadata_cache_bytes: 256 * 1024 * 1024,
+            native_memory_limit: default_native_memory_limit(),
         }
     }
 }
@@ -144,6 +149,7 @@ impl Default for DatasetOpenerConfig {
 pub struct LanceDatasetOpener {
     storage_options: Option<HashMap<String, String>>,
     session: Arc<Session>,
+    native_memory: Arc<LanceNativeMemoryPool>,
     cache: moka::future::Cache<(String, u64), Arc<Dataset>>,
 }
 
@@ -152,6 +158,7 @@ impl fmt::Debug for LanceDatasetOpener {
         f.debug_struct("LanceDatasetOpener")
             .field("has_storage_options", &self.storage_options.is_some())
             .field("cached_versions", &self.cache.entry_count())
+            .field("native_memory", &self.native_memory)
             .finish()
     }
 }
@@ -160,11 +167,13 @@ impl LanceDatasetOpener {
     pub fn new(config: DatasetOpenerConfig) -> Self {
         // Lance's defaults (6 GiB index + 1 GiB metadata) are outside
         // DataFusion's memory accounting, so size them explicitly.
+        let native_memory = Arc::new(LanceNativeMemoryPool::new(config.native_memory_limit));
         let session = Session::new(
             config.index_cache_bytes,
             config.metadata_cache_bytes,
             Arc::new(ObjectStoreRegistry::default()),
-        );
+        )
+        .with_native_memory(native_memory.clone());
         let cache = moka::future::Cache::builder()
             .max_capacity(config.max_cached_versions)
             .time_to_idle(config.cached_version_idle)
@@ -172,6 +181,7 @@ impl LanceDatasetOpener {
         Self {
             storage_options: config.storage_options,
             session: Arc::new(session),
+            native_memory,
             cache,
         }
     }
@@ -181,8 +191,18 @@ impl LanceDatasetOpener {
         &self.session
     }
 
-    /// Remember a dataset handle the caller already opened at its version.
+    /// Admission shared by every dataset opened on this SQL node.
+    pub fn native_memory(&self) -> &Arc<LanceNativeMemoryPool> {
+        &self.native_memory
+    }
+
+    /// Remember a dataset handle opened with this session at its version.
+    /// Foreign handles are reopened on demand so their scans cannot bypass
+    /// this node's native admission or cache limits.
     pub async fn remember(&self, reference: &VersionRef, dataset: Arc<Dataset>) {
+        if !Arc::ptr_eq(&dataset.session(), &self.session) {
+            return;
+        }
         self.cache
             .insert((reference.uri.clone(), reference.version), dataset)
             .await;
@@ -212,6 +232,9 @@ impl DatasetOpener for LanceDatasetOpener {
             )
             .await
             .map_err(|error| {
+                if let Some(error) = find_error::<QueryError>(error.as_ref()) {
+                    return wire_error(error.clone());
+                }
                 SourceError::VersionUnavailable {
                     table: table.to_string(),
                     uri: reference.uri.clone(),
@@ -230,6 +253,9 @@ impl DatasetOpener for LanceDatasetOpener {
 
     async fn bind(&self, table: &str, uri: &str, version: Option<u64>) -> Result<BoundDataset> {
         let dataset = self.load(uri, version).await.map_err(|error| {
+            if let Some(error) = find_error::<QueryError>(&error) {
+                return wire_error(error.clone());
+            }
             let reason = error.to_string();
             match version {
                 Some(version) => SourceError::VersionUnavailable {

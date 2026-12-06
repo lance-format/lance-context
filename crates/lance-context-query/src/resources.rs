@@ -3,10 +3,15 @@
 //! Every query on a node shares one DataFusion memory pool and one spill
 //! budget, so concurrent queries cannot together exceed the node's query
 //! memory. Each query sees the pool through a [`QueryMemoryPool`], which
-//! records the query's peak and can cap it. The pool covers memory DataFusion operators account for (hash
-//! tables, sort buffers, aggregation state); Lance scanner, cache and network
-//! buffers are bounded separately (scan concurrency, the shared Lance session
-//! cache, and the result and exchange buffers).
+//! records the query's peak and can cap it. The pool covers memory DataFusion
+//! operators account for (hash tables, sort buffers, aggregation state).
+//! [`LanceNativeMemoryPool`] separately admits Lance read, decode and index
+//! allocations across the node's SQL session. Neither pool is a process RSS
+//! limit; cache weights and result/exchange buffer limits still apply.
+
+mod native;
+
+pub use native::{default_native_memory_limit, LanceNativeMemoryPool};
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;

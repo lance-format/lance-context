@@ -14,16 +14,25 @@ use std::error::Error;
 
 use datafusion::error::DataFusionError;
 
-/// Find an error of type `T` anywhere in a DataFusion error chain, following
-/// `External`, `Context`, `Shared`, `Diagnostic` and `Collection` wrappers and
-/// [`Error::source`] links.
-pub fn find_error<T: Error + 'static>(error: &DataFusionError) -> Option<&T> {
-    let mut current: &(dyn Error + 'static) = error;
+/// Find an error of type `T` in an error chain, following [`Error::source`]
+/// and Lance's transparent external-error wrapper.
+pub fn find_error<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a T> {
+    let mut current = error;
     loop {
         if let Some(found) = current.downcast_ref::<T>() {
             return Some(found);
         }
-        current = current.source()?;
+        // Lance's transparent External variant delegates `source()` to the
+        // external error's own source, skipping the external error itself.
+        // Its accessor also sees through shared Lance errors.
+        if let Some(source) = current
+            .downcast_ref::<lance_core::Error>()
+            .and_then(lance_core::Error::external_source)
+        {
+            current = source.as_ref();
+        } else {
+            current = current.source()?;
+        }
     }
 }
 
@@ -397,5 +406,19 @@ mod tests {
             QueryError::from_datafusion(&not_implemented).code,
             ErrorCode::UnsupportedSql
         );
+    }
+
+    #[test]
+    fn query_errors_survive_transparent_and_shared_lance_wrappers() {
+        let expected = QueryError::new(ErrorCode::ResourcesExhausted, "native admission refused");
+        let native = lance_core::Error::external(Box::new(expected.clone()));
+        let shared = lance_core::Error::Shared {
+            source: std::sync::Arc::new(native),
+        };
+        let error = DataFusionError::Context(
+            "decoding a scan".into(),
+            Box::new(DataFusionError::External(Box::new(shared))),
+        );
+        assert_eq!(QueryError::from_datafusion(&error), expected);
     }
 }

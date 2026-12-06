@@ -5,6 +5,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -16,11 +17,12 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use futures::TryStreamExt;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_context_query::codec::LanceQueryCodec;
-use lance_context_query::error::SourceError;
+use lance_context_query::error::{ErrorCode, QueryError, SourceError};
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, LanceScanExec,
     LanceScanSpec, LanceSqlTableProvider, RuntimeFilterOptions, ScanConfig, VersionRef,
 };
+use lance_core::memory::{NativeMemoryKind, NativeMemoryPool};
 
 const TABLE: &str = "t";
 
@@ -46,6 +48,87 @@ fn context_for(bound: BoundDataset, opener: Arc<dyn DatasetOpener>) -> SessionCo
 
 async fn run(ctx: &SessionContext, sql: &str) -> Result<Vec<RecordBatch>, DataFusionError> {
     ctx.sql(sql).await?.collect().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_admission_cannot_be_bypassed_by_a_cached_foreign_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+    common::build(&uri).await;
+    let bound = bind(&uri, None).await;
+    let opener = Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig {
+        native_memory_limit: 64 * 1024 * 1024,
+        index_cache_bytes: 0,
+        metadata_cache_bytes: 0,
+        ..Default::default()
+    }));
+    opener
+        .remember(&bound.reference, bound.dataset.clone())
+        .await;
+    let reopened = opener.open(TABLE, &bound.reference).await.unwrap();
+    assert!(Arc::ptr_eq(&reopened.session(), opener.session()));
+    assert!(!Arc::ptr_eq(&reopened, &bound.dataset));
+    let pool = opener.native_memory().clone();
+    let occupied = pool
+        .try_reserve(NativeMemoryKind::Read, pool.limit() - pool.reserved())
+        .unwrap();
+    let ctx = context_for(bound, opener.clone());
+    let sql = "SELECT id, k, v FROM t WHERE k < 10";
+    let error = run(&ctx, sql).await.unwrap_err();
+    let error = QueryError::from_datafusion(&error);
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+    assert!(error.message.contains("SQL_NATIVE_MEMORY_LIMIT_BYTES"));
+    drop(occupied);
+
+    // The same version and SQL succeed after pressure is released, including
+    // the partial scalar index and deletion masks in the fixture.
+    let actual = run(&ctx, sql).await.unwrap();
+    let expected = run(&common::reference_context(TABLE), sql).await.unwrap();
+    assert_eq!(
+        common::row_multiset(&actual),
+        common::row_multiset(&expected)
+    );
+    assert!(pool.peak() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_scan_releases_its_native_allocations() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+    common::build(&uri).await;
+    let opener = Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig {
+        native_memory_limit: 64 * 1024 * 1024,
+        index_cache_bytes: 0,
+        metadata_cache_bytes: 0,
+        ..Default::default()
+    }));
+    let pool = opener.native_memory().clone();
+    let ctx = context_for(opener.bind(TABLE, &uri, None).await.unwrap(), opener);
+    let mut stream = ctx
+        .sql("SELECT * FROM t")
+        .await
+        .unwrap()
+        .execute_stream()
+        .await
+        .unwrap();
+    let batch = stream.try_next().await.unwrap().unwrap();
+    assert!(batch.num_rows() > 0);
+    assert!(pool.peak() > 0, "the scan must use native admission");
+    drop(stream);
+    drop(batch);
+    drop(ctx);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.reserved() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{} native bytes remain after scan cancellation",
+            pool.reserved()
+        )
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

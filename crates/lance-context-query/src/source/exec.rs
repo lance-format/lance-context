@@ -34,7 +34,7 @@ use super::runtime_filter::{self, ResidualFilter};
 use super::sample::FilterSample;
 use super::spec::LanceScanSpec;
 use super::split::{split_for_tasks, FragmentWork};
-use crate::error::{find_error, SourceError};
+use crate::error::{find_error, wire_error, QueryError, SourceError};
 
 /// Planning-time work estimates for the fragments a scan reads.
 ///
@@ -591,24 +591,23 @@ fn select_fragments(spec: &LanceScanSpec, dataset: &Dataset, ids: &[u64]) -> Res
 }
 
 fn lance_error(spec: &LanceScanSpec, error: lance::Error) -> DataFusionError {
-    if error.is_not_found() {
-        return SourceError::VersionUnavailable {
-            table: spec.table.clone(),
-            uri: spec.dataset.uri.clone(),
-            version: spec.dataset.version,
-            reason: error.to_string(),
-        }
-        .into_datafusion();
-    }
-    DataFusionError::External(Box::new(error))
+    classify_scan_error(
+        &spec.table,
+        &spec.dataset,
+        DataFusionError::External(Box::new(error)),
+    )
 }
 
-/// Report a missing object read during a scan as an unavailable source version.
+/// Preserve native admission errors across worker transport and report missing
+/// objects read during a scan as an unavailable source version.
 fn classify_scan_error(
     table: &str,
     reference: &VersionRef,
     error: DataFusionError,
 ) -> DataFusionError {
+    if let Some(error) = find_error::<QueryError>(&error) {
+        return wire_error(error.clone());
+    }
     if SourceError::find(&error).is_some() {
         return error;
     }
