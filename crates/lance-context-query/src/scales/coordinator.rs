@@ -75,7 +75,8 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    collect, displayable, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+    collect, displayable, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    PlanProperties,
 };
 use datafusion_distributed::{
     display_plan_ascii, BroadcastExec, DistributedCodec, DistributedExec, DistributedLeafExec,
@@ -112,6 +113,8 @@ pub struct ScalesConfig {
     /// to other members or printed.
     pub storage_options: Option<HashMap<String, String>>,
     pub compression: ObjectCompression,
+    /// Node-owned indexed shuffle upload/fetch bounds.
+    pub shuffle: super::ShuffleConfig,
     /// Attempts a task gets before its query fails (1: no retries).
     pub task_attempts: u32,
     /// Tasks of one query running at once; 0: one per ready pool member.
@@ -130,6 +133,7 @@ impl fmt::Debug for ScalesConfig {
             .field("storage_uri", &self.storage_uri)
             .field("has_storage_options", &self.storage_options.is_some())
             .field("compression", &self.compression)
+            .field("shuffle", &self.shuffle)
             .field("task_attempts", &self.task_attempts)
             .field("max_running_tasks", &self.max_running_tasks)
             .field("retention", &self.retention)
@@ -144,6 +148,7 @@ impl ScalesConfig {
             storage_uri: storage_uri.into(),
             storage_options: None,
             compression: ObjectCompression::default(),
+            shuffle: super::ShuffleConfig::default(),
             task_attempts: 3,
             max_running_tasks: 0,
             retention: Duration::from_secs(24 * 60 * 60),
@@ -152,6 +157,7 @@ impl ScalesConfig {
     }
 
     pub fn validate(&self) -> Result<(), QueryError> {
+        self.shuffle.validate()?;
         if self.storage_uri.trim().is_empty() {
             return Err(QueryError::invalid_request(
                 "staged execution needs an intermediate storage URI",
@@ -323,6 +329,12 @@ struct StagePlan {
     /// output partitions: its plan is [`determinate`], and so is every
     /// stage below.
     reproducible: bool,
+}
+
+#[derive(Clone)]
+struct EncodedTaskPlan {
+    bytes: Bytes,
+    partitions: usize,
 }
 
 fn exchange_kind(node: &Arc<dyn ExecutionPlan>) -> Result<ExchangeKind> {
@@ -804,9 +816,15 @@ impl Coordinator {
             let plan = self.stage_plan(stage)?;
             let codec = DistributedCodec::new_combined_with_user(context.session_config());
             let outcomes = futures::future::try_join_all(pending.iter().map(|&task| {
-                let encoded = specialize_for_task(Arc::clone(&plan), task, stage.tasks)
-                    .and_then(|plan| PhysicalPlanNode::try_from_physical_plan(plan, &codec))
-                    .map(|node| Bytes::from(node.encode_to_vec()));
+                let encoded =
+                    specialize_for_task(Arc::clone(&plan), task, stage.tasks).and_then(|plan| {
+                        let partitions = plan.output_partitioning().partition_count();
+                        let node = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
+                        Ok(EncodedTaskPlan {
+                            bytes: Bytes::from(node.encode_to_vec()),
+                            partitions,
+                        })
+                    });
                 async move {
                     let outcome = self.run_task(stage, task, encoded?, context).await?;
                     Ok::<_, QueryError>((task, outcome))
@@ -891,10 +909,10 @@ impl Coordinator {
                 let present = storage.stage_objects(&self.query, input).await?;
                 for task in &manifest.tasks {
                     let damaged = task.partitions.iter().any(|object| {
-                        present.get(&object.path) != Some(&object.bytes)
-                            || errors
-                                .iter()
-                                .any(|error| error.message.contains(&object.path))
+                        object.stored_objects().any(|(path, bytes)| {
+                            present.get(path) != Some(&bytes)
+                                || errors.iter().any(|error| error.message.contains(path))
+                        })
                     });
                     if damaged {
                         lost.entry(input).or_default().insert(task.task);
@@ -994,7 +1012,7 @@ impl Coordinator {
         &self,
         stage: &StagePlan,
         task: usize,
-        plan: Bytes,
+        plan: EncodedTaskPlan,
         context: &Arc<TaskContext>,
     ) -> Result<TaskOutcome, QueryError> {
         let mut failed_on: Vec<Url> = Vec::new();
@@ -1085,7 +1103,7 @@ impl Coordinator {
         stage: &StagePlan,
         attempt: AttemptId,
         worker: Url,
-        plan: Bytes,
+        plan: EncodedTaskPlan,
         context: &Arc<TaskContext>,
     ) -> Result<CommittedTask, Box<AttemptFailure>> {
         let spec = TaskOutputSpec {
@@ -1094,7 +1112,8 @@ impl Coordinator {
             task_count: stage.tasks,
             compression: self.config.compression,
         };
-        let head = MaterializeExec::encoded(plan, spec, Arc::clone(&self.runtime))
+        let expected_partitions = plan.partitions;
+        let head = MaterializeExec::encoded(plan.bytes, spec, Arc::clone(&self.runtime))
             .with_worker(worker.clone());
         let result = async {
             let query = one_task_query(head)?;
@@ -1105,7 +1124,39 @@ impl Coordinator {
             self.progress
                 .attempt_started(&worker != self.placement.owner(), &attempt);
             let batches = collect(query, Arc::clone(context)).await?;
-            written_objects(&batches).map_err(QueryError::into_datafusion)
+            let partitions = written_objects(&batches).map_err(QueryError::into_datafusion)?;
+            if partitions.len() != expected_partitions {
+                return Err(DataFusionError::Execution(
+                    "a staged task did not report every planned output partition".into(),
+                ));
+            }
+            let storage = self
+                .runtime
+                .storage(&self.config.storage_uri)
+                .await
+                .map_err(QueryError::into_datafusion)?;
+            let prefix = format!("{}/", storage.attempt_prefix(&attempt));
+            if partitions.is_empty()
+                || partitions.iter().any(|part| {
+                    let Some((write_id, file)) = part
+                        .path
+                        .strip_prefix(&prefix)
+                        .and_then(|path| path.split_once('/'))
+                    else {
+                        return true;
+                    };
+                    uuid::Uuid::parse_str(write_id).is_err()
+                        || file != "data.arrow"
+                        || part.index.as_ref().is_none_or(|index| {
+                            index.path != format!("{prefix}{write_id}/partitions.index")
+                        })
+                })
+            {
+                return Err(DataFusionError::Execution(
+                    "a staged task reported output outside its indexed attempt".into(),
+                ));
+            }
+            Ok(partitions)
         }
         .await;
         match result {
@@ -1116,7 +1167,7 @@ impl Coordinator {
                         task: attempt.task.to_string(),
                         attempt: Some(attempt.attempt.to_string()),
                         output_rows: Some(partitions.iter().map(|part| part.rows).sum()),
-                        exchange_bytes: Some(partitions.iter().map(|part| part.bytes).sum()),
+                        exchange_bytes: Some(super::storage::output_bytes(&partitions)),
                         compute_nanos: None,
                         spill_bytes: None,
                     });

@@ -214,10 +214,12 @@ coordinates its tasks across the ready members, and holds its results.
 | `SQL_REFERENCE_SCAN_BYTES_PER_SECOND` / `SQL_REFERENCE_ROWS_PER_SECOND` | 1 GiB/s / 100 M rows/s | Throughputs of the reference node: stored bytes scanned, and rows probing a hash join (the unit of operator work). They override `SQL_COST_PROFILE`. |
 | `SQL_SCALES_STORAGE` | unset | Intermediate storage of staged (`scales`) execution: an object store URI (`s3://bucket/prefix`, ...) or a directory every member reads and writes, the same on every member and used by no other pool, opened with the member's storage credentials from its environment. Unset: `scales` is unavailable on this node. |
 | `SQL_SCALES_COMPRESSION` | `lz4` | Compression of intermediate outputs: `lz4`, `zstd` or `none`. |
+| `SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES` | `68719476736` (64 GiB) | Maximum data plus index bytes one staged task attempt writes; 16 bytes to 5 TiB. Each worker enforces its own limit. This is a per-attempt limit, not a query-wide shared-storage quota. |
+| `SQL_SCALES_MAX_FETCHES` | `8` | Concurrent intermediate object reads per node and configured store, shared across staged queries; 1 to 1024. Waiting readers remain cancellable. |
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
 | `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member. |
 | `SQL_SCALES_RETENTION_SECONDS` | `86400` | Intermediate outputs a staged query left behind (its owner stopped before removing them, and its node did not start again) are removed once this old; must exceed `SQL_MAX_TIMEOUT_MS`. |
-| `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed output is deleted) and `duplicate` (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
+| `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted) and `duplicate` (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
 A task can read anything the member's storage settings can open, so the worker
 endpoint must only be reachable from the pool's network (for example, a
@@ -270,7 +272,7 @@ Configured worker URLs must not contain fragments; the engine adds its own
 process marker to internal task URLs. The REST API and configured network
 addresses are unchanged.
 
-Worker protocol revision 3 requires lifecycle and reservation support and checks the wire
+Worker protocol revision 4 requires lifecycle, reservations and indexed task reports, and checks the wire
 version on every task call, not just during discovery. It includes the query
 crate, plan codec and pinned execution dependency versions. Older workers
 cannot participate in the same distributed query pool; update all members
@@ -354,6 +356,38 @@ other failures, such as an invalid computation, fail the query at once, and
 retries never extend its deadline. Outputs of attempts that were not
 committed are never read, and a read of a committed output that fails for a
 passing reason (a storage timeout, say) is tried again where it stopped.
+
+Each task execution writes one `data.arrow` and one `partitions.index` under
+its attempt prefix and a fresh write UUID, including when every partition is
+empty. The index selects independent Arrow IPC batch frames from the data
+object; a task may have at most 4096 output partitions. A duplicate execution
+cannot overwrite previously reported files. Both objects must finish before
+the task can report success and the owner can publish its stage manifest.
+Exchange byte statistics include the shared index once per task.
+
+One encoder drains all output partitions, keeping their individual order.
+The data and index uploads each hold one admitted part buffer and at most one
+part in flight. Part sizes are at least 5 MiB and grow with the configured
+output ceiling to stay within the 10,000-part store limit. There is no local
+shuffle staging file; other operators retain their normal spill policy.
+Partition metadata, upload buffers, codec working allowances and read buffers
+share the task's memory pool. A batch that cannot fit fails explicitly.
+Decoded Arrow buffers retain their admission through clones and slices.
+These are component budgets, not a hard cap on process RSS or every provider's
+HTTP/TLS allocation.
+
+Readers validate the complete index before returning a batch, then rescan it
+in bounded chunks to fetch only the selected partition. They pin object
+ETags/versions and validate ranges, sequences, digests, schemas and row counts.
+A missing or damaged index has the same recovery contract as missing data.
+This favors bounded memory over retaining an index proportional to output size;
+index rescanning and per-batch IPC headers add storage and CPU overhead.
+Failed or cancelled multipart uploads attempt abort for up to 30 seconds.
+An abrupt process loss, an unavailable provider or an ambiguous completion can
+still leave unfinished multipart state: configure the intermediate bucket's
+incomplete-upload lifecycle policy as well as the completed-object retention
+below. The application cannot enumerate unfinished provider uploads through
+the shared object-store interface.
 
 When a committed output is lost or damaged (`intermediate_missing`: it was
 deleted, or no longer decodes), the owner recomputes it from its lineage: it

@@ -15,13 +15,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use datafusion::arrow::array::{ArrayRef, StringArray, UInt64Array};
+use datafusion::arrow::array::{Array, ArrayRef, StringArray, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -42,7 +42,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::faults::FaultInjector;
-use super::storage::{AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest};
+use super::indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
+use super::storage::{
+    output_bytes, AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
+};
 use crate::error::{wire_error, ErrorCode, QueryError};
 
 /// What a node needs to run staged plans: its own storage options for the
@@ -56,6 +59,7 @@ pub struct ScalesRuntime {
     /// Faults to inject (tests and fault drills only).
     faults: Option<Arc<dyn FaultInjector>>,
     stores: tokio::sync::Mutex<HashMap<String, ScalesStorage>>,
+    shuffle: ShuffleConfig,
     /// Removals of ended queries' intermediate objects still to finish.
     removals: Arc<AtomicUsize>,
 }
@@ -90,6 +94,7 @@ impl ScalesRuntime {
             allowed_uri: None,
             faults: None,
             stores: tokio::sync::Mutex::new(HashMap::new()),
+            shuffle: ShuffleConfig::default(),
             removals: Arc::default(),
         }
     }
@@ -114,6 +119,12 @@ impl ScalesRuntime {
 
     pub fn faults(&self) -> Option<&Arc<dyn FaultInjector>> {
         self.faults.as_ref()
+    }
+
+    /// Node-owned shuffle output and fetch limits.
+    pub fn with_shuffle_config(mut self, config: ShuffleConfig) -> Self {
+        self.shuffle = config;
+        self
     }
 
     /// Open no intermediate storage but the one at `uri`, so plans other
@@ -146,7 +157,8 @@ impl ScalesRuntime {
             uri,
             self.storage_options.as_ref(),
         )
-        .await?;
+        .await?
+        .with_shuffle_config(self.shuffle.clone())?;
         stores.insert(uri.to_string(), storage.clone());
         Ok(storage)
     }
@@ -427,12 +439,19 @@ impl ExecutionPlan for MaterializedReadExec {
         let runtime = Arc::clone(&self.runtime);
         let uri = self.storage_uri.clone();
         let schema = self.schema();
+        let memory = Arc::clone(context.memory_pool());
         let stream = futures::stream::once(async move {
             let storage = runtime.storage(&uri).await.map_err(wire_error)?;
             let faults = runtime.faults().cloned();
             let reads = futures::stream::iter(objects)
                 .map(move |object| {
-                    read_object(storage.clone(), object, Arc::clone(&schema), faults.clone())
+                    read_object(
+                        storage.clone(),
+                        object,
+                        Arc::clone(&schema),
+                        faults.clone(),
+                        Arc::clone(&memory),
+                    )
                 })
                 .flatten();
             Ok::<_, DataFusionError>(reads)
@@ -464,12 +483,14 @@ fn read_object(
     object: PartitionObject,
     schema: SchemaRef,
     faults: Option<Arc<dyn FaultInjector>>,
+    memory: Arc<dyn MemoryPool>,
 ) -> futures::stream::BoxStream<'static, Result<RecordBatch>> {
     struct Read {
         storage: ScalesStorage,
         object: PartitionObject,
         schema: SchemaRef,
         faults: Option<Arc<dyn FaultInjector>>,
+        memory: Arc<dyn MemoryPool>,
         batches: Option<futures::stream::BoxStream<'static, Result<RecordBatch>>>,
         returned: u64,
         skip: u64,
@@ -481,6 +502,7 @@ fn read_object(
         object,
         schema,
         faults,
+        memory,
         batches: None,
         returned: 0,
         skip: 0,
@@ -506,7 +528,11 @@ fn read_object(
                         .boxed(),
                         None => read
                             .storage
-                            .read_partition(&read.object, Arc::clone(&read.schema))
+                            .read_partition_with_memory(
+                                &read.object,
+                                Arc::clone(&read.schema),
+                                Arc::clone(&read.memory),
+                            )
                             .boxed(),
                     };
                     read.skip = read.returned;
@@ -566,6 +592,7 @@ pub fn written_schema() -> SchemaRef {
         Field::new("bytes", DataType::UInt64, false),
         Field::new("rows", DataType::UInt64, false),
         Field::new("batches", DataType::UInt64, false),
+        Field::new("index", DataType::Utf8, true),
     ]))
 }
 
@@ -580,13 +607,26 @@ pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, 
     };
     let mut objects: Vec<(u64, PartitionObject)> = Vec::new();
     for batch in batches {
+        if batch.schema() != written_schema()
+            || batch
+                .columns()
+                .iter()
+                .take(5)
+                .any(|column| column.null_count() != 0)
+            || objects.len().saturating_add(batch.num_rows()) > MAX_OUTPUT_PARTITIONS
+        {
+            return Err(malformed(
+                "unexpected schema, null fields or excessive partition count",
+            ));
+        }
         let column = |index: usize| batch.column(index).as_ref();
-        let (Some(partition), Some(path), Some(bytes), Some(rows), Some(count)) = (
+        let (Some(partition), Some(path), Some(bytes), Some(rows), Some(count), Some(index)) = (
             column(0).as_any().downcast_ref::<UInt64Array>(),
             column(1).as_any().downcast_ref::<StringArray>(),
             column(2).as_any().downcast_ref::<UInt64Array>(),
             column(3).as_any().downcast_ref::<UInt64Array>(),
             column(4).as_any().downcast_ref::<UInt64Array>(),
+            column(5).as_any().downcast_ref::<StringArray>(),
         ) else {
             return Err(malformed("unexpected column types"));
         };
@@ -598,6 +638,14 @@ pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, 
                     bytes: bytes.value(row),
                     rows: rows.value(row),
                     batches: count.value(row),
+                    index: if index.is_null(row) {
+                        None
+                    } else {
+                        Some(
+                            serde_json::from_str::<PartitionIndex>(index.value(row))
+                                .map_err(|_| malformed("invalid partition index metadata"))?,
+                        )
+                    },
                 },
             ));
         }
@@ -606,6 +654,53 @@ pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, 
     for (index, (partition, _)) in objects.iter().enumerate() {
         if *partition != index as u64 {
             return Err(malformed("partitions missing or repeated"));
+        }
+    }
+    if let Some((_, first)) = objects.first() {
+        let mut total_bytes = 0u64;
+        let mut total_rows = 0u64;
+        let mut total_batches = 0u64;
+        for (partition, object) in &objects {
+            total_bytes = total_bytes
+                .checked_add(object.bytes)
+                .ok_or_else(|| malformed("output byte count overflow"))?;
+            total_rows = total_rows
+                .checked_add(object.rows)
+                .ok_or_else(|| malformed("output row count overflow"))?;
+            total_batches = total_batches
+                .checked_add(object.batches)
+                .ok_or_else(|| malformed("output batch count overflow"))?;
+            match (&first.index, &object.index) {
+                (Some(common), Some(index))
+                    if object.path == first.path
+                        && index.partition as u64 == *partition
+                        && index.partitions == objects.len()
+                        && index.path == common.path
+                        && index.bytes == common.bytes
+                        && index.data_bytes == common.data_bytes
+                        && index.sha256 == common.sha256 => {}
+                (None, None) => {}
+                _ => return Err(malformed("inconsistent shared partition index")),
+            }
+        }
+        if let Some(index) = &first.index {
+            let expected_index_bytes = total_batches
+                .checked_mul(super::indexed::ENTRY_BYTES as u64)
+                .and_then(|bytes| bytes.checked_add(super::indexed::HEADER_BYTES as u64));
+            if expected_index_bytes != Some(index.bytes)
+                || total_bytes != index.data_bytes
+                || total_rows < total_batches
+                || total_bytes.checked_add(index.bytes).is_none()
+                || objects.iter().any(|(_, object)| {
+                    (object.batches == 0) != (object.rows == 0 && object.bytes == 0)
+                        || object.rows < object.batches
+                        || (object.batches > 0 && object.bytes < 8)
+                })
+            {
+                return Err(malformed(
+                    "shared partition index disagrees with output totals",
+                ));
+            }
         }
     }
     Ok(objects.into_iter().map(|(_, object)| object).collect())
@@ -782,36 +877,35 @@ impl ExecutionPlan for MaterializeExec {
                 .map_err(wire_error)?;
             let schema = input.schema();
             let partitions = input.output_partitioning().partition_count();
-            // Every partition is written by a task of its own, as DataFusion
-            // drives the partitions of a plan, so a slow partition does not
-            // hold back the others (a repartitioning head needs all of its
-            // outputs consumed at once).
-            let mut writers = Vec::with_capacity(partitions);
+            if partitions == 0 || partitions > MAX_OUTPUT_PARTITIONS {
+                return Err(wire_error(QueryError::new(
+                    ErrorCode::ResourcesExhausted,
+                    "scales output partition count exceeds its bound",
+                )));
+            }
+            // Poll every output, as a repartitioning head needs all outputs
+            // consumed. One shared encoder/uploader drains their ready batches.
+            let mut streams = Vec::with_capacity(partitions);
             for partition in 0..partitions {
                 let mut stream = input.execute(partition, Arc::clone(&task_context))?;
                 if let Some(faults) = &faults {
                     stream = failing_while_writing(stream, Arc::clone(faults), &spec, partition);
                 }
-                let storage = storage.clone();
-                let path = storage.partition_path(&spec.attempt, partition);
-                let schema = Arc::clone(&schema);
-                let compression = spec.compression;
-                writers.push(SpawnedTask::spawn(async move {
-                    storage
-                        .write_partition(&path, schema, stream, compression)
-                        .await
-                }));
+                streams.push(stream);
             }
-            let mut objects = Vec::with_capacity(partitions);
-            for writer in writers {
-                let object = writer
-                    .join_unwind()
-                    .await
-                    .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
+            let objects = storage
+                .write_indexed(
+                    &spec.attempt,
+                    schema,
+                    streams,
+                    spec.compression,
+                    Arc::clone(task_context.memory_pool()),
+                )
+                .await?;
+            for object in &objects {
                 written_rows.add(object.rows as usize);
-                written_bytes.add(object.bytes as usize);
-                objects.push(object);
             }
+            written_bytes.add(output_bytes(&objects) as usize);
             if let Some(error) = faults
                 .as_ref()
                 .and_then(|faults| faults.after_write(&spec.attempt))
@@ -960,6 +1054,11 @@ impl ExecutionPlan for TaskVariantsExec {
 }
 
 fn written_batch(objects: &[PartitionObject]) -> Result<RecordBatch> {
+    let indexes = objects
+        .iter()
+        .map(|object| object.index.as_ref().map(serde_json::to_string).transpose())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let columns: Vec<ArrayRef> = vec![
         Arc::new(UInt64Array::from_iter_values(0..objects.len() as u64)),
         Arc::new(StringArray::from_iter_values(
@@ -974,6 +1073,7 @@ fn written_batch(objects: &[PartitionObject]) -> Result<RecordBatch> {
         Arc::new(UInt64Array::from_iter_values(
             objects.iter().map(|object| object.batches),
         )),
+        Arc::new(StringArray::from(indexes)),
     ];
     Ok(RecordBatch::try_new(written_schema(), columns)?)
 }
@@ -1038,6 +1138,7 @@ mod tests {
                             bytes: 1,
                             rows: 1,
                             batches: 1,
+                            index: None,
                         })
                         .collect(),
                 })
@@ -1122,12 +1223,14 @@ mod tests {
                 bytes: 10,
                 rows: 2,
                 batches: 1,
+                index: None,
             },
             PartitionObject {
                 path: "b".into(),
                 bytes: 0,
                 rows: 0,
                 batches: 0,
+                index: None,
             },
         ];
         let batch = written_batch(&objects).unwrap();
@@ -1137,5 +1240,59 @@ mod tests {
         );
         // A partition reported twice is rejected.
         assert!(written_objects(&[batch.clone(), batch]).is_err());
+    }
+
+    #[test]
+    fn indexed_reports_reject_mixed_outputs_missing_partitions_and_inconsistent_totals() {
+        let index = PartitionIndex {
+            path: "q/s1/t0/a0/id/partitions.index".into(),
+            bytes: 96,
+            sha256: [1; 32],
+            data_bytes: 10,
+            partition: 0,
+            partitions: 2,
+        };
+        let objects = vec![
+            PartitionObject {
+                path: "q/s1/t0/a0/id/data.arrow".into(),
+                bytes: 10,
+                rows: 2,
+                batches: 1,
+                index: Some(index.clone()),
+            },
+            PartitionObject {
+                path: "q/s1/t0/a0/id/data.arrow".into(),
+                bytes: 0,
+                rows: 0,
+                batches: 0,
+                index: Some(PartitionIndex {
+                    partition: 1,
+                    ..index
+                }),
+            },
+        ];
+        assert_eq!(
+            written_objects(&[written_batch(&objects).unwrap()]).unwrap(),
+            objects
+        );
+        for damage in 0..7 {
+            let mut damaged = objects.clone();
+            match damage {
+                0 => {
+                    damaged.pop();
+                }
+                1 => damaged[1].index = None,
+                2 => damaged[1].path = "another-attempt/data.arrow".into(),
+                3 => damaged[0].bytes -= 1,
+                4 => damaged[0].batches += 1,
+                5 => damaged[1].rows = 1,
+                _ => damaged[1].index.as_mut().unwrap().sha256 = [2; 32],
+            }
+            assert!(
+                written_objects(&[written_batch(&damaged).unwrap()]).is_err(),
+                "case {damage}"
+            );
+        }
+        assert!(written_objects(&[RecordBatch::new_empty(Arc::new(Schema::empty()))]).is_err());
     }
 }

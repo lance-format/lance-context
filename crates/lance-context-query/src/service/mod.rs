@@ -1039,6 +1039,7 @@ fn start_distribution(
                     scales.storage_options.clone(),
                 )
                 .restricted_to(scales.storage_uri.clone())
+                .with_shuffle_config(scales.shuffle.clone())
                 .with_faults(scales.faults.clone()),
             );
             codec = codec.with_scales(Arc::clone(&runtime));
