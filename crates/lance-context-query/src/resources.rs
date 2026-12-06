@@ -9,9 +9,11 @@
 //! allocations across the node's SQL session. Neither pool is a process RSS
 //! limit; cache weights and result/exchange buffer limits still apply.
 
+mod limits;
 mod native;
 mod registry;
 
+pub use limits::{default_memory_limit, effective_memory_bytes, DEFAULT_MEMORY_FRACTION};
 pub use native::{default_native_memory_limit, LanceNativeMemoryPool};
 pub(crate) use registry::QueryMemoryRegistry;
 
@@ -28,9 +30,6 @@ use datafusion::execution::memory_pool::{
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 
 use crate::error::{ErrorCode, QueryError};
-
-/// Fraction of the effective memory limit the query pool takes by default.
-pub const DEFAULT_MEMORY_FRACTION: f64 = 0.25;
 
 /// Query memory and spill budgets.
 #[derive(Debug, Clone)]
@@ -52,41 +51,6 @@ impl Default for ResourceConfig {
             spill_limit: 10 * 1024 * 1024 * 1024,
         }
     }
-}
-
-/// The memory this process may use: the cgroup limit when one is set,
-/// otherwise physical memory.
-pub fn effective_memory_bytes() -> Option<u64> {
-    cgroup_memory_limit().or_else(physical_memory)
-}
-
-/// [`DEFAULT_MEMORY_FRACTION`] of [`effective_memory_bytes`], at least
-/// 256 MiB; 2 GiB when the limit is unknown.
-pub fn default_memory_limit() -> usize {
-    const MIN: u64 = 256 * 1024 * 1024;
-    let bytes = effective_memory_bytes()
-        .map(|total| ((total as f64 * DEFAULT_MEMORY_FRACTION) as u64).max(MIN))
-        .unwrap_or(2 * 1024 * 1024 * 1024);
-    usize::try_from(bytes).unwrap_or(usize::MAX)
-}
-
-fn read_number(path: &str) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-fn cgroup_memory_limit() -> Option<u64> {
-    // cgroup v2 reports "max" when unlimited; v1 reports a huge number.
-    let limit = read_number("/sys/fs/cgroup/memory.max")
-        .or_else(|| read_number("/sys/fs/cgroup/memory/memory.limit_in_bytes"))?;
-    let physical = physical_memory().unwrap_or(u64::MAX);
-    (limit < physical).then_some(limit)
-}
-
-fn physical_memory() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    kib.checked_mul(1024)
 }
 
 /// The DataFusion runtime shared by every query on the node.
@@ -318,8 +282,8 @@ mod tests {
         let total = effective_memory_bytes().expect("Linux exposes memory");
         assert!(total > 0);
         let limit = default_memory_limit() as u64;
-        assert!(limit >= 256 * 1024 * 1024);
-        assert!(limit <= total.max(256 * 1024 * 1024));
+        assert!(limit > 0);
+        assert!(limit <= total / 4);
 
         let runtime = runtime_env(&ResourceConfig {
             memory_limit: 64 * 1024 * 1024,

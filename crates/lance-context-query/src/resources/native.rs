@@ -11,7 +11,7 @@ use lance_core::memory::{NativeMemoryKind, NativeMemoryPool, NativeMemoryReserva
 use super::{default_memory_limit, QueryMemoryPool};
 use crate::error::{ErrorCode, QueryError};
 
-/// One eighth of effective memory (at least 128 MiB), or 1 GiB when unknown.
+/// One eighth of effective memory, or 1 GiB when unknown.
 /// This budget is separate from the DataFusion operator pool.
 pub fn default_native_memory_limit() -> usize {
     default_memory_limit() / 2
