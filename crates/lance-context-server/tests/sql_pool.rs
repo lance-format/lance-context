@@ -1055,12 +1055,13 @@ async fn sigterm_drains_a_member_before_it_stops() {
     let stream = tokio::spawn(async move { response.text().await.unwrap() });
 
     let pid = nodes[1].child.as_ref().unwrap().id().to_string();
+    // The server can begin draining before the signal command returns.
+    let signalled = Instant::now();
     let signal = Command::new("kill")
         .args(["-TERM", pid.as_str()])
         .status()
         .unwrap();
     assert!(signal.success());
-    let signalled = Instant::now();
 
     // Draining: not ready and no new queries, but HTTP serves, and the open
     // query runs on.

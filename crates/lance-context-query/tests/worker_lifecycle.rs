@@ -44,6 +44,12 @@ mod network_memory;
 #[path = "worker_lifecycle/flight_chunks.rs"]
 mod flight_chunks;
 
+#[path = "worker_lifecycle/flight_decode.rs"]
+mod flight_decode;
+
+#[path = "worker_lifecycle/flight_decode_frames.rs"]
+mod flight_decode_frames;
+
 fn pool(port: u16) -> Arc<NodePool> {
     let member =
         PoolMember::parse(&format!("n=http://127.0.0.1:1,http://127.0.0.1:{port}")).unwrap();

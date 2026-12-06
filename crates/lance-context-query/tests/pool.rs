@@ -1412,19 +1412,23 @@ async fn worker_waiting_preserves_queue_timing_cancellation_deadlines_and_mixed_
         .submit(request(sql, ExecutionMode::Streaming))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while pool.nodes.iter().all(|node| node.opener.opens() == 0) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the holding pipeline never started a scan");
     let admitted = || {
         pool.nodes
             .iter()
             .map(|node| node.service.worker_stats().unwrap().tasks_admitted)
             .sum::<u64>()
     };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // A first scan can open while another task in this same holding
+        // pipeline is still registering. Include every planned admission in
+        // the baseline before attributing a later increment to a waiter.
+        while admitted() < slots as u64 || pool.nodes.iter().all(|node| node.opener.opens() == 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the holding pipeline never registered every task and started a scan");
+    assert_eq!(admitted(), slots as u64, "holding pipeline task count");
     let before = admitted();
 
     let cancelled = pool.nodes[1]

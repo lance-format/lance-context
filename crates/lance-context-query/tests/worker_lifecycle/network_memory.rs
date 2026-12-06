@@ -201,6 +201,11 @@ async fn lazy_shuffle_consumer(case: LazyConsumer) {
         }
     })
     .await;
+    let decoded_charge = memory.reserved();
+    // Keep the values for correctness checks, but release the decoded backing
+    // before checking queue cleanup. Results now own their memory admission.
+    // The plan, connection cache and completed collect future remain alive.
+    let result = result.map(|result| result.map(|batches| values(&batches)));
     let retained = memory.reserved();
     drop(active);
     drop(shuffle);
@@ -208,10 +213,14 @@ async fn lazy_shuffle_consumer(case: LazyConsumer) {
     drop(task);
     drop(client);
     server.stop().await;
-    let batches = result
+    let rows = result
         .expect("an abandoned lazy receiver blocked its live sibling")
         .unwrap();
-    assert_eq!(values(&batches), values(&reference_active));
+    assert_eq!(rows, values(&reference_active));
+    assert!(
+        decoded_charge > 0,
+        "live results must retain their memory charge"
+    );
     assert_eq!(
         retained, 0,
         "queued bytes outlived their consumers while the plan stayed alive"
