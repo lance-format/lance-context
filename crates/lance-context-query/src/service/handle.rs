@@ -44,7 +44,7 @@ pub enum ResultFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryState {
-    /// Waiting for an execution slot.
+    /// Waiting for owner admission and complete streaming pipeline capacity.
     Queued,
     /// Executing.
     Running,
@@ -86,7 +86,7 @@ pub enum DeliveryState {
 pub struct QueryStats {
     /// Parsing, binding and planning.
     pub planning_ms: f64,
-    /// Waiting for an execution slot.
+    /// Waiting for owner admission and complete streaming pipeline capacity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_ms: Option<f64>,
     /// From the start of execution to the first non-empty batch.
@@ -419,6 +419,7 @@ impl QueryHandle {
             planning_ms: ms(self.meta.planning),
             queued_ms: progress
                 .started
+                .or(progress.finished)
                 .map(|started| ms(started - progress.queued)),
             first_batch_ms: progress
                 .started

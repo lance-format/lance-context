@@ -237,6 +237,29 @@ impl PlannedExecution {
         }
         execute_stream(Arc::clone(&self.plan), Arc::clone(&self.task_ctx)).map_err(QueryError::from)
     }
+
+    /// QueryService includes all pipeline capacity waiting in queue time.
+    /// The public synchronous helper retains its lazy admission behavior.
+    pub(super) async fn admit(
+        &self,
+    ) -> Result<Option<super::pipeline::ActivePipeline>, QueryError> {
+        match &self.pipeline {
+            Some(pipeline) => pipeline.acquire().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn execute_admitted(
+        &self,
+        pipeline: Option<super::pipeline::ActivePipeline>,
+    ) -> Result<SendableRecordBatchStream, QueryError> {
+        if let Some(pipeline) = pipeline {
+            pipeline.execute(Arc::clone(&self.plan), Arc::clone(&self.task_ctx))
+        } else {
+            execute_stream(Arc::clone(&self.plan), Arc::clone(&self.task_ctx))
+                .map_err(QueryError::from)
+        }
+    }
 }
 
 /// What a staged query's tasks did: every attempt, and the stages committed

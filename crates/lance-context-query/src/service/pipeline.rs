@@ -1,6 +1,7 @@
 //! Reserve all slots of a static streaming graph before DFD registers any
-//! stage. Acquisition never waits for occupied capacity while holding other
-//! workers' slots: a refusal cancels/releases the partial reservation set.
+//! stage. A global process-identity order prevents cycles while owners wait
+//! for capacity. Earlier leases renew during later acquisitions; a refusal
+//! or cancellation releases the partial reservation set.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{NodePool, PoolChannels, ReservationTokens};
+use crate::worker_protocol::split_worker_url;
 use crate::worker_reservations::{Operation, ReservationReply, ReservationRequest};
 
 #[derive(Default)]
@@ -113,17 +115,15 @@ impl PipelineAdmission {
                 .acquire()
                 .await
                 .map_err(QueryError::into_datafusion)?;
-            let inner = execute_stream(plan, context)?;
-            Ok::<_, datafusion::common::DataFusionError>(ReservedStream {
-                inner: Some(inner),
-                lease,
-            })
+            lease
+                .execute(plan, context)
+                .map_err(QueryError::into_datafusion)
         })
         .try_flatten();
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 
-    async fn acquire(&self) -> Result<ActivePipeline, QueryError> {
+    pub(super) async fn acquire(&self) -> Result<ActivePipeline, QueryError> {
         if self.started.swap(true, Ordering::AcqRel) {
             return Err(QueryError::new(
                 ErrorCode::Internal,
@@ -139,12 +139,29 @@ impl PipelineAdmission {
             errors,
         };
         let channels = self.pool.channels();
-        // Same configured node order for every owner. No capacity waiting or
-        // unbounded retry is performed while a partial set is held.
-        for ((url, _, _), slots) in capacity.iter().zip(counts) {
-            if slots == 0 {
-                continue;
-            }
+        // Placement preferences and configured node names may differ between
+        // owners. Acquire the actual pinned processes in one total order,
+        // independent of those preferences, to prevent held-slot cycles.
+        let mut requests = Vec::new();
+        for ((url, _, _), slots) in capacity.iter().zip(counts).filter(|(_, slots)| *slots > 0) {
+            let instance = split_worker_url(url)?.1.ok_or_else(|| {
+                QueryError::new(
+                    ErrorCode::ExecutionFailed,
+                    "pipeline capacity must name a discovered worker process",
+                )
+            })?;
+            requests.push((instance, url, slots));
+        }
+        requests.sort_by_key(|(instance, _, _)| *instance);
+        // Two aliases for one process would otherwise acquire that process
+        // twice and could wait on capacity this pipeline already holds.
+        if requests.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(QueryError::new(
+                ErrorCode::ExecutionFailed,
+                "the pipeline contains multiple addresses for one worker process",
+            ));
+        }
+        for (_, url, slots) in requests {
             let request = ReservationRequest {
                 operation: Operation::Reserve as i32,
                 request_id: Uuid::new_v4().to_string(),
@@ -152,13 +169,12 @@ impl PipelineAdmission {
                 slots,
                 ..Default::default()
             };
-            let started = Instant::now();
             let reply = tokio::select! {
                 biased;
                 Some(error) = active.errors.recv() => return Err(error),
                 result = channels.reservation(url, request) => result?,
             };
-            let lease = validate_reply(&reply)?;
+            validate_reply(&reply)?;
             let token = reply.token.clone();
             let mut value = HeaderValue::try_from(token.as_str()).map_err(|_| invalid_reply())?;
             value.set_sensitive(true);
@@ -174,7 +190,10 @@ impl PipelineAdmission {
                 url.clone(),
                 self.query_id.clone(),
                 token,
-                started + lease / 3,
+                // Queueing may last longer than one lease. Confirm the
+                // newly received token immediately; later renewals use the
+                // worker's returned interval as before.
+                Instant::now(),
                 active.cancel.clone(),
                 errors_tx.clone(),
             );
@@ -326,13 +345,29 @@ fn maintain(
     });
 }
 
-struct ActivePipeline {
+pub(super) struct ActivePipeline {
     cancel: CancellationToken,
     tokens: ReservationTokens,
     errors: mpsc::Receiver<QueryError>,
 }
 
 impl ActivePipeline {
+    pub(super) fn execute(
+        self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream, QueryError> {
+        let schema = plan.schema();
+        let inner = execute_stream(plan, context).map_err(QueryError::from)?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            ReservedStream {
+                inner: Some(inner),
+                lease: self,
+            },
+        )))
+    }
+
     fn close(&self) {
         self.tokens
             .lock()
@@ -400,6 +435,10 @@ mod tests {
 
     impl Workers {
         async fn start() -> Self {
+            Self::with_queue(0).await
+        }
+
+        async fn with_queue(max_queued_requests: usize) -> Self {
             let mut listeners = Vec::new();
             let mut members = Vec::new();
             for index in 0..2 {
@@ -430,6 +469,7 @@ mod tests {
                     Some(pool.channels()),
                     WorkerConfig {
                         max_tasks: 2,
+                        max_queued_requests,
                         reservation_lease: Duration::from_secs(3),
                         ..Default::default()
                     },
@@ -575,6 +615,111 @@ mod tests {
             .iter()
             .all(|worker| worker.stats().reserved_tasks == 2));
         drop(admitted);
+        workers.released(&[0, 1]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owners_with_opposite_member_names_wait_in_one_order_and_renew_partial_capacity() {
+        let workers = Workers::with_queue(8).await;
+        let mut ordered = workers.pool.ready_workers();
+        ordered.sort_by_key(|url| split_worker_url(url).unwrap().1.unwrap());
+        let index = |url: &Url| {
+            workers
+                .workers
+                .iter()
+                .position(|worker| Some(worker.instance_id()) == split_worker_url(url).unwrap().1)
+                .unwrap()
+        };
+        let first_index = index(&ordered[0]);
+        let last_index = index(&ordered[1]);
+
+        // A third owner fills only the later process. The first owner must
+        // renew its earlier partial lease while it waits for this holder.
+        let member = workers
+            .pool
+            .members()
+            .find(|member| member.worker_url == split_worker_url(&ordered[1]).unwrap().0)
+            .unwrap()
+            .clone();
+        let blocker_pool = NodePool::new(
+            &member.node_id.clone(),
+            PROTOCOL_VERSION,
+            PoolConfig::new(vec![member]),
+        )
+        .unwrap();
+        blocker_pool.probe().await;
+        let mut blocker = workers.admission("blocker");
+        blocker.pool = blocker_pool;
+        blocker.owner = ordered[1].clone();
+        blocker.demands = vec![2];
+        let blocker = blocker.acquire().await.unwrap();
+
+        let first = workers.admission("first-owner");
+        let first = tokio::spawn(async move { first.acquire().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while workers.workers[last_index].stats().queued_requests != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first pipeline did not wait for the later worker");
+        assert_eq!(workers.workers[first_index].stats().reserved_tasks, 2);
+
+        // Sorting these configured names yields the reverse physical member
+        // order. Discovery still identifies the same two worker processes.
+        let mut members: Vec<_> = workers.pool.members().cloned().collect();
+        members.reverse();
+        for (index, member) in members.iter_mut().enumerate() {
+            member.node_id = format!("other-{index}");
+        }
+        let mut second = workers.admission("second-owner");
+        second.pool = NodePool::new("other-0", PROTOCOL_VERSION, PoolConfig::new(members)).unwrap();
+        second.pool.probe().await;
+        assert_eq!(
+            second.pool.ready_workers()[0],
+            workers.pool.ready_workers()[1]
+        );
+        second.owner = second.pool.ready_workers()[0].clone();
+        let second = tokio::spawn(async move { second.acquire().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while workers.workers[first_index].stats().queued_requests != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second pipeline bypassed the global acquisition order");
+
+        // Beyond both the three-second lease and the old two-second RPC
+        // timeout: queued reserve calls survive and partial leases renew.
+        tokio::time::sleep(Duration::from_millis(3300)).await;
+        assert!(!first.is_finished());
+        assert!(!second.is_finished());
+        assert!(workers.workers.iter().all(|worker| {
+            let stats = worker.stats();
+            stats.reserved_tasks == 2 && stats.queued_requests == 1 && stats.tasks_admitted == 0
+        }));
+        drop(blocker);
+        let first = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!second.is_finished());
+        assert!(workers
+            .workers
+            .iter()
+            .all(|worker| worker.stats().reserved_tasks == 2));
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(workers.workers.iter().all(|worker| {
+            let stats = worker.stats();
+            stats.reserved_tasks == 2 && stats.queued_requests == 0 && stats.tasks_admitted == 0
+        }));
+        drop(second);
         workers.released(&[0, 1]).await;
     }
 

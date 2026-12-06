@@ -1191,6 +1191,187 @@ async fn committed_shuffle_indexes_are_recomputed_across_processes() {
     }
 }
 
+/// Occupied worker capacity queues streaming pipelines across two OS
+/// processes. Cancellation removes pipeline and staged task waits, and query
+/// deadlines remove waiting pipelines. Returning the
+/// occupied slots permits a complete query and removes intermediate files.
+#[cfg(feature = "sql-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_capacity_waits_cancel_and_expire_across_processes() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let intermediate = dir.path().join("intermediate");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&intermediate).unwrap();
+    let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let pool = ports
+        .iter()
+        .enumerate()
+        .map(|(index, (http, worker))| {
+            format!("node-{index}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let client = reqwest::Client::new();
+    let mut nodes: Vec<_> = ports
+        .iter()
+        .enumerate()
+        .map(|(index, (http, worker))| {
+            Node::spawn_with(
+                &format!("node-{index}"),
+                &data_dir,
+                *http,
+                *worker,
+                &pool,
+                &[
+                    ("SQL_WORKER_MAX_TASKS", "2"),
+                    ("SQL_WORKER_MAX_QUEUED", "8"),
+                    ("SQL_SCALES_FAULTS", "seed=1,slow=1,delay_ms=60000"),
+                ],
+            )
+        })
+        .collect();
+    for node in &mut nodes {
+        node.wait_healthy(&client).await;
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    create_store(&client, &nodes[0]).await;
+    let sql = "SELECT count(*), sum(v) FROM events";
+    let (_, expected) = run(&client, &nodes[0], sql, "single").await;
+
+    // Two owners each dispatch a two-task scan stage. The seeded delay is
+    // inside the admitted task, so all four real slots remain occupied.
+    let mut held = Vec::new();
+    for node in &nodes {
+        let (status, submitted) = send(client.post(node.url("/api/v1/sql")).json(&json!({
+            "sql": sql, "execution": "scales", "timeout_ms": 60000,
+        })))
+        .await;
+        assert_eq!(status, 202, "{submitted}");
+        held.push(submitted);
+    }
+    let start = Instant::now();
+    loop {
+        let a = pool_status(&client, &nodes[0]).await;
+        let b = pool_status(&client, &nodes[1]).await;
+        if a["worker"]["running_tasks"] == 2 && b["worker"]["running_tasks"] == 2 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "did not fill capacity: {a} {b}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before =
+        tasks_admitted(&client, &nodes[0]).await + tasks_admitted(&client, &nodes[1]).await;
+
+    for (origin, mode, expire) in [
+        (0, "streaming", false),
+        (1, "scales", false),
+        (1, "streaming", true),
+    ] {
+        let (status, submitted) =
+            send(client.post(nodes[origin].url("/api/v1/sql")).json(&json!({
+                    "sql": sql, "execution": mode, "timeout_ms": if expire { 1200 } else { 30000 },
+            })))
+            .await;
+        assert_eq!(status, 202, "{submitted}");
+        let start = Instant::now();
+        loop {
+            let a = pool_status(&client, &nodes[0]).await;
+            let b = pool_status(&client, &nodes[1]).await;
+            let queued = a["worker"]["queued_requests"].as_u64().unwrap()
+                + b["worker"]["queued_requests"].as_u64().unwrap();
+            if queued == if mode == "scales" { 2 } else { 1 } {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no queued pipeline: {a} {b}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (status, waiting) =
+            send(client.get(nodes[1 - origin].url(submitted["status_url"].as_str().unwrap())))
+                .await;
+        assert_eq!(status, 200, "{waiting}");
+        assert_eq!(
+            waiting["state"],
+            if mode == "scales" {
+                "running"
+            } else {
+                "queued"
+            },
+            "{waiting}"
+        );
+        assert!(waiting["stats"]["execution_ms"].is_null(), "{waiting}");
+        if expire {
+            let (status, result) =
+                send(client.get(nodes[1 - origin].url(submitted["results_url"].as_str().unwrap())))
+                    .await;
+            assert!(!status.is_success(), "{result}");
+            assert_eq!(result["error"]["code"], "deadline_exceeded", "{result}");
+        } else {
+            let (status, cancelled) = send(
+                client.delete(nodes[1 - origin].url(submitted["status_url"].as_str().unwrap())),
+            )
+            .await;
+            assert_eq!(status, 200, "{cancelled}");
+            assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+        }
+        let start = Instant::now();
+        loop {
+            let a = pool_status(&client, &nodes[0]).await;
+            let b = pool_status(&client, &nodes[1]).await;
+            if a["worker"]["queued_requests"] == 0 && b["worker"]["queued_requests"] == 0 {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "abandoned wait did not leave: {a} {b}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            tasks_admitted(&client, &nodes[0]).await + tasks_admitted(&client, &nodes[1]).await,
+            before,
+            "a waiting pipeline started partial tasks"
+        );
+    }
+    for (node, query) in nodes.iter().zip(held) {
+        let (status, cancelled) =
+            send(client.delete(node.url(query["status_url"].as_str().unwrap()))).await;
+        assert_eq!(status, 200, "{cancelled}");
+    }
+
+    // Streaming does not use the staged fault hook. Returned capacity must
+    // execute a complete distributed query, with all rows equal to single.
+    let (_, actual) = run(&client, &nodes[1], sql, "streaming").await;
+    assert_eq!(actual["rows"], expected["rows"]);
+    assert_eq!(actual["row_count"], expected["row_count"]);
+    assert_ran_distributed(&actual);
+    let start = Instant::now();
+    loop {
+        let mut idle = std::fs::read_dir(&intermediate).unwrap().next().is_none();
+        for node in &nodes {
+            let state = pool_status(&client, node).await;
+            idle &= state["worker"]["running_tasks"] == 0
+                && state["worker"]["reserved_tasks"] == 0
+                && state["worker"]["reservations"] == 0
+                && state["worker"]["queued_requests"] == 0;
+        }
+        if idle {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "capacity test leaked tasks, reservations, waiters or output"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Staged queries across OS processes survive faults at every point and a
 /// member killed while it runs a task. Needs a server built with the
 /// `sql-fault-injection` feature:

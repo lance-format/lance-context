@@ -1332,13 +1332,19 @@ async fn execute(
         _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
         grant = queue.admit(demand) => grant.map_err(|_| shutting_down())?,
     };
+    let pipeline = tokio::select! {
+        biased;
+        _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
+        _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
+        pipeline = planned.admit() => pipeline?,
+    };
     if !handle.start_running() {
         return Err(handle.terminal_error());
     }
     let _running = telemetry::Running::start();
     // The stream is declared after the grant, so it is dropped (stopping
     // every scan and exchange) before the slot and memory are released.
-    let mut stream = planned.execute()?;
+    let mut stream = planned.execute_admitted(pipeline)?;
     loop {
         let next = tokio::select! {
             biased;

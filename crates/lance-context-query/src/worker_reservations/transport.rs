@@ -67,8 +67,13 @@ impl UnaryService<ReservationRequest> for ReservationServer {
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
     fn call(&mut self, request: Request<ReservationRequest>) -> Self::Future {
-        let result = self.0.request(request.into_inner());
-        Box::pin(async move { result.map(Response::new) })
+        let reservations = Arc::clone(&self.0);
+        Box::pin(async move {
+            reservations
+                .request(request.into_inner())
+                .await
+                .map(Response::new)
+        })
     }
 }
 

@@ -172,6 +172,7 @@ struct PoolOptions {
     streaming_max_estimated_seconds: Option<f64>,
     auto_scales: bool,
     max_tasks: usize,
+    max_queued_requests: usize,
     /// Node `i`'s task limit; the shared limit applies past the end.
     task_limits: Vec<usize>,
     max_running_queries: usize,
@@ -193,6 +194,7 @@ impl Default for PoolOptions {
             streaming_max_estimated_seconds: None,
             auto_scales: false,
             max_tasks: 256,
+            max_queued_requests: 64,
             task_limits: Vec::new(),
             max_running_queries: 4,
             query_memory_limits: Vec::new(),
@@ -434,6 +436,7 @@ async fn start_node(
                 .get(index)
                 .copied()
                 .unwrap_or(options.max_tasks),
+            max_queued_requests: options.max_queued_requests,
             ..Default::default()
         },
         streaming: streaming_config(),
@@ -517,7 +520,7 @@ impl Pool {
                 || node
                     .service
                     .worker_stats()
-                    .is_some_and(|stats| stats.reservations > 0)
+                    .is_some_and(|stats| stats.reservations > 0 || stats.queued_requests > 0)
             {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
@@ -1244,6 +1247,7 @@ async fn streaming_reserves_all_pipeline_slots_before_registering_tasks() {
 async fn the_task_limit_rejects_instead_of_queueing() {
     let pool = Pool::start(PoolOptions {
         max_tasks: 1,
+        max_queued_requests: 0,
         ..Default::default()
     })
     .await;
@@ -1331,6 +1335,202 @@ async fn cancelled_distributed_queries_release_their_tasks() {
     }
     pool.nodes[0].service.cancel(&info.query_id).unwrap();
     pool.wait_until_idle().await;
+}
+
+/// Observe actual worker admission, rather than assuming a submitted query
+/// has already reached its remote capacity request.
+async fn wait_for_worker_queue(pool: &Pool, expected: impl Fn(usize) -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let queued = pool
+                .nodes
+                .iter()
+                .map(|node| node.service.worker_stats().unwrap().queued_requests)
+                .sum();
+            if expected(queued) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker queue did not reach the expected state");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_waiting_preserves_queue_timing_cancellation_deadlines_and_mixed_mode_results() {
+    let sql = "SELECT k, count(*), sum(v) FROM t WHERE id >= 0 GROUP BY k ORDER BY k";
+    let expected = reference(sql).await;
+    // Derive the constrained budget from the actual pinned planner's graph:
+    // one complete pipeline fits, two do not. This does not hard-code a
+    // particular physical optimizer's number of stages.
+    let sizing = Pool::start(PoolOptions::default()).await;
+    let (shape, rows) = run(&sizing.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap();
+    assert_eq!(
+        common::rendered_rows(&rows),
+        common::rendered_rows(&expected)
+    );
+    let slots: usize = shape
+        .execution
+        .distribution
+        .unwrap()
+        .stages
+        .iter()
+        .map(|stage| stage.tasks)
+        .sum();
+    assert!(slots > 1);
+    sizing.wait_until_idle().await;
+    drop(sizing);
+
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        max_tasks: slots.div_ceil(2),
+        max_queued_requests: 8,
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    for node in &pool.nodes {
+        node.opener.delay_ms.store(60_000, Ordering::SeqCst);
+    }
+    let held = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.nodes.iter().all(|node| node.opener.opens() == 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the holding pipeline never started a scan");
+    let admitted = || {
+        pool.nodes
+            .iter()
+            .map(|node| node.service.worker_stats().unwrap().tasks_admitted)
+            .sum::<u64>()
+    };
+    let before = admitted();
+
+    let cancelled = pool.nodes[1]
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    wait_for_worker_queue(&pool, |queued| queued == 1).await;
+    let waiting = pool.nodes[1].service.status(&cancelled.query_id).unwrap();
+    assert_eq!(waiting.state, QueryState::Queued);
+    assert_eq!(waiting.stats.execution_ms, None);
+    assert_eq!(
+        admitted(),
+        before,
+        "a waiting pipeline started partial tasks"
+    );
+    pool.nodes[1].service.cancel(&cancelled.query_id).unwrap();
+    wait_for_worker_queue(&pool, |queued| queued == 0).await;
+    assert_eq!(
+        pool.nodes[1]
+            .service
+            .status(&cancelled.query_id)
+            .unwrap()
+            .state,
+        QueryState::Cancelled
+    );
+
+    let mut expiring = request(sql, ExecutionMode::Streaming);
+    expiring.timeout = Some(Duration::from_millis(1200));
+    let expiring = pool.nodes[1].service.submit(expiring).await.unwrap();
+    wait_for_worker_queue(&pool, |queued| queued == 1).await;
+    let error = pool.nodes[1]
+        .service
+        .collect(&expiring.query_id, 1_000_000, 1 << 30)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeadlineExceeded, "{error:?}");
+    wait_for_worker_queue(&pool, |queued| queued == 0).await;
+    let expired = pool.nodes[1].service.status(&expiring.query_id).unwrap();
+    assert_eq!(expired.stats.execution_ms, None);
+    assert!(
+        expired.stats.queued_ms.is_some_and(|wait| wait >= 100.0),
+        "{:?}",
+        expired.stats
+    );
+    assert_eq!(admitted(), before, "the expired pipeline registered a task");
+
+    // New scans can finish normally. A streaming pipeline and independent
+    // staged tasks both wait behind the still-running original pipeline.
+    for node in &pool.nodes {
+        node.opener.delay_ms.store(0, Ordering::SeqCst);
+    }
+    let cancelled_staged = pool.nodes[1]
+        .service
+        .submit(request(sql, ExecutionMode::Scales))
+        .await
+        .unwrap();
+    wait_for_worker_queue(&pool, |queued| queued >= 1).await;
+    pool.nodes[1]
+        .service
+        .cancel(&cancelled_staged.query_id)
+        .unwrap();
+    wait_for_worker_queue(&pool, |queued| queued == 0).await;
+    wait_until_removed(intermediate.path()).await;
+    assert_eq!(
+        pool.nodes[0].service.status(&held.query_id).unwrap().state,
+        QueryState::Running
+    );
+    let streaming = pool.nodes[1]
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    wait_for_worker_queue(&pool, |queued| queued == 1).await;
+    let staged = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Scales))
+        .await
+        .unwrap();
+    wait_for_worker_queue(&pool, |queued| queued >= 2).await;
+    for node in &pool.nodes {
+        let stats = node.service.worker_stats().unwrap();
+        assert!(stats.queued_requests <= 8);
+        assert!(stats.running_tasks + stats.reserved_tasks <= slots.div_ceil(2));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    pool.nodes[0].service.cancel(&held.query_id).unwrap();
+    let (streaming, staged) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            pool.nodes[1]
+                .service
+                .collect(&streaming.query_id, 1_000_000, 1 << 30),
+            pool.nodes[0]
+                .service
+                .collect(&staged.query_id, 1_000_000, 1 << 30),
+        )
+    })
+    .await
+    .expect("mixed queued modes did not make progress after capacity was returned");
+    let (streaming, stream_rows) = streaming.unwrap();
+    let (staged, staged_rows) = staged.unwrap();
+    assert_eq!(
+        common::rendered_rows(&stream_rows),
+        common::rendered_rows(&expected)
+    );
+    assert_eq!(
+        common::rendered_rows(&staged_rows),
+        common::rendered_rows(&expected)
+    );
+    assert!(
+        streaming.stats.queued_ms.unwrap() >= 100.0,
+        "{:?}",
+        streaming.stats
+    );
+    assert!(streaming.stats.remote_execution_tasks > 0);
+    assert_ran_staged(&staged);
+    pool.wait_until_idle().await;
+    wait_until_removed(intermediate.path()).await;
 }
 
 const SECRET: &str = "pool-secret-0123456789";
