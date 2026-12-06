@@ -248,11 +248,16 @@ and enforce a separate transport cap of twice that value. Splittable batches
 retain every row and their order across chunks, including compressed output.
 The chunk target is approximate: a single large value or dictionary may not be
 splittable and can still fail the transport cap explicitly.
+The encoder supplies one zero-copy slice at a time to Arrow, allowing
+backpressure between encoded chunks. It retains the input batch until its slices
+are consumed; dictionary compaction and IPC/compression workspace remain outside
+the encoded-message admission described above.
 
-Worker protocol revision 8 requires the send/receive/decode-budget backports on every
-pool member. Earlier revisions are refused before task dispatch. Standalone SQL and
-disabled SQL do not start a worker listener.
-The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/00be4ece6aaeb12442100037524ccde0bdedb8ba/BACKPORT.md)
+Worker protocol revision 9 requires the send/receive/decode-budget backports and
+incremental chunk encoding on every pool member. Earlier revisions are refused
+before task dispatch. Standalone SQL and disabled SQL do not start a worker
+listener.
+The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/e6491062e5016775bf8b8ecee67aa919414bc23c/BACKPORT.md)
 without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 
 | Setting | Default | Meaning |
