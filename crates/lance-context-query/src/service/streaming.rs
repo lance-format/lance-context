@@ -204,7 +204,7 @@ impl PoolContext {
             .with_query_planner(Arc::new(FixedPlanner(Arc::clone(prepared.physical_plan()))))
             .with_distributed_planner()
             .with_distributed_worker_resolver(self.pool.resolver())
-            .with_distributed_channel_resolver(self.pool.channels())
+            .with_distributed_channel_resolver(self.pool.channels().snapshot())
             .with_distributed_user_codec_arc(Arc::clone(&self.codec) as _)
             .with_distributed_desired_task_count_handler(lance_desired_task_count)
             .with_distributed_scale_up_leaf_node_handler(lance_scale_up_leaf_node)
@@ -322,7 +322,9 @@ impl ExecutionBackend for StreamingBackend {
         };
         let state = self.context.state(prepared, query_id, route)?;
         let state = SessionStateBuilder::new_from_existing(state)
-            .with_distributed_channel_resolver(routes.channels(&self.context.pool.channels()))
+            .with_distributed_channel_resolver(
+                routes.channels(&self.context.pool.channels().snapshot()),
+            )
             .build();
         if DistributedConfig::from_config_options(state.config().options())?.dynamic_task_count {
             return Err(QueryError::new(

@@ -9,6 +9,7 @@ mod legacy_merge;
 mod merge_execution;
 mod routes;
 mod sql;
+mod sql_registry;
 mod state;
 mod store_timing;
 mod sweeper;
@@ -48,6 +49,14 @@ async fn main() {
         std::process::exit(1);
     }
 
+    let sql_registry = match sql::connect_registry(&sql_args, &config.etcd).await {
+        Ok(registry) => registry,
+        Err(error) => {
+            tracing::error!(%error, "Failed to connect the SQL worker registry");
+            std::process::exit(1);
+        }
+    };
+
     let state = match AppState::new(config).await {
         Ok(state) => Arc::new(state),
         Err(e) => {
@@ -57,7 +66,7 @@ async fn main() {
     };
 
     // Opt-in SQL service; `None` (and no SQL routes) unless SQL_ENABLED.
-    let sql_service = match sql::start(&sql_args, &state, instance_id) {
+    let sql_service = match sql::start(&sql_args, &state, instance_id, sql_registry) {
         Ok(service) => service,
         Err(e) => {
             tracing::error!("Failed to start the SQL service: {e}");

@@ -171,6 +171,12 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
         ctx: WorkerQueryContext,
     ) -> Result<SessionState, DataFusionError> {
         if let Some(reason) = ctx.headers.get(TASK_REJECTED_HEADER) {
+            if reason == "registration" {
+                return Err(crate::error::wire_error(crate::error::QueryError::new(
+                    crate::error::ErrorCode::PoolUnavailable,
+                    "worker registration is unavailable or expired",
+                )));
+            }
             if reason == "reservation" || reason == "draining" {
                 return Err(DataFusionError::ResourcesExhausted(
                     if reason == "reservation" {
@@ -193,7 +199,7 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
             .with_distributed_user_codec_arc(Arc::clone(&self.codec) as _)
             .with_distributed_option_extension_from_headers::<LanceSessionOptions>(&ctx.headers)?;
         if let Some(channels) = &self.channels {
-            builder = builder.with_distributed_channel_resolver(channels.clone());
+            builder = builder.with_distributed_channel_resolver(channels.snapshot());
         }
         crate::functions::replace_in(&mut builder);
         let config = builder.config().get_or_insert_default();

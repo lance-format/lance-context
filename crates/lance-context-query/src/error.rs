@@ -120,6 +120,8 @@ pub enum ErrorCode {
     TooManyTables,
     /// The table directory (store registry) could not be read.
     CatalogUnavailable,
+    /// Worker membership or this process's registration lease is unavailable.
+    PoolUnavailable,
     /// Source data could not be read exactly as bound: a dataset, version,
     /// fragment or file is unavailable or changed.
     SourceUnavailable,
@@ -177,6 +179,7 @@ impl ErrorCode {
             Self::StatementNotAllowed => "statement_not_allowed",
             Self::TooManyTables => "too_many_tables",
             Self::CatalogUnavailable => "catalog_unavailable",
+            Self::PoolUnavailable => "pool_unavailable",
             Self::SourceUnavailable => "source_unavailable",
             Self::ResourcesExhausted => "resources_exhausted",
             Self::Cancelled => "cancelled",
@@ -322,6 +325,7 @@ mod tests {
             ErrorCode::StatementNotAllowed,
             ErrorCode::TooManyTables,
             ErrorCode::CatalogUnavailable,
+            ErrorCode::PoolUnavailable,
             ErrorCode::SourceUnavailable,
             ErrorCode::ResourcesExhausted,
             ErrorCode::Cancelled,

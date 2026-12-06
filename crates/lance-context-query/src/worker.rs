@@ -44,10 +44,12 @@ use crate::distributed::{LanceWorkerSessionBuilder, TASK_REJECTED_HEADER};
 use crate::engine::QueryEngine;
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{PoolChannels, PROTOCOL_VERSION};
+use crate::pool_registration::RegistrationGate;
 use crate::resources::{QueryMemoryPool, QueryMemoryRegistry};
 use crate::telemetry;
 use crate::worker_protocol::{
-    instance_header, pin_worker_url, WorkerHeartbeat, INSTANCE_HEADER, PROTOCOL_HEADER,
+    instance_header, pin_worker_url, WorkerHeartbeat, INSTANCE_HEADER, MEMBERSHIP_HEADER,
+    PROTOCOL_HEADER,
 };
 use crate::worker_reservations::{
     CapacityPermit, ReservationServer, WorkerReservations, MAX_QUEUE_WAIT, QUERY_ID_HEADER,
@@ -142,6 +144,7 @@ pub struct NodeWorker {
     /// One incarnation per worker, preserved across clones but never restarts.
     instance_id: Uuid,
     protocol: http::HeaderValue,
+    registration: Option<RegistrationGate>,
     tasks: Arc<Semaphore>,
     reservations: Arc<WorkerReservations>,
     counters: Arc<Counters>,
@@ -210,14 +213,18 @@ impl NodeWorker {
             .map_err(|_| QueryError::invalid_request("invalid worker protocol version"))?;
         let tasks = Arc::new(Semaphore::new(config.max_tasks));
         let draining = Arc::new(AtomicBool::new(false));
-        let reservations = Arc::new(WorkerReservations::new(
-            Arc::clone(&tasks),
-            config.max_tasks,
-            config.reservation_lease,
-            Arc::clone(&draining),
-            config.max_queued_requests,
-            config.max_queue_wait,
-        ));
+        let registration = channels.as_ref().and_then(PoolChannels::registration);
+        let reservations = Arc::new(
+            WorkerReservations::new(
+                Arc::clone(&tasks),
+                config.max_tasks,
+                config.reservation_lease,
+                Arc::clone(&draining),
+                config.max_queued_requests,
+                config.max_queue_wait,
+            )
+            .with_registration(registration.clone()),
+        );
         let authorization = channels
             .as_ref()
             .and_then(|channels| channels.authorization().cloned());
@@ -239,6 +246,7 @@ impl NodeWorker {
             worker,
             instance_id: Uuid::new_v4(),
             protocol,
+            registration,
             tasks,
             reservations,
             counters: Arc::default(),
@@ -355,6 +363,7 @@ impl NodeWorker {
             draining: Arc::clone(&self.draining),
             instance_id: self.instance_id,
             protocol: self.protocol.clone(),
+            registration: self.registration.clone(),
             max_tasks: self.config.max_tasks,
         }
     }
@@ -376,6 +385,7 @@ struct WorkerGuard<S> {
     draining: Arc<AtomicBool>,
     instance_id: Uuid,
     protocol: http::HeaderValue,
+    registration: Option<RegistrationGate>,
     max_tasks: usize,
 }
 
@@ -453,6 +463,15 @@ where
             if self.draining.load(Ordering::SeqCst) {
                 return Box::pin(async { Ok(draining_status().into_http()) });
             }
+            if let Some(gate) = &self.registration {
+                if let Err(error) = gate.check() {
+                    return Box::pin(async move { Ok(error.into_http()) });
+                }
+            }
+            let membership = self
+                .registration
+                .as_ref()
+                .and_then(RegistrationGate::membership);
             let response = self.inner.call(request);
             let tasks = Arc::clone(&self.tasks);
             let mut heartbeat = WorkerHeartbeat {
@@ -464,6 +483,13 @@ where
                 let mut response = response.await?;
                 heartbeat.available_slots = tasks.available_permits();
                 heartbeat.insert_headers(response.headers_mut());
+                if let Some(membership) = membership {
+                    response.headers_mut().insert(
+                        MEMBERSHIP_HEADER,
+                        http::HeaderValue::try_from(membership.as_ref())
+                            .expect("hex membership fingerprint"),
+                    );
+                }
                 Ok(response)
             });
         }
@@ -500,6 +526,7 @@ where
         let reservations = Arc::clone(&self.reservations);
         let counters = Arc::clone(&self.counters);
         let draining = Arc::clone(&self.draining);
+        let registration = self.registration.clone();
         Box::pin(async move {
             let (permit, reason) = if let Some(reservation) = reservation {
                 let permit = reservation.to_str().ok().and_then(|token| {
@@ -519,6 +546,8 @@ where
                 // A drain racing an unreserved grant must not register work.
                 if draining.load(Ordering::SeqCst) {
                     (None, "draining")
+                } else if registration.as_ref().is_some_and(|gate| !gate.ready()) {
+                    (None, "registration")
                 } else {
                     (permit, "1")
                 }

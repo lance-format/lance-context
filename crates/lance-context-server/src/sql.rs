@@ -26,6 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use crate::sql_registry::connect_registry;
 use async_trait::async_trait;
 use axum::Router;
 use lance_context_core::StoreRegistry;
@@ -34,6 +35,7 @@ use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::error::{ErrorCode, QueryError};
 use lance_context_query::history::HistoryConfig;
 use lance_context_query::pool::{NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION};
+use lance_context_query::pool_registration::{RegistrationConfig, WorkerRegistry};
 use lance_context_query::resources::{
     default_memory_limit, default_native_memory_limit, runtime_env, ResourceConfig,
 };
@@ -320,6 +322,24 @@ pub struct SqlArgs {
     /// node only.
     #[arg(long = "sql-pool", env = "SQL_POOL")]
     pub sql_pool: Option<String>,
+    /// Register this node under this pool name in the existing ETCD_ENDPOINTS.
+    /// SQL_POOL then contains only this node's advertised addresses.
+    #[arg(long = "sql-pool-registry", env = "SQL_POOL_REGISTRY")]
+    pub sql_pool_registry: Option<String>,
+    /// Maximum discovered members, including this node (1..=4096).
+    #[arg(
+        long = "sql-pool-max-members",
+        env = "SQL_POOL_MAX_MEMBERS",
+        default_value_t = 256
+    )]
+    pub sql_pool_max_members: usize,
+    /// Registration lease TTL; lost leases require a process restart.
+    #[arg(
+        long = "sql-registration-lease-seconds",
+        env = "SQL_REGISTRATION_LEASE_SECONDS",
+        default_value_t = 30
+    )]
+    pub sql_registration_lease_seconds: u64,
     /// Address of this node's worker endpoint. Defaults to every interface
     /// at the port of this node's worker URL.
     #[arg(long = "sql-worker-listen", env = "SQL_WORKER_LISTEN")]
@@ -578,9 +598,13 @@ pub fn start(
     args: &SqlArgs,
     state: &AppState,
     instance_id: Option<String>,
+    registry: Option<Arc<dyn WorkerRegistry>>,
 ) -> Result<Option<QueryService>, String> {
     if !args.sql_enabled {
         return Ok(None);
+    }
+    if args.sql_pool_registry.is_some() != registry.is_some() {
+        return Err("SQL_POOL_REGISTRY requires its connected worker registry adapter".into());
     }
     let node_id = args
         .sql_node_id
@@ -710,7 +734,7 @@ pub fn start(
         );
     }
     config.validate().map_err(|error| error.message)?;
-    let setup = pool_setup(args, &node_id)?;
+    let setup = pool_setup(args, &node_id, registry)?;
     let members = setup.as_ref().map_or(0, |setup| setup.pool.size());
     let runtime = QueryRuntime::dedicated("lance-query", threads)
         .map_err(|error| format!("cannot start the query runtime: {error}"))?;
@@ -733,10 +757,16 @@ pub fn start(
 
 /// The query pool settings, when `SQL_POOL` is set; binds the worker
 /// endpoint's listener so a taken address fails startup.
-fn pool_setup(args: &SqlArgs, node_id: &str) -> Result<Option<PoolSetup>, String> {
+fn pool_setup(
+    args: &SqlArgs,
+    node_id: &str,
+    registry: Option<Arc<dyn WorkerRegistry>>,
+) -> Result<Option<PoolSetup>, String> {
     let spec = args.sql_pool.as_deref().map(str::trim).unwrap_or_default();
     if spec.is_empty() {
-        if args.sql_pool_secret.is_some()
+        if args.sql_pool_registry.is_some()
+            || registry.is_some()
+            || args.sql_pool_secret.is_some()
             || args.sql_worker_listen.is_some()
             || args.sql_scales_storage.is_some()
         {
@@ -754,6 +784,11 @@ fn pool_setup(args: &SqlArgs, node_id: &str) -> Result<Option<PoolSetup>, String
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("SQL_POOL: {}", error.message))?;
     let mut config = PoolConfig::new(members);
+    config.registration = registry.map(|registry| {
+        let mut config = RegistrationConfig::new(registry);
+        config.max_members = args.sql_pool_max_members;
+        config
+    });
     config.secret = args
         .sql_pool_secret
         .clone()
@@ -851,6 +886,14 @@ pub fn mount(router: Router, service: Option<&QueryService>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    fn start(
+        args: &super::SqlArgs,
+        state: &crate::state::AppState,
+        instance_id: Option<String>,
+    ) -> Result<Option<lance_context_query::service::QueryService>, String> {
+        super::start(args, state, instance_id, None)
+    }
+
     use std::sync::Arc;
 
     use axum::body::Body;

@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::error::QueryError;
 
 pub(crate) const INSTANCE_HEADER: &str = "x-lance-query-instance";
+pub(crate) const MEMBERSHIP_HEADER: &str = "x-lance-query-membership";
 pub(crate) const PROTOCOL_HEADER: &str = "x-lance-query-protocol";
 const TASK_SLOTS_HEADER: &str = "x-lance-query-task-slots";
 const AVAILABLE_SLOTS_HEADER: &str = "x-lance-query-available-slots";

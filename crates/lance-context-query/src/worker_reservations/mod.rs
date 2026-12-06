@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use crate::pool_registration::{unavailable, RegistrationGate};
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
 use tokio::sync::Semaphore;
@@ -113,6 +114,7 @@ pub(crate) struct WorkerReservations {
     max_entries: usize,
     lease: Duration,
     draining: Arc<AtomicBool>,
+    registration: Option<RegistrationGate>,
     state: Mutex<State>,
 }
 
@@ -132,7 +134,32 @@ impl WorkerReservations {
             max_entries: max_tasks.saturating_add(max_queued),
             lease,
             draining,
+            registration: None,
             state: Mutex::new(State::default()),
+        }
+    }
+
+    pub(crate) fn with_registration(mut self, registration: Option<RegistrationGate>) -> Self {
+        self.registration = registration;
+        self
+    }
+
+    async fn admitted_while_registered(
+        &self,
+        waiting: impl std::future::Future<Output = Result<CapacityPermit, Status>>,
+    ) -> Result<CapacityPermit, Status> {
+        match &self.registration {
+            None => waiting.await,
+            Some(gate) => {
+                gate.check()?;
+                let permit = tokio::select! {
+                    biased;
+                    _ = gate.unavailable() => return Err(unavailable()),
+                    result = waiting => result?,
+                };
+                gate.check()?;
+                Ok(permit)
+            }
         }
     }
 
@@ -181,7 +208,8 @@ impl WorkerReservations {
     }
 
     pub async fn admit_task(&self) -> Result<CapacityPermit, Status> {
-        self.queue.acquire(1)?.wait().await
+        self.admitted_while_registered(self.queue.acquire(1)?.wait())
+            .await
     }
 
     pub async fn request(
@@ -256,6 +284,9 @@ impl WorkerReservations {
             if self.draining.load(Ordering::SeqCst) {
                 return Err(Status::unavailable("the worker is draining"));
             }
+            if let Some(gate) = &self.registration {
+                gate.check()?;
+            }
             let caller = Arc::clone(&self.callers)
                 .try_acquire_owned()
                 .map_err(|_| no_capacity())?;
@@ -293,7 +324,7 @@ impl WorkerReservations {
                 let future = Arc::new(
                     async move {
                         let _leave = leave;
-                        let unused = waiting.wait().await?;
+                        let unused = worker.admitted_while_registered(waiting.wait()).await?;
                         let mut state = worker.state();
                         if worker.draining.load(Ordering::SeqCst) {
                             return Err(Status::unavailable("the worker is draining"));
@@ -404,6 +435,76 @@ mod tests {
             token: token.to_string(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn registration_expiry_reclaims_waiters_but_keeps_existing_pipeline_leases() {
+        let gate = RegistrationGate::new();
+        let worker = Arc::new(
+            WorkerReservations::new(
+                Arc::new(Semaphore::new(2)),
+                2,
+                Duration::from_secs(15),
+                Arc::new(AtomicBool::new(false)),
+                4,
+                Duration::from_secs(5),
+            )
+            .with_registration(Some(gate.clone())),
+        );
+        assert_eq!(
+            worker.request(reserve(2)).await.unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+        gate.refresh(Instant::now() + Duration::from_secs(10), "test-membership");
+        let granted = worker.request(reserve(2)).await.unwrap();
+        let queued_worker = Arc::clone(&worker);
+        let reservation = tokio::spawn(async move { queued_worker.request(reserve(2)).await });
+        let queued_worker = Arc::clone(&worker);
+        let task = tokio::spawn(async move { queued_worker.admit_task().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while worker.queue_snapshot().0 != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // No driver runs to enforce this monotonic deadline.
+        gate.refresh(
+            Instant::now() + Duration::from_millis(50),
+            "test-membership",
+        );
+        let rejected = tokio::time::timeout(Duration::from_secs(2), reservation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(worker.queue_snapshot().0, 0);
+        assert_eq!(worker.snapshot(), (1, 2));
+        worker
+            .request(control(Operation::Renew, &granted.token))
+            .await
+            .unwrap();
+        let running = worker.claim(&granted.token, Some("query-a")).unwrap();
+        worker
+            .request(control(Operation::Release, &granted.token))
+            .await
+            .unwrap();
+        assert_eq!(worker.queue.available(), 1);
+        drop(running);
+        assert_eq!(worker.queue.available(), 2);
+        gate.refresh(Instant::now() + Duration::from_secs(1), "test-membership");
+        assert!(worker.admit_task().await.is_ok());
     }
 
     #[tokio::test]

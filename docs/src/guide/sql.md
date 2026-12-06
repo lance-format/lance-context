@@ -181,8 +181,8 @@ encoded without them.
 ## Query pools
 
 Several servers that read the same storage (the same `--data-dir`, so the same
-stores and registries) can form a query pool. Every member lists the same
-members, itself included, and runs the same build:
+stores and registries) can form a query pool. Members run the same build.
+By default, every member lists the same members, itself included:
 
 ```bash
 SQL_ENABLED=true \
@@ -200,6 +200,9 @@ coordinates its tasks across the ready members, and holds its results.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `SQL_POOL` | unset | `;`-separated members, each `<node_id>=<http_url>,<worker_url>`. Unset: queries run on the receiving node only. |
+| `SQL_POOL_REGISTRY` | unset | Opt into leased worker discovery in the existing etcd service. This names the pool; `SQL_POOL` then contains only this node's advertised addresses. |
+| `SQL_POOL_MAX_MEMBERS` | `256` | Maximum members in a registered pool, from 1 to 4096. Use the same bound on every member. |
+| `SQL_REGISTRATION_LEASE_SECONDS` | `30` | Worker registration lease, from 10 to 300 seconds. A lost published lease requires a process restart. |
 | `SQL_WORKER_LISTEN` | `0.0.0.0:<port of this node's worker URL>` | Address of this node's worker endpoint. |
 | `SQL_POOL_SECRET` | unset | Secret every worker call between members carries (16 or more printable ASCII characters); calls without it are refused. |
 | `SQL_WORKER_MAX_TASKS` | `256` | Distributed tasks this node runs at once for all members' queries. |
@@ -238,8 +241,8 @@ node's secret is not ready, and new queries place no tasks on it until it
 answers again. A
 member that answers it is draining (see [Draining](#draining)) gets no new
 reservations or unreserved tasks, and finishes accepted pipelines. `GET /api/v1/sql/pool` reports this
-node's state (`ready`, `draining` or `stopped`), each member's state
-(`unknown`, `ready`, `incompatible`, `draining` or `unreachable`) and this
+node's state (`ready`, `unavailable`, `draining` or `stopped`), each member's state
+(`unknown`, `synchronizing`, `ready`, `incompatible`, `draining` or `unreachable`) and this
 node's worker activity (running, admitted and rejected tasks, refused
 calls, unused `reserved_tasks`, outstanding `reservations`, `queued_requests`,
 `queued_task_slots` and cumulative `queue_wait_millis`, including current
@@ -299,7 +302,66 @@ to a compatible version. Embedders that change codecs or function semantics
 must also assign a distinct worker protocol version. Standalone `single`
 execution needs no worker listener or heartbeat.
 
-**Routing.** `auto` estimates how long a query would take on one reference
+### Leased worker registration
+
+To let workers join and leave without editing their peers' configurations,
+set `SQL_POOL_REGISTRY` to the same pool name on every member. Each process
+configures only its own addresses:
+
+```bash
+SQL_ENABLED=true \
+SQL_NODE_ID=node-a \
+SQL_POOL='node-a=http://10.0.0.1:3000,http://10.0.0.1:7070' \
+SQL_POOL_REGISTRY=analytics \
+SQL_POOL_SECRET=... \
+ETCD_ENDPOINTS=http://etcd:2379 \
+lance-context-server --data-dir s3://bucket/lance-context
+```
+
+This uses the existing `ETCD_*` connection, authentication and TLS settings.
+Records live under `<ETCD_PREFIX>/sql/pools/<pool>/nodes/<node>` and contain
+the node's HTTP/worker addresses, process UUID and worker protocol. The
+existing store registry still defines the tables; registration stores no
+query plans, results or catalog entries. Disabled SQL and static pools
+perform no worker-registry I/O.
+
+Registration atomically refuses duplicate node IDs or endpoint addresses and
+enforces the configured member bound across concurrent joins. Give each live
+process a unique `SQL_NODE_ID`. Reusing one after an abrupt exit requires its
+old lease to expire first. A process that loses a published lease stays
+unavailable until restart; it cannot reclaim the name from a replacement.
+
+Each node refreshes every two seconds with a five-second request limit. Its
+local membership expires no later than seven seconds after a refresh began,
+and never later than its confirmed lease. A stopped or hung refresh loop
+cannot leave admission ready indefinitely. A refresh error immediately stops
+new admission; successful refresh of the same valid lease can restore it.
+An existing lease is renewed before reading membership, so a stalled member
+read does not itself prevent renewal. Renewal alone never restores readiness.
+Until registration is ready, `POST /api/v1/sql` returns `503 pool_unavailable`
+and SQL readiness returns `503` with `"state": "unavailable"`.
+
+Workers must also answer heartbeats with their registered UUID, compatible
+protocol and the same member-list fingerprint. A worker still learning a
+changed membership reports `synchronizing` and receives no new placements.
+The fingerprint covers records, so unrelated etcd/catalog revisions do not
+invalidate readiness. Pool diagnostics include `registration.ready`,
+`revision`, `membership_id`, `max_members` and any error, plus each probed
+worker's `membership_id`.
+
+Registration loss cancels queued worker admissions. Existing reservations
+may renew and register their remaining tasks; accepted tasks and results
+remain available. Task transports retain the addresses authorized when the
+task started. The shared connection cache is bounded by the member limit,
+and eviction does not close active transports. Normal drain retains its
+registration while accepted work finishes. After draining, the service
+allows up to five seconds to release its own lease; unavailable etcd or an
+abrupt exit leaves lease expiry to remove it. Membership discovery does not
+recover a lost query owner or change either execution mode's failure contract.
+
+### Routing
+
+`auto` estimates how long a query would take on one reference
 node, described by the defaults below or by `SQL_COST_PROFILE`: 16 cores,
 1 GiB/s of stored bytes scanned and decoded, 100 M hash-join probe rows per
 second, 512 MiB/s of spill, 1 GiB/s of network per node, 512 MiB/s of
@@ -507,7 +569,7 @@ its version 54 returns such an `array_agg` or `string_agg` out of order.
 | `GET /api/v1/queries/{id}` | Status, error and statistics. |
 | `GET /api/v1/queries/{id}/results` | The results, once: JSON by default, NDJSON with `?format=ndjson`. |
 | `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
-| `GET /api/v1/sql/ready` | Readiness: `200` while the node takes queries, `503` once it drains or has stopped (see [Draining](#draining)). |
+| `GET /api/v1/sql/ready` | Readiness: `200` while the node takes queries, `503` when registration is unavailable, once it drains or after it stops (see [Draining](#draining)). |
 | `GET /api/v1/sql/pool` | This node's state and the state of every query pool member (see [Query pools](#query-pools)). |
 
 ### Submitting
@@ -669,6 +731,7 @@ Errors are `{"error": {"code": "...", "message": "..."}}`:
 | `result_too_large` | 422 | The result exceeds the JSON bounds; read it as NDJSON. |
 | `owner_unreachable` | 502 | The query's owner node cannot be reached. |
 | `catalog_unavailable` | 503 | A store registry cannot be read. |
+| `pool_unavailable` | 503 | Opt-in worker registration is unavailable or expired; existing accepted tasks/results may finish. |
 | `resources_exhausted` | 503 | The query exceeded the memory or spill budget, or a pool member had no task slot left, or no pool member was ready. |
 | `overloaded`, `shutting_down` | 503 | Admission limits reached, or the node is stopping; retry later (`Retry-After`). |
 | `intermediate_missing`, `intermediate_unavailable` | 503 | Staged (`scales`) execution lost an intermediate output it could not produce again, or its intermediate storage failed after the task retries ran out. |
@@ -811,7 +874,8 @@ A query whose results nobody reads stays open until the drain's deadline, so
 an idle node stops at once and a busy one within `SQL_DRAIN_TIMEOUT_MS`. Give
 the process manager a longer grace period than the drain, for example a
 Kubernetes `terminationGracePeriodSeconds` above it (the default 30 s fits
-the default 20 s drain). Configured history adds at most five seconds waiting
+the default 20 s drain). Configured worker registration adds at most five
+seconds for lease release. Configured history adds at most five seconds waiting
 for cancellation/final snapshots after the query drain. Merges stop at the signal as before, and storage
 requests HTTP accepts meanwhile complete.
 
