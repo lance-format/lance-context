@@ -57,14 +57,23 @@ pool is a quarter of the memory limit. A hash join's build side cannot spill:
 a query whose build sides together exceed the pool fails with
 `resources_exhausted`, while aggregations and sorts spill to `SQL_SPILL_DIR`.
 
+On Linux, the effective limit is the smaller of physical memory and the
+process's cgroup memory limits. The engine resolves the process's cgroup
+from `/proc/self/cgroup` and its mounts, and includes enforced limits of
+visible parent cgroups. It supports v2 and the v1 memory controller. Other
+processes in those groups share the same ceiling. Default SQL budgets retain
+their fractions even in small containers; there is no minimum that overrides
+a known limit. If the limit cannot be determined, the operator pool defaults
+to 2 GiB.
+
 SQL's shared Lance session also admits instrumented native read, decode and
 index allocations against `SQL_NATIVE_MEMORY_LIMIT_BYTES`. Pending reads
 reserve capacity before I/O, and reservations follow backing buffers through
 clones, slices and cache retention. Required allocations fail immediately at
 the limit; optional cache admission can be refused without failing a query.
 Cancellation or failure releases reservations when the last buffer owner is
-dropped. Cached backing remains charged while retained. The default is at
-least 128 MiB, or 1 GiB if effective memory is unknown.
+dropped. Cached backing remains charged while retained. The default is one
+eighth of effective memory, or 1 GiB if effective memory is unknown.
 
 This budget is independent of the DataFusion pool and the per-query limit:
 DataFusion operators can also account for batches retaining native buffers.
