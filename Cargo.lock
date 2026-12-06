@@ -4404,6 +4404,7 @@ name = "lance-context-python"
 version = "0.6.7"
 dependencies = [
  "chrono",
+ "datafusion-execution",
  "lance-context",
  "lance-context-api",
  "lance-context-client",

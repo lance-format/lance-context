@@ -10,6 +10,7 @@ on:
       - scripts/ci/install-manylinux-deps.sh
       - Cargo.lock
       - python/Cargo.lock
+      - python/Cargo.toml
       - python/pyproject.toml
       - vendor/datafusion-execution/**
       - vendor/lance-io/**
@@ -129,7 +130,10 @@ jobs:
                                "vendor/lance/src/dataset/mem_wal/memtable/flush.rs",
                                "vendor/lance-encoding/src/decoder.rs",
                                "vendor/lance-io/src/scheduler.rs",
-                               "vendor/datafusion-execution/src/disk_manager.rs"]:
+                               "vendor/datafusion-execution/src/disk_manager.rs",
+                               "vendor/datafusion-execution/LICENSE.txt",
+                               "vendor/datafusion-execution/NOTICE.txt",
+                               "vendor/datafusion-execution/BACKPORT.md"]:
                   patched = source.extractfile(f"{root}/{backport}")
                   if patched is None or patched.read() != Path(backport).read_bytes():
                       raise SystemExit(f"Source distribution must preserve {backport}")

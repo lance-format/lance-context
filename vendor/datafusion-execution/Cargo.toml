@@ -21,6 +21,8 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
+# Cargo reserves these registry-generated files when Maturin repackages the crate.
+exclude = ["Cargo.toml.orig", ".cargo_vcs_info.json"]
 description = "Execution configuration support for DataFusion query engine"
 homepage = "https://datafusion.apache.org"
 readme = "README.md"
