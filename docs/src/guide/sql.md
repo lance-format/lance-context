@@ -25,7 +25,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_TARGET_PARTITIONS` | `SQL_THREADS` | Parallelism of query plans. |
 | `SQL_BATCH_SIZE` | `8192` | Target rows per batch. |
 | `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill do so at the limit; others fail with `resources_exhausted`. |
-| `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory of the pool one query may hold; it spills, or fails with `resources_exhausted`, at this limit too. |
+| `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory one query may hold in this node's DataFusion pool, shared by its coordinator and all worker tasks on the node; it spills, or fails with `resources_exhausted`, at this limit too. |
 | `SQL_NATIVE_MEMORY_LIMIT_BYTES` | 12.5% of the effective memory limit | Separate admission for Lance read, decode and index allocations across this node's SQL queries and worker tasks; `0` selects the default. Required allocations fail with `resources_exhausted` when they do not fit. |
 | `SQL_SPILL_DIR` / `SQL_SPILL_LIMIT_BYTES` | OS temp dir / 10 GiB | Spill location and budget across all queries; `0` disables spilling. |
 | `SQL_INDEX_CACHE_BYTES` / `SQL_METADATA_CACHE_BYTES` | 512 MiB / 256 MiB | Lance caches shared by all queries. |
@@ -636,7 +636,12 @@ fall short. The first heavy query waiting for memory holds its place:
 interactive queries are admitted next to it only within what it leaves. A
 query estimated to need more than those seven eighths runs when nothing else
 does. Estimates can be wrong, so the pool itself still enforces its limit, and
-`SQL_QUERY_MEMORY_LIMIT_BYTES` caps what one query holds.
+`SQL_QUERY_MEMORY_LIMIT_BYTES` caps what one query holds on each node. A
+worker uses its own configured limit for remote queries too. All concurrent
+stages and attempts of a query share that node's cap, including coordinator
+work when the node also owns the query. A failed task releases its reservations
+when its operators and buffers are dropped; eligible `scales` work may retry
+on another member. This is a per-node limit, not a cluster-wide allowance.
 
 A query's metadata reports how it was admitted, `execution.admission`: its
 `class` and the `memory_bytes` it holds in the budget while it runs; `EXPLAIN`

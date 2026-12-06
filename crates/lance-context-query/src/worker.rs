@@ -2,8 +2,10 @@
 //! every pool member, itself included.
 //!
 //! Tasks run on the query runtime and share the node's DataFusion runtime
-//! (memory pool and spill budget) with local queries. A task can read any
-//! dataset this node's storage settings can open, so the endpoint must only
+//! (memory pool and spill budget) with local queries. Tasks for the same SQL
+//! query also share one per-query operator cap with any local coordinator.
+//! A task can read any dataset this node's storage settings can open, so the
+//! endpoint must only
 //! be reachable from the pool's network; with a pool secret it also refuses
 //! every call that does not carry the secret.
 //!
@@ -36,6 +38,7 @@ use crate::distributed::{LanceWorkerSessionBuilder, TASK_REJECTED_HEADER};
 use crate::engine::QueryEngine;
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{PoolChannels, PROTOCOL_VERSION};
+use crate::resources::{QueryMemoryPool, QueryMemoryRegistry};
 use crate::telemetry;
 
 /// Marks a draining worker's answer to a probe. Members that know it treat
@@ -107,6 +110,7 @@ pub struct NodeWorker {
     authorization: Option<http::HeaderValue>,
     /// Set once the node drains; never cleared.
     draining: Arc<AtomicBool>,
+    memory: Arc<QueryMemoryRegistry>,
     config: WorkerConfig,
 }
 
@@ -149,7 +153,13 @@ impl NodeWorker {
         let authorization = channels
             .as_ref()
             .and_then(|channels| channels.authorization().cloned());
-        let mut builder = LanceWorkerSessionBuilder::new(codec).with_task_limit(config.max_tasks);
+        let memory = Arc::new(QueryMemoryRegistry::new(
+            Arc::clone(engine.runtime()),
+            engine.config().query_memory_limit,
+        ));
+        let mut builder = LanceWorkerSessionBuilder::new(codec)
+            .with_task_limit(config.max_tasks)
+            .with_query_memory(Arc::clone(&memory));
         if let Some(channels) = channels {
             builder = builder.with_channels(channels);
         }
@@ -163,12 +173,21 @@ impl NodeWorker {
             counters: Arc::default(),
             authorization,
             draining: Arc::default(),
+            memory,
             config,
         })
     }
 
     pub fn config(&self) -> &WorkerConfig {
         &self.config
+    }
+
+    pub(crate) fn register_query_memory(
+        &self,
+        query_id: &str,
+        memory: &Arc<QueryMemoryPool>,
+    ) -> Result<(), QueryError> {
+        self.memory.register(query_id, memory)
     }
 
     /// Answer probes that this node is draining from now on. Tasks keep
