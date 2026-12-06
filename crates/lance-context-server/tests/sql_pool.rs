@@ -1109,6 +1109,88 @@ async fn sigterm_drains_a_member_before_it_stops() {
     assert!(exit.success(), "{exit}: {}", nodes[1].log_tail());
 }
 
+/// Only indexes disappear: data objects remain, so recovery must check both.
+#[cfg(feature = "sql-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_shuffle_indexes_are_recomputed_across_processes() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let intermediate = dir.path().join("intermediate");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&intermediate).unwrap();
+    let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let pool = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            format!("node-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let client = reqwest::Client::new();
+    let mut nodes: Vec<_> = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            Node::spawn_with(
+                &format!("node-{i}"),
+                &data_dir,
+                *http,
+                *worker,
+                &pool,
+                &[
+                    ("SQL_SCALES_FAULTS", "seed=17,lose_index=1"),
+                    ("SQL_SCALES_MAX_FETCHES", "1"),
+                    ("SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES", "67108864"),
+                ],
+            )
+        })
+        .collect();
+    for node in &mut nodes {
+        node.wait_healthy(&client).await;
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    create_store(&client, &nodes[0]).await;
+    for origin in 0..2 {
+        let before = tasks_admitted(&client, &nodes[1 - origin]).await;
+        for sql in [QUERIES[1], QUERIES[2], QUERIES[5]] {
+            let (_, expected) = run(&client, &nodes[origin], sql, "single").await;
+            let (_, actual) = run(&client, &nodes[origin], sql, "scales").await;
+            assert_ran_distributed(&actual);
+            assert_eq!(actual["rows"], expected["rows"], "{sql}");
+            assert_eq!(actual["row_count"], expected["row_count"], "{sql}");
+            assert!(
+                actual["stats"]["recomputed_tasks"].as_u64().unwrap() > 0,
+                "{actual}"
+            );
+            eprintln!(
+                "lost indexes, origin {origin}, {sql:?}: {}",
+                actual["stats"]
+            );
+        }
+        assert!(tasks_admitted(&client, &nodes[1 - origin]).await > before);
+    }
+    let start = Instant::now();
+    loop {
+        let empty = std::fs::read_dir(&intermediate).unwrap().next().is_none();
+        let mut idle = true;
+        for node in &nodes {
+            let status = pool_status(&client, node).await;
+            idle &= status["worker"]["running_tasks"] == 0
+                && status["worker"]["reserved_tasks"] == 0
+                && status["worker"]["reservations"] == 0;
+        }
+        if empty && idle {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "index recovery did not release its tasks/outputs"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Staged queries across OS processes survive faults at every point and a
 /// member killed while it runs a task. Needs a server built with the
 /// `sql-fault-injection` feature:

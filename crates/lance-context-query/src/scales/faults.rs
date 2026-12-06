@@ -86,6 +86,8 @@ pub struct FaultRates {
     pub before_read: f64,
     /// Fraction of committed tasks whose outputs are lost (one object each).
     pub lose: f64,
+    /// Fraction of committed tasks whose shared partition index is lost.
+    pub lose_index: f64,
     pub duplicate: f64,
 }
 
@@ -160,7 +162,7 @@ impl SeededFaults {
 
     /// Parse `seed=<n>,attempts=<n>,delay_ms=<n>,<point>=<rate>,...`, where
     /// the points are `slow`, `before_task`, `while_writing`, `after_write`,
-    /// `before_read`, `lose` and `duplicate`, and rates are fractions from 0
+    /// `before_read`, `lose`, `lose_index` and `duplicate`, and rates are fractions from 0
     /// to 1. `attempts` (default 1) is how many attempts of a task may fail
     /// or be slow; `delay_ms` (default 1000) is how long slow ones wait.
     pub fn parse(spec: &str) -> Result<Self, QueryError> {
@@ -217,6 +219,7 @@ impl SeededFaults {
                 "after_write" => rates.after_write = rate()?,
                 "before_read" => rates.before_read = rate()?,
                 "lose" => rates.lose = rate()?,
+                "lose_index" => rates.lose_index = rate()?,
                 "duplicate" => rates.duplicate = rate()?,
                 other => return Err(invalid(format!("unknown key {other:?}"))),
             }
@@ -346,7 +349,7 @@ impl FaultInjector for SeededFaults {
         if manifest.generation > 0 {
             return Vec::new();
         }
-        let lost: Vec<String> = manifest
+        let mut lost: Vec<String> = manifest
             .tasks
             .iter()
             .filter(|task| {
@@ -358,6 +361,19 @@ impl FaultInjector for SeededFaults {
             .filter_map(|task| task.partitions.first())
             .map(|object| object.path.clone())
             .collect();
+        lost.extend(
+            manifest
+                .tasks
+                .iter()
+                .filter(|task| {
+                    self.hit(
+                        self.rates.lose_index,
+                        ("lose_index", &manifest.query, manifest.stage, task.task),
+                    )
+                })
+                .filter_map(|task| task.partitions.first()?.index.as_ref())
+                .map(|index| index.path.clone()),
+        );
         self.lost.fetch_add(lost.len() as u64, Ordering::Relaxed);
         lost
     }
@@ -456,6 +472,7 @@ mod tests {
             bytes: 1,
             rows: 1,
             batches: 1,
+            index: None,
         };
         let error = faults.before_read(&object).unwrap();
         assert_eq!(error.code, ErrorCode::IntermediateUnavailable);

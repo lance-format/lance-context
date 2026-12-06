@@ -1,10 +1,13 @@
 //! Shared storage of staged (`scales`) execution.
 //!
-//! Every task attempt writes each of its output partitions as one Arrow IPC
-//! stream under a prefix of its own:
+//! Every task attempt writes one indexed Arrow IPC data object and its index
+//! under a prefix of its own. The legacy per-partition helpers remain available
+//! for low-level callers and old test fixtures:
 //!
 //! ```text
 //! <root>/<query>/s<stage>/t<task>/a<attempt>/p<partition>.arrow
+//! <root>/<query>/s<stage>/t<task>/a<attempt>/<write-uuid>/data.arrow
+//! <root>/<query>/s<stage>/t<task>/a<attempt>/<write-uuid>/partitions.index
 //! <root>/<query>/s<stage>/manifest.json         (generation 0)
 //! <root>/<query>/s<stage>/manifest-g<n>.json    (generation n)
 //! ```
@@ -19,9 +22,11 @@
 //! [`ScalesStorage::sweep`]: by the owner's node when it starts again, or by
 //! any member once they are older than the retention.
 //!
-//! Objects are written as they are produced (multipart uploads), in chunks
-//! of about [`WRITE_CHUNK_BYTES`], and read back in ranges of at most
-//! [`READ_CHUNK_BYTES`], so neither side holds a whole partition in memory.
+//! Indexed tasks use one encoder and a bounded multipart buffer per object;
+//! part size follows the task byte ceiling and the store's part-count limit.
+//! Reads use ranges of at most [`READ_CHUNK_BYTES`]. One batch frame, rather
+//! than a complete partition, must fit the caller's memory budget. The legacy
+//! per-partition writer uses [`WRITE_CHUNK_BYTES`] as its flush threshold.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -37,6 +42,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
@@ -48,6 +54,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{wire_error, ErrorCode, QueryError};
+
+use super::indexed::{PartitionIndex, ShuffleConfig};
 
 /// Encoded bytes buffered before they are handed to the object writer. The
 /// writer collects its own upload parts, so this only needs to keep writes
@@ -67,7 +75,7 @@ pub enum ObjectCompression {
 }
 
 impl ObjectCompression {
-    fn ipc(self) -> Option<CompressionType> {
+    pub(super) fn ipc(self) -> Option<CompressionType> {
         match self {
             Self::Lz4 => Some(CompressionType::LZ4_FRAME),
             Self::Zstd => Some(CompressionType::ZSTD),
@@ -96,10 +104,31 @@ impl std::str::FromStr for ObjectCompression {
 pub struct PartitionObject {
     /// Path of the object within the store (not a URI).
     pub path: String,
-    /// Stored bytes.
+    /// Encoded data bytes belonging to this partition, excluding a shared index.
     pub bytes: u64,
     pub rows: u64,
     pub batches: u64,
+    /// Present for a partition selected from a consolidated task data object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<PartitionIndex>,
+}
+
+impl PartitionObject {
+    /// Physical objects that must survive for this logical partition to be
+    /// readable. Consolidated data/index objects are shared by all partitions.
+    pub fn stored_objects(&self) -> impl Iterator<Item = (&str, u64)> {
+        std::iter::once((
+            self.path.as_str(),
+            self.index
+                .as_ref()
+                .map_or(self.bytes, |index| index.data_bytes),
+        ))
+        .chain(
+            self.index
+                .iter()
+                .map(|index| (index.path.as_str(), index.bytes)),
+        )
+    }
 }
 
 /// Identifies one attempt of one task of one stage of one query.
@@ -150,7 +179,10 @@ impl StageManifest {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.objects().map(|object| object.bytes).sum()
+        self.tasks
+            .iter()
+            .map(|task| output_bytes(&task.partitions))
+            .sum()
     }
 
     pub fn objects(&self) -> impl Iterator<Item = &PartitionObject> {
@@ -158,16 +190,27 @@ impl StageManifest {
     }
 }
 
+/// Bytes written by one task, counting its shared index once.
+pub(super) fn output_bytes(partitions: &[PartitionObject]) -> u64 {
+    partitions.iter().map(|object| object.bytes).sum::<u64>()
+        + partitions
+            .first()
+            .and_then(|object| object.index.as_ref())
+            .map_or(0, |index| index.bytes)
+}
+
 /// Where staged execution keeps intermediate outputs: a prefix of shared
 /// storage that every pool member can read and write with its own storage
 /// options.
 #[derive(Clone)]
 pub struct ScalesStorage {
-    store: Arc<ObjectStore>,
-    root: Path,
+    pub(super) store: Arc<ObjectStore>,
+    pub(super) root: Path,
     uri: String,
     write_chunk_bytes: usize,
-    read_chunk_bytes: usize,
+    pub(super) read_chunk_bytes: usize,
+    pub(super) shuffle: ShuffleConfig,
+    pub(super) fetches: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for ScalesStorage {
@@ -206,7 +249,19 @@ impl ScalesStorage {
             uri: uri.to_string(),
             write_chunk_bytes: WRITE_CHUNK_BYTES,
             read_chunk_bytes: READ_CHUNK_BYTES,
+            shuffle: ShuffleConfig::default(),
+            fetches: Arc::new(tokio::sync::Semaphore::new(
+                ShuffleConfig::default().max_fetches,
+            )),
         })
+    }
+
+    /// Set node-owned shuffle limits before sharing this store with readers.
+    pub fn with_shuffle_config(mut self, config: ShuffleConfig) -> Result<Self, QueryError> {
+        config.validate()?;
+        self.fetches = Arc::new(tokio::sync::Semaphore::new(config.max_fetches));
+        self.shuffle = config;
+        Ok(self)
     }
 
     /// Write and read in chunks of these sizes instead of the defaults.
@@ -231,7 +286,7 @@ impl ScalesStorage {
             .join(format!("p{partition}.arrow"))
     }
 
-    fn attempt_prefix(&self, attempt: &AttemptId) -> Path {
+    pub(super) fn attempt_prefix(&self, attempt: &AttemptId) -> Path {
         self.query_prefix(&attempt.query)
             .join(format!("s{}", attempt.stage))
             .join(format!("t{}", attempt.task))
@@ -272,6 +327,7 @@ impl ScalesStorage {
             bytes: 0,
             rows: 0,
             batches: 0,
+            index: None,
         };
         while let Some(batch) = stream.next().await {
             let batch = batch?;
@@ -310,6 +366,15 @@ impl ScalesStorage {
         object: &PartitionObject,
         schema: SchemaRef,
     ) -> SendableRecordBatchStream {
+        if object.index.is_some() {
+            // Low-level callers without a TaskContext own their memory policy.
+            // Query execution always uses read_partition_with_memory below.
+            return self.read_indexed(
+                object.clone(),
+                schema,
+                Arc::new(UnboundedMemoryPool::default()),
+            );
+        }
         let store = Arc::clone(&self.store);
         let path = Path::from(object.path.as_str());
         let size = object.bytes as usize;
@@ -354,6 +419,20 @@ impl ScalesStorage {
         })
         .try_flatten();
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+
+    /// Read indexed output with the caller's shared per-query/node budget.
+    pub fn read_partition_with_memory(
+        &self,
+        object: &PartitionObject,
+        schema: SchemaRef,
+        memory: Arc<dyn MemoryPool>,
+    ) -> SendableRecordBatchStream {
+        if object.index.is_some() {
+            self.read_indexed(object.clone(), schema, memory)
+        } else {
+            self.read_partition(object, schema)
+        }
     }
 
     /// Commit a generation of a stage's manifest. Returns false when that
@@ -573,7 +652,7 @@ where
 /// chunk alive. Each buffer in an allocation of more than twice the batch's
 /// bytes is copied; buffers the decoder decompressed have allocations of
 /// their own and stay as they are.
-fn own_buffers(batch: RecordBatch) -> Result<RecordBatch, ArrowError> {
+pub(super) fn own_buffers(batch: RecordBatch) -> Result<RecordBatch, ArrowError> {
     let data: Vec<ArrayData> = batch.columns().iter().map(|c| c.to_data()).collect();
     let limit = data.iter().map(data_bytes).sum::<usize>().saturating_mul(2);
     if !data.iter().any(|data| borrows(data, limit)) {
@@ -642,7 +721,11 @@ fn owned(data: ArrayData, limit: usize) -> Result<ArrayData, ArrowError> {
 /// A failed read of an intermediate object. When the object is missing or
 /// damaged, the task that wrote it must run again; otherwise the reading
 /// task may. The code survives the trip from a worker to the coordinator.
-fn read_failure(path: &Path, missing: bool, error: impl fmt::Display) -> DataFusionError {
+pub(super) fn read_failure(
+    path: &Path,
+    missing: bool,
+    error: impl fmt::Display,
+) -> DataFusionError {
     let code = if missing {
         ErrorCode::IntermediateMissing
     } else {
@@ -655,7 +738,7 @@ fn read_failure(path: &Path, missing: bool, error: impl fmt::Display) -> DataFus
 }
 
 /// A failed write of an intermediate object: the writing task may run again.
-fn write_failure(path: &Path, error: impl fmt::Display) -> DataFusionError {
+pub(super) fn write_failure(path: &Path, error: impl fmt::Display) -> DataFusionError {
     wire_error(QueryError::new(
         ErrorCode::IntermediateUnavailable,
         format!("cannot write intermediate object {path}: {error}"),
@@ -934,6 +1017,7 @@ mod tests {
                     bytes: 3,
                     rows: 2,
                     batches: 1,
+                    index: None,
                 }],
             }],
         };

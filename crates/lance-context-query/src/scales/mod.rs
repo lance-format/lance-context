@@ -17,6 +17,7 @@
 mod coordinator;
 mod exec;
 mod faults;
+mod indexed;
 mod storage;
 
 pub use coordinator::{
@@ -29,6 +30,7 @@ pub use exec::{
     TaskVariantsExec, OBJECT_READ_ATTEMPTS,
 };
 pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
+pub use indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
 pub use storage::{
     AttemptId, CommittedTask, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
     Sweep, READ_CHUNK_BYTES, WRITE_CHUNK_BYTES,

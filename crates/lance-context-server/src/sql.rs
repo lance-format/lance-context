@@ -393,6 +393,20 @@ pub struct SqlArgs {
         default_value = "lz4"
     )]
     pub sql_scales_compression: String,
+    /// Data plus index bytes one staged task attempt may publish.
+    #[arg(
+        long = "sql-scales-task-output-limit-bytes",
+        env = "SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES",
+        default_value_t = 64 * 1024 * 1024 * 1024_u64
+    )]
+    pub sql_scales_task_output_limit_bytes: u64,
+    /// Concurrent intermediate-store reads across this node's staged queries.
+    #[arg(
+        long = "sql-scales-max-fetches",
+        env = "SQL_SCALES_MAX_FETCHES",
+        default_value_t = 8
+    )]
+    pub sql_scales_max_fetches: usize,
     /// Attempts a staged task gets before its query fails (1: no retries).
     #[arg(
         long = "sql-scales-task-attempts",
@@ -757,6 +771,8 @@ fn pool_setup(args: &SqlArgs, node_id: &str) -> Result<Option<PoolSetup>, String
                 .map_err(|error| format!("SQL_SCALES_COMPRESSION: {}", error.message))?;
             scales.task_attempts = args.sql_scales_task_attempts;
             scales.max_running_tasks = args.sql_scales_max_running_tasks;
+            scales.shuffle.max_task_output_bytes = args.sql_scales_task_output_limit_bytes;
+            scales.shuffle.max_fetches = args.sql_scales_max_fetches;
             scales.retention = Duration::from_secs(args.sql_scales_retention_seconds);
             #[cfg(feature = "sql-fault-injection")]
             if let Some(spec) = &args.sql_scales_faults {
@@ -1183,6 +1199,28 @@ mod tests {
                     "0",
                 ],
                 "at least one attempt",
+            ),
+            (
+                vec![
+                    "--sql-pool",
+                    one,
+                    "--sql-scales-storage",
+                    "/tmp/intermediate",
+                    "--sql-scales-task-output-limit-bytes",
+                    "15",
+                ],
+                "between 16 bytes and 5 TiB",
+            ),
+            (
+                vec![
+                    "--sql-pool",
+                    one,
+                    "--sql-scales-storage",
+                    "/tmp/intermediate",
+                    "--sql-scales-max-fetches",
+                    "0",
+                ],
+                "between 1 and 1024",
             ),
             (
                 vec![

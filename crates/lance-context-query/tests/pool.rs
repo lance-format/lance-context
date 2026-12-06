@@ -14,7 +14,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -26,13 +26,14 @@ use lance::dataset::NewColumnTransform;
 use lance::Dataset;
 use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, QueryEngine, QueryRequest, VersionPin};
-use lance_context_query::error::{ErrorCode, SourceError};
+use lance_context_query::error::{ErrorCode, QueryError, SourceError};
 use lance_context_query::history::{EventKind, HistoryConfig, Outcome};
 use lance_context_query::pool::{
     MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
 };
 use lance_context_query::scales::{
-    FaultInjector, FaultRates, ScalesConfig, SeededFaults, LATE_WRITE_GRACE,
+    AttemptId, FaultInjector, FaultRates, PartitionObject, ScalesConfig, SeededFaults,
+    StageManifest, LATE_WRITE_GRACE,
 };
 use lance_context_query::service::{
     new_instance_id, Backend, ExecutionMode, NodeState, PoolSetup, QueryId, QueryInfo,
@@ -2335,12 +2336,22 @@ fn faulty_scales_config(dir: &std::path::Path, faults: &Arc<SeededFaults>) -> Sc
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_intermediate_outputs_are_recomputed() {
+    assert_lost_outputs_recomputed(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_intermediate_indexes_are_recomputed() {
+    assert_lost_outputs_recomputed(true).await;
+}
+
+async fn assert_lost_outputs_recomputed(indexes: bool) {
     let intermediate = tempfile::tempdir().unwrap();
     // Once committed, every task of every stage loses an output.
     let faults = Arc::new(SeededFaults::new(
         1,
         FaultRates {
-            lose: 1.0,
+            lose: if indexes { 0.0 } else { 1.0 },
+            lose_index: if indexes { 1.0 } else { 0.0 },
             ..FaultRates::default()
         },
         1,
@@ -2377,8 +2388,9 @@ async fn lost_intermediate_outputs_are_recomputed() {
         info.stats
     );
 
-    // A volatile filter makes the scan stage not reproducible: consumer
-    // tasks that read its old outputs run again too.
+    // Losing the shared object makes every partition unreadable, including
+    // with a volatile source. No consumer completes before this repair.
+    // The selective-partition case below checks completed consumers separately.
     let sql = "SELECT k, count(*), max(id) FROM t WHERE random() < 2 GROUP BY k";
     let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
         .await
@@ -2388,10 +2400,17 @@ async fn lost_intermediate_outputs_are_recomputed() {
         common::row_multiset(&reference(sql).await)
     );
     assert_ran_staged(&info);
-    assert!(
-        info.stats.recomputed_tasks > planned_tasks(&info),
+    eprintln!(
+        "volatile recovery, indexes={indexes}: stats={:?}, planned_tasks={}, faults={:?}",
+        info.stats,
+        planned_tasks(&info),
+        faults.injected()
+    );
+    assert_eq!(
+        info.stats.recomputed_tasks,
+        planned_tasks(&info),
         "{:?}",
-        info.execution.distribution
+        info.stats
     );
     println!(
         "volatile: {} planned tasks, {} recomputed",
@@ -2401,6 +2420,130 @@ async fn lost_intermediate_outputs_are_recomputed() {
     assert!(faults.injected().lost > 0, "{:?}", faults.injected());
     wait_until_removed(intermediate.path()).await;
     pool.wait_until_idle().await;
+}
+
+#[derive(Debug, Default)]
+struct SelectiveLossState {
+    producer: Option<(usize, usize, String)>,
+    failed: bool,
+    writes: Vec<AttemptId>,
+}
+
+/// A single unreadable frame can affect one logical partition while the
+/// others are valid. Simulate that read error without removing their shared
+/// object, so other consumers can finish before the producer is recomputed.
+#[derive(Debug, Default)]
+struct SelectivePartitionLoss(Mutex<SelectiveLossState>);
+
+impl FaultInjector for SelectivePartitionLoss {
+    fn lost_after_commit(&self, manifest: &StageManifest) -> Vec<String> {
+        let mut state = self.0.lock().unwrap();
+        if state.producer.is_none() {
+            let task = &manifest.tasks[0];
+            let object = &task.partitions[0];
+            assert!(object.index.is_some());
+            state.producer = Some((manifest.stage, task.task, object.path.clone()));
+        }
+        Vec::new()
+    }
+
+    fn before_read(&self, object: &PartitionObject) -> Option<QueryError> {
+        let mut state = self.0.lock().unwrap();
+        if !state.failed
+            && object
+                .index
+                .as_ref()
+                .is_some_and(|index| index.partition == 0)
+            && state
+                .producer
+                .as_ref()
+                .is_some_and(|(_, _, path)| path == &object.path)
+        {
+            state.failed = true;
+            Some(QueryError::new(
+                ErrorCode::IntermediateMissing,
+                format!("injected unreadable partition 0 in {}", object.path),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn after_write(&self, attempt: &AttemptId) -> Option<QueryError> {
+        self.0.lock().unwrap().writes.push(attempt.clone());
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_intermediate_partition_invalidates_completed_volatile_consumers() {
+    for volatile in [false, true] {
+        let intermediate = tempfile::tempdir().unwrap();
+        let faults = Arc::new(SelectivePartitionLoss::default());
+        let mut config = scales_config(intermediate.path());
+        config.faults = Some(Arc::clone(&faults) as Arc<dyn FaultInjector>);
+        let pool = Pool::start(PoolOptions {
+            scales: Some(config),
+            ..Default::default()
+        })
+        .await;
+        let sql = if volatile {
+            "SELECT k, count(*), max(id) FROM t WHERE random() < 2 GROUP BY k"
+        } else {
+            "SELECT k, count(*), max(id) FROM t GROUP BY k"
+        };
+        let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+            .await
+            .unwrap();
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&reference(sql).await)
+        );
+        assert_ran_staged(&info);
+        let (producer, writes) = {
+            let state = faults.0.lock().unwrap();
+            assert!(state.failed, "the selective read fault must actually fire");
+            (state.producer.clone().unwrap(), state.writes.clone())
+        };
+        let repaired = writes
+            .iter()
+            .position(|attempt| {
+                attempt.stage == producer.0 && attempt.task == producer.1 && attempt.attempt > 0
+            })
+            .expect("the damaged producer was recomputed");
+        let completed: Vec<_> = writes[..repaired]
+            .iter()
+            .filter(|attempt| attempt.stage != producer.0)
+            .collect();
+        assert!(
+            !completed.is_empty(),
+            "another consumer must finish before repair: {writes:?}"
+        );
+        for old in completed {
+            let reran = writes[repaired + 1..].iter().any(|attempt| {
+                attempt.stage == old.stage
+                    && attempt.task == old.task
+                    && attempt.attempt > old.attempt
+            });
+            assert_eq!(
+                reran, volatile,
+                "consumer {} of stage {}, volatile={volatile}: {writes:?}",
+                old.task, old.stage
+            );
+        }
+        assert_eq!(
+            info.stats.recomputed_tasks,
+            if volatile { 2 } else { 1 },
+            "{:?}",
+            info.stats
+        );
+        eprintln!(
+            "selective partition loss, volatile={volatile}: {:?}; writes={writes:?}",
+            info.stats
+        );
+        wait_until_removed(intermediate.path()).await;
+        pool.wait_until_idle().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
