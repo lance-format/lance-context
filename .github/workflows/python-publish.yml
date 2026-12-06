@@ -11,6 +11,7 @@ on:
       - Cargo.lock
       - python/Cargo.lock
       - python/pyproject.toml
+      - vendor/datafusion-execution/**
       - vendor/lance-io/**
       - vendor/lance-core/**
       - vendor/lance/**
@@ -127,11 +128,12 @@ jobs:
                                "vendor/lance/src/dataset/mem_wal/write.rs",
                                "vendor/lance/src/dataset/mem_wal/memtable/flush.rs",
                                "vendor/lance-encoding/src/decoder.rs",
-                               "vendor/lance-io/src/scheduler.rs"]:
+                               "vendor/lance-io/src/scheduler.rs",
+                               "vendor/datafusion-execution/src/disk_manager.rs"]:
                   patched = source.extractfile(f"{root}/{backport}")
                   if patched is None or patched.read() != Path(backport).read_bytes():
                       raise SystemExit(f"Source distribution must preserve {backport}")
-          print("Source distribution preserves the workspace lockfile and Lance backports")
+          print("Source distribution preserves the workspace lockfile and compatibility patches")
           PY
 
       - name: Verify wheel tag

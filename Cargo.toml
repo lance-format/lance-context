@@ -15,7 +15,7 @@ members = [
     "python",
 ]
 resolver = "2"
-exclude = ["vendor/raft-engine", "vendor/lance-io", "vendor/lance-core", "vendor/lance", "vendor/lance-encoding", "vendor/lance-datafusion", "vendor/lance-file", "vendor/lance-index", "vendor/lance-index-core"]
+exclude = ["vendor/datafusion-execution", "vendor/raft-engine", "vendor/lance-io", "vendor/lance-core", "vendor/lance", "vendor/lance-encoding", "vendor/lance-datafusion", "vendor/lance-file", "vendor/lance-index", "vendor/lance-index-core"]
 
 [workspace.package]
 edition = "2021"
@@ -26,6 +26,8 @@ license = "Apache-2.0"
 
 # Lance 14 task ownership and storage error compatibility; see vendor/lance-io/BACKPORT.md.
 [patch.crates-io]
+# DataFusion 54.1 spill accounting recovery; see vendor/datafusion-execution/BACKPORT.md.
+datafusion-execution = { path = "vendor/datafusion-execution" }
 # DFD 3 receive admission, abandoned receiver cleanup and configurable client caps.
 # Preserves DataFusion 54 / Arrow 58; provenance and scope are in this pin's BACKPORT.md.
 datafusion-distributed = { git = "https://github.com/jja725/datafusion-distributed", rev = "95b2e41f11b8223501064c79483d4701310be911" }
