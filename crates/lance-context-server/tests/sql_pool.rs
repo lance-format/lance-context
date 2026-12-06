@@ -557,18 +557,19 @@ async fn two_processes_share_distributed_queries() {
     let start = Instant::now();
     loop {
         let mut running = 0;
+        let mut reservations = 0;
         for node in &nodes {
-            running += pool_status(&client, node).await["worker"]["running_tasks"]
-                .as_u64()
-                .unwrap();
+            let worker = pool_status(&client, node).await;
+            running += worker["worker"]["running_tasks"].as_u64().unwrap();
+            reservations += worker["worker"]["reservations"].as_u64().unwrap();
         }
         let outputs = std::fs::read_dir(&intermediate).unwrap().count();
-        if running == 0 && outputs == 0 {
+        if running == 0 && reservations == 0 && outputs == 0 {
             break;
         }
         assert!(
             start.elapsed() < Duration::from_secs(15),
-            "after restart: {running} running tasks, {outputs} intermediate query directories"
+            "after restart: {running} running tasks, {reservations} reservations, {outputs} intermediate query directories"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -653,7 +654,12 @@ async fn worker_memory_limits_are_enforced_across_processes() {
             let a = pool_status(&client, &nodes[0]).await;
             let b = pool_status(&client, &nodes[1]).await;
             let empty = std::fs::read_dir(&intermediate).unwrap().next().is_none();
-            if a["worker"]["running_tasks"] == 0 && b["worker"]["running_tasks"] == 0 && empty {
+            if a["worker"]["running_tasks"] == 0
+                && b["worker"]["running_tasks"] == 0
+                && a["worker"]["reservations"] == 0
+                && b["worker"]["reservations"] == 0
+                && empty
+            {
                 break;
             }
             assert!(
@@ -662,6 +668,81 @@ async fn worker_memory_limits_are_enforced_across_processes() {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+}
+
+/// A pipeline that cannot fit must fail before either process registers
+/// partial work, even when both processes coordinate queries concurrently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streaming_pipeline_capacity_is_reserved_across_processes() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(dir.path().join("intermediate")).unwrap();
+    let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let pool = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            format!("node-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let mut nodes: Vec<Node> = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            Node::spawn_with(
+                &format!("node-{i}"),
+                &data_dir,
+                *http,
+                *worker,
+                &pool,
+                &[("SQL_WORKER_MAX_TASKS", "1")],
+            )
+        })
+        .collect();
+    for node in &mut nodes {
+        node.wait_healthy(&client).await;
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    create_store(&client, &nodes[0]).await;
+    let sql = QUERIES[2];
+    let (_, expected) = run(&client, &nodes[0], sql, "single").await;
+    let submit = |node: &Node| {
+        send(client.post(node.url("/api/v1/sql")).json(&json!({
+            "sql": sql, "execution": "streaming",
+        })))
+    };
+    let (a, b) = tokio::join!(submit(&nodes[0]), submit(&nodes[1]));
+    for (index, (status, submitted)) in [a, b].into_iter().enumerate() {
+        assert_eq!(status, 202, "{submitted}");
+        assert_eq!(submitted["execution"]["mode"], "streaming");
+        let (status, result) =
+            send(client.get(nodes[index].url(submitted["results_url"].as_str().unwrap()))).await;
+        assert_eq!(status, 503, "{result}");
+        assert_eq!(result["error"]["code"], "resources_exhausted", "{result}");
+        assert!(result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pipeline"));
+        let (status, state) =
+            send(client.get(nodes[1 - index].url(submitted["status_url"].as_str().unwrap()))).await;
+        assert_eq!(status, 200, "{state}");
+        assert_eq!(state["state"], "failed", "{state}");
+    }
+    for node in &nodes {
+        let state = pool_status(&client, node).await;
+        assert_eq!(state["worker"]["tasks_admitted"], 0, "{state}");
+        assert_eq!(state["worker"]["running_tasks"], 0, "{state}");
+        assert_eq!(state["worker"]["reserved_tasks"], 0, "{state}");
+        assert_eq!(state["worker"]["reservations"], 0, "{state}");
+        let (_, actual) = run(&client, node, sql, "single").await;
+        assert_eq!(actual["rows"], expected["rows"]);
     }
 }
 

@@ -9,16 +9,16 @@
 //! process. A plan whose every stage fits one task runs as one task on the
 //! owner, and the decision reports that.
 //!
-//! The backend places tasks itself and records where each one ran: a stage
-//! of one task runs on the owner (as DFD's default routing does), larger
-//! stages go round-robin over the ready members, starting one member further
-//! for every stage. Once a query completes, its tasks' metrics give the bytes
+//! The backend reserves the whole static graph before registering any task.
+//! Placement rotates across ready members within their task capacities;
+//! a stage of one task prefers the owner when it has capacity. Once a query
+//! completes, its tasks' metrics give the bytes
 //! each stage's consumers read over the network and the rows each task
 //! produced.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -30,13 +30,14 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
-    rewrite_distributed_plan_with_metrics, CompressionType, DistributedExec, DistributedExt,
-    DistributedMetricsFormat, NetworkBoundaryExt, RouteTasksEvent, RouteTasksEventResponse,
+    rewrite_distributed_plan_with_metrics, CompressionType, DistributedConfig, DistributedExec,
+    DistributedExt, DistributedMetricsFormat, NetworkBoundaryExt, RouteTasksEvent,
     RouteTasksHandler, SessionStateBuilderExt, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
 };
 use url::Url;
 
 use super::handle::{ExecutionCounters, StageStats};
+use super::pipeline::{PipelineAdmission, PipelineRoutes};
 use super::routing::{Backend, DistributionInfo, ExecutionBackend, PlannedExecution, StageInfo};
 use crate::codec::LanceQueryCodec;
 use crate::distributed::{
@@ -156,35 +157,6 @@ impl TaskPlacements {
             stages: Vec::new(),
         }
     }
-}
-
-/// Choose a member for each of a stage's `task_count` tasks and record the
-/// choice. `next` rotates the first member from stage to stage.
-fn place_tasks(
-    pool: &NodePool,
-    next: &AtomicUsize,
-    placements: &TaskPlacements,
-    task_count: usize,
-) -> datafusion::common::Result<RouteTasksEventResponse> {
-    let urls = if task_count == 1 {
-        // The owner reads a single task's output in process.
-        vec![placements.owner.clone()]
-    } else {
-        let workers = pool.ready_workers();
-        if workers.is_empty() {
-            return Err(QueryError::new(
-                ErrorCode::ResourcesExhausted,
-                "no query pool member is ready to execute tasks",
-            )
-            .into_datafusion());
-        }
-        let start = next.fetch_add(1, Ordering::Relaxed);
-        (0..task_count)
-            .map(|task| workers[start.wrapping_add(task) % workers.len()].clone())
-            .collect()
-    };
-    placements.urls().extend(urls.iter().cloned());
-    Ok(RouteTasksEventResponse::new(urls))
 }
 
 /// What the distributed backends share: the pool, this node's worker and
@@ -336,20 +308,46 @@ impl ExecutionBackend for StreamingBackend {
     ) -> Result<PlannedExecution, QueryError> {
         let ready_workers = self.context.pool.ready_workers().len();
         let placements = Arc::new(TaskPlacements::new(self.context.self_url.clone()));
+        let routes = Arc::new(PipelineRoutes::default());
         let route = {
-            let pool = Arc::clone(&self.context.pool);
-            let next = Arc::clone(&self.next_worker);
+            let routes = Arc::clone(&routes);
             let placements = Arc::clone(&placements);
             move |event: RouteTasksEvent<'_>| {
-                Some(place_tasks(&pool, &next, &placements, event.task_count))
+                let result = routes.route(event.task_count);
+                if let Ok(placement) = &result {
+                    placements.urls().extend(placement.urls.iter().cloned());
+                }
+                Some(result)
             }
         };
         let state = self.context.state(prepared, query_id, route)?;
+        let state = SessionStateBuilder::new_from_existing(state)
+            .with_distributed_channel_resolver(routes.channels(&self.context.pool.channels()))
+            .build();
+        if DistributedConfig::from_config_options(state.config().options())?.dynamic_task_count {
+            return Err(QueryError::new(
+                ErrorCode::UnsupportedMode,
+                "streaming pipeline reservations require static stage task counts",
+            ));
+        }
         let plan = self.context.distribute(prepared, &state).await?;
         let distribution = describe(&plan, ready_workers);
+        let admission = if distribution.distributed {
+            Some(Arc::new(PipelineAdmission::new(
+                &plan,
+                Arc::clone(&self.context.pool),
+                self.context.self_url.clone(),
+                query_id,
+                routes,
+                Arc::clone(&self.next_worker),
+            )?))
+        } else {
+            None
+        };
         Ok(
             PlannedExecution::new(plan, state.task_ctx(), Some(distribution))
-                .with_placements(placements),
+                .with_placements(placements)
+                .with_pipeline_admission(admission),
         )
     }
 }

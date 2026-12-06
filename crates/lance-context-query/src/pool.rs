@@ -41,6 +41,9 @@ use crate::worker_protocol::{
     instance_header, pin_worker_url, split_worker_url, WorkerHeartbeat, INSTANCE_HEADER,
     PROTOCOL_HEADER,
 };
+use crate::worker_reservations::{
+    reservation_call, ReservationReply, ReservationRequest, RESERVATION_HEADER,
+};
 
 /// Nodes only exchange tasks with this protocol. Bump the wire revision for
 /// incompatible transport changes, and keep the codec/dependency revisions
@@ -49,7 +52,7 @@ use crate::worker_protocol::{
 pub const PROTOCOL_VERSION: &str = concat!(
     "lance-context-query/",
     env!("CARGO_PKG_VERSION"),
-    " worker/2 codec/1 datafusion-distributed/3.0.0",
+    " worker/3 codec/1 datafusion-distributed/3.0.0",
     " datafusion/54.1.0 arrow/58.3.0 lance/14.0.3"
 );
 
@@ -355,6 +358,15 @@ impl NodePool {
     /// the compatible process whose heartbeat is still fresh, even if the
     /// probe loop stops making progress.
     pub fn ready_workers(&self) -> Vec<Url> {
+        self.ready_worker_capacity()
+            .into_iter()
+            .map(|(url, _, _)| url)
+            .collect()
+    }
+
+    /// Capacity snapshots are placement hints. Only the worker's reservation
+    /// response grants capacity; another coordinator may race this observation.
+    pub(crate) fn ready_worker_capacity(&self) -> Vec<(Url, usize, usize)> {
         let probes = self.probes();
         let now = Instant::now();
         let max_age = self.heartbeat_lifetime();
@@ -365,9 +377,11 @@ impl NodePool {
                 if probe.state_at(now, max_age) != MemberState::Ready {
                     return None;
                 }
-                Some(pin_worker_url(
-                    member.worker_url.clone(),
-                    probe.heartbeat?.instance_id,
+                let heartbeat = probe.heartbeat?;
+                Some((
+                    pin_worker_url(member.worker_url.clone(), heartbeat.instance_id),
+                    heartbeat.task_slots,
+                    heartbeat.available_slots,
                 ))
             })
             .collect()
@@ -572,7 +586,10 @@ impl WorkerResolver for PoolResolver {
 #[derive(Clone)]
 pub struct PoolChannels {
     inner: Arc<ChannelsInner>,
+    reservations: Option<ReservationTokens>,
 }
+
+pub(crate) type ReservationTokens = Arc<Mutex<HashMap<Url, http::HeaderValue>>>;
 
 struct ChannelsInner {
     allowed: std::collections::HashSet<Url>,
@@ -610,12 +627,70 @@ impl PoolChannels {
                 keepalive_timeout: config.keepalive_timeout,
                 channels: Mutex::new(HashMap::new()),
             }),
+            reservations: None,
         })
     }
 
     /// The `authorization` value calls carry, when the pool has a secret.
     pub(crate) fn authorization(&self) -> Option<&http::HeaderValue> {
         self.inner.authorization.as_ref()
+    }
+
+    pub(crate) fn with_reservations(&self, tokens: ReservationTokens) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            reservations: Some(tokens),
+        }
+    }
+
+    pub(crate) async fn reservation(
+        &self,
+        url: &Url,
+        request: ReservationRequest,
+    ) -> Result<ReservationReply, QueryError> {
+        let transport = self.transport(url, None).map_err(QueryError::from)?;
+        let result = tokio::time::timeout(
+            self.inner.connect_timeout.max(Duration::from_secs(2)),
+            reservation_call(transport, request),
+        )
+        .await
+        .map_err(|_| {
+            QueryError::new(
+                ErrorCode::ExecutionFailed,
+                "worker capacity reservation timed out",
+            )
+        })?;
+        result.map_err(|status| {
+            QueryError::new(
+                if status.code() == tonic::Code::ResourceExhausted {
+                    ErrorCode::ResourcesExhausted
+                } else {
+                    ErrorCode::ExecutionFailed
+                },
+                format!("worker capacity reservation failed: {}", status.message()),
+            )
+        })
+    }
+
+    fn transport(
+        &self,
+        url: &Url,
+        reservation: Option<http::HeaderValue>,
+    ) -> Result<WorkerTransport, DataFusionError> {
+        let channel = self.channel(url)?;
+        let (_, instance) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
+        let instance = instance.ok_or_else(|| {
+            QueryError::invalid_request("task worker URL does not pin a process instance")
+                .into_datafusion()
+        })?;
+        Ok(WorkerTransport {
+            inner: channel,
+            authorization: self.inner.authorization.clone(),
+            protocol: self.inner.protocol.clone(),
+            instance: Some(instance_header(instance)),
+            reservation,
+            response_headers: None,
+        })
     }
 
     fn channel(&self, url: &Url) -> Result<Channel, DataFusionError> {
@@ -665,6 +740,7 @@ impl PoolChannels {
             authorization: self.inner.authorization.clone(),
             protocol: self.inner.protocol.clone(),
             instance: None,
+            reservation: None,
             response_headers: Some(Arc::clone(&response_headers)),
         }));
         let version = client
@@ -686,20 +762,26 @@ impl ChannelResolver for PoolChannels {
         &self,
         url: &Url,
     ) -> Result<Box<dyn WorkerChannel>, DataFusionError> {
-        let channel = self.channel(url)?;
-        let (_, instance) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
-        let instance = instance.ok_or_else(|| {
-            QueryError::invalid_request("task worker URL does not pin a process instance")
-                .into_datafusion()
-        })?;
+        let reservation = self
+            .reservations
+            .as_ref()
+            .map(|tokens| {
+                tokens
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(url)
+                    .cloned()
+                    .ok_or_else(|| {
+                        QueryError::new(
+                            ErrorCode::ResourcesExhausted,
+                            "no live pipeline reservation for the selected worker",
+                        )
+                        .into_datafusion()
+                    })
+            })
+            .transpose()?;
         Ok(create_worker_client(BoxCloneSyncChannel::new(
-            WorkerTransport {
-                inner: channel,
-                authorization: self.inner.authorization.clone(),
-                protocol: self.inner.protocol.clone(),
-                instance: Some(instance_header(instance)),
-                response_headers: None,
-            },
+            self.transport(url, reservation)?,
         )))
     }
 }
@@ -709,11 +791,12 @@ type ProbeResponse = Arc<Mutex<Option<http::HeaderMap>>>;
 /// Adds the pool secret, wire version and the process selected by the plan.
 /// Reconnecting a cached transport never changes that process identity.
 #[derive(Clone)]
-struct WorkerTransport {
+pub(crate) struct WorkerTransport {
     inner: Channel,
     authorization: Option<http::HeaderValue>,
     protocol: http::HeaderValue,
     instance: Option<http::HeaderValue>,
+    reservation: Option<http::HeaderValue>,
     response_headers: Option<ProbeResponse>,
 }
 
@@ -740,6 +823,12 @@ impl Service<http::Request<tonic::body::Body>> for WorkerTransport {
             request
                 .headers_mut()
                 .insert(INSTANCE_HEADER, instance.clone());
+        }
+        request.headers_mut().remove(RESERVATION_HEADER);
+        if let Some(reservation) = &self.reservation {
+            request
+                .headers_mut()
+                .insert(RESERVATION_HEADER, reservation.clone());
         }
         let response = self.inner.call(request);
         let response_headers = self.response_headers.clone();
