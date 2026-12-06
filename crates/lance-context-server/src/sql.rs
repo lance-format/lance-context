@@ -32,6 +32,7 @@ use lance_context_core::StoreRegistry;
 use lance_context_query::catalog::{DirectoryEntry, DirectoryResult, TableDirectory};
 use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::error::{ErrorCode, QueryError};
+use lance_context_query::history::HistoryConfig;
 use lance_context_query::pool::{NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION};
 use lance_context_query::resources::{
     default_memory_limit, default_native_memory_limit, runtime_env, ResourceConfig,
@@ -229,6 +230,33 @@ pub struct SqlArgs {
         default_value_t = 64 * 1024 * 1024
     )]
     pub sql_json_max_bytes: usize,
+    /// Persistent directory for bounded SQL diagnostics; unset disables history.
+    #[arg(long = "sql-history-dir", env = "SQL_HISTORY_DIR")]
+    pub sql_history_dir: Option<std::path::PathBuf>,
+    #[arg(
+        long = "sql-history-retention-seconds",
+        env = "SQL_HISTORY_RETENTION_SECONDS",
+        default_value_t = 86400
+    )]
+    pub sql_history_retention_seconds: u64,
+    #[arg(
+        long = "sql-history-max-records",
+        env = "SQL_HISTORY_MAX_RECORDS",
+        default_value_t = 10000
+    )]
+    pub sql_history_max_records: usize,
+    #[arg(long = "sql-history-max-bytes", env = "SQL_HISTORY_MAX_BYTES", default_value_t = 512 * 1024 * 1024)]
+    pub sql_history_max_bytes: u64,
+    #[arg(long = "sql-history-record-bytes", env = "SQL_HISTORY_RECORD_BYTES", default_value_t = 256 * 1024)]
+    pub sql_history_record_bytes: usize,
+    /// Include bounded physical expressions/source names in history. May
+    /// retain SQL literals and dataset URIs; disabled by default.
+    #[arg(
+        long = "sql-history-plan-details",
+        env = "SQL_HISTORY_PLAN_DETAILS",
+        default_value_t = false
+    )]
+    pub sql_history_plan_details: bool,
     /// Tables one query may bind.
     #[arg(
         long = "sql-max-tables-per-query",
@@ -614,6 +642,15 @@ pub fn start(
     config.result_idle_timeout = Duration::from_millis(args.sql_result_idle_timeout_ms);
     config.json_max_rows = args.sql_json_max_rows;
     config.json_max_bytes = args.sql_json_max_bytes;
+    config.history = args.sql_history_dir.as_ref().map(|directory| {
+        let mut history = HistoryConfig::new(directory);
+        history.retention = Duration::from_secs(args.sql_history_retention_seconds);
+        history.max_records = args.sql_history_max_records;
+        history.max_bytes = args.sql_history_max_bytes;
+        history.max_record_bytes = args.sql_history_record_bytes;
+        history.capture_plan_details = args.sql_history_plan_details;
+        history
+    });
     config.routing.single_max_estimated_seconds = args.sql_single_max_estimated_seconds;
     config.routing.streaming_max_estimated_seconds = args.sql_streaming_max_estimated_seconds;
     config.routing.auto_scales = args.sql_auto_scales;
@@ -893,8 +930,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sql_is_off_by_default_and_existing_routes_are_unchanged() {
-        let (state, _dir) = test_state().await;
+        let (state, dir) = test_state().await;
         assert!(start(&args(&[]), &state, None).unwrap().is_none());
+        let unused = dir.path().join("disabled-history");
+        assert!(start(
+            &args(&["--sql-history-dir", unused.to_str().unwrap()]),
+            &state,
+            None
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            !unused.exists(),
+            "disabled SQL must not open a history writer"
+        );
         let app = mount(routes::router().with_state(state.clone()), None);
         let (status, _) = call(
             &app,
@@ -906,6 +955,51 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = call(&app, "GET", "/api/v1/health", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_history_settings_persist_diagnostics_through_the_server_adapter() {
+        let (state, dir) = test_state().await;
+        let history_dir = dir.path().join("history");
+        let settings = args(&[
+            "--sql-enabled",
+            "--sql-threads",
+            "2",
+            "--sql-node-id",
+            "history-server",
+            "--sql-history-dir",
+            history_dir.to_str().unwrap(),
+            "--sql-history-max-records",
+            "3",
+            "--sql-history-record-bytes",
+            "4096",
+            "--sql-history-max-bytes",
+            "65536",
+        ]);
+        let service = start(&settings, &state, None).unwrap().unwrap();
+        let app = mount(routes::router().with_state(state.clone()), Some(&service));
+        let (status, result) = query(&app, "SELECT 7 AS private_alias").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let (status, page) = call(&app, "GET", "/api/v1/sql/history", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["records"].as_array().unwrap().len(), 1);
+        let id = page["records"][0]["query_id"].as_str().unwrap();
+        let (status, history) =
+            call(&app, "GET", &format!("/api/v1/queries/{id}/history"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(history["summary"]["outcome"], "succeeded");
+        assert_eq!(history["summary"]["delivery"], "delivered");
+        assert!(!history.to_string().contains("private_alias"));
+        assert!(history_dir
+            .join(format!("node-history-server/{id}.json"))
+            .is_file());
+        let (status, _) = call(&app, "GET", "/api/v1/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        // A second process identity cannot take over the same node directory.
+        assert!(start(&settings, &state, None)
+            .unwrap_err()
+            .contains("history"));
+        service.drain(Duration::from_secs(2)).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1025,6 +1119,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("SQL_NODE_ID"), "{error}");
+        let history_dir = tempfile::tempdir().unwrap();
+        for (setting, value) in [
+            ("--sql-history-max-records", "0"),
+            ("--sql-history-record-bytes", "1"),
+            ("--sql-history-retention-seconds", "0"),
+        ] {
+            let error = start(
+                &args(&[
+                    "--sql-enabled",
+                    "--sql-history-dir",
+                    history_dir.path().to_str().unwrap(),
+                    setting,
+                    value,
+                ]),
+                &state,
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("history"), "{setting}: {error}");
+        }
     }
 
     /// A port nothing listens on right now.

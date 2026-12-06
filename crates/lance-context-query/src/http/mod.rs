@@ -74,8 +74,11 @@ where
         .route("/api/v1/sql", post(submit))
         .route("/api/v1/sql/pool", get(pool))
         .route("/api/v1/sql/ready", get(ready))
+        .route("/api/v1/sql/history", get(history_list))
         .route("/api/v1/queries/{id}", get(status).delete(cancel))
         .route("/api/v1/queries/{id}/results", get(results))
+        .route("/api/v1/queries/{id}/history", get(history_detail))
+        .route("/api/v1/queries/{id}/stages", get(history_stages))
         .with_state(Api { service, forwarder })
 }
 
@@ -134,7 +137,12 @@ impl Forwarder {
             )
         })?;
         let mut forwarded = Response::builder().status(response.status().as_u16());
-        for name in [header::CONTENT_TYPE, header::LOCATION, header::RETRY_AFTER] {
+        for name in [
+            header::CONTENT_TYPE,
+            header::LOCATION,
+            header::RETRY_AFTER,
+            header::CACHE_CONTROL,
+        ] {
             if let Some(value) = response.headers().get(name.as_str()) {
                 if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
                     forwarded = forwarded.header(name, value);
@@ -248,6 +256,7 @@ pub fn http_status(code: ErrorCode) -> StatusCode {
         | ErrorCode::Overloaded
         | ErrorCode::IntermediateMissing
         | ErrorCode::IntermediateUnavailable
+        | ErrorCode::HistoryUnavailable
         | ErrorCode::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::OwnerUnreachable => StatusCode::BAD_GATEWAY,
         ErrorCode::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
@@ -390,13 +399,23 @@ struct ReadyResponse {
     node_id: String,
     instance: String,
     state: NodeState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<&'static str>,
 }
 
 /// Readiness for load balancers: `200` while the node takes queries, `503`
 /// once it drains (it still serves the queries it has) or has stopped.
 async fn ready(State(Api { service, .. }): State<Api>) -> Response {
     let state = service.state();
+    let history = service.history().ok().map(|history| {
+        if history.check_health().is_ok() {
+            "ready"
+        } else {
+            "unavailable"
+        }
+    });
     let status = match state {
+        NodeState::Ready if history == Some("unavailable") => StatusCode::SERVICE_UNAVAILABLE,
         NodeState::Ready => StatusCode::OK,
         NodeState::Draining | NodeState::Stopped => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -404,8 +423,77 @@ async fn ready(State(Api { service, .. }): State<Api>) -> Response {
         node_id: service.node_id().to_string(),
         instance: service.instance_id().to_string(),
         state,
+        history,
     };
     json_response(status, &body)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryParams {
+    #[serde(default = "history_page_size")]
+    limit: usize,
+    cursor: Option<String>,
+}
+
+fn history_page_size() -> usize {
+    50
+}
+
+fn history_response(body: &impl serde::Serialize) -> Response {
+    let mut response = json_response(StatusCode::OK, body);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn history_list(
+    State(Api { service, .. }): State<Api>,
+    params: Result<Query<HistoryParams>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(params) = params.map_err(|error| QueryError::invalid_request(error.to_string()))?;
+    Ok(history_response(
+        &service.history_page(params.limit, params.cursor).await?,
+    ))
+}
+
+async fn history_detail(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(response) = api
+        .route_to_owner(&id, Method::GET, &uri, &headers, true)
+        .await?
+    {
+        return Ok(response);
+    }
+    Ok(history_response(&api.service.query_history(&id).await?))
+}
+
+async fn history_stages(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(response) = api
+        .route_to_owner(&id, Method::GET, &uri, &headers, true)
+        .await?
+    {
+        return Ok(response);
+    }
+    let record = api.service.query_history(&id).await?;
+    Ok(history_response(&serde_json::json!({
+        "query_id": record.summary.query_id, "revision": record.summary.revision,
+        "initial": record.initial_plan.stages,
+        "final": record.final_plan.as_ref().map(|plan| &plan.stages),
+        "tasks": record.tasks, "stats": record.stats.get("stages"),
+        "truncated": record.truncated || record.initial_plan.truncated
+            || record.final_plan.as_ref().is_some_and(|plan| plan.truncated),
+    })))
 }
 
 fn json_response(status: StatusCode, body: &impl serde::Serialize) -> Response {
@@ -430,6 +518,9 @@ async fn status(
         return Ok(response);
     }
     let info = api.service.status(&id)?;
+    if info.state.is_terminal() {
+        api.service.flush_query_history(&id).await?;
+    }
     Ok(query_response(StatusCode::OK, &info))
 }
 
@@ -446,6 +537,7 @@ async fn cancel(
         return Ok(response);
     }
     let info = api.service.cancel(&id)?;
+    api.service.flush_query_history(&id).await?;
     Ok(query_response(StatusCode::OK, &info))
 }
 
@@ -513,7 +605,7 @@ async fn json_results(service: QueryService, id: String) -> Result<Response, Api
             }
         }
         rows.push(b']');
-        let info = read.complete()?;
+        let info = read.complete().await?;
         Ok::<_, QueryError>((info, rows, row_count))
     });
     let (info, rows, row_count) = task

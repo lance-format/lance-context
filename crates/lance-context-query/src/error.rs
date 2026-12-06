@@ -163,6 +163,8 @@ pub enum ErrorCode {
     /// The intermediate storage of staged execution could not be read or
     /// written; the task may run again.
     IntermediateUnavailable,
+    /// Configured diagnostic history could not be durably recorded or read.
+    HistoryUnavailable,
 }
 
 impl ErrorCode {
@@ -193,6 +195,7 @@ impl ErrorCode {
             Self::OwnerUnreachable => "owner_unreachable",
             Self::IntermediateMissing => "intermediate_missing",
             Self::IntermediateUnavailable => "intermediate_unavailable",
+            Self::HistoryUnavailable => "history_unavailable",
         }
     }
 

@@ -14,6 +14,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::StreamExt;
 use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, QueryEngine};
+use lance_context_query::history::HistoryConfig;
 use lance_context_query::result::RowEncoder;
 use lance_context_query::service::{NodeState, QueryRuntime, QueryService, ServiceConfig};
 use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
@@ -209,6 +210,239 @@ async fn reference_rows(sql: &str) -> Vec<Value> {
 
 fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
+}
+
+fn with_history(directory: &TempDir) -> ServiceConfig {
+    let mut config = config();
+    config.history = Some(HistoryConfig::new(directory.path()));
+    config
+}
+
+async fn history_until(server: &Server, id: &str, outcome: &str) -> Value {
+    let started = Instant::now();
+    loop {
+        let (status, record) = server.get(&format!("/api/v1/queries/{id}/history")).await;
+        assert_eq!(status, StatusCode::OK, "{record}");
+        if record["summary"]["outcome"] == outcome {
+            return record;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{record}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_is_optional_and_disabled_requests_do_not_change_sql() {
+    let server = Server::start(config()).await;
+    let (status, body) = server.get("/api/v1/sql/history").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "query_not_found");
+    let submitted = server.submit(json!({"sql": "SELECT 1"})).await;
+    let (status, _) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = server
+        .get(&format!(
+            "/api/v1/queries/{}/history",
+            submitted["query_id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "query_not_found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_retains_success_plans_and_versions_without_private_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = with_history(&directory);
+    config.routing.reference.description = "history-private-budget-description".into();
+    let server = Server::start(config).await;
+    let submitted = server.submit(json!({
+        "sql": "SELECT id, $1 AS history_private_alias, 'history-private-literal' AS literal FROM t WHERE id < 3 ORDER BY id",
+        "parameters": [{"type": "VARCHAR", "value": "history-private-parameter"}]
+    })).await;
+    let id = submitted["query_id"].as_str().unwrap();
+    let (status, result) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    // The shared fixture deleted id=0 before building its current version.
+    assert_eq!(
+        result["rows"],
+        json!([
+            ["1", "history-private-parameter", "history-private-literal"],
+            ["2", "history-private-parameter", "history-private-literal"]
+        ])
+    );
+    let response = server
+        .client
+        .get(server.url(&format!("/api/v1/queries/{id}/history")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let text = response.text().await.unwrap();
+    for private in [
+        "history-private-parameter",
+        "history-private-literal",
+        "history_private_alias",
+        "history-private-budget-description",
+        &server._fixture.t,
+    ] {
+        assert!(!text.contains(private), "history exposed {private}");
+    }
+    let record: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(record["summary"]["outcome"], "succeeded");
+    assert_eq!(record["summary"]["delivery"], "delivered");
+    assert_eq!(record["summary"]["rows"], 2);
+    assert_eq!(record["redacted"], true);
+    assert_eq!(record["bindings"], submitted["bindings"]);
+    assert!(!record["initial_plan"]["nodes"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!record["final_plan"]["nodes"].as_array().unwrap().is_empty());
+    assert!(record["stats"]["queued_ms"].is_number());
+    assert!(record["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "delivery_finished"));
+    let (status, graph) = server.get(&format!("/api/v1/queries/{id}/stages")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!graph["initial"].as_array().unwrap().is_empty());
+    let (status, page) = server.get("/api/v1/sql/history?limit=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["records"][0]["query_id"], id);
+    assert!(page["next_cursor"].is_null());
+    let (status, _) = server
+        .post(json!({"sql": "SELEC private_invalid_text"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, page) = server.get("/api/v1/sql/history").await;
+    assert_eq!(
+        page["records"].as_array().unwrap().len(),
+        1,
+        "unaccepted SQL is not a history query"
+    );
+    server.service.history().unwrap().flush().await.unwrap();
+    let stored =
+        std::fs::read_to_string(directory.path().join(format!("node-node-a/{id}.json"))).unwrap();
+    assert!(!stored.contains("history-private"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_records_cancellation_deadline_and_disconnected_delivery() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = Server::start(with_history(&directory)).await;
+    let submitted = server.submit(json!({"sql": ENDLESS})).await;
+    let (status, _) = server
+        .delete(submitted["status_url"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let record = history_until(
+        &server,
+        submitted["query_id"].as_str().unwrap(),
+        "cancelled",
+    )
+    .await;
+    assert_eq!(record["summary"]["error_code"], "cancelled");
+    assert_eq!(record["summary"]["delivery"], "discarded");
+
+    let submitted = server
+        .submit(json!({"sql": ENDLESS, "timeout_ms": 600}))
+        .await;
+    let record = history_until(&server, submitted["query_id"].as_str().unwrap(), "failed").await;
+    assert_eq!(record["summary"]["error_code"], "deadline_exceeded");
+    assert_eq!(record["summary"]["delivery"], "discarded");
+
+    let submitted = server
+        .submit(json!({"sql": ENDLESS, "format": "ndjson"}))
+        .await;
+    let response = server
+        .client
+        .get(server.url(submitted["results_url"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.bytes_stream();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    let record = history_until(
+        &server,
+        submitted["query_id"].as_str().unwrap(),
+        "cancelled",
+    )
+    .await;
+    assert_eq!(record["summary"]["delivery"], "discarded");
+    assert!(!serde_json::to_string(&record).unwrap().contains(ENDLESS));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_retains_expiry_and_rejects_bad_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = with_history(&directory);
+    config.result_idle_timeout = Duration::from_millis(100);
+    let server = Server::start(config).await;
+    let submitted = server.submit(json!({"sql": "SELECT 1"})).await;
+    let record = history_until(&server, submitted["query_id"].as_str().unwrap(), "expired").await;
+    assert_eq!(record["summary"]["error_code"], "query_expired");
+    for query in ["limit=0", "limit=101", "cursor=malformed", "unknown=true"] {
+        let (status, body) = server.get(&format!("/api/v1/sql/history?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(error_code(&body), "invalid_request");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_write_failure_prevents_json_and_ndjson_success() {
+    for format in ["json", "ndjson"] {
+        let directory = tempfile::tempdir().unwrap();
+        let server = Server::start(with_history(&directory)).await;
+        let submitted = server
+            .submit(json!({"sql": "SELECT 1", "format": format}))
+            .await;
+        let id = submitted["query_id"].as_str().unwrap();
+        history_until(&server, id, "succeeded").await;
+        server.service.history().unwrap().flush().await.unwrap();
+        // The atomic writer must refuse this conflicting temporary path.
+        // No query is writing progress now; delivery triggers the next write.
+        let temporary = directory.path().join(format!("node-node-a/{id}.tmp"));
+        std::fs::create_dir(&temporary).unwrap();
+        let response = server
+            .client
+            .get(server.url(submitted["results_url"].as_str().unwrap()))
+            .send()
+            .await
+            .unwrap();
+        if format == "json" {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error_code(&response.json().await.unwrap()),
+                "history_unavailable"
+            );
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.text().await.unwrap();
+            let records: Vec<Value> = body
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert!(
+                records.iter().all(|record| record["type"] != "complete"),
+                "{body}"
+            );
+            assert_eq!(records.last().unwrap()["type"], "error", "{body}");
+            assert_eq!(error_code(records.last().unwrap()), "history_unavailable");
+        }
+        let info = server.service.status(id).unwrap();
+        assert_eq!(info.state, lance_context_query::service::QueryState::Failed);
+        let (status, _) = server.get("/api/v1/sql/ready").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, body) = server.post(json!({"sql": "SELECT 2"})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error_code(&body), "history_unavailable");
+        std::fs::remove_dir(temporary).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

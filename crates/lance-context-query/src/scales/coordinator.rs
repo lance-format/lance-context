@@ -54,7 +54,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -98,6 +98,7 @@ use super::exec::{
 use super::faults::FaultInjector;
 use super::storage::{AttemptId, CommittedTask, ObjectCompression, ScalesStorage, StageManifest};
 use crate::error::{find_error, ErrorCode, QueryError};
+use crate::history::{EventKind, Recorder, TaskProfile};
 use crate::source::LanceScanExec;
 
 /// Settings of staged execution.
@@ -214,9 +215,21 @@ pub struct ProgressSnapshot {
 #[derive(Debug, Default)]
 pub struct ScalesProgress {
     inner: Mutex<ProgressSnapshot>,
+    history: Mutex<Option<Weak<Recorder>>>,
 }
 
 impl ScalesProgress {
+    pub(crate) fn attach_history(&self, recorder: &Arc<Recorder>) {
+        *self.history.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(recorder));
+    }
+
+    fn recorder(&self) -> Option<Arc<Recorder>> {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
     pub fn snapshot(&self) -> ProgressSnapshot {
         self.lock().clone()
     }
@@ -227,14 +240,27 @@ impl ScalesProgress {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn attempt_started(&self, remote: bool) {
+    fn attempt_started(&self, remote: bool, attempt: &AttemptId) {
         let mut progress = self.lock();
         progress.attempts += 1;
         progress.remote_attempts += u64::from(remote);
+        drop(progress);
+        if let Some(history) = self.recorder() {
+            history.event(
+                EventKind::TaskStarted,
+                Some(attempt.stage),
+                Some(attempt.task),
+                Some(attempt.attempt.to_string()),
+                None,
+            );
+        }
     }
 
-    fn retried(&self) {
+    fn retried(&self, stage: usize, task: usize) {
         self.lock().retries += 1;
+        if let Some(history) = self.recorder() {
+            history.event(EventKind::TaskRetried, Some(stage), Some(task), None, None);
+        }
     }
 
     fn retried_tasks(&self, tasks: usize) {
@@ -243,6 +269,9 @@ impl ScalesProgress {
 
     fn recomputed(&self, tasks: usize) {
         self.lock().recomputed_tasks += tasks as u64;
+        if let Some(history) = self.recorder() {
+            history.event(EventKind::Recomputed, None, None, None, None);
+        }
     }
 
     fn head_restarted(&self) {
@@ -267,6 +296,16 @@ impl ScalesProgress {
         progress.stages.retain(|stage| stage.stage != summary.stage);
         progress.stages.push(summary);
         progress.stages.sort_by_key(|stage| stage.stage);
+        drop(progress);
+        if let Some(history) = self.recorder() {
+            history.event(
+                EventKind::StageCommitted,
+                Some(manifest.stage),
+                None,
+                None,
+                None,
+            );
+        }
     }
 }
 
@@ -1033,7 +1072,7 @@ impl Coordinator {
                 error = %classified.message,
                 "a staged task failed; trying it again"
             );
-            self.progress.retried();
+            self.progress.retried(stage.num, task);
             failed_on.push(worker);
             tokio::time::sleep(backoff(tries)).await;
         }
@@ -1064,19 +1103,48 @@ impl Coordinator {
                     DataFusionError::Internal("the task slots were closed".to_string())
                 })?;
             self.progress
-                .attempt_started(&worker != self.placement.owner());
+                .attempt_started(&worker != self.placement.owner(), &attempt);
             let batches = collect(query, Arc::clone(context)).await?;
             written_objects(&batches).map_err(QueryError::into_datafusion)
         }
         .await;
         match result {
-            Ok(partitions) => Ok(CommittedTask {
-                task: attempt.task,
-                attempt: attempt.attempt,
-                worker: worker.to_string(),
-                partitions,
-            }),
+            Ok(partitions) => {
+                if let Some(history) = self.progress.recorder() {
+                    history.task_profile(TaskProfile {
+                        stage: attempt.stage,
+                        task: attempt.task.to_string(),
+                        attempt: Some(attempt.attempt.to_string()),
+                        output_rows: Some(partitions.iter().map(|part| part.rows).sum()),
+                        exchange_bytes: Some(partitions.iter().map(|part| part.bytes).sum()),
+                        compute_nanos: None,
+                        spill_bytes: None,
+                    });
+                    history.event(
+                        EventKind::TaskFinished,
+                        Some(attempt.stage),
+                        Some(attempt.task),
+                        Some(attempt.attempt.to_string()),
+                        None,
+                    );
+                }
+                Ok(CommittedTask {
+                    task: attempt.task,
+                    attempt: attempt.attempt,
+                    worker: worker.to_string(),
+                    partitions,
+                })
+            }
             Err(error) => {
+                if let Some(history) = self.progress.recorder() {
+                    history.event(
+                        EventKind::TaskFailed,
+                        Some(attempt.stage),
+                        Some(attempt.task),
+                        Some(attempt.attempt.to_string()),
+                        Some(QueryError::from_datafusion(&error).code),
+                    );
+                }
                 self.remove_attempt(attempt);
                 Err(Box::new(AttemptFailure { worker, error }))
             }

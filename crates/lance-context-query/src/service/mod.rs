@@ -61,6 +61,7 @@ pub use streaming::{Compression, StreamingBackend, StreamingConfig};
 use crate::codec::LanceQueryCodec;
 use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
+use crate::history::{History, HistoryConfig, HistoryPage, HistoryRecord};
 use crate::pool::{MemberStatus, NodePool};
 use crate::scales::{ScalesConfig, ScalesRuntime, Sweep};
 use crate::sql::StatementKind;
@@ -118,6 +119,9 @@ pub struct ServiceConfig {
     /// memory pool, [`admission::memory_budget`]) can take the state its
     /// estimate says cannot spill, next to the running queries' estimates.
     pub memory_admission: bool,
+    /// Durable node-local diagnostics. Off by default; live handles and
+    /// result delivery remain separate from this retained history.
+    pub history: Option<HistoryConfig>,
 }
 
 impl ServiceConfig {
@@ -144,6 +148,7 @@ impl ServiceConfig {
             interactive_slots: Self::default_interactive_slots(running),
             interactive_max_estimated_seconds: 10.0,
             memory_admission: true,
+            history: None,
         }
     }
 
@@ -158,6 +163,9 @@ impl ServiceConfig {
     /// Check the settings; services also check them when they start.
     pub fn validate(&self) -> Result<(), QueryError> {
         validate_node_id(&self.node_id)?;
+        if let Some(history) = &self.history {
+            history.validate()?;
+        }
         let positive = [
             ("max_running_queries", self.max_running_queries),
             ("max_open_queries", self.max_open_queries),
@@ -264,6 +272,7 @@ struct Inner {
     engine: QueryEngine,
     config: ServiceConfig,
     instance: String,
+    history: Option<History>,
     single: Arc<dyn ExecutionBackend>,
     distribution: Option<Distribution>,
     registry: Mutex<Registry>,
@@ -326,6 +335,11 @@ impl QueryService {
         setup: Option<PoolSetup>,
     ) -> Result<Self, QueryError> {
         config.validate()?;
+        let history = config
+            .history
+            .clone()
+            .map(|history| History::open(history, &config.node_id, config.max_open_queries))
+            .transpose()?;
         let distribution = match setup {
             None => None,
             Some(setup) => Some(start_distribution(&engine, &runtime, &config, setup)?),
@@ -347,6 +361,7 @@ impl QueryService {
         let inner = Arc::new(Inner {
             engine,
             instance: new_instance_id(),
+            history,
             single: Arc::new(SingleBackend),
             distribution,
             registry: Mutex::new(Registry {
@@ -590,7 +605,7 @@ impl QueryService {
             demand
         };
         let id = QueryId::new(&config.node_id, &inner.instance);
-        let planned = match prepared.explained() {
+        let mut planned = match prepared.explained() {
             // EXPLAIN reads no data: the chosen backend plans the explained
             // statement to describe it, and the EXPLAIN runs on this node.
             Some(explained) => {
@@ -653,10 +668,22 @@ impl QueryService {
             ResultReader::new(rx),
             open,
         ));
+        if let Some(history) = &inner.history {
+            let recorder =
+                tokio::time::timeout_at(deadline, history.begin(&handle.info(), planned.plan()))
+                    .await
+                    .map_err(|_| deadline_error())??;
+            handle.attach_history(Arc::clone(&recorder));
+            planned.attach_history(recorder);
+        }
         {
             let mut registry = inner.registry();
             // Checked again under the lock so shutdown sees every query.
-            inner.check_accepting()?;
+            if let Err(error) = inner.check_accepting() {
+                drop(registry);
+                handle.cancel(error.clone());
+                return Err(error);
+            }
             registry
                 .live
                 .insert(handle.meta.id.token().to_string(), Arc::clone(&handle));
@@ -682,6 +709,43 @@ impl QueryService {
                 Ok(handle.info())
             }
             Found::Finished(info) => Ok(*info),
+        }
+    }
+
+    /// The configured durable history, independent of live owner handles.
+    pub fn history(&self) -> Result<&History, QueryError> {
+        self.inner.history.as_ref().ok_or_else(|| {
+            QueryError::new(
+                ErrorCode::QueryNotFound,
+                "durable SQL history is not enabled on this node",
+            )
+        })
+    }
+
+    pub async fn query_history(&self, id: &str) -> Result<HistoryRecord, QueryError> {
+        if let Ok(Found::Live(handle)) = self.inner.find(id) {
+            handle.flush_history().await?;
+        }
+        self.history()?.read(id).await
+    }
+
+    pub async fn history_page(
+        &self,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<HistoryPage, QueryError> {
+        self.history()?.list(limit, cursor).await
+    }
+
+    /// Preserve the synchronous cancellation/status API. Call this after a
+    /// terminal operation when an embedder needs an acknowledged history write.
+    pub async fn flush_query_history(&self, id: &str) -> Result<(), QueryError> {
+        if self.inner.history.is_none() {
+            return Ok(());
+        }
+        match self.inner.find(id)? {
+            Found::Live(handle) => handle.flush_history().await,
+            Found::Finished(_) => self.history()?.flush().await,
         }
     }
 
@@ -752,7 +816,7 @@ impl QueryService {
                 }
                 batches.push(batch);
             }
-            Ok((read.complete()?, batches))
+            Ok((read.complete().await?, batches))
         });
         task.await
             .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))?
@@ -807,6 +871,14 @@ impl QueryService {
             self.pending_removals(),
         );
         self.shutdown();
+        if let Some(history) = &self.inner.history {
+            if let Err(error) = history.flush().await {
+                tracing::error!(
+                    code = error.code.as_str(),
+                    "SQL history shutdown flush failed"
+                );
+            }
+        }
         tracing::info!(
             cancelled_queries = open,
             unfinished_tasks = tasks,
@@ -1113,6 +1185,9 @@ impl Inner {
 
     fn check_accepting(&self) -> Result<(), QueryError> {
         if self.state.load(Ordering::SeqCst) == READY {
+            if let Some(history) = &self.history {
+                history.check_health()?;
+            }
             Ok(())
         } else {
             Err(shutting_down())
@@ -1223,7 +1298,13 @@ async fn produce(
     handle.record_counters(counters);
     // Record the outcome before closing the channel: a reader that sees the
     // channel closed reads the outcome next.
+    planned.record_history_profile();
     handle.finish_execution(result);
+    if let Err(error) = handle.flush_completion_history().await {
+        // A terminal success cannot be promised when its configured history
+        // failed to sync. Existing cancellation/deadline errors remain primary.
+        handle.fail(error);
+    }
     telemetry::query_finished(
         handle.meta.routing.mode,
         handle.state(),

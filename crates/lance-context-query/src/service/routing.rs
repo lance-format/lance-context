@@ -105,6 +105,7 @@ pub struct PlannedExecution {
     placements: Option<Arc<TaskPlacements>>,
     staged: Option<Arc<ScalesProgress>>,
     pipeline: Option<Arc<super::pipeline::PipelineAdmission>>,
+    history: Option<Arc<crate::history::Recorder>>,
 }
 
 impl PlannedExecution {
@@ -120,6 +121,7 @@ impl PlannedExecution {
             placements: None,
             staged: None,
             pipeline: None,
+            history: None,
         }
     }
 
@@ -143,6 +145,19 @@ impl PlannedExecution {
         self
     }
 
+    pub(crate) fn attach_history(&mut self, history: Arc<crate::history::Recorder>) {
+        if let Some(progress) = &self.staged {
+            progress.attach_history(&history);
+        }
+        self.history = Some(history);
+    }
+
+    pub(crate) fn record_history_profile(&self) {
+        if let Some(history) = &self.history {
+            history.profile(&self.plan, Vec::new(), false);
+        }
+    }
+
     /// Where the tasks ran and, once every task's metrics arrived (waiting
     /// at most `wait` for them), what they exchanged. Call after the plan's
     /// stream ended.
@@ -154,10 +169,34 @@ impl PlannedExecution {
             None => ExecutionCounters::local(),
             Some(placements) => {
                 let mut counters = placements.counters();
-                if let Some((shuffle_bytes, stages)) = streaming::exchanged(&self.plan, wait).await
-                {
-                    counters.shuffle_bytes = Some(shuffle_bytes);
-                    counters.stages = stages;
+                let task_limit = self
+                    .history
+                    .as_ref()
+                    .map_or(0, |history| history.task_limit());
+                if let Some(profile) = streaming::exchanged(&self.plan, wait, task_limit).await {
+                    counters.shuffle_bytes = Some(profile.shuffle_bytes);
+                    counters.stages = profile.stages;
+                    if let Some(history) = &self.history {
+                        for stage in &counters.stages {
+                            history.event(
+                                crate::history::EventKind::StageFinished,
+                                Some(stage.stage),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        for task in &profile.tasks {
+                            history.event(
+                                crate::history::EventKind::TaskFinished,
+                                Some(task.stage),
+                                task.task.parse().ok(),
+                                None,
+                                None,
+                            );
+                        }
+                        history.profile(&profile.plan, profile.tasks, profile.truncated);
+                    }
                 }
                 counters
             }

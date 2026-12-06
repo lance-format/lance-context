@@ -321,6 +321,242 @@ async fn create_store(client: &reqwest::Client, node: &Node) {
     }
 }
 
+/// Durable diagnostics survive an actual owner SIGKILL, without making its
+/// result handles replayable. This is two processes on one host.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn query_history_survives_owner_crash_and_records_graceful_shutdown() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let history_dir = dir.path().join("history");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(dir.path().join("intermediate")).unwrap();
+    // Reserve all four ports together, avoiding duplicates inside this pool.
+    let sockets: Vec<_> = (0..4)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<_> = sockets
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            (
+                pair[0].local_addr().unwrap().port(),
+                pair[1].local_addr().unwrap().port(),
+            )
+        })
+        .collect();
+    let pool = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            format!("node-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let settings = [
+        ("SQL_HISTORY_DIR", history_dir.to_str().unwrap()),
+        ("SQL_DRAIN_TIMEOUT_MS", "250"),
+    ];
+    drop(sockets);
+    let mut nodes: Vec<_> = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            Node::spawn_with(
+                &format!("node-{i}"),
+                &data,
+                *http,
+                *worker,
+                &pool,
+                &settings,
+            )
+        })
+        .collect();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    for node in &mut nodes {
+        node.wait_healthy(&client).await;
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    create_store(&client, &nodes[0]).await;
+    let mut finished = Vec::new();
+    let mut expected = None;
+    for mode in ["single", "streaming", "scales"] {
+        let (submitted, result) = run(&client, &nodes[0], QUERIES[1], mode).await;
+        if let Some(expected) = &expected {
+            assert_eq!(&result["rows"], expected);
+        } else {
+            expected = Some(result["rows"].clone());
+        }
+        let id = submitted["query_id"].as_str().unwrap();
+        let response = client
+            .get(nodes[1].url(&format!("/api/v1/queries/{id}/history")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-lance-query-owner"], "node-0");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let history: Value = response.json().await.unwrap();
+        assert_eq!(history["summary"]["outcome"], "succeeded");
+        assert_eq!(history["summary"]["delivery"], "delivered");
+        assert_eq!(history["bindings"], submitted["bindings"]);
+        if mode != "single" {
+            assert!(!history["tasks"].as_array().unwrap().is_empty());
+        }
+        finished.push(submitted);
+    }
+    let endless = "SELECT value FROM generate_series(1, 1000000000000)";
+    let (status, running) = send(
+        client
+            .post(nodes[0].url("/api/v1/sql"))
+            .json(&json!({"sql": endless, "execution": "single"})),
+    )
+    .await;
+    assert_eq!(status, 202, "{running}");
+    let running_id = running["query_id"].as_str().unwrap();
+    let start = Instant::now();
+    loop {
+        let (status, history) =
+            send(client.get(nodes[0].url(&format!("/api/v1/queries/{running_id}/history")))).await;
+        assert_eq!(status, 200);
+        if history["summary"]["outcome"] == "running" {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{history}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (status, pending) = send(
+        client
+            .post(nodes[0].url("/api/v1/sql"))
+            .json(&json!({"sql": "SELECT 42", "execution": "single"})),
+    )
+    .await;
+    assert_eq!(status, 202, "{pending}");
+    let pending_id = pending["query_id"].as_str().unwrap();
+    let start = Instant::now();
+    loop {
+        // The crash contract preserves an outcome already recorded on disk.
+        // Volatile live status can precede the background history write.
+        let (status, state) =
+            send(client.get(nodes[0].url(&format!("/api/v1/queries/{pending_id}/history")))).await;
+        assert_eq!(status, 200);
+        if state["summary"]["outcome"] == "succeeded" {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{state}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    nodes[0].kill();
+    let (status, error) =
+        send(client.get(nodes[1].url(&format!("/api/v1/queries/{running_id}/history")))).await;
+    assert_eq!(status, 502);
+    assert_eq!(error["error"]["code"], "owner_unreachable");
+    nodes[0] = Node::spawn_with("node-0", &data, ports[0].0, ports[0].1, &pool, &settings);
+    nodes[0].wait_healthy(&client).await;
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    for submitted in &finished {
+        let id = submitted["query_id"].as_str().unwrap();
+        let (status, history) =
+            send(client.get(nodes[1].url(&format!("/api/v1/queries/{id}/history")))).await;
+        assert_eq!(status, 200);
+        assert_eq!(history["summary"]["outcome"], "succeeded");
+        assert_eq!(history["summary"]["delivery"], "delivered");
+        assert_eq!(history["summary"]["owner_lost"], false);
+        assert_eq!(history["bindings"], submitted["bindings"]);
+    }
+    for submitted in finished.iter().chain([&running, &pending]) {
+        for field in ["status_url", "results_url"] {
+            let (status, body) =
+                send(client.get(nodes[1].url(submitted[field].as_str().unwrap()))).await;
+            assert_eq!(status, 410, "{body}");
+            assert_eq!(body["error"]["code"], "owner_lost");
+        }
+    }
+    for (submitted, outcome) in [(&running, "owner_lost"), (&pending, "succeeded")] {
+        let id = submitted["query_id"].as_str().unwrap();
+        let (status, history) =
+            send(client.get(nodes[1].url(&format!("/api/v1/queries/{id}/history")))).await;
+        assert_eq!(status, 200);
+        assert_eq!(history["summary"]["outcome"], outcome);
+        assert_eq!(history["summary"]["delivery"], "discarded");
+        assert_eq!(history["summary"]["owner_lost"], true);
+    }
+    let (status, page) = send(client.get(nodes[0].url("/api/v1/sql/history?limit=2"))).await;
+    assert_eq!(status, 200);
+    let mut seen: Vec<_> = page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["query_id"].as_str().unwrap().to_string())
+        .collect();
+    let mut cursor = page["next_cursor"].as_str().map(str::to_string);
+    let (new, result) = run(&client, &nodes[0], QUERIES[1], "scales").await;
+    assert_eq!(result["rows"], expected.unwrap());
+    while let Some(next) = cursor {
+        let (status, page) = send(
+            client
+                .get(nodes[0].url("/api/v1/sql/history"))
+                .query(&[("limit", "2"), ("cursor", next.as_str())]),
+        )
+        .await;
+        assert_eq!(status, 200, "{page}");
+        seen.extend(
+            page["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|record| record["query_id"].as_str().unwrap().to_string()),
+        );
+        cursor = page["next_cursor"].as_str().map(str::to_string);
+    }
+    assert_eq!(seen.len(), 5);
+    let unique: std::collections::BTreeSet<_> = seen.iter().collect();
+    assert_eq!(unique.len(), 5);
+    assert!(!seen
+        .iter()
+        .any(|id| id == new["query_id"].as_str().unwrap()));
+
+    let (status, shutdown) = send(
+        client
+            .post(nodes[0].url("/api/v1/sql"))
+            .json(&json!({"sql": endless, "execution": "single"})),
+    )
+    .await;
+    assert_eq!(status, 202, "{shutdown}");
+    let pid = nodes[0].child.as_ref().unwrap().id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", pid.as_str()])
+        .status()
+        .unwrap()
+        .success());
+    let started = Instant::now();
+    loop {
+        if let Some(status) = nodes[0].child.as_mut().unwrap().try_wait().unwrap() {
+            assert!(status.success(), "{}", nodes[0].log_tail());
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{}",
+            nodes[0].log_tail()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = shutdown["query_id"].as_str().unwrap();
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(history_dir.join(format!("node-node-0/{id}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored["summary"]["outcome"], "cancelled");
+    assert_eq!(stored["summary"]["error_code"], "shutting_down");
+    assert_eq!(stored["summary"]["delivery"], "discarded");
+    assert_eq!(stored["summary"]["owner_lost"], false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_processes_share_distributed_queries() {
     let dir = TempDir::new().unwrap();

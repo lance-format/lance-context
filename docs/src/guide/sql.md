@@ -39,6 +39,10 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_RESULT_IDLE_TIMEOUT_MS` | 5 min | A query whose results nobody reads or polls for this long expires. |
 | `SQL_DRAIN_TIMEOUT_MS` | 20 s | On SIGTERM or Ctrl+C, how long open queries, and the tasks this node runs for other members' queries, may finish before they are cancelled (see [Draining](#draining)). |
 | `SQL_JSON_MAX_ROWS` / `SQL_JSON_MAX_BYTES` | 100 000 / 64 MiB | Bounds of JSON results. |
+| `SQL_HISTORY_DIR` | unset | Opt in to persistent, node-local query diagnostics (see [Durable history](#durable-history)). |
+| `SQL_HISTORY_RETENTION_SECONDS` / `SQL_HISTORY_MAX_RECORDS` | 86400 / 10 000 | Age and count limits for retained history. |
+| `SQL_HISTORY_MAX_BYTES` / `SQL_HISTORY_RECORD_BYTES` | 512 MiB / 256 KiB | Retained/reserved payload bytes and maximum bytes per record. |
+| `SQL_HISTORY_PLAN_DETAILS` | `false` | Include bounded physical operator text, which can contain expressions, SQL literals and dataset URIs. |
 | `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
 | `SQL_RUNTIME_FILTERS` | `true` | Lance scans apply the filters hash joins and top-k sorts derive while a query runs (see [Runtime filters](#runtime-filters)); `false` turns them off. |
 | `SQL_COST_BASED_JOINS` | `true` | Choose hash join build sides from estimates of what every plan node produces (see [Join planning](#join-planning)); `false` leaves DataFusion with the statistics of the Lance scans alone. |
@@ -615,6 +619,7 @@ Errors are `{"error": {"code": "...", "message": "..."}}`:
 | `resources_exhausted` | 503 | The query exceeded the memory or spill budget, or a pool member had no task slot left, or no pool member was ready. |
 | `overloaded`, `shutting_down` | 503 | Admission limits reached, or the node is stopping; retry later (`Retry-After`). |
 | `intermediate_missing`, `intermediate_unavailable` | 503 | Staged (`scales`) execution lost an intermediate output it could not produce again, or its intermediate storage failed after the task retries ran out. |
+| `history_unavailable` | 503 | Configured diagnostic history could not be recorded/read, or its I/O acknowledgement exceeded five seconds. |
 | `deadline_exceeded` | 504 | The query's deadline passed. |
 | `execution_failed`, `internal` | 500 | Execution failed. |
 
@@ -635,6 +640,96 @@ so an unread query holds no more than a few batches. Cancelling, a client that
 disconnects from an NDJSON stream, and node shutdown all stop the query's scans
 and release its resources. Finished queries keep their final status for an
 hour (up to 10 000 queries) so clients can still read it.
+
+### Durable history
+
+Set `SQL_HISTORY_DIR` to retain diagnostics across owner-process restarts in
+all three modes. Each node uses `node-<SQL_NODE_ID>` below this directory and
+holds an exclusive writer lock. Use a persistent local disk or mounted volume
+that supports file locking, atomic rename, and file/directory sync. The
+directory belongs to the configured node; keep its node id stable across
+restarts. On Unix, new directories and files are private to the process user.
+History is off by default, and disabled SQL never opens a history writer.
+
+| Request | Result |
+| --- | --- |
+| `GET /api/v1/sql/history?limit=50&cursor=...` | This node's summaries, newest first, and `next_cursor` (null at the end). `limit` is 1–100. |
+| `GET /api/v1/queries/{id}/history` | A versioned query record, including routing, bindings, counters, plans, task profiles and events. |
+| `GET /api/v1/queries/{id}/stages` | Initial/final stage dependencies, task profiles and available stage counters. |
+
+The detail and stage routes forward through the existing node pool. The list
+is node-scoped: send all pages to the same node. A cursor fixes the newest
+sequence visible to that traversal, so concurrent new queries do not insert
+themselves into later pages. It survives a process restart on the same store;
+retention can still remove older records. A cursor from a different store is
+invalid. These responses use `Cache-Control: no-store`. Disabled or expired
+history returns `query_not_found`; unavailable owner nodes still return
+`owner_unreachable`.
+
+Records retain query identity, bound catalog/schema/table versions, chosen
+mode and reasons, planning/queue/execution timing, bounded initial/final
+physical plan graphs, numeric operator metrics, and lifecycle/stage/task
+events. Staged task profiles preserve attempt ids and committed output
+row/byte counts; retries and recomputation are explicit events/counters.
+Streaming task profiles use metrics reported by DFD. The final staged graph
+also retains original stage dependencies when the final coordinator plan has
+replaced them with committed-input reads (`retained_lineage`). Final operator
+nodes describe the captured execution tree; retained dependencies do not
+imply that remote operator metrics were received.
+
+Unknown measurements remain null/absent. In particular, staged worker CPU and
+spill, streaming per-task exchange bytes, and exact REST wire bytes are not
+inferred from other counters. `stats.bytes` is produced Arrow memory, not wire
+traffic; staged exchange bytes are stored intermediate bytes. Cancellation
+seals the available observations immediately, so metrics arriving later are
+not included. Existing stage summaries include task row-count imbalance.
+AQE decisions can be added as versioned events when AQE is implemented;
+history alone does not implement adaptive execution.
+
+Default redaction omits SQL text, parameter/result values, arbitrary error
+messages, dataset URIs, expression/output-column display names, metric labels,
+and the configured reference-budget description. Error codes remain. With
+`SQL_HISTORY_PLAN_DETAILS=true`, operator `details` may include literals,
+column names and dataset locations, and `redacted` is false. Plan display text
+is capped at 64 KiB per plan and at a quarter of the record limit. It does not
+store request parameter arrays or result rows. Keep this option off when that
+expression text should not be retained.
+
+The default per-record bounds are 256 events, 512 plan nodes, and 512 task
+profiles. Limits are configurable through `HistoryConfig` when embedding.
+The writer has 16 extra progress slots; each admitted query reserves its own
+final-write slot and its maximum record size before submission is
+acknowledged. Progress snapshots can coalesce; `dropped_progress_writes`,
+`dropped_events`, and plan/record `truncated` flags describe omitted detail.
+When a record reaches its byte bound, detail is shed while preserving the
+terminal outcome. Active queries cannot be evicted to admit another query;
+exhausted history capacity returns `overloaded`.
+
+Snapshots are written to a temporary file, synced, renamed, and directory
+synced by a dedicated blocking writer. The payload budget includes one
+maximum-sized temporary snapshot; lock/catalog overhead is less than 4 KiB.
+Inactive records are pruned on admission, reads, and finalization by age,
+count and bytes. Only this store's validated record/temporary names are
+managed. Corrupt records and unsupported format versions fail explicitly;
+they are not silently treated as missing queries.
+
+With history enabled, successful JSON or NDJSON completion waits for a
+durable snapshot, within the query deadline and a five-second I/O wait bound.
+Recording failure prevents a successful result completion; an NDJSON stream
+ends with `error`, even if rows have already been sent. A storage failure also
+makes readiness return 503 with `history: "unavailable"` and refuses new SQL
+admissions until a successful restart. Cancellation still stops work
+immediately; its REST response acknowledges history or returns the recording
+error. Embedded synchronous `cancel`/`shutdown` users can await
+`flush_query_history`/`History::flush` for that acknowledgement.
+
+After a crash, unfinished execution is recorded as `owner_lost`. An already
+recorded execution success stays successful; if delivery was incomplete, its
+results become `discarded` and `owner_lost` is true. History does not rerun
+queries, retain/replay result rows, or recover an owner. Old live
+status/results/cancel handles continue to return `owner_lost`. Availability
+depends on the node's retained directory; this is not replicated history or
+shared shuffle storage.
 
 ### Draining
 
@@ -663,7 +758,8 @@ A query whose results nobody reads stays open until the drain's deadline, so
 an idle node stops at once and a busy one within `SQL_DRAIN_TIMEOUT_MS`. Give
 the process manager a longer grace period than the drain, for example a
 Kubernetes `terminationGracePeriodSeconds` above it (the default 30 s fits
-the default 20 s drain). Merges stop at the signal as before, and storage
+the default 20 s drain). Configured history adds at most five seconds waiting
+for cancellation/final snapshots after the query drain. Merges stop at the signal as before, and storage
 requests HTTP accepts meanwhile complete.
 
 ### Admission

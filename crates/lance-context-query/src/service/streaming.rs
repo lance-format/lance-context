@@ -406,12 +406,27 @@ fn coordinator_of(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan
 /// so this is called after the plan's stream was dropped. `None` when some
 /// task's metrics did not arrive within `wait` (a task that never started
 /// reports nothing).
+pub(crate) struct ExchangeProfile {
+    pub shuffle_bytes: u64,
+    pub stages: Vec<StageStats>,
+    pub plan: Arc<dyn ExecutionPlan>,
+    pub tasks: Vec<crate::history::TaskProfile>,
+    pub truncated: bool,
+}
+
 pub(crate) async fn exchanged(
     plan: &Arc<dyn ExecutionPlan>,
     wait: Duration,
-) -> Option<(u64, Vec<StageStats>)> {
+    task_limit: usize,
+) -> Option<ExchangeProfile> {
     let Some(coordinator) = coordinator_of(plan) else {
-        return Some((0, Vec::new()));
+        return Some(ExchangeProfile {
+            shuffle_bytes: 0,
+            stages: Vec::new(),
+            plan: Arc::clone(plan),
+            tasks: Vec::new(),
+            truncated: false,
+        });
     };
     let annotated = tokio::time::timeout(
         wait,
@@ -421,6 +436,8 @@ pub(crate) async fn exchanged(
     .ok()?
     .ok()?;
     let mut stages = BTreeMap::<usize, StageStats>::new();
+    let mut tasks = Vec::new();
+    let mut truncated = false;
     let _ = annotated.apply(|node| {
         let Some(boundary) = node.as_network_boundary() else {
             return Ok(TreeNodeRecursion::Continue);
@@ -434,6 +451,30 @@ pub(crate) async fn exchanged(
                 .first()
                 .map(|head| produced_rows(head))
                 .unwrap_or_default();
+            if task_limit > 0 {
+                if let Some(head) = node.children().first() {
+                    let compute = stage_metric(head, "elapsed_compute");
+                    let spill = stage_metric(head, "spilled_bytes");
+                    let captured = stage
+                        .task_count()
+                        .min(task_limit.saturating_sub(tasks.len()));
+                    truncated |= captured < stage.task_count();
+                    for task in 0..captured {
+                        let task = task.to_string();
+                        tasks.push(crate::history::TaskProfile {
+                            stage: stage.num(),
+                            output_rows: rows.get(&task).copied(),
+                            compute_nanos: compute.get(&task).copied(),
+                            spill_bytes: spill.get(&task).copied(),
+                            task,
+                            // Boundary transfer labels name consumers, not
+                            // necessarily this producer task. Keep it unknown.
+                            exchange_bytes: None,
+                            attempt: None,
+                        });
+                    }
+                }
+            }
             for task in 0..stage.task_count() {
                 rows.entry(task.to_string()).or_insert(0);
             }
@@ -450,7 +491,31 @@ pub(crate) async fn exchanged(
         Ok(TreeNodeRecursion::Continue)
     });
     let total = stages.values().map(|stats| stats.shuffle_bytes).sum();
-    Some((total, stages.into_values().collect()))
+    Some(ExchangeProfile {
+        shuffle_bytes: total,
+        stages: stages.into_values().collect(),
+        plan: annotated,
+        tasks,
+        truncated,
+    })
+}
+
+fn stage_metric(head: &Arc<dyn ExecutionPlan>, name: &str) -> BTreeMap<String, u64> {
+    let mut result = BTreeMap::new();
+    let _ = head.apply(|node| {
+        if node.is_network_boundary() {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        let metrics = per_task(&node.metrics().unwrap_or_default(), |value| {
+            (value.name() == name).then(|| value.as_usize() as u64)
+        });
+        for (task, count) in metrics {
+            let total = result.entry(task).or_insert(0_u64);
+            *total = total.saturating_add(count);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    result
 }
 
 /// The rows each task of a stage produced: the output rows of the topmost

@@ -39,6 +39,7 @@ pub mod distributed;
 pub mod engine;
 pub mod error;
 pub mod functions;
+pub mod history;
 pub mod http;
 pub mod pool;
 pub mod resources;
