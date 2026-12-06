@@ -21,7 +21,7 @@ enum Entry {
         stamp: Option<super::CommitStamp>,
         batch: RecordBatch,
         bytes: usize,
-        _charge: Box<dyn Reservation>,
+        _charge: Arc<dyn Reservation>,
     },
     Spilled {
         seq: u64,
@@ -144,7 +144,11 @@ impl Buffer {
         let bytes = std::mem::size_of::<super::CommitObservation>() + 6 * std::mem::size_of::<usize>();
         Ok(self.memory.try_reserve(bytes)?.map(|mut charge| {
             charge.set_backed_bytes(bytes);
-            Arc::new(super::CommitObservation { time: Default::default(), _charge: charge })
+            Arc::new(super::CommitObservation {
+                time: Default::default(),
+                parts: Mutex::new((1, None)),
+                _charge: charge,
+            })
         }))
     }
 
@@ -174,7 +178,7 @@ impl Buffer {
                                 stamp,
                                 batch,
                                 bytes,
-                                _charge: charge,
+                                _charge: Arc::from(charge),
                             });
                         self.metrics
                             .buffered(state.ram_bytes, state.spill_bytes, state.turns);
@@ -232,9 +236,10 @@ impl Buffer {
         }
     }
 
-    /// Wait for turns of `bucket` and take entries until the next one would
-    /// exceed `max_rows`/`max_bytes`. The first entry always fits: admission
-    /// cuts oversized turns to the cap. Returns None when closed.
+    /// Wait for turns of `bucket` and fill a record up to `max_rows`/`max_bytes`.
+    /// RAM entries can share their backing arrays across adjacent records;
+    /// spilled entries remain whole to avoid rereading the PVC. The first entry
+    /// always fits: admission cuts oversized turns to the cap. Returns None when closed.
     pub async fn pull(
         &self,
         bucket: u32,
@@ -277,16 +282,42 @@ impl Buffer {
                 }
                 let mut taken = Vec::new();
                 let (mut rows, mut bytes) = (0usize, 0usize);
+                let mut shared_ram_bytes = 0;
                 while let Some(next) = queue.front().filter(|_| linger.is_none()) {
-                    if !taken.is_empty()
-                        && (rows + next.rows() > max_rows || bytes + next.bytes() > max_bytes)
-                    {
+                    if rows == max_rows || (!taken.is_empty() && bytes + next.bytes() > max_bytes) {
+                        break;
+                    }
+                    if rows + next.rows() > max_rows {
+                        let Entry::Ram { seq, stamp, batch, bytes: retained, _charge } =
+                            queue.front_mut().unwrap()
+                        else {
+                            break;
+                        };
+                        let count = max_rows - rows;
+                        let head = batch.slice(0, count);
+                        *batch = batch.slice(count, batch.num_rows() - count);
+                        if let Some(stamp) = stamp {
+                            stamp.split();
+                        }
+                        // Both slices retain the original backing allocation.
+                        // Count the tail at its full size until it is pulled;
+                        // the pool reservation itself is shared, not duplicated.
+                        shared_ram_bytes += *retained;
+                        taken.push(Entry::Ram {
+                            seq: *seq,
+                            stamp: stamp.clone(),
+                            batch: head,
+                            bytes: *retained,
+                            _charge: _charge.clone(),
+                        });
+                        rows += count;
                         break;
                     }
                     rows += next.rows();
                     bytes += next.bytes();
                     taken.push(queue.pop_front().unwrap());
                 }
+                state.ram_bytes += shared_ram_bytes;
                 let min_seq = taken.first().map_or(0, Entry::seq);
                 if !taken.is_empty() {
                     *state.in_flight.entry(min_seq).or_default() += 1;

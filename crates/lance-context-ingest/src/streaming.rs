@@ -251,10 +251,27 @@ pub struct CommitDependencies {
 
 struct CommitObservation {
     time: std::sync::OnceLock<std::time::Instant>,
+    parts: Mutex<(usize, Option<std::time::Instant>)>,
     _charge: Box<dyn Reservation>,
 }
 
 type CommitStamp = Arc<CommitObservation>;
+
+impl CommitObservation {
+    fn split(&self) {
+        self.parts.lock().unwrap().0 += 1;
+    }
+
+    fn committed(&self, at: std::time::Instant) {
+        let mut parts = self.parts.lock().unwrap();
+        assert!(parts.0 > 0);
+        parts.0 -= 1;
+        parts.1 = Some(parts.1.map_or(at, |previous| previous.max(at)));
+        if parts.0 == 0 {
+            let _ = self.time.set(parts.1.unwrap());
+        }
+    }
+}
 
 impl CommitDependencies {
     fn include(&mut self, stamp: &CommitStamp) {

@@ -86,7 +86,7 @@ pub(super) async fn run(
                     let committed_at = Instant::now();
                     if all_rows_encoded {
                         for stamp in pulled.stamps {
-                            let _ = stamp.time.set(committed_at);
+                            stamp.committed(committed_at);
                         }
                     }
                     shared2.buffer.done(min_seq);
