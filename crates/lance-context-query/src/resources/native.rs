@@ -8,6 +8,7 @@ use datafusion::execution::memory_pool::{
 use futures::future::BoxFuture;
 use lance_core::memory::{NativeMemoryKind, NativeMemoryPool, NativeMemoryReservation};
 
+use super::observed::{observe, PoolKind};
 use super::{default_memory_limit, QueryMemoryPool};
 use crate::error::{ErrorCode, QueryError};
 
@@ -38,7 +39,11 @@ impl LanceNativeMemoryPool {
     pub fn new(limit: usize) -> Self {
         Self {
             pool: Arc::new(QueryMemoryPool::new(
-                Arc::new(GreedyMemoryPool::new(limit)),
+                observe(
+                    Arc::new(GreedyMemoryPool::new(limit)),
+                    PoolKind::Native,
+                    limit,
+                ),
                 None,
             )),
             limit,

@@ -49,6 +49,13 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // Install before state and SQL pools can retain metric handles or emit
+    // startup observations.
+    let metrics_handle = lance_context_metrics::install_recorder()
+        .with_extra_metrics(lance_context_core::flush_health::render);
+    #[cfg(feature = "lance-io-metrics")]
+    lance_context_core::metrics::describe_lance_io_metrics();
+
     let sql_registry = match sql::connect_registry(&sql_args, &config.etcd).await {
         Ok(registry) => registry,
         Err(error) => {
@@ -100,12 +107,6 @@ async fn main() {
              for every store kind. Set at least one of them to a non-zero interval."
         );
     }
-
-    // Install the Prometheus recorder once, before any metrics are emitted.
-    let metrics_handle = lance_context_metrics::install_recorder()
-        .with_extra_metrics(lance_context_core::flush_health::render);
-    #[cfg(feature = "lance-io-metrics")]
-    lance_context_core::metrics::describe_lance_io_metrics();
 
     let app = sql::mount(
         routes::router().with_state(state.clone()),

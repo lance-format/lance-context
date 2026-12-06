@@ -11,6 +11,7 @@
 
 mod limits;
 mod native;
+mod observed;
 mod registry;
 
 pub use limits::{default_memory_limit, effective_memory_bytes, DEFAULT_MEMORY_FRACTION};
@@ -76,7 +77,11 @@ pub fn runtime_env(config: &ResourceConfig) -> Result<Arc<RuntimeEnv>, QueryErro
         disk = disk.with_max_temp_directory_size(config.spill_limit);
     }
     RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(pool))
+        .with_memory_pool(observed::observe(
+            Arc::new(pool),
+            observed::PoolKind::Operator,
+            config.memory_limit,
+        ))
         .with_disk_manager_builder(disk)
         .build_arc()
         .map_err(|error| {

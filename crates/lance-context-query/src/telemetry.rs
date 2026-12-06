@@ -33,6 +33,16 @@ pub const QUEUED_QUERIES: &str = "sql_queued_queries";
 /// Estimated state that cannot spill the running queries hold in this
 /// node's admission budget.
 pub const ADMITTED_MEMORY: &str = "sql_admitted_memory_bytes";
+/// Current reservation capacity in this process's SQL node pools. Label
+/// `pool`: `operator` | `native`. These are not allocated bytes or RSS.
+pub const MEMORY_RESERVED: &str = "sql_memory_reserved_bytes";
+/// Total configured capacity of live SQL node pools, including those kept
+/// alive by retained reservations. Label `pool`: `operator` | `native`.
+pub const MEMORY_LIMIT: &str = "sql_memory_limit_bytes";
+/// Refused node-pool reservation requests. Label `pool`: `operator` |
+/// `native`. Spilling or optional-cache bypass may still let a query succeed.
+/// Query-only limit refusals are not counted here.
+pub const MEMORY_REFUSALS: &str = "sql_memory_reservation_refusals_total";
 /// Distributed tasks of the queries this node owns. Label `placement`:
 /// `owner` (run by this node) | `remote` (run by another member).
 pub const EXECUTION_TASKS: &str = "sql_execution_tasks_total";
