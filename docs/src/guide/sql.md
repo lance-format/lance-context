@@ -998,7 +998,7 @@ cancelled or its deadline passes.
 ## Metrics
 
 The server's `/metrics` endpoint exports the SQL engine's series. Labels are
-bounded (mode, state, error code, placement, outcome); per-query detail such as
+bounded (mode, state, error code, placement, outcome, pool); per-query detail such as
 stages and their rows is in each query's `stats`, not in labels.
 
 | Series | Type | Meaning |
@@ -1009,6 +1009,9 @@ stages and their rows is in each query's `stats`, not in labels.
 | `sql_running_queries` | gauge | Queries executing on this node now. |
 | `sql_queued_queries{class}` | gauge | Queries waiting to run on this node, their owner: `interactive` or `heavy`. |
 | `sql_admitted_memory_bytes` | gauge | Estimated state that cannot spill the running queries hold in this node's admission budget. |
+| `sql_memory_reserved_bytes{pool}` | gauge | Current reservation capacity across this process's SQL node pools. `operator` includes DataFusion and instrumented result/Flight buffers; `native` includes admitted Lance read/decode/index/cache capacity. |
+| `sql_memory_limit_bytes{pool}` | gauge | Total configured capacity of live SQL node pools, including pools kept alive by retained buffers. |
+| `sql_memory_reservation_refusals_total{pool}` | counter | Refused node-pool reservation requests. A refusal may trigger successful spilling or optional-cache bypass. Query-only limit refusals are excluded. |
 | `sql_execution_tasks_total{placement}` | counter | Distributed tasks of the queries this node owns: `owner` (run here) or `remote`. |
 | `sql_shuffle_bytes_total` | counter | Bytes the stages of the queries this node owns read from each other over the network, or in staged (`scales`) execution wrote to the intermediate storage. |
 | `sql_task_retries_total` | counter | Staged task attempts of the queries this node owns that failed and ran again. |
@@ -1020,3 +1023,13 @@ stages and their rows is in each query's `stats`, not in labels.
 
 Process memory (`process_resident_memory_bytes`) and CPU are exported as
 well, for watching a node's footprint while it runs queries.
+
+Memory reservation gauges are separate from admission estimates and process
+RSS. They include pending capacity and retained backing, not every allocation.
+The `operator` and `native` values can overlap when an operator accounts for a
+native-backed Arrow array; adding them does not give distinct allocated bytes.
+Per-query wrappers do not count a node reservation twice. When a process embeds
+several SQL runtimes, each pool contributes to the same fixed label, and its
+capacity remains visible until its last runtime and reservation are dropped.
+Embedding applications install their metrics recorder before constructing the
+SQL runtime or dataset opener, so the pools retain that recorder's handles.

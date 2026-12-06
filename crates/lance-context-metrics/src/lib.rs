@@ -508,6 +508,20 @@ fn describe_metrics() {
         Unit::Bytes,
         "Estimated state that cannot spill the running SQL queries hold in this node's admission budget."
     );
+    describe_gauge!(
+        "sql_memory_reserved_bytes",
+        Unit::Bytes,
+        "Current reservation capacity in this process's SQL node pools. Label: pool (operator | native). Not allocated bytes or process RSS; the pools can account for the same Arrow backing."
+    );
+    describe_gauge!(
+        "sql_memory_limit_bytes",
+        Unit::Bytes,
+        "Total configured capacity of live SQL node pools, including those retained by buffers. Label: pool (operator | native)."
+    );
+    describe_counter!(
+        "sql_memory_reservation_refusals_total",
+        "Refused SQL node-pool reservation requests. Label: pool (operator | native). Spilling or optional-cache bypass may still succeed; query-only limit refusals are excluded."
+    );
     describe_counter!(
         "sql_execution_tasks_total",
         "Distributed tasks of the SQL queries this node owns. Label: placement (owner | remote)."

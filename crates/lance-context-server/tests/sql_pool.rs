@@ -867,6 +867,34 @@ async fn worker_memory_limits_are_enforced_across_processes() {
             node.wait_healthy(&client).await;
         }
         wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+        let startup_metrics = scrape(&client, &nodes[1]).await;
+        for pool in ["operator", "native"] {
+            assert_eq!(
+                sample(
+                    &startup_metrics,
+                    "sql_memory_reserved_bytes",
+                    &[("pool", pool)]
+                ),
+                Some(0.0),
+                "{pool} reservations must be visible from server startup"
+            );
+            assert!(sample(
+                &startup_metrics,
+                "sql_memory_limit_bytes",
+                &[("pool", pool)]
+            )
+            .is_some_and(|capacity| capacity > 0.0));
+        }
+        if limit == "SQL_NATIVE_MEMORY_LIMIT_BYTES" {
+            assert_eq!(
+                sample(
+                    &startup_metrics,
+                    "sql_memory_limit_bytes",
+                    &[("pool", "native")]
+                ),
+                Some(1.0)
+            );
+        }
         create_store(&client, &nodes[0]).await;
         let sql = QUERIES[1];
         let (_, expected) = run(&client, &nodes[0], sql, "single").await;
@@ -903,22 +931,52 @@ async fn worker_memory_limits_are_enforced_across_processes() {
         let (_, recovered) = run(&client, &nodes[1], "SELECT 1", "single").await;
         assert_eq!(recovered["rows"], json!([["1"]]), "{limit}: {recovered}");
 
+        let metrics = scrape(&client, &nodes[1]).await;
+        let refused = sample(
+            &metrics,
+            "sql_memory_reservation_refusals_total",
+            &[(
+                "pool",
+                if limit == "SQL_NATIVE_MEMORY_LIMIT_BYTES" {
+                    "native"
+                } else {
+                    "operator"
+                },
+            )],
+        )
+        .expect("node pool refusal series must be exported");
+        if limit == "SQL_NATIVE_MEMORY_LIMIT_BYTES" {
+            assert!(refused > 0.0, "native admission refusals must be counted");
+        } else {
+            assert_eq!(
+                refused, 0.0,
+                "query-only refusals must not count as node refusals"
+            );
+        }
+
         let start = Instant::now();
         loop {
             let a = pool_status(&client, &nodes[0]).await;
             let b = pool_status(&client, &nodes[1]).await;
             let empty = std::fs::read_dir(&intermediate).unwrap().next().is_none();
+            let metrics = scrape(&client, &nodes[1]).await;
+            let reserved = sample(
+                &metrics,
+                "sql_memory_reserved_bytes",
+                &[("pool", "operator")],
+            );
             if a["worker"]["running_tasks"] == 0
                 && b["worker"]["running_tasks"] == 0
                 && a["worker"]["reservations"] == 0
                 && b["worker"]["reservations"] == 0
                 && empty
+                && reserved == Some(0.0)
             {
                 break;
             }
             assert!(
                 start.elapsed() < Duration::from_secs(15),
-                "{limit}: outstanding tasks or intermediate output: {a} {b}, empty={empty}"
+                "{limit}: outstanding tasks, memory or output: {a} {b}, empty={empty}, reserved={reserved:?}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
