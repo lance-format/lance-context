@@ -1120,7 +1120,9 @@ async fn native_worker_pressure_is_classified_and_scales_can_retry_elsewhere() {
 async fn worker_query_memory_limits_apply_to_remote_tasks_and_scales_retries() {
     let intermediate = tempfile::tempdir().unwrap();
     let pool = Pool::start(PoolOptions {
-        query_memory_limits: vec![None, Some(1)],
+        // Leave room for Flight schema messages so the remote task reaches
+        // the scan; aggregate state must still exceed this query allowance.
+        query_memory_limits: vec![None, Some(4 * 1024)],
         scales: Some(scales_config(intermediate.path())),
         ..Default::default()
     })
@@ -1146,7 +1148,7 @@ async fn worker_query_memory_limits_apply_to_remote_tasks_and_scales_retries() {
     let error = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
         .await
         .unwrap_err();
-    assert!(pool.nodes[1].opener.opens() > opens);
+    assert!(pool.nodes[1].opener.opens() > opens, "{error:?}");
     assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
     assert!(error.message.contains("SQL_QUERY_MEMORY_LIMIT_BYTES"));
     pool.wait_until_idle().await;

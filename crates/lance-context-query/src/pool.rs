@@ -61,7 +61,7 @@ use crate::worker_reservations::{
 pub const PROTOCOL_VERSION: &str = concat!(
     "lance-context-query/",
     env!("CARGO_PKG_VERSION"),
-    " worker/7 codec/1 datafusion-distributed/3.0.0",
+    " worker/8 codec/1 datafusion-distributed/3.0.0",
     " datafusion/54.1.0 arrow/58.3.0 lance/14.0.3"
 );
 
