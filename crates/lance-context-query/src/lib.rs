@@ -49,3 +49,4 @@ pub mod source;
 pub mod sql;
 pub mod telemetry;
 pub mod worker;
+mod worker_protocol;

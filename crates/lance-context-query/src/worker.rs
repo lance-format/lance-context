@@ -19,6 +19,10 @@
 //! A draining worker answers the members' probes that it is draining
 //! (`Unavailable`, marked with [`DRAINING_HEADER`]), so they place no new
 //! tasks on it, and keeps running the tasks it was given.
+//!
+//! Discovery reports the worker incarnation and task capacity. Every other
+//! RPC must name this incarnation and its compatible protocol before it can
+//! register work, take a task slot, or wait for a task's plan.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +36,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::{http, BoxFuture, Bytes, Context, Pin, Poll, Service};
 use tonic::server::NamedService;
 use url::Url;
+use uuid::Uuid;
 
 use crate::codec::LanceQueryCodec;
 use crate::distributed::{LanceWorkerSessionBuilder, TASK_REJECTED_HEADER};
@@ -40,6 +45,9 @@ use crate::error::{ErrorCode, QueryError};
 use crate::pool::{PoolChannels, PROTOCOL_VERSION};
 use crate::resources::{QueryMemoryPool, QueryMemoryRegistry};
 use crate::telemetry;
+use crate::worker_protocol::{
+    instance_header, pin_worker_url, WorkerHeartbeat, INSTANCE_HEADER, PROTOCOL_HEADER,
+};
 
 /// Marks a draining worker's answer to a probe. Members that know it treat
 /// the worker as draining; older ones as unreachable. Either way they place
@@ -104,6 +112,9 @@ struct Counters {
 #[derive(Clone)]
 pub struct NodeWorker {
     worker: Worker,
+    /// One incarnation per worker, preserved across clones but never restarts.
+    instance_id: Uuid,
+    protocol: http::HeaderValue,
     tasks: Arc<Semaphore>,
     counters: Arc<Counters>,
     /// Required on every call when the pool has a secret.
@@ -117,6 +128,7 @@ pub struct NodeWorker {
 impl std::fmt::Debug for NodeWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeWorker")
+            .field("instance_id", &self.instance_id)
             .field("config", &self.config)
             .field("running_tasks", &self.running_tasks())
             .finish()
@@ -149,6 +161,8 @@ impl NodeWorker {
                 "worker task and message limits must be positive",
             ));
         }
+        let protocol = http::HeaderValue::try_from(config.version.as_str())
+            .map_err(|_| QueryError::invalid_request("invalid worker protocol version"))?;
         let tasks = Arc::new(Semaphore::new(config.max_tasks));
         let authorization = channels
             .as_ref()
@@ -169,6 +183,8 @@ impl NodeWorker {
             .with_version(config.version.clone());
         Ok(Self {
             worker,
+            instance_id: Uuid::new_v4(),
+            protocol,
             tasks,
             counters: Arc::default(),
             authorization,
@@ -180,6 +196,15 @@ impl NodeWorker {
 
     pub fn config(&self) -> &WorkerConfig {
         &self.config
+    }
+
+    /// This worker's incarnation, distinct from its stable configured address.
+    pub fn instance_id(&self) -> Uuid {
+        self.instance_id
+    }
+
+    pub(crate) fn pinned_url(&self, url: Url) -> Url {
+        pin_worker_url(url, self.instance_id)
     }
 
     pub(crate) fn register_query_memory(
@@ -218,7 +243,8 @@ impl NodeWorker {
     /// Lets coordinators on this node read their local tasks' output in
     /// process. `self_url` is this node's worker URL as other members know it.
     pub fn local_context(&self, self_url: Url) -> LocalWorkerContext {
-        self.worker.to_local_worker_context(self_url)
+        self.worker
+            .to_local_worker_context(self.pinned_url(self_url))
     }
 
     /// Serve the worker endpoint on `listener` until `shutdown` completes.
@@ -238,6 +264,9 @@ impl NodeWorker {
             counters: Arc::clone(&self.counters),
             authorization: self.authorization.clone(),
             draining: Arc::clone(&self.draining),
+            instance_id: self.instance_id,
+            protocol: self.protocol.clone(),
+            max_tasks: self.config.max_tasks,
         };
         tonic::transport::Server::builder()
             .max_concurrent_streams(self.config.max_concurrent_streams)
@@ -269,6 +298,9 @@ struct WorkerGuard<S> {
     counters: Arc<Counters>,
     authorization: Option<http::HeaderValue>,
     draining: Arc<AtomicBool>,
+    instance_id: Uuid,
+    protocol: http::HeaderValue,
+    max_tasks: usize,
 }
 
 impl<S> WorkerGuard<S> {
@@ -336,10 +368,45 @@ where
         // layer may mark a task rejected.
         request.headers_mut().remove(http::header::AUTHORIZATION);
         request.headers_mut().remove(TASK_REJECTED_HEADER);
-        if self.draining.load(Ordering::SeqCst) && request.uri().path().ends_with("/GetWorkerInfo")
-        {
-            return Box::pin(async { Ok(draining_status().into_http()) });
+        if request.uri().path().ends_with("/GetWorkerInfo") {
+            if self.draining.load(Ordering::SeqCst) {
+                return Box::pin(async { Ok(draining_status().into_http()) });
+            }
+            let response = self.inner.call(request);
+            let tasks = Arc::clone(&self.tasks);
+            let mut heartbeat = WorkerHeartbeat {
+                instance_id: self.instance_id,
+                task_slots: self.max_tasks,
+                available_slots: 0,
+            };
+            return Box::pin(async move {
+                let mut response = response.await?;
+                heartbeat.available_slots = tasks.available_permits();
+                heartbeat.insert_headers(response.headers_mut());
+                Ok(response)
+            });
         }
+        if request.headers().get(PROTOCOL_HEADER) != Some(&self.protocol) {
+            return Box::pin(async {
+                Ok(tonic::Status::failed_precondition(
+                    "the task does not carry this worker's compatible protocol version",
+                )
+                .into_http())
+            });
+        }
+        if request.headers().get(INSTANCE_HEADER) != Some(&instance_header(self.instance_id)) {
+            // Both registration and execution are fenced before DFD creates
+            // task state or waits for a lost registration. Scales may retry
+            // eligible work; a required streaming exchange fails explicitly.
+            return Box::pin(async {
+                Ok(tonic::Status::unavailable(
+                    "the selected worker instance is no longer available or was not pinned",
+                )
+                .into_http())
+            });
+        }
+        request.headers_mut().remove(PROTOCOL_HEADER);
+        request.headers_mut().remove(INSTANCE_HEADER);
         if !request.uri().path().ends_with("/CoordinatorChannel") {
             return Box::pin(self.inner.call(request));
         }

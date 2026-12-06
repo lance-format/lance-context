@@ -212,15 +212,39 @@ Kubernetes NetworkPolicy that admits only pool members to the worker port).
 Set `SQL_POOL_SECRET` as well; without it the endpoint accepts tasks from every
 client that can reach it, and the server logs a warning at startup.
 
-Members probe each other's worker endpoints every few seconds. A member that
-does not answer, answers with another build, or refuses this node's secret is
-not ready, and new queries place no tasks on it until it answers again. A
+Members probe each other's worker endpoints every five seconds, with a
+two-second probe timeout. A successful heartbeat expires after the sum of
+those intervals (seven seconds by default), using a monotonic clock. Expiry
+also applies when the local probe loop stops progressing. A member that
+does not answer, answers with an incompatible protocol, or refuses this
+node's secret is not ready, and new queries place no tasks on it until it
+answers again. A
 member that answers it is draining (see [Draining](#draining)) gets no new
 tasks either, and finishes those it has. `GET /api/v1/sql/pool` reports this
 node's state (`ready`, `draining` or `stopped`), each member's state
 (`unknown`, `ready`, `incompatible`, `draining` or `unreachable`) and this
 node's worker activity (running, admitted and rejected tasks, refused
-calls).
+calls). Successful member probes also report `instance_id`, `task_slots`
+and `available_slots`. Free slots are a heartbeat snapshot, not a reservation;
+`available_slots` is omitted after expiry.
+
+Each worker startup gets a new process identity. Task registration and
+execution pin the identity selected by the coordinator, including when a
+connection reconnects to the same address. A replacement process rejects
+old tasks before allocating slots or waiting for their plans. Required live
+streaming exchanges fail explicitly; eligible `scales` tasks retain their
+bounded retry contract. New queries can use the replacement after discovery.
+Configured worker URLs must not contain fragments; the engine adds its own
+process marker to internal task URLs. The REST API and configured network
+addresses are unchanged.
+
+Worker protocol revision 2 requires lifecycle metadata and checks the wire
+version on every task call, not just during discovery. It includes the query
+crate, plan codec and pinned execution dependency versions. Older workers
+cannot participate in the same distributed query pool; update all members
+to a compatible version. Embedders that change codecs or function semantics
+must also assign a distinct worker protocol version. Standalone `single`
+execution needs no worker listener or heartbeat.
 
 **Routing.** `auto` estimates how long a query would take on one reference
 node, described by the defaults below or by `SQL_COST_PROFILE`: 16 cores,

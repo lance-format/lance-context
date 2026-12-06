@@ -962,8 +962,8 @@ fn start_distribution(
         }
     };
     let codec = Arc::new(codec);
-    let self_url = pool.self_member().worker_url.clone();
     let worker = NodeWorker::with_codec(engine, Some(pool.channels()), worker, Arc::clone(&codec))?;
+    let self_url = worker.pinned_url(pool.self_member().worker_url.clone());
     listener.set_nonblocking(true).map_err(|error| {
         QueryError::new(
             ErrorCode::Internal,
