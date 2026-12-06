@@ -42,7 +42,8 @@ use crate::worker_protocol::{
     PROTOCOL_HEADER,
 };
 use crate::worker_reservations::{
-    reservation_call, ReservationReply, ReservationRequest, RESERVATION_HEADER,
+    reservation_call, Operation, ReservationReply, ReservationRequest, MAX_QUEUE_WAIT,
+    RESERVATION_HEADER,
 };
 
 /// Nodes only exchange tasks with this protocol. Bump the wire revision for
@@ -52,7 +53,7 @@ use crate::worker_reservations::{
 pub const PROTOCOL_VERSION: &str = concat!(
     "lance-context-query/",
     env!("CARGO_PKG_VERSION"),
-    " worker/4 codec/1 datafusion-distributed/3.0.0",
+    " worker/5 codec/1 datafusion-distributed/3.0.0",
     " datafusion/54.1.0 arrow/58.3.0 lance/14.0.3"
 );
 
@@ -649,17 +650,22 @@ impl PoolChannels {
         request: ReservationRequest,
     ) -> Result<ReservationReply, QueryError> {
         let transport = self.transport(url, None).map_err(QueryError::from)?;
-        let result = tokio::time::timeout(
-            self.inner.connect_timeout.max(Duration::from_secs(2)),
-            reservation_call(transport, request),
-        )
-        .await
-        .map_err(|_| {
-            QueryError::new(
-                ErrorCode::ExecutionFailed,
-                "worker capacity reservation timed out",
-            )
-        })?;
+        let control_timeout = self.inner.connect_timeout.max(Duration::from_secs(2));
+        // Worker-owned queue time is bounded independently. Renew/release
+        // must stay short while the long reserve call waits for capacity.
+        let timeout = if request.operation == Operation::Reserve as i32 {
+            MAX_QUEUE_WAIT.saturating_add(control_timeout)
+        } else {
+            control_timeout
+        };
+        let result = tokio::time::timeout(timeout, reservation_call(transport, request))
+            .await
+            .map_err(|_| {
+                QueryError::new(
+                    ErrorCode::ExecutionFailed,
+                    "worker capacity reservation timed out",
+                )
+            })?;
         result.map_err(|status| {
             QueryError::new(
                 if status.code() == tonic::Code::ResourceExhausted {

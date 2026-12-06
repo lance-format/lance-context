@@ -202,7 +202,9 @@ coordinates its tasks across the ready members, and holds its results.
 | `SQL_POOL` | unset | `;`-separated members, each `<node_id>=<http_url>,<worker_url>`. Unset: queries run on the receiving node only. |
 | `SQL_WORKER_LISTEN` | `0.0.0.0:<port of this node's worker URL>` | Address of this node's worker endpoint. |
 | `SQL_POOL_SECRET` | unset | Secret every worker call between members carries (16 or more printable ASCII characters); calls without it are refused. |
-| `SQL_WORKER_MAX_TASKS` | `256` | Distributed tasks this node runs at once for all members' queries. More are rejected (the query fails with `resources_exhausted`), never queued. |
+| `SQL_WORKER_MAX_TASKS` | `256` | Distributed tasks this node runs at once for all members' queries. |
+| `SQL_WORKER_MAX_QUEUED` | `64` | Waiting pipeline reservations and unreserved tasks per worker, at most 65536. Zero refuses occupied capacity immediately. |
+| `SQL_WORKER_QUEUE_WAIT_MS` | `30000` | Maximum worker capacity wait, from 1 to 300000 milliseconds. Queue overflow, impossible demand and wait expiry fail explicitly with `resources_exhausted`. |
 | `SQL_STAGE_MAX_TASKS` | `0` | Tasks one stage of a query may use; `0` means one per ready member. |
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
 | `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
@@ -239,28 +241,44 @@ reservations or unreserved tasks, and finishes accepted pipelines. `GET /api/v1/
 node's state (`ready`, `draining` or `stopped`), each member's state
 (`unknown`, `ready`, `incompatible`, `draining` or `unreachable`) and this
 node's worker activity (running, admitted and rejected tasks, refused
-calls, unused `reserved_tasks` and outstanding `reservations`). Successful member probes also report `instance_id`, `task_slots`
+calls, unused `reserved_tasks`, outstanding `reservations`, `queued_requests`,
+`queued_task_slots` and cumulative `queue_wait_millis`, including current
+waiters). Successful member probes also report `instance_id`, `task_slots`
 and `available_slots`. Free slots are a heartbeat snapshot, not a reservation;
 `available_slots` is omitted after expiry.
 
 Before a streaming query registers any task, it reserves real worker slots
 for all stages of its live execution graph. Every worker must grant its
 share; a refusal releases the partial reservation set and fails the query
-explicitly without starting partial work. Workers do not queue tasks while
-holding capacity needed by their dependencies. Placement uses capacity
+explicitly without starting partial work. Each worker uses one bounded FIFO
+for complete pipeline reservations and individual staged tasks whose inputs
+are already committed. A large head request accumulates free slots; later
+small requests cannot take them first. Waiting occurs before task registration.
+Placement uses capacity
 snapshots as hints; the worker's response is the authority. A graph larger
 than the pool's total slots cannot run in streaming mode. `scales` can run
 stages in bounded waves instead; an explicit mode never changes silently.
 
 Reservations are bound to a logical query and the selected worker process.
-The owner renews them during execution. Unused slots expire after 15 seconds
+The owner acquires workers in a total order by their pinned process identities,
+independent of placement preferences or configured member names. This prevents
+cycles while several owners hold partial reservations and wait for capacity.
+It renews each acquired lease while waiting for later workers and throughout
+execution. Unused slots expire after 15 seconds
 without renewal, using a monotonic clock and an independent worker reaper;
 this bounds abandoned admission state after owner loss. Registered tasks
 keep their own slots until their coordinator streams end. Cancellation,
 completion and acquisition failure release unused reservations. A failed
-renewal fails a live streaming query explicitly. This first policy reserves
-the whole static graph; fair waiting across owners and dynamic stage sizing
-remain separate work. The existing bounded owner queue still applies.
+renewal fails a live streaming query explicitly. Draining rejects queued and
+new work while existing leases may still renew and register their tasks.
+Cancellation and disconnection remove pending queue positions; pending
+reservation retries share one allocation and the number of duplicate RPC
+observers is also bounded. The worker wait limit applies independently of
+the query deadline, which covers all admission and execution and is never
+extended. The existing bounded owner queue still applies. Initial owner and
+streaming pipeline admission are included in `queued_ms`, before the query
+enters `running`; staged task waits occur within stage execution. Dynamic
+stage sizing remains separate work.
 
 Each worker startup gets a new process identity. Task registration and
 execution pin the identity selected by the coordinator, including when a
@@ -272,7 +290,8 @@ Configured worker URLs must not contain fragments; the engine adds its own
 process marker to internal task URLs. The REST API and configured network
 addresses are unchanged.
 
-Worker protocol revision 4 requires lifecycle, reservations and indexed task reports, and checks the wire
+Worker protocol revision 5 adds bounded capacity waiting to lifecycle,
+reservations and indexed task reports, and checks the wire
 version on every task call, not just during discovery. It includes the query
 crate, plan codec and pinned execution dependency versions. Older workers
 cannot participate in the same distributed query pool; update all members
@@ -851,7 +870,7 @@ stages and their rows is in each query's `stats`, not in labels.
 | `sql_shuffle_bytes_total` | counter | Bytes the stages of the queries this node owns read from each other over the network, or in staged (`scales`) execution wrote to the intermediate storage. |
 | `sql_task_retries_total` | counter | Staged task attempts of the queries this node owns that failed and ran again. |
 | `sql_task_recomputes_total` | counter | Staged tasks of the queries this node owns that ran again because committed intermediate outputs were lost. |
-| `sql_worker_tasks_total{outcome}` | counter | Tasks this node's worker was asked to run for any member's queries: `admitted` or `rejected` at `SQL_WORKER_MAX_TASKS`. |
+| `sql_worker_tasks_total{outcome}` | counter | Tasks this node's worker was asked to run for any member's queries: `admitted` or `rejected` by worker admission. |
 | `sql_worker_running_tasks` | gauge | Tasks this node's worker runs now. |
 | `sql_worker_refused_calls_total` | counter | Worker calls refused for lacking the pool secret. |
 | `sql_pool_ready_members` | gauge | Pool members, this node included, ready to run tasks at the last probe. |

@@ -334,13 +334,28 @@ pub struct SqlArgs {
     )]
     pub sql_pool_secret: Option<String>,
     /// Distributed tasks this node runs at once for all members' queries;
-    /// more are rejected, not queued.
+    /// additional requests use the bounded worker capacity queue.
     #[arg(
         long = "sql-worker-max-tasks",
         env = "SQL_WORKER_MAX_TASKS",
         default_value_t = 256
     )]
     pub sql_worker_max_tasks: usize,
+    /// Waiting pipeline reservations and unreserved tasks per worker; zero
+    /// refuses occupied capacity immediately (maximum 65536).
+    #[arg(
+        long = "sql-worker-max-queued",
+        env = "SQL_WORKER_MAX_QUEUED",
+        default_value_t = 64
+    )]
+    pub sql_worker_max_queued: usize,
+    /// Maximum worker capacity wait, in milliseconds (1 to 300000).
+    #[arg(
+        long = "sql-worker-queue-wait-ms",
+        env = "SQL_WORKER_QUEUE_WAIT_MS",
+        default_value_t = 30_000
+    )]
+    pub sql_worker_queue_wait_ms: u64,
     /// Tasks one stage of a distributed query may use; 0 means one per
     /// ready member.
     #[arg(
@@ -759,6 +774,8 @@ fn pool_setup(args: &SqlArgs, node_id: &str) -> Result<Option<PoolSetup>, String
     streaming.scan.bytes_per_task = args.sql_scan_bytes_per_task;
     let worker = WorkerConfig {
         max_tasks: args.sql_worker_max_tasks,
+        max_queued_requests: args.sql_worker_max_queued,
+        max_queue_wait: Duration::from_millis(args.sql_worker_queue_wait_ms),
         ..Default::default()
     };
     let scales = match args.sql_scales_storage.as_deref().map(str::trim) {

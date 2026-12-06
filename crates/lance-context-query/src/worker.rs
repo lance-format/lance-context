@@ -12,8 +12,9 @@
 //! Streaming owners reserve the slots of their entire live graph before
 //! registering any tasks. DataFusion Distributed opens one coordinator call
 //! per task; registration transfers a reserved permit to that call's response
-//! stream. Unreserved tasks (for example staged attempts) acquire a free slot
-//! immediately or fail; no worker task waits for another task's capacity.
+//! stream. Unreserved tasks (for example staged attempts with committed
+//! inputs) share the same bounded FIFO as pipeline reservations. Admission
+//! waits before registration, so waiting work holds no task slot.
 //!
 //! A draining worker answers the members' probes that it is draining
 //! (`Unavailable`, marked with [`DRAINING_HEADER`]), so they place no new
@@ -31,7 +32,7 @@ use std::time::Duration;
 
 use datafusion_distributed::{LocalWorkerContext, Worker};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::{http, BoxFuture, Bytes, Context, Pin, Poll, Service};
 use tonic::server::NamedService;
@@ -49,7 +50,8 @@ use crate::worker_protocol::{
     instance_header, pin_worker_url, WorkerHeartbeat, INSTANCE_HEADER, PROTOCOL_HEADER,
 };
 use crate::worker_reservations::{
-    ReservationServer, WorkerReservations, QUERY_ID_HEADER, RESERVATION_HEADER,
+    CapacityPermit, ReservationServer, WorkerReservations, MAX_QUEUE_WAIT, QUERY_ID_HEADER,
+    RESERVATION_HEADER,
 };
 
 /// Marks a draining worker's answer to a probe. Members that know it treat
@@ -63,8 +65,13 @@ pub struct WorkerConfig {
     /// Version reported to other members; tasks are only exchanged between
     /// members reporting the same version.
     pub version: String,
-    /// Tasks this node runs at once for all queries. More are rejected.
+    /// Tasks this node runs at once for all queries.
     pub max_tasks: usize,
+    /// Pipeline reservations and unreserved tasks waiting for capacity.
+    /// Zero refuses occupied capacity immediately.
+    pub max_queued_requests: usize,
+    /// Maximum time a request may wait for worker capacity.
+    pub max_queue_wait: Duration,
     /// Largest Arrow Flight message a task sends; larger batches are split.
     pub max_message_bytes: usize,
     /// Largest message the endpoint accepts (plans and work units).
@@ -84,6 +91,8 @@ impl Default for WorkerConfig {
         Self {
             version: PROTOCOL_VERSION.to_string(),
             max_tasks: 256,
+            max_queued_requests: 64,
+            max_queue_wait: Duration::from_secs(30),
             max_message_bytes: 16 * 1024 * 1024,
             max_request_bytes: 64 * 1024 * 1024,
             max_concurrent_streams: 1024,
@@ -103,9 +112,15 @@ pub struct WorkerStats {
     pub reserved_tasks: usize,
     /// Unexpired leases, including leases with all slots claimed.
     pub reservations: usize,
+    /// Pipeline reservations and unreserved task requests awaiting capacity.
+    pub queued_requests: usize,
+    /// Total slot demand of queued requests; these slots are not allocated.
+    pub queued_task_slots: usize,
+    /// Cumulative capacity wait, including requests still in the queue.
+    pub queue_wait_millis: u64,
     /// Tasks admitted, for any member's queries (this node's included).
     pub tasks_admitted: u64,
-    /// Tasks rejected because every slot was taken.
+    /// Tasks refused by worker admission.
     pub tasks_rejected: u64,
     /// Calls refused for want of the pool secret.
     pub calls_refused: u64,
@@ -175,11 +190,20 @@ impl NodeWorker {
             ));
         }
         if config.max_tasks > u32::MAX as usize
+            || config.max_tasks > Semaphore::MAX_PERMITS
             || config.reservation_lease < Duration::from_millis(100)
             || config.reservation_lease > Duration::from_secs(300)
         {
             return Err(QueryError::invalid_request(
                 "worker task slots must fit u32 and the reservation lease must be 100 ms to 5 minutes",
+            ));
+        }
+        if config.max_queued_requests > 65_536
+            || config.max_queue_wait.is_zero()
+            || config.max_queue_wait > MAX_QUEUE_WAIT
+        {
+            return Err(QueryError::invalid_request(
+                "worker queue must hold at most 65536 requests and wait more than zero and at most 5 minutes",
             ));
         }
         let protocol = http::HeaderValue::try_from(config.version.as_str())
@@ -191,6 +215,8 @@ impl NodeWorker {
             config.max_tasks,
             config.reservation_lease,
             Arc::clone(&draining),
+            config.max_queued_requests,
+            config.max_queue_wait,
         ));
         let authorization = channels
             .as_ref()
@@ -261,10 +287,15 @@ impl NodeWorker {
 
     pub fn stats(&self) -> WorkerStats {
         let (reservations, reserved_tasks) = self.reservations.snapshot();
+        let (queued_requests, queued_task_slots, queue_wait_millis) =
+            self.reservations.queue_snapshot();
         WorkerStats {
             running_tasks: self.running_tasks(),
             reserved_tasks,
             reservations,
+            queued_requests,
+            queued_task_slots,
+            queue_wait_millis,
             tasks_admitted: self.counters.admitted.load(Ordering::Relaxed),
             tasks_rejected: self.counters.rejected.load(Ordering::Relaxed),
             calls_refused: self.counters.refused.load(Ordering::Relaxed),
@@ -330,8 +361,8 @@ impl NodeWorker {
 }
 
 /// Refuses calls without the pool secret, and admits a task per
-/// `CoordinatorChannel` call while a permit is free, holding the permit until
-/// the call's response stream ends or is dropped. Calls beyond the limit are
+/// `CoordinatorChannel` call after capacity admission, holding the permit until
+/// the call's response stream ends or is dropped. Calls beyond queue bounds are
 /// marked rejected; the task's session builder turns that into a
 /// `resources_exhausted` error the coordinator receives. While the node
 /// drains, it answers probes (`GetWorkerInfo`) that it is draining.
@@ -387,8 +418,12 @@ impl<S: NamedService> NamedService for WorkerGuard<S> {
 
 impl<S, B> Service<http::Request<B>> for WorkerGuard<S>
 where
-    S: Service<http::Request<B>, Response = http::Response<tonic::body::Body>>,
+    S: Service<http::Request<B>, Response = http::Response<tonic::body::Body>>
+        + Clone
+        + Send
+        + 'static,
     S::Future: Send + 'static,
+    B: Send + 'static,
 {
     type Response = http::Response<tonic::body::Body>;
     type Error = S::Error;
@@ -457,49 +492,51 @@ where
         if !request.uri().path().ends_with("/CoordinatorChannel") {
             return Box::pin(self.inner.call(request));
         }
-        let reason;
-        let permit = if let Some(reservation) = reservation {
-            reason = "reservation";
-            reservation.to_str().ok().and_then(|token| {
-                self.reservations
-                    .claim(
-                        token,
-                        request
-                            .headers()
-                            .get(QUERY_ID_HEADER)
-                            .and_then(|value| value.to_str().ok()),
-                    )
-                    .ok()
-            })
-        } else if self.draining.load(Ordering::SeqCst) {
-            reason = "draining";
-            None
-        } else {
-            reason = "1";
-            let permit = Arc::clone(&self.tasks).try_acquire_owned().ok();
-            // Close the admission race with drain. Reserved pipelines use
-            // the table's linearized drain boundary instead.
-            if self.draining.load(Ordering::SeqCst) {
-                None
-            } else {
-                permit
-            }
-        };
-        let counter = match permit {
-            Some(_) => &self.counters.admitted,
-            None => &self.counters.rejected,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        telemetry::worker_task(permit.is_some());
-        if permit.is_none() {
-            request
-                .headers_mut()
-                .insert(TASK_REJECTED_HEADER, http::HeaderValue::from_static(reason));
-        }
-        let permit = permit.map(|permit| RunningTask::new(permit, Arc::clone(&self.counters)));
-        let response = self.inner.call(request);
+        // Move the instance whose readiness was polled, not its fresh clone.
+        // The underlying DFD service is called only after admission succeeds
+        // or has produced the existing explicit refusal marker.
+        let replacement = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, replacement);
+        let reservations = Arc::clone(&self.reservations);
+        let counters = Arc::clone(&self.counters);
+        let draining = Arc::clone(&self.draining);
         Box::pin(async move {
-            let response = response.await?;
+            let (permit, reason) = if let Some(reservation) = reservation {
+                let permit = reservation.to_str().ok().and_then(|token| {
+                    reservations
+                        .claim(
+                            token,
+                            request
+                                .headers()
+                                .get(QUERY_ID_HEADER)
+                                .and_then(|value| value.to_str().ok()),
+                        )
+                        .ok()
+                });
+                (permit, "reservation")
+            } else {
+                let permit = reservations.admit_task().await.ok();
+                // A drain racing an unreserved grant must not register work.
+                if draining.load(Ordering::SeqCst) {
+                    (None, "draining")
+                } else {
+                    (permit, "1")
+                }
+            };
+            let counter = if permit.is_some() {
+                &counters.admitted
+            } else {
+                &counters.rejected
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            telemetry::worker_task(permit.is_some());
+            if permit.is_none() {
+                request
+                    .headers_mut()
+                    .insert(TASK_REJECTED_HEADER, http::HeaderValue::from_static(reason));
+            }
+            let permit = permit.map(|permit| RunningTask::new(permit, counters));
+            let response = inner.call(request).await?;
             Ok(match permit {
                 Some(permit) => response.map(|body| {
                     tonic::body::Body::new(PermitBody {
@@ -520,13 +557,13 @@ struct PermitBody {
 }
 
 struct RunningTask {
-    _permit: OwnedSemaphorePermit,
+    _permit: CapacityPermit,
     counters: Arc<Counters>,
     _metric: telemetry::WorkerTask,
 }
 
 impl RunningTask {
-    fn new(permit: OwnedSemaphorePermit, counters: Arc<Counters>) -> Self {
+    fn new(permit: CapacityPermit, counters: Arc<Counters>) -> Self {
         counters.running.fetch_add(1, Ordering::AcqRel);
         Self {
             _permit: permit,
@@ -689,6 +726,7 @@ mod tests {
             Some(SECRET),
             WorkerConfig {
                 max_tasks: 4,
+                max_queued_requests: 0,
                 ..Default::default()
             },
         );
@@ -747,6 +785,78 @@ mod tests {
             .unwrap();
         assert_eq!(worker.stats().reserved_tasks, 0);
         assert_eq!(worker.tasks.available_permits(), 4);
+        stop.cancel();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_rpc_waits_beyond_the_control_timeout_and_disconnect_removes_its_position() {
+        use crate::worker_reservations::{Operation, ReservationRequest};
+        let (port, worker, stop) = serve_config(
+            None,
+            WorkerConfig {
+                max_tasks: 1,
+                max_queued_requests: 4,
+                max_queue_wait: Duration::from_secs(5),
+                reservation_lease: Duration::from_secs(10),
+                ..Default::default()
+            },
+        );
+        let member = pool(port, None);
+        member.probe().await;
+        let url = member.ready_workers().remove(0);
+        let channels = member.channels();
+        let reserve = || ReservationRequest {
+            operation: Operation::Reserve as i32,
+            request_id: Uuid::new_v4().to_string(),
+            query_id: "rpc-query".to_string(),
+            slots: 1,
+            ..Default::default()
+        };
+        let held = channels.reservation(&url, reserve()).await.unwrap();
+        let mut queued = Box::pin(channels.reservation(&url, reserve()));
+        tokio::select! {
+            result = &mut queued => panic!("occupied capacity did not queue: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(2200)) => {},
+        }
+        assert_eq!(worker.stats().queued_requests, 1);
+        assert_eq!(worker.stats().reserved_tasks, 1);
+        let release = |token| ReservationRequest {
+            operation: Operation::Release as i32,
+            query_id: "rpc-query".to_string(),
+            token,
+            ..Default::default()
+        };
+        channels
+            .reservation(&url, release(held.token))
+            .await
+            .unwrap();
+        let granted = queued.await.unwrap();
+        assert!(worker.stats().queue_wait_millis >= 2000);
+        let mut abandoned = Box::pin(channels.reservation(&url, reserve()));
+        tokio::select! {
+            result = &mut abandoned => panic!("occupied capacity did not queue: {result:?}"),
+            _ = async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while worker.stats().queued_requests != 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+            } => {},
+        }
+        drop(abandoned);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while worker.stats().queued_requests != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnect left a queued reservation behind");
+        assert_eq!(worker.stats().reserved_tasks, 1);
+        channels
+            .reservation(&url, release(granted.token))
+            .await
+            .unwrap();
+        assert_eq!(worker.tasks.available_permits(), 1);
         stop.cancel();
     }
 
