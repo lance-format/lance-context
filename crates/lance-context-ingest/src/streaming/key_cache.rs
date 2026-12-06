@@ -190,7 +190,7 @@ pub struct AppliedKeyCache {
 /// the pool refuses, inserts stop and misses fall back to owner dedup.
 #[derive(Default)]
 struct PendingKeys {
-    map: HashMap<Key, u64>,
+    map: HashMap<Key, Option<super::CommitStamp>>,
     pool: Option<
         std::sync::Arc<dyn lance_context_wal::replication::runtime::client::payload_memory::Pool>,
     >,
@@ -572,9 +572,27 @@ impl AppliedKeyCache {
         keys.iter().map(|k| pending.map.contains_key(k)).collect()
     }
 
+    pub(super) fn pending_dependencies(&self, keys: &[Key]) -> (Vec<bool>, super::CommitDependencies) {
+        let pending = self.pending.lock().unwrap();
+        let mut dependencies = super::CommitDependencies::default();
+        let hits = keys.iter().map(|key| {
+            match pending.map.get(key) {
+                Some(Some(stamp)) => dependencies.include(stamp),
+                Some(None) => dependencies.unknown = true,
+                None => return false,
+            }
+            true
+        }).collect();
+        (hits, dependencies)
+    }
+
     /// Mark admitted keys in flight under fence `epoch`. Stops silently when
     /// the bound or the memory pool is exhausted.
-    pub fn add_pending(&self, keys: &[Key], epoch: u64) -> Result<()> {
+    pub fn add_pending(&self, keys: &[Key], _epoch: u64) -> Result<()> {
+        self.add_pending_receipt(keys, None)
+    }
+
+    pub(super) fn add_pending_receipt(&self, keys: &[Key], stamp: Option<super::CommitStamp>) -> Result<()> {
         let mut guard = self.pending.lock().unwrap();
         let p = &mut *guard;
         let Some(pool) = p.pool.clone() else {
@@ -602,7 +620,7 @@ impl AppliedKeyCache {
                     }
                 }
             }
-            p.map.insert(key, epoch);
+            p.map.insert(key, stamp.clone());
         }
         Ok(())
     }

@@ -217,8 +217,6 @@ struct Shared {
     stop: AtomicBool,
     key_cache: Option<Arc<AppliedKeyCache>>,
     key_columns: Vec<String>,
-    /// Fence epoch: incremented after each successful fence; tags pending keys.
-    epoch: std::sync::atomic::AtomicU64,
     /// Group-wide WAL capacity gate shared by all lanes.
     capacity: capacity::Gate,
 }
@@ -239,7 +237,61 @@ pub struct StreamingProducer {
 /// A batch routed, filtered against known keys and split per bucket by
 /// [`StreamingProducer::prepare`], awaiting [`StreamingProducer::admit_prepared`].
 pub struct PreparedSend {
+    dependencies: CommitDependencies,
     parts: Vec<(u32, RecordBatch, Option<Vec<key_cache::Key>>)>,
+}
+
+/// Observation of the actual lane commits covering a caller-defined prefix.
+#[derive(Default, Clone)]
+pub struct CommitDependencies {
+    outstanding: BTreeMap<usize, CommitStamp>,
+    latest: Option<std::time::Instant>,
+    unknown: bool,
+}
+
+struct CommitObservation {
+    time: std::sync::OnceLock<std::time::Instant>,
+    _charge: Box<dyn Reservation>,
+}
+
+type CommitStamp = Arc<CommitObservation>;
+
+impl CommitDependencies {
+    fn include(&mut self, stamp: &CommitStamp) {
+        if let Some(time) = stamp.time.get() {
+            self.latest = self.latest.max(Some(*time));
+        } else {
+            self.outstanding.entry(Arc::as_ptr(stamp) as usize).or_insert_with(|| stamp.clone());
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.unknown |= other.unknown;
+        self.latest = self.latest.max(other.latest);
+        for stamp in other.outstanding.values() {
+            self.include(stamp);
+        }
+    }
+
+    /// Compact completed receipts before capturing a checkpoint snapshot.
+    pub fn compact(&mut self) {
+        self.outstanding.retain(|_, stamp| match stamp.time.get() {
+            Some(time) => {
+                self.latest = self.latest.max(Some(*time));
+                false
+            }
+            None => true,
+        });
+    }
+
+    /// Latest durable commit, or the checkpoint start for already durable or empty output.
+    /// Missing legacy provenance or an unfinished receipt yields no usable observation.
+    pub fn ready_at(&self, start: std::time::Instant) -> Option<std::time::Instant> {
+        if self.unknown { return None; }
+        self.outstanding.values().try_fold(self.latest.unwrap_or(start).max(start), |at, stamp| {
+            Some(at.max(*stamp.time.get()?))
+        })
+    }
 }
 
 impl PreparedSend {
@@ -317,7 +369,6 @@ impl StreamingProducer {
             stop: AtomicBool::new(false),
             key_cache: config.key_cache,
             key_columns,
-            epoch: std::sync::atomic::AtomicU64::new(0),
             capacity: capacity::Gate::default(),
         });
         let mut lanes = Vec::new();
@@ -405,13 +456,15 @@ impl StreamingProducer {
             routed
                 .into_iter()
                 .map(|(bucket, rows)| async move {
-                    let (rows, keys) = self.drop_known(bucket, batch_ref, rows).await?;
-                    anyhow::Ok((bucket, rows, keys))
+                    let (rows, keys, deps) = self.drop_known(bucket, batch_ref, rows).await?;
+                    anyhow::Ok((bucket, rows, keys, deps))
                 }),
         )
         .await?;
         let mut parts = Vec::with_capacity(known.len());
-        for (bucket, rows, keys) in known {
+        let mut dependencies = CommitDependencies::default();
+        for (bucket, rows, keys, deps) in known {
+            dependencies.extend(deps);
             if rows.is_empty() {
                 continue;
             }
@@ -420,30 +473,28 @@ impl StreamingProducer {
             m.send_stage(SendStage::Take, t.elapsed());
             parts.push((bucket, part, keys));
         }
-        Ok(PreparedSend { parts })
+        Ok(PreparedSend { parts, dependencies })
     }
 
     /// Second half of [`send`](Self::send): admit a prepared batch into the
     /// shared buffer under the ordering lock, bucket by bucket. Callers that
     /// pipeline [`prepare`](Self::prepare) must call this in stream order.
     pub async fn admit_prepared(&self, prepared: PreparedSend) -> Result<()> {
+        self.admit_with_receipts(prepared, false).await.map(|_| ())
+    }
+
+    /// Admit this batch and return its WAL dependencies, including earlier pending duplicates.
+    pub async fn admit_tracked(&self, prepared: PreparedSend) -> Result<CommitDependencies> {
+        self.admit_with_receipts(prepared, true).await
+    }
+
+    async fn admit_with_receipts(&self, prepared: PreparedSend, tracked: bool) -> Result<CommitDependencies> {
+        let mut dependencies = prepared.dependencies;
         let _order = self.sender.lock().await;
-        use metrics::SendStage;
-        let m = &self.shared.metrics;
         for (bucket, part, keys) in prepared.parts {
-            let t = std::time::Instant::now();
-            self.admit(bucket, part).await?;
-            m.send_stage(SendStage::Admit, t.elapsed());
-            // Mark in flight only once admitted: a duplicate may be dropped
-            // only if its original is already in the shared buffer (or a
-            // lane), hence covered by the next fence. See `PendingKeys`.
-            if let (Some(cache), Some(keys)) = (&self.shared.key_cache, keys) {
-                let t = std::time::Instant::now();
-                cache.add_pending(&keys, self.shared.epoch.load(Ordering::Acquire))?;
-                m.send_stage(SendStage::Pending, t.elapsed());
-            }
+            self.admit(bucket, part, keys.as_deref(), tracked, &mut dependencies).await?;
         }
-        Ok(())
+        Ok(dependencies)
     }
 
     /// Drop rows of one routed shard whose scoped key is already in flight
@@ -455,13 +506,13 @@ impl StreamingProducer {
         bucket: u32,
         batch: &RecordBatch,
         rows: UInt32Array,
-    ) -> Result<(UInt32Array, Option<Vec<key_cache::Key>>)> {
+    ) -> Result<(UInt32Array, Option<Vec<key_cache::Key>>, CommitDependencies)> {
         let Some(cache) = self.shared.key_cache.clone() else {
-            return Ok((rows, None));
+            return Ok((rows, None, CommitDependencies::default()));
         };
         let t = std::time::Instant::now();
         let keys = cache.routed_keys(bucket, batch, &self.shared.key_columns, rows.values())?;
-        let pending = cache.pending_many(&keys);
+        let (pending, dependencies) = cache.pending_dependencies(&keys);
         self.shared.metrics.send_stage(metrics::SendStage::Keys, t.elapsed());
         let mut seen = std::collections::HashSet::with_capacity(keys.len());
         let mut drop = vec![false; keys.len()];
@@ -494,7 +545,7 @@ impl StreamingProducer {
             .key_hits(pending_hits, applied_hits, dups);
         let dropped = pending_hits + applied_hits + dups;
         if dropped == 0 {
-            return Ok((rows, Some(keys)));
+            return Ok((rows, Some(keys), dependencies));
         }
         self.shared.metrics.dropped_known(dropped);
         let mut kept_rows = Vec::with_capacity(rows.len() - dropped);
@@ -505,7 +556,7 @@ impl StreamingProducer {
                 kept_keys.push(key);
             }
         }
-        Ok((UInt32Array::from(kept_rows), Some(kept_keys)))
+        Ok((UInt32Array::from(kept_rows), Some(kept_keys), dependencies))
     }
 
     fn route(&self, batch: &RecordBatch) -> Result<BTreeMap<u32, UInt32Array>> {
@@ -536,7 +587,7 @@ impl StreamingProducer {
 
     /// Admit one shard's rows, cutting anything above the record cap into
     /// cap-sized slices first (the oversize split path).
-    async fn admit(&self, bucket: u32, part: RecordBatch) -> Result<()> {
+    async fn admit(&self, bucket: u32, part: RecordBatch, keys: Option<&[key_cache::Key]>, tracked: bool, dependencies: &mut CommitDependencies) -> Result<()> {
         let shared = &self.shared;
         let rows = part.num_rows();
         if rows == 0 {
@@ -544,7 +595,7 @@ impl StreamingProducer {
         }
         let bytes = part.get_array_memory_size();
         if rows <= shared.max_rows && bytes <= shared.max_bytes {
-            return shared.buffer.push(bucket, part).await;
+            return self.admit_slice(bucket, part, keys, tracked, dependencies).await;
         }
         shared.metrics.oversize_turn();
         // Proportional row estimate, then halve until each slice fits.
@@ -561,8 +612,24 @@ impl StreamingProducer {
             // Compact so the slice does not retain the whole parent buffer.
             let compact = arrow_select::concat::concat_batches(&slice.schema(), [&slice])?;
             shared.metrics.oversize_slice();
-            shared.buffer.push(bucket, compact).await?;
+            self.admit_slice(bucket, compact, keys.map(|k| &k[offset..offset + count]), tracked, dependencies).await?;
             offset += count;
+        }
+        Ok(())
+    }
+
+    async fn admit_slice(&self, bucket: u32, part: RecordBatch, keys: Option<&[key_cache::Key]>,
+        tracked: bool, dependencies: &mut CommitDependencies) -> Result<()> {
+        let stamp = if tracked { self.shared.buffer.commit_stamp()? } else { None };
+        if tracked && stamp.is_none() { dependencies.unknown = true; }
+        let started = std::time::Instant::now();
+        self.shared.buffer.push_tracked(bucket, part, stamp.clone()).await?;
+        self.shared.metrics.send_stage(metrics::SendStage::Admit, started.elapsed());
+        if let Some(stamp) = &stamp { dependencies.include(stamp); }
+        if let (Some(cache), Some(keys)) = (&self.shared.key_cache, keys) {
+            let started = std::time::Instant::now();
+            cache.add_pending_receipt(keys, stamp)?;
+            self.shared.metrics.send_stage(metrics::SendStage::Pending, started.elapsed());
         }
         Ok(())
     }
@@ -660,8 +727,6 @@ impl StreamingProducer {
                 // in-flight key and poison the producer so no checkpoint can
                 // advance past it. Replay after restart re-sends.
                 cache.clear_pending();
-            } else {
-                self.shared.epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
         result
