@@ -1966,7 +1966,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "3.0.0"
-source = "git+https://github.com/jja725/datafusion-distributed?rev=c5a313651fc9a9daa893d7449172637fb6055001#c5a313651fc9a9daa893d7449172637fb6055001"
+source = "git+https://github.com/jja725/datafusion-distributed?rev=8b11b660d947cf0026ea03ae0b666954229fa841#8b11b660d947cf0026ea03ae0b666954229fa841"
 dependencies = [
  "arrow-flight",
  "arrow-ipc",
@@ -1983,6 +1983,7 @@ dependencies = [
  "futures",
  "http 1.4.1",
  "itertools 0.14.0",
+ "lz4_flex",
  "moka",
  "num-traits",
  "object_store 0.13.2",

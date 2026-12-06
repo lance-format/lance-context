@@ -217,13 +217,23 @@ budget fails explicitly with `resources_exhausted`; dropping a partition
 releases its queued bytes even when that partition was never polled. A live
 unpolled partition still applies backpressure to its shared connection.
 
+Decoding also reserves working memory before expanding IPC buffers or combining
+dictionary updates. Decoded backing stays charged while any returned Arrow
+buffer, clone or slice retains it, including dictionary and nested/null buffers.
+Exhausting that allowance fails explicitly with `resources_exhausted`. Dropping
+the stream releases its dictionaries and queued messages; returned results keep
+their own charge until their last buffer owner is released. These result charges
+are separate from the connection's backpressure threshold.
+
 Pool clients cap each outgoing task/control message at 64 MiB and each incoming
 gRPC message at 32 MiB. Embedders can set positive `PoolConfig.max_request_bytes`
 and `max_response_bytes` limits. Worker endpoints enforce their own limits as
 well. Oversized messages fail the query; a client-side encoding refusal can
 surface as a transport error under the pinned Tonic version. These limits
-bound message sizes and queued encoded bytes, not Arrow decompression, HTTP/2
-allocations or total RSS. Keep the memory headroom described above.
+bound message sizes and queued encoded bytes. Decode reservations cover Arrow
+backing and a conservative working allowance, but do not fully account for codec
+workspace, schema/transport metadata, HTTP/2 allocations or total RSS. Keep the
+memory headroom described above.
 
 Workers target 16 MiB Flight chunks by default (`WorkerConfig.max_message_bytes`)
 and enforce a separate transport cap of twice that value. Splittable batches
@@ -231,10 +241,10 @@ retain every row and their order across chunks, including compressed output.
 The chunk target is approximate: a single large value or dictionary may not be
 splittable and can still fail the transport cap explicitly.
 
-Worker protocol revision 6 requires the receive-budget backports on every pool
-member. Earlier revisions are refused before task dispatch. Standalone SQL and
+Worker protocol revision 7 requires the receive/decode-budget backports on every
+pool member. Earlier revisions are refused before task dispatch. Standalone SQL and
 disabled SQL do not start a worker listener.
-The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/95b2e41f11b8223501064c79483d4701310be911/BACKPORT.md)
+The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/8b11b660d947cf0026ea03ae0b666954229fa841/BACKPORT.md)
 without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 
 | Setting | Default | Meaning |
