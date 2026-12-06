@@ -42,7 +42,7 @@ use url::Url;
 use crate::engine::{QueryRequest, VersionPin};
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::MemberStatus;
-use crate::result::{RowEncoder, SchemaInfo};
+use crate::result::{BufferRelease, EncodedBuffer, RowEncoder, SchemaInfo};
 use crate::service::{
     ErrorInfo, ExecutionMode, NodeState, Owner, QueryInfo, QueryService, ResultFormat,
     ResultStream, StreamEvent, SubmitRequest,
@@ -582,6 +582,7 @@ async fn results(
 /// bounds; encoding runs on the query runtime.
 async fn json_results(service: QueryService, id: String) -> Result<Response, ApiError> {
     let mut read = service.bounded_read(&id)?;
+    let memory = read.memory_pool();
     let max_rows = service.config().json_max_rows;
     let max_bytes = service.config().json_max_bytes;
     let results_url = results_url(&id);
@@ -596,24 +597,33 @@ async fn json_results(service: QueryService, id: String) -> Result<Response, Api
                 ),
             )
         };
-        let mut rows = vec![b'['];
+        let classify = |error: QueryError| {
+            if error.code == ErrorCode::ResultTooLarge {
+                too_large()
+            } else {
+                error
+            }
+        };
+        let mut rows = EncodedBuffer::new(&memory, Some(max_bytes));
+        rows.append(b"[").map_err(&classify)?;
         let mut row_count = 0usize;
         while let Some(batch) = read.next().await? {
             let mut encoder = RowEncoder::try_new(&batch).map_err(encoding_error)?;
             for row in 0..batch.num_rows() {
-                if row_count > 0 {
-                    rows.push(b',');
-                }
-                encoder.write_row(row, &mut rows).map_err(encoding_error)?;
-                row_count += 1;
-                if row_count > max_rows || rows.len() > max_bytes {
+                if row_count == max_rows {
                     return Err(too_large());
                 }
+                if row_count > 0 {
+                    rows.append(b",").map_err(&classify)?;
+                }
+                let result = encoder.write_row_to(row, &mut rows);
+                rows.check(result).map_err(&classify)?;
+                row_count += 1;
             }
         }
-        rows.push(b']');
+        rows.append(b"]").map_err(classify)?;
         let info = read.complete().await?;
-        Ok::<_, QueryError>((info, rows, row_count))
+        Ok::<_, QueryError>((info, rows.into_bytes(), row_count))
     });
     let (info, rows, row_count) = task
         .await
@@ -633,9 +643,15 @@ async fn json_results(service: QueryService, id: String) -> Result<Response, Api
     // Splice the pre-encoded rows in as the last member.
     body.pop();
     body.extend_from_slice(b",\"rows\":");
-    body.extend_from_slice(&rows);
-    body.push(b'}');
-    Ok((
+    // Keep the row buffer's admission and avoid copying it into the envelope.
+    // Query metadata is independent of the bounded row-payload buffer.
+    let content_length = body.len() + rows.len() + 1;
+    let body = Body::from_stream(futures::stream::iter([
+        Ok::<_, Infallible>(Bytes::from(body)),
+        Ok(rows),
+        Ok(Bytes::from_static(b"}")),
+    ]));
+    let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -643,7 +659,13 @@ async fn json_results(service: QueryService, id: String) -> Result<Response, Api
         ],
         body,
     )
-        .into_response())
+        .into_response();
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&content_length.to_string())
+            .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))?,
+    );
+    Ok(response)
 }
 
 fn encoding_error(error: arrow_schema::ArrowError) -> QueryError {
@@ -707,6 +729,8 @@ enum Stop {
     Disconnected,
     /// The deadline passed while a record was waiting to be sent.
     Deadline,
+    /// Cancellation or an execution failure while waiting on a slow client.
+    Cancelled,
 }
 
 /// How long the final record of a stream may wait for the client.
@@ -718,10 +742,13 @@ async fn send(
     tx: &mpsc::Sender<Bytes>,
     chunk: Bytes,
     deadline: tokio::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), Stop> {
     tokio::select! {
-        sent = tx.send(chunk) => sent.map_err(|_| Stop::Disconnected),
+        biased;
+        _ = cancel.cancelled() => Err(Stop::Cancelled),
         _ = tokio::time::sleep_until(deadline) => Err(Stop::Deadline),
+        sent = tx.send(chunk) => sent.map_err(|_| Stop::Disconnected),
     }
 }
 
@@ -741,6 +768,18 @@ async fn write_ndjson(stream: ResultStream, tx: mpsc::Sender<Bytes>, rows_per_re
             ErrorCode::Cancelled,
             "the client disconnected from the result stream",
         )),
+        Err((stream, Stop::Cancelled, row_count)) => {
+            let error = stream.fail(QueryError::new(
+                ErrorCode::Cancelled,
+                "the query stopped before its results were delivered",
+            ));
+            let line = record(&Record::Error {
+                query_id: &query_id,
+                row_count,
+                error: ErrorInfo::from(&error),
+            });
+            send_final(&tx, line).await;
+        }
         Err((stream, Stop::Deadline, row_count)) => {
             // The query fails as it would at its deadline anywhere else, and
             // the final record reports what the status reports.
@@ -765,11 +804,14 @@ async fn write_records(
     rows_per_record: usize,
     deadline: tokio::time::Instant,
 ) -> Result<(), (ResultStream, Stop, u64)> {
+    let memory = stream.memory_pool();
+    let cancel = stream.cancellation_token();
+    let release = std::sync::Arc::new(BufferRelease::default());
     let schema = record(&Record::Schema {
         query_id,
         schema: SchemaInfo::new(&stream.schema()),
     });
-    if let Err(stop) = send(tx, schema, deadline).await {
+    if let Err(stop) = send(tx, schema, deadline, &cancel).await {
         return Err((stream, stop, 0));
     }
     let mut row_count = 0u64;
@@ -781,23 +823,64 @@ async fn write_records(
         };
         match event {
             Some(StreamEvent::Batch(batch)) => {
-                let lines = match encode_rows(&batch, rows_per_record) {
-                    Ok(lines) => lines,
-                    Err(error) => {
-                        let line = record(&Record::Error {
-                            query_id,
-                            row_count,
-                            error: ErrorInfo::from(&error),
-                        });
-                        stream.abandon(error);
-                        send_final(tx, line).await;
-                        return Ok(());
+                let mut start = 0;
+                while start < batch.num_rows() {
+                    if cancel.is_cancelled() {
+                        return Err((stream, Stop::Cancelled, row_count));
                     }
-                };
-                for (line, rows) in lines {
-                    if let Err(stop) = send(tx, line, deadline).await {
+                    let (line, rows) = loop {
+                        // Register before trying to allocate, so a concurrent
+                        // last-body-clone drop cannot lose the wakeup.
+                        let released = release.notification().notified();
+                        tokio::pin!(released);
+                        released.as_mut().enable();
+                        // Snapshot before admission: the last old body may be
+                        // released between a refusal and observing that error.
+                        let can_release = release.has_pending();
+                        let encoded = encode_record(&batch, start, rows_per_record, &memory)
+                            .or_else(|error| {
+                                // Multiple rows may exceed the remaining pool
+                                // even though the next single row can progress.
+                                if error.code == ErrorCode::ResourcesExhausted
+                                    && rows_per_record > 1
+                                {
+                                    encode_record(&batch, start, 1, &memory)
+                                } else {
+                                    Err(error)
+                                }
+                            });
+                        match encoded {
+                            Ok((line, rows)) => break (line.into_tracked_bytes(&release), rows),
+                            Err(error)
+                                if error.code == ErrorCode::ResourcesExhausted && can_release =>
+                            {
+                                // A slow reader may still own the memory it
+                                // dequeued. Wait for backing release, bounded
+                                // by the original deadline and cancellation.
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err((stream, Stop::Cancelled, row_count)),
+                                    _ = tx.closed() => return Err((stream, Stop::Disconnected, row_count)),
+                                    _ = tokio::time::sleep_until(deadline) => return Err((stream, Stop::Deadline, row_count)),
+                                    _ = released => {}
+                                }
+                            }
+                            Err(error) => {
+                                let error = stream.fail(error);
+                                let line = record(&Record::Error {
+                                    query_id,
+                                    row_count,
+                                    error: ErrorInfo::from(&error),
+                                });
+                                send_final(tx, line).await;
+                                return Ok(());
+                            }
+                        }
+                    };
+                    if let Err(stop) = send(tx, line, deadline, &cancel).await {
                         return Err((stream, stop, row_count));
                     }
+                    start += rows;
                     row_count += rows as u64;
                 }
             }
@@ -824,26 +907,45 @@ async fn write_records(
     }
 }
 
-/// `rows` records of at most `rows_per_record` rows, with their row counts.
-fn encode_rows(
+/// A soft byte target supplements the row target. A larger single row may
+/// still be emitted if its buffer fits the query/node memory allowance.
+const NDJSON_TARGET_BYTES: usize = 1024 * 1024;
+
+/// Encode one record, then let its sender apply backpressure before encoding
+/// the next. Never collect all records of a potentially large Arrow batch.
+fn encode_record(
     batch: &arrow_array::RecordBatch,
+    start: usize,
     rows_per_record: usize,
-) -> Result<Vec<(Bytes, usize)>, QueryError> {
+    memory: &std::sync::Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> Result<(EncodedBuffer, usize), QueryError> {
     let mut encoder = RowEncoder::try_new(batch).map_err(encoding_error)?;
-    let mut lines = Vec::new();
-    let mut start = 0;
-    while start < batch.num_rows() {
-        let end = (start + rows_per_record).min(batch.num_rows());
-        let mut line = br#"{"type":"rows","rows":["#.to_vec();
-        for row in start..end {
-            if row > start {
-                line.push(b',');
-            }
-            encoder.write_row(row, &mut line).map_err(encoding_error)?;
+    let target_bytes = match memory.memory_limit() {
+        datafusion::execution::memory_pool::MemoryLimit::Finite(bytes) => {
+            // Leave room for the four queued records, the body reader and
+            // execution state. An indivisible row may exceed this soft target.
+            NDJSON_TARGET_BYTES.min((bytes / 16).max(1))
         }
-        line.extend_from_slice(b"]}\n");
-        lines.push((Bytes::from(line), end - start));
-        start = end;
+        _ => NDJSON_TARGET_BYTES,
+    };
+    let mut line = EncodedBuffer::new(memory, None);
+    line.append(br#"{"type":"rows","rows":["#)?;
+    let end = start.saturating_add(rows_per_record).min(batch.num_rows());
+    let mut rows = 0;
+    for row in start..end {
+        if rows > 0 {
+            line.append(b",")?;
+        }
+        let result = encoder.write_row_to(row, &mut line);
+        line.check(result)?;
+        rows += 1;
+        if line.len() >= target_bytes {
+            break;
+        }
     }
-    Ok(lines)
+    line.append(b"]}\n")?;
+    Ok((line, rows))
 }
+
+#[cfg(test)]
+mod result_buffers_tests;
