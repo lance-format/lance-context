@@ -338,7 +338,10 @@ async fn pool_message_limit(send_limit: bool) {
     }
 }
 
-async fn task_batches(client: &mut dyn WorkerChannel, key: TaskKey) -> Result<Vec<RecordBatch>> {
+pub(super) async fn task_batches(
+    client: &mut dyn WorkerChannel,
+    key: TaskKey,
+) -> Result<Vec<RecordBatch>> {
     let state = SessionStateBuilder::new()
         .with_default_features()
         .with_distributed_option_extension(DistributedConfig::default())
