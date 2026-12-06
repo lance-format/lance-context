@@ -514,6 +514,12 @@ async fn two_processes_share_distributed_queries() {
     )
     .await;
     assert_eq!(status, 202, "{owned_by_1}");
+    let before_restart = pool_status(&client, &nodes[0]).await;
+    let old_instance = before_restart["members"][1]["instance_id"]
+        .as_str()
+        .expect("ready workers report a process identity")
+        .to_string();
+    assert!(before_restart["members"][1]["task_slots"].as_u64().unwrap() > 0);
     nodes[1].kill();
     let (status, body) =
         send(client.get(nodes[0].url(owned_by_1["status_url"].as_str().unwrap()))).await;
@@ -525,6 +531,47 @@ async fn two_processes_share_distributed_queries() {
     assert_ran_locally(&actual);
     let (_, expected) = run(&client, &nodes[0], QUERIES[0], "single").await;
     assert_eq!(actual["rows"], expected["rows"]);
+
+    // Reusing both ports does not reuse the dead worker's incarnation or its
+    // owner handles. New work recovers after the fresh process is discovered.
+    nodes[1] = Node::spawn("node-1", &data_dir, ports[1].0, ports[1].1, &pool);
+    nodes[1].wait_healthy(&client).await;
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    let after_restart = pool_status(&client, &nodes[0]).await;
+    assert_ne!(
+        after_restart["members"][1]["instance_id"].as_str().unwrap(),
+        old_instance
+    );
+    let (status, body) =
+        send(client.get(nodes[0].url(owned_by_1["status_url"].as_str().unwrap()))).await;
+    assert_eq!(status, 410, "{body}");
+    assert_eq!(body["error"]["code"], "owner_lost", "{body}");
+    let (_, expected) = run(&client, &nodes[0], QUERIES[1], "single").await;
+    for mode in ["streaming", "scales"] {
+        for node in &nodes {
+            let (_, result) = run(&client, node, QUERIES[1], mode).await;
+            assert_ran_distributed(&result);
+            assert_eq!(result["rows"], expected["rows"]);
+        }
+    }
+    let start = Instant::now();
+    loop {
+        let mut running = 0;
+        for node in &nodes {
+            running += pool_status(&client, node).await["worker"]["running_tasks"]
+                .as_u64()
+                .unwrap();
+        }
+        let outputs = std::fs::read_dir(&intermediate).unwrap().count();
+        if running == 0 && outputs == 0 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "after restart: {running} running tasks, {outputs} intermediate query directories"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// A remote owner cannot bypass a worker's operator or native allocation

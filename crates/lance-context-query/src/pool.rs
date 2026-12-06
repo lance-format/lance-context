@@ -6,21 +6,22 @@
 //! internal worker endpoint (gRPC) that executes distributed tasks for any
 //! member's queries.
 //!
-//! A background probe asks every member's worker for its build version.
-//! Distributed plans place tasks only on members whose last answer was this
-//! node's exact version, so every task reaches a compatible worker at a
-//! concrete address; a member that stops answering is left out of new plans
+//! A background probe asks every member's worker for its protocol, process
+//! identity and capacity. Distributed plans pin that process only while its
+//! compatible heartbeat is fresh, so reconnecting to a restarted worker
+//! cannot register or execute an old task. A member that stops answering is left out of new plans
 //! until it answers again, and so is a member that answers it is draining
-//! while it finishes the tasks it has. A query already running on a member
-//! that fails is not retried: it fails with an explicit error.
+//! while it finishes the tasks it has. Broken required streaming exchanges
+//! fail explicitly; staged execution may retry eligible tasks.
 //!
 //! Worker connections are only made to member addresses. A plan received from
 //! another node cannot make this node connect anywhere else. With a pool
 //! secret, every worker call carries it and workers refuse calls without it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use datafusion::common::DataFusionError;
@@ -29,20 +30,27 @@ use datafusion_distributed::{
     ChannelResolver, GetWorkerInfoRequest, WorkerChannel, WorkerResolver,
 };
 use futures::future::join_all;
-use tonic::codegen::{http, Context, Poll, Service};
+use tonic::codegen::{http, BoxFuture, Context, Poll, Service};
 use tonic::transport::{Channel, Endpoint};
 use url::Url;
 
 use crate::error::{ErrorCode, QueryError};
 use crate::service::validate_node_id;
 use crate::telemetry;
+use crate::worker_protocol::{
+    instance_header, pin_worker_url, split_worker_url, WorkerHeartbeat, INSTANCE_HEADER,
+    PROTOCOL_HEADER,
+};
 
-/// The version string every node of a pool must report. Nodes only exchange
-/// tasks with nodes of the same version.
+/// Nodes only exchange tasks with this protocol. Bump the wire revision for
+/// incompatible transport changes, and keep the codec/dependency revisions
+/// aligned with the pinned implementation. Custom function semantics require
+/// a distinct version too.
 pub const PROTOCOL_VERSION: &str = concat!(
     "lance-context-query/",
     env!("CARGO_PKG_VERSION"),
-    " datafusion-distributed/3.0.0"
+    " worker/2 codec/1 datafusion-distributed/3.0.0",
+    " datafusion/54.1.0 arrow/58.3.0 lance/14.0.3"
 );
 
 /// One node of the pool.
@@ -81,6 +89,9 @@ impl PoolMember {
         // Worker connections are plaintext gRPC inside the cluster network.
         if worker_url.scheme() != "http" || worker_url.host().is_none() {
             return Err(invalid("worker_url must be an http URL with a host"));
+        }
+        if worker_url.fragment().is_some() {
+            return Err(invalid("configured worker_url must not contain a fragment"));
         }
         Ok(Self {
             node_id,
@@ -161,7 +172,7 @@ pub enum MemberState {
     /// Not probed yet.
     #[default]
     Unknown,
-    /// Answered with this node's version; tasks may be placed on it.
+    /// Has a fresh compatible heartbeat; tasks may be placed on it.
     Ready,
     /// Answered with another version; no tasks are placed on it.
     Incompatible,
@@ -188,14 +199,40 @@ pub struct MemberStatus {
     /// RFC 3339 time of the last probe.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
+    /// Process selected by the last successful heartbeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// Total task slots reported by that process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_slots: Option<usize>,
+    /// Free slots at the last heartbeat, not a reservation. Omitted when stale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_slots: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Probe {
+    revision: u64,
     state: MemberState,
     version: Option<String>,
     error: Option<String>,
     checked_at: Option<SystemTime>,
+    observed_at: Option<Instant>,
+    heartbeat: Option<WorkerHeartbeat>,
+}
+
+impl Probe {
+    fn state_at(&self, now: Instant, max_age: Duration) -> MemberState {
+        if self.state == MemberState::Ready
+            && !self
+                .observed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < max_age)
+        {
+            MemberState::Unreachable
+        } else {
+            self.state
+        }
+    }
 }
 
 /// The pool as seen by one node.
@@ -206,6 +243,7 @@ pub struct NodePool {
     config: PoolConfig,
     members: BTreeMap<String, PoolMember>,
     probes: RwLock<BTreeMap<String, Probe>>,
+    next_probe: AtomicU64,
     channels: PoolChannels,
 }
 
@@ -217,10 +255,21 @@ impl NodePool {
         version: impl Into<String>,
         config: PoolConfig,
     ) -> Result<Arc<Self>, QueryError> {
+        if config.probe_interval.is_zero() || config.probe_timeout.is_zero() {
+            return Err(QueryError::invalid_request(
+                "worker probe intervals must be positive",
+            ));
+        }
+        let version = version.into();
         let mut members = BTreeMap::new();
         let mut http_urls = std::collections::HashSet::new();
         let mut worker_urls = std::collections::HashSet::new();
         for member in &config.members {
+            if member.worker_url.fragment().is_some() {
+                return Err(QueryError::invalid_request(
+                    "configured worker URLs must not contain a fragment",
+                ));
+            }
             if !http_urls.insert(member.http_url.clone()) {
                 return Err(QueryError::invalid_request(format!(
                     "pool members share the HTTP URL {}",
@@ -249,13 +298,14 @@ impl NodePool {
                 members.keys().collect::<Vec<_>>()
             )));
         }
-        let channels = PoolChannels::new(&config, worker_urls);
+        let channels = PoolChannels::new(&config, worker_urls, &version)?;
         Ok(Arc::new(Self {
             self_id: self_id.to_string(),
-            version: version.into(),
+            version,
             config,
             members,
             probes: RwLock::new(BTreeMap::new()),
+            next_probe: AtomicU64::new(1),
             channels,
         }))
     }
@@ -295,96 +345,128 @@ impl NodePool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Worker URLs tasks may be placed on, ordered by node id: the members
-    /// whose last probe answered with this node's version.
+    fn heartbeat_lifetime(&self) -> Duration {
+        self.config
+            .probe_interval
+            .saturating_add(self.config.probe_timeout)
+    }
+
+    /// Worker URLs tasks may be placed on, ordered by node id. Every URL pins
+    /// the compatible process whose heartbeat is still fresh, even if the
+    /// probe loop stops making progress.
     pub fn ready_workers(&self) -> Vec<Url> {
         let probes = self.probes();
+        let now = Instant::now();
+        let max_age = self.heartbeat_lifetime();
         self.members
             .values()
-            .filter(|member| {
-                probes
-                    .get(&member.node_id)
-                    .is_some_and(|probe| probe.state == MemberState::Ready)
+            .filter_map(|member| {
+                let probe = probes.get(&member.node_id)?;
+                if probe.state_at(now, max_age) != MemberState::Ready {
+                    return None;
+                }
+                Some(pin_worker_url(
+                    member.worker_url.clone(),
+                    probe.heartbeat?.instance_id,
+                ))
             })
-            .map(|member| member.worker_url.clone())
             .collect()
     }
 
     /// Every member's last probe.
     pub fn status(&self) -> Vec<MemberStatus> {
         let probes = self.probes();
+        let now = Instant::now();
+        let max_age = self.heartbeat_lifetime();
         self.members
             .values()
             .map(|member| {
                 let probe = probes.get(&member.node_id).cloned().unwrap_or_default();
+                let state = probe.state_at(now, max_age);
                 MemberStatus {
                     node_id: member.node_id.clone(),
                     http_url: member.http_url.to_string(),
                     worker_url: member.worker_url.to_string(),
                     this_node: member.node_id == self.self_id,
-                    state: probe.state,
+                    state,
                     version: probe.version,
-                    error: probe.error,
+                    error: if state != probe.state {
+                        Some("last worker heartbeat expired".to_string())
+                    } else {
+                        probe.error
+                    },
                     checked_at: probe
                         .checked_at
                         .map(|at| chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339()),
+                    instance_id: probe
+                        .heartbeat
+                        .map(|heartbeat| heartbeat.instance_id.to_string()),
+                    task_slots: probe.heartbeat.map(|heartbeat| heartbeat.task_slots),
+                    available_slots: probe.heartbeat.and_then(|heartbeat| {
+                        (state == MemberState::Ready).then_some(heartbeat.available_slots)
+                    }),
                 }
             })
             .collect()
     }
 
-    /// Probe every member once, concurrently.
+    /// Probe every member once, concurrently. A slower earlier probe cannot
+    /// replace a result from a later round.
     pub async fn probe(&self) {
+        let revision = self.next_probe.fetch_add(1, Ordering::Relaxed);
         let results = join_all(self.members.values().map(|member| async move {
             let outcome = tokio::time::timeout(
                 self.config.probe_timeout,
-                self.worker_version(&member.worker_url),
+                self.channels.worker_info(&member.worker_url),
             )
             .await;
-            let probe = match outcome {
-                Ok(Ok(version)) if version == self.version => Probe {
-                    state: MemberState::Ready,
-                    version: Some(version),
-                    error: None,
-                    checked_at: Some(SystemTime::now()),
-                },
-                Ok(Ok(version)) => Probe {
-                    state: MemberState::Incompatible,
-                    error: Some(format!(
-                        "reports version {version:?}, this node runs {:?}",
-                        self.version
-                    )),
-                    version: Some(version),
-                    checked_at: Some(SystemTime::now()),
-                },
-                Ok(Err(error)) if is_unauthenticated(&error) => Probe {
-                    state: MemberState::Incompatible,
-                    version: None,
-                    error: Some("refuses this node's query pool secret".to_string()),
-                    checked_at: Some(SystemTime::now()),
-                },
-                Ok(Err(error)) if is_draining(&error) => Probe {
-                    state: MemberState::Draining,
-                    version: None,
-                    error: None,
-                    checked_at: Some(SystemTime::now()),
-                },
-                Ok(Err(error)) => Probe {
-                    state: MemberState::Unreachable,
-                    version: None,
-                    error: Some(error.to_string()),
-                    checked_at: Some(SystemTime::now()),
-                },
-                Err(_) => Probe {
-                    state: MemberState::Unreachable,
-                    version: None,
-                    error: Some(format!(
+            let mut probe = Probe {
+                revision,
+                checked_at: Some(SystemTime::now()),
+                observed_at: Some(Instant::now()),
+                ..Default::default()
+            };
+            match outcome {
+                Ok(Ok((version, headers))) => {
+                    if version != self.version {
+                        probe.state = MemberState::Incompatible;
+                        probe.error = Some(format!(
+                            "reports version {version:?}, this node runs {:?}",
+                            self.version
+                        ));
+                    } else {
+                        match WorkerHeartbeat::from_headers(&headers) {
+                            Ok(heartbeat) => {
+                                probe.state = MemberState::Ready;
+                                probe.heartbeat = Some(heartbeat);
+                            }
+                            Err(error) => {
+                                probe.state = MemberState::Incompatible;
+                                probe.error = Some(error.message);
+                            }
+                        }
+                    }
+                    probe.version = Some(version);
+                }
+                Ok(Err(error)) if is_unauthenticated(&error) => {
+                    probe.state = MemberState::Incompatible;
+                    probe.error = Some("refuses this node's query pool secret".to_string());
+                }
+                Ok(Err(error)) if is_draining(&error) => {
+                    probe.state = MemberState::Draining;
+                }
+                Ok(Err(error)) => {
+                    probe.state = MemberState::Unreachable;
+                    probe.error = Some(error.to_string());
+                }
+                Err(_) => {
+                    probe.state = MemberState::Unreachable;
+                    probe.error = Some(format!(
                         "no answer within {} ms",
                         self.config.probe_timeout.as_millis()
-                    )),
-                    checked_at: Some(SystemTime::now()),
-                },
-            };
+                    ));
+                }
+            }
             (member.node_id.clone(), probe)
         }))
         .await;
@@ -393,6 +475,12 @@ impl NodePool {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (node_id, probe) in results {
+            if probes
+                .get(&node_id)
+                .is_some_and(|previous| previous.revision > revision)
+            {
+                continue;
+            }
             let previous = probes.get(&node_id).map(|probe| probe.state);
             if previous != Some(probe.state) {
                 match probe.state {
@@ -409,20 +497,8 @@ impl NodePool {
             }
             probes.insert(node_id, probe);
         }
-        let ready = probes
-            .values()
-            .filter(|probe| probe.state == MemberState::Ready)
-            .count();
         drop(probes);
-        telemetry::pool_probed(ready);
-    }
-
-    async fn worker_version(&self, url: &Url) -> Result<String, DataFusionError> {
-        let mut client = self.channels.get_worker_client_for_url(url).await?;
-        Ok(client
-            .get_worker_info(GetWorkerInfoRequest {})
-            .await?
-            .version)
+        telemetry::pool_probed(self.ready_workers().len());
     }
 
     /// Probe every `probe_interval` until the returned task is dropped.
@@ -501,6 +577,7 @@ pub struct PoolChannels {
 struct ChannelsInner {
     allowed: std::collections::HashSet<Url>,
     authorization: Option<http::HeaderValue>,
+    protocol: http::HeaderValue,
     connect_timeout: Duration,
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
@@ -516,17 +593,24 @@ impl std::fmt::Debug for PoolChannels {
 }
 
 impl PoolChannels {
-    fn new(config: &PoolConfig, allowed: std::collections::HashSet<Url>) -> Self {
-        Self {
+    fn new(
+        config: &PoolConfig,
+        allowed: std::collections::HashSet<Url>,
+        version: &str,
+    ) -> Result<Self, QueryError> {
+        let protocol = http::HeaderValue::try_from(version)
+            .map_err(|_| QueryError::invalid_request("invalid worker protocol version"))?;
+        Ok(Self {
             inner: Arc::new(ChannelsInner {
                 allowed,
                 authorization: config.secret.as_ref().map(PoolSecret::authorization),
+                protocol,
                 connect_timeout: config.connect_timeout,
                 keepalive_interval: config.keepalive_interval,
                 keepalive_timeout: config.keepalive_timeout,
                 channels: Mutex::new(HashMap::new()),
             }),
-        }
+        })
     }
 
     /// The `authorization` value calls carry, when the pool has a secret.
@@ -535,6 +619,8 @@ impl PoolChannels {
     }
 
     fn channel(&self, url: &Url) -> Result<Channel, DataFusionError> {
+        let (address, _) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
+        let url = &address;
         if !self.inner.allowed.contains(url) {
             return Err(QueryError::new(
                 ErrorCode::Internal,
@@ -568,6 +654,30 @@ impl PoolChannels {
         channels.insert(url.clone(), channel.clone());
         Ok(channel)
     }
+
+    /// Discovery uses the configured address without an incarnation. Capture
+    /// response metadata here because DFD's WorkerChannel trait returns only
+    /// the version body and discards tonic response metadata.
+    async fn worker_info(&self, url: &Url) -> Result<(String, http::HeaderMap), DataFusionError> {
+        let response_headers = Arc::new(Mutex::new(None));
+        let mut client = create_worker_client(BoxCloneSyncChannel::new(WorkerTransport {
+            inner: self.channel(url)?,
+            authorization: self.inner.authorization.clone(),
+            protocol: self.inner.protocol.clone(),
+            instance: None,
+            response_headers: Some(Arc::clone(&response_headers)),
+        }));
+        let version = client
+            .get_worker_info(GetWorkerInfoRequest {})
+            .await?
+            .version;
+        let headers = response_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or_default();
+        Ok((version, headers))
+    }
 }
 
 #[async_trait]
@@ -577,37 +687,72 @@ impl ChannelResolver for PoolChannels {
         url: &Url,
     ) -> Result<Box<dyn WorkerChannel>, DataFusionError> {
         let channel = self.channel(url)?;
-        Ok(create_worker_client(match &self.inner.authorization {
-            Some(authorization) => BoxCloneSyncChannel::new(Authorized {
+        let (_, instance) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
+        let instance = instance.ok_or_else(|| {
+            QueryError::invalid_request("task worker URL does not pin a process instance")
+                .into_datafusion()
+        })?;
+        Ok(create_worker_client(BoxCloneSyncChannel::new(
+            WorkerTransport {
                 inner: channel,
-                authorization: authorization.clone(),
-            }),
-            None => BoxCloneSyncChannel::new(channel),
-        }))
+                authorization: self.inner.authorization.clone(),
+                protocol: self.inner.protocol.clone(),
+                instance: Some(instance_header(instance)),
+                response_headers: None,
+            },
+        )))
     }
 }
 
-/// A worker channel whose calls carry the pool secret.
+type ProbeResponse = Arc<Mutex<Option<http::HeaderMap>>>;
+
+/// Adds the pool secret, wire version and the process selected by the plan.
+/// Reconnecting a cached transport never changes that process identity.
 #[derive(Clone)]
-struct Authorized {
+struct WorkerTransport {
     inner: Channel,
-    authorization: http::HeaderValue,
+    authorization: Option<http::HeaderValue>,
+    protocol: http::HeaderValue,
+    instance: Option<http::HeaderValue>,
+    response_headers: Option<ProbeResponse>,
 }
 
-impl Service<http::Request<tonic::body::Body>> for Authorized {
+impl Service<http::Request<tonic::body::Body>> for WorkerTransport {
     type Response = http::Response<tonic::body::Body>;
     type Error = tonic::transport::Error;
-    type Future = <Channel as Service<http::Request<tonic::body::Body>>>::Future;
+    type Future = BoxFuture<Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, mut request: http::Request<tonic::body::Body>) -> Self::Future {
+        if let Some(authorization) = &self.authorization {
+            request
+                .headers_mut()
+                .insert(http::header::AUTHORIZATION, authorization.clone());
+        }
         request
             .headers_mut()
-            .insert(http::header::AUTHORIZATION, self.authorization.clone());
-        self.inner.call(request)
+            .insert(PROTOCOL_HEADER, self.protocol.clone());
+        request.headers_mut().remove(INSTANCE_HEADER);
+        if let Some(instance) = &self.instance {
+            request
+                .headers_mut()
+                .insert(INSTANCE_HEADER, instance.clone());
+        }
+        let response = self.inner.call(request);
+        let response_headers = self.response_headers.clone();
+        Box::pin(async move {
+            let response = response.await?;
+            if let Some(headers) = response_headers {
+                *headers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some(response.headers().clone());
+            }
+            Ok(response)
+        })
     }
 }
 
@@ -633,6 +778,7 @@ mod tests {
             "a=ftp://h:1,http://h:2",
             "a=http://h:1,https://h:2",
             "a=http://h:1,not a url",
+            "a=http://h:1,http://h:2/#supplied-instance",
         ] {
             assert!(PoolMember::parse(bad).is_err(), "{bad} parsed");
         }
@@ -645,6 +791,9 @@ mod tests {
         let mut shared_worker = b.clone();
         shared_worker.worker_url = a.worker_url.clone();
         assert!(NodePool::new("node-a", "v", config(vec![a.clone(), shared_worker])).is_err());
+        let mut no_interval = config(vec![a]);
+        no_interval.probe_interval = Duration::ZERO;
+        assert!(NodePool::new("node-a", "v", no_interval).is_err());
     }
 
     #[test]
@@ -691,5 +840,13 @@ mod tests {
             error.to_string().contains("not a query pool worker"),
             "{error}"
         );
+        let foreign = pin_worker_url(
+            Url::parse("http://example.com:1").unwrap(),
+            uuid::Uuid::new_v4(),
+        );
+        assert!(pool.channels().channel(&foreign).is_err());
+        let mut malformed = pool.self_member().worker_url.clone();
+        malformed.set_fragment(Some("unrecognized-fragment"));
+        assert!(pool.channels().channel(&malformed).is_err());
     }
 }
