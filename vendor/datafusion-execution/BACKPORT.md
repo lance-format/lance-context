@@ -5,9 +5,14 @@ original Apache license, notice and source attribution. The archive SHA-256 is
 `d8eac0a09bc8d263f52025cad9e001da4d8138d633fa288edda4d06b1772eae6`.
 The package's unused standalone Cargo.lock is omitted. Features and dependency
 versions are unchanged; the workspace patches only this crate. The manifest
-excludes the registry-generated `Cargo.toml.orig` and `.cargo_vcs_info.json`
-when repackaging, as Cargo reserves those names. Both original files remain in
-this checkout for provenance.
+excludes the registry metadata names `Cargo.toml.orig` and `.cargo_vcs_info.json`
+when repackaging, as Cargo reserves those names. The original `Cargo.toml.orig`
+remains in this checkout for provenance; the archive has no `.cargo_vcs_info.json`.
+
+`rustfmt.toml` is copied unchanged from the upstream 54.1.0 release
+([source](https://github.com/apache/datafusion/blob/54.1.0/rustfmt.toml), blob
+`c680d9d068d5cc8d6b2f1509b762dbaf37d31edd`). It retains the upstream 90-column
+format when the Python path dependency brings this crate into `cargo fmt --all`.
 
 The Python crate explicitly declares this existing transitive dependency by
 path so Maturin includes the patch in source distributions. A workspace patch
