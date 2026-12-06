@@ -217,6 +217,14 @@ budget fails explicitly with `resources_exhausted`; dropping a partition
 releases its queued bytes even when that partition was never polled. A live
 unpolled partition still applies backpressure to its shared connection.
 
+Sending also admits encoded Flight messages against the producing query's
+DataFusion memory pool. Queued and yielded byte buffers keep their charge
+through clones and slices. The sender waits for earlier messages to release
+space; a message that still cannot fit fails with `resources_exhausted`.
+Disconnecting stops producers waiting for retained buffers. This admission
+starts after encoding and does not cover the encoder's working allocations or
+unused buffer capacity.
+
 Decoding also reserves working memory before expanding IPC buffers or combining
 dictionary updates. Decoded backing stays charged while any returned Arrow
 buffer, clone or slice retains it, including dictionary and nested/null buffers.
@@ -241,10 +249,10 @@ retain every row and their order across chunks, including compressed output.
 The chunk target is approximate: a single large value or dictionary may not be
 splittable and can still fail the transport cap explicitly.
 
-Worker protocol revision 7 requires the receive/decode-budget backports on every
+Worker protocol revision 8 requires the send/receive/decode-budget backports on every
 pool member. Earlier revisions are refused before task dispatch. Standalone SQL and
 disabled SQL do not start a worker listener.
-The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/8b11b660d947cf0026ea03ae0b666954229fa841/BACKPORT.md)
+The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/00be4ece6aaeb12442100037524ccde0bdedb8ba/BACKPORT.md)
 without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 
 | Setting | Default | Meaning |
