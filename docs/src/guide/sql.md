@@ -85,6 +85,20 @@ Neither budget is an RSS cap. Uninstrumented Lance allocations, cache metadata,
 network buffers, allocator overhead and other server work still need headroom.
 Size both pools and the cache limits for the node's complete workload.
 
+**Local spill.** All local queries and worker tasks share one
+`SQL_SPILL_LIMIT_BYTES` budget per process. Reported file growth remains charged
+even when it exceeds that budget and the query fails. Dropping the last handle
+deletes the temporary file and returns its charge; other queries' live files
+remain charged. Cancellation and abandoned result streams release their files
+when the executing tasks and readers stop. A quota failure does not consume
+the budget of later queries after its files are released.
+
+The quota is checked when DataFusion reports file growth after writing, so it
+is not a filesystem hard quota: an in-progress write can temporarily exceed
+the limit. Leave disk headroom for concurrent writes and other server work.
+Setting the limit to zero disables local spilling. This budget does not govern
+the committed shared-storage outputs of `scales`.
+
 ### Join planning
 
 DataFusion builds each hash join's table from one input and streams the other
