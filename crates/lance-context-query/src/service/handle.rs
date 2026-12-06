@@ -9,7 +9,7 @@
 //! streaming read consumes them.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use arrow_array::RecordBatch;
@@ -22,6 +22,7 @@ use super::routing::RoutingDecision;
 use crate::catalog::TableBinding;
 use crate::engine::WorkEstimate;
 use crate::error::{ErrorCode, QueryError};
+use crate::history::{EventKind, Recorder};
 use crate::resources::QueryMemoryPool;
 use crate::result::SchemaInfo;
 use crate::sql::StatementKind;
@@ -251,6 +252,9 @@ struct Progress {
     state: QueryState,
     error: Option<QueryError>,
     delivery: DeliveryState,
+    /// Keep the query cancellable and registered while its delivery record
+    /// is being synced, before a terminal result is returned to the caller.
+    finalizing: bool,
     last_activity: Instant,
     /// When the query was admitted and started waiting for a slot.
     queued: Instant,
@@ -270,7 +274,8 @@ struct Progress {
 impl Progress {
     /// Whether the query holds no more transient results.
     fn settled(&self) -> bool {
-        self.state.is_terminal()
+        !self.finalizing
+            && self.state.is_terminal()
             && matches!(
                 self.delivery,
                 DeliveryState::Delivered | DeliveryState::Discarded
@@ -310,6 +315,7 @@ pub(crate) struct QueryHandle {
     pub cancel: CancellationToken,
     progress: Mutex<Progress>,
     results: Arc<tokio::sync::Mutex<Option<ResultReader>>>,
+    history: OnceLock<Arc<Recorder>>,
 }
 
 fn ms(duration: Duration) -> f64 {
@@ -347,6 +353,7 @@ impl QueryHandle {
                 state: QueryState::Queued,
                 error: None,
                 delivery: DeliveryState::Pending,
+                finalizing: false,
                 last_activity: Instant::now(),
                 queued: Instant::now(),
                 started: None,
@@ -360,6 +367,42 @@ impl QueryHandle {
                 open_slot: Some(open_slot),
             }),
             results: Arc::new(tokio::sync::Mutex::new(Some(reader))),
+            history: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn attach_history(&self, recorder: Arc<Recorder>) {
+        self.history
+            .set(recorder)
+            .expect("one history recorder per query");
+    }
+
+    fn record_history(&self, kind: EventKind) {
+        if let Some(history) = self.history.get() {
+            history.update(|| self.info(), kind);
+            if self.settled() {
+                history.seal();
+            }
+        }
+    }
+
+    pub(crate) async fn flush_history(&self) -> Result<(), QueryError> {
+        if let Some(history) = self.history.get() {
+            history.flush().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush_completion_history(&self) -> Result<(), QueryError> {
+        if self.history.get().is_none() {
+            return Ok(());
+        }
+        if self.state() == QueryState::Succeeded {
+            tokio::time::timeout_at(self.deadline.into(), self.flush_history())
+                .await
+                .map_err(|_| self.deadline_error())?
+        } else {
+            self.flush_history().await
         }
     }
 
@@ -453,6 +496,8 @@ impl QueryHandle {
         }
         progress.state = QueryState::Running;
         progress.started = Some(Instant::now());
+        drop(progress);
+        self.record_history(EventKind::Running);
         true
     }
 
@@ -483,6 +528,8 @@ impl QueryHandle {
             progress.finished = Some(Instant::now());
         }
         if progress.state.is_terminal() {
+            drop(progress);
+            self.record_history(EventKind::ExecutionFinished);
             return;
         }
         match result {
@@ -491,18 +538,22 @@ impl QueryHandle {
                 Self::end(&mut progress, QueryState::Failed, error);
                 drop(progress);
                 self.cancel.cancel();
+                self.record_history(EventKind::ExecutionFinished);
                 return;
             }
         }
         progress.release_if_settled();
+        drop(progress);
+        self.record_history(EventKind::ExecutionFinished);
     }
 
     fn end(progress: &mut Progress, state: QueryState, error: QueryError) {
         progress.state = state;
         progress.error = Some(error);
-        if progress.delivery != DeliveryState::Delivered {
+        if progress.delivery != DeliveryState::Delivered || progress.finalizing {
             progress.delivery = DeliveryState::Discarded;
         }
+        progress.finalizing = false;
         if progress.finished.is_none() {
             progress.finished = Some(Instant::now());
         }
@@ -516,13 +567,18 @@ impl QueryHandle {
         let done = matches!(
             progress.state,
             QueryState::Failed | QueryState::Cancelled | QueryState::Expired
-        ) || progress.delivery == DeliveryState::Delivered;
+        ) || (progress.delivery == DeliveryState::Delivered && !progress.finalizing);
         if done {
             return false;
         }
         Self::end(&mut progress, state, error);
         drop(progress);
         self.cancel.cancel();
+        self.record_history(match state {
+            QueryState::Cancelled => EventKind::Cancelled,
+            QueryState::Expired => EventKind::Expired,
+            _ => EventKind::Failed,
+        });
         true
     }
 
@@ -622,13 +678,14 @@ impl QueryHandle {
 
     /// Mark the results delivered once the producer has finished; fails if
     /// the query did not succeed.
-    fn complete_delivery(&self, rows: usize) -> Result<QueryInfo, QueryError> {
+    async fn complete_delivery(&self, rows: usize) -> Result<QueryInfo, QueryError> {
         {
             let mut progress = self.progress();
             match progress.state {
                 QueryState::Succeeded => {
                     progress.rows_delivered += rows as u64;
                     progress.delivery = DeliveryState::Delivered;
+                    progress.finalizing = self.history.get().is_some();
                     progress.last_activity = Instant::now();
                     progress.release_if_settled();
                 }
@@ -650,6 +707,31 @@ impl QueryHandle {
                 }
             }
         }
+        let mut completion = DeliveryCompletion {
+            handle: self,
+            finished: false,
+        };
+        self.record_history(EventKind::DeliveryFinished);
+        if let Err(error) = self.flush_completion_history().await {
+            self.fail(error);
+        }
+        {
+            let mut progress = self.progress();
+            if progress.state != QueryState::Succeeded
+                || progress.delivery != DeliveryState::Delivered
+            {
+                completion.finished = true;
+                return Err(progress.error.clone().unwrap_or_else(|| {
+                    QueryError::new(ErrorCode::Cancelled, "result completion was cancelled")
+                }));
+            }
+            progress.finalizing = false;
+            progress.release_if_settled();
+        }
+        completion.finished = true;
+        if let Some(history) = self.history.get() {
+            history.seal();
+        }
         Ok(self.info())
     }
 
@@ -665,6 +747,24 @@ impl QueryHandle {
         if progress.delivery == DeliveryState::Reading {
             progress.delivery = DeliveryState::Pending;
             progress.last_activity = Instant::now();
+        }
+    }
+}
+
+/// Cancellation during the new persistence await must not leave the results
+/// marked delivered, or allow maintenance to publish a stale finished handle.
+struct DeliveryCompletion<'a> {
+    handle: &'a QueryHandle,
+    finished: bool,
+}
+
+impl Drop for DeliveryCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.handle.cancel(QueryError::new(
+                ErrorCode::Cancelled,
+                "the results request stopped while recording completion",
+            ));
         }
     }
 }
@@ -734,11 +834,11 @@ impl BoundedRead {
 
     /// Finish after `next` returned `None`: the results count as delivered
     /// and their buffers are released.
-    pub fn complete(mut self) -> Result<QueryInfo, QueryError> {
+    pub async fn complete(mut self) -> Result<QueryInfo, QueryError> {
         let rows = self.guard.as_ref().map_or(0, |reader| {
             reader.buffered.iter().map(|b| b.num_rows()).sum()
         });
-        let info = self.handle.complete_delivery(rows)?;
+        let info = self.handle.complete_delivery(rows).await?;
         *self.guard = None;
         self.completed = true;
         Ok(info)
@@ -820,8 +920,9 @@ impl ResultStream {
                 StreamEvent::Batch(batch)
             }
             Ok(None) => {
+                let completion = self.handle.complete_delivery(0).await;
                 self.done = true;
-                match self.handle.complete_delivery(0) {
+                match completion {
                     Ok(info) => StreamEvent::Complete(Box::new(info)),
                     Err(error) => StreamEvent::Failed(error),
                 }
@@ -856,5 +957,90 @@ impl Drop for ResultStream {
                 "the result stream was closed before the query completed",
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::catalog::StaticDirectory;
+    use crate::engine::{EngineConfig, QueryEngine, QueryRequest};
+    use crate::history::{HistoryConfig, Outcome};
+    use crate::service::{Found, QueryRuntime, QueryService, ServiceConfig, SubmitRequest};
+    use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+    use datafusion::execution::runtime_env::RuntimeEnv;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_during_completion_sync_does_not_publish_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = QueryEngine::new(
+            EngineConfig::default(),
+            Arc::new(StaticDirectory::new().with_kind("generic")),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        );
+        let mut config = ServiceConfig::new("history-cancel");
+        config.history = Some(HistoryConfig::new(dir.path()));
+        let service = QueryService::new(
+            engine,
+            QueryRuntime::dedicated("history-cancel", 2).unwrap(),
+            config,
+        )
+        .unwrap();
+        let submitted = service
+            .submit(SubmitRequest {
+                query: QueryRequest {
+                    sql: "SELECT 1".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let handle = match service.inner.find(&submitted.query_id).unwrap() {
+            Found::Live(handle) => handle,
+            _ => panic!("unread query must be live"),
+        };
+        let mut read = service.result_stream(&submitted.query_id).unwrap();
+        assert!(matches!(read.next().await, Some(StreamEvent::Batch(_))));
+        // Wait for execution's acknowledged snapshot and channel closure, so
+        // the pause targets delivery, not producer completion.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read.reader.rx.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let resume = service.history().unwrap().pause_for_test().await;
+        let completion = tokio::spawn(async move { read.next().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !handle.progress().finalizing {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        service.run_maintenance();
+        assert!(
+            matches!(
+                service.inner.find(&submitted.query_id).unwrap(),
+                Found::Live(_)
+            ),
+            "maintenance must not retire an unacknowledged completion"
+        );
+        completion.abort();
+        assert!(completion.await.unwrap_err().is_cancelled());
+        assert_eq!(handle.info().state, QueryState::Cancelled);
+        assert_eq!(handle.info().results, DeliveryState::Discarded);
+        resume.send(()).unwrap();
+        service
+            .flush_query_history(&submitted.query_id)
+            .await
+            .unwrap();
+        let history = service.query_history(&submitted.query_id).await.unwrap();
+        assert_eq!(history.summary.outcome, Outcome::Cancelled);
+        assert_eq!(history.summary.delivery, "discarded");
+        service.shutdown();
     }
 }

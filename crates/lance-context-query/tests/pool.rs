@@ -27,6 +27,7 @@ use lance::Dataset;
 use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, QueryEngine, QueryRequest, VersionPin};
 use lance_context_query::error::{ErrorCode, SourceError};
+use lance_context_query::history::{EventKind, HistoryConfig, Outcome};
 use lance_context_query::pool::{
     MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
 };
@@ -180,6 +181,7 @@ struct PoolOptions {
     /// Staged execution, on every node but those in `unstaged`.
     scales: Option<ScalesConfig>,
     unstaged: Vec<usize>,
+    history: Option<HistoryConfig>,
 }
 
 impl Default for PoolOptions {
@@ -196,6 +198,7 @@ impl Default for PoolOptions {
             secrets: Vec::new(),
             scales: None,
             unstaged: Vec::new(),
+            history: None,
         }
     }
 }
@@ -236,7 +239,161 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     // Tiny reference throughputs make the fixture's scans "large".
     config.routing.reference.scan_bytes_per_second = 1.0;
     config.routing.reference.operator_rows_per_second = 1.0;
+    config.history.clone_from(&options.history);
     config
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_preserves_all_modes_stage_lineage_and_task_retry_attempts() {
+    let history_dir = tempfile::tempdir().unwrap();
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        history: Some(HistoryConfig::new(history_dir.path())),
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, count(*), sum(v) FROM t GROUP BY k ORDER BY k";
+    let expected = reference(sql).await;
+    for (owner, receiver) in pool.nodes.iter().enumerate() {
+        for mode in [
+            ExecutionMode::Single,
+            ExecutionMode::Streaming,
+            ExecutionMode::Scales,
+        ] {
+            let (info, rows) = run(receiver, sql, mode)
+                .await
+                .unwrap_or_else(|error| panic!("owner {owner}, mode {mode:?}: {error}"));
+            assert_eq!(common::row_multiset(&rows), common::row_multiset(&expected));
+            let history = receiver
+                .service
+                .query_history(&info.query_id)
+                .await
+                .unwrap();
+            assert_eq!(history.summary.outcome, Outcome::Succeeded);
+            assert_eq!(history.summary.delivery, "delivered");
+            assert_eq!(history.summary.mode, info.execution.mode);
+            assert_eq!(
+                history.bindings,
+                serde_json::to_value(&info.bindings).unwrap()
+            );
+            // Read the expected counters through the same JSON boundary:
+            // parsing a persisted f64 timing may differ by one ULP from the
+            // original binary value. Integer counters remain exact.
+            let expected_stats: Value =
+                serde_json::from_slice(&serde_json::to_vec(&info.stats).unwrap()).unwrap();
+            assert_eq!(history.stats, expected_stats);
+            assert!(!history.initial_plan.nodes.is_empty());
+            let final_plan = history.final_plan.as_ref().unwrap();
+            assert!(!final_plan.nodes.is_empty());
+            let ids: std::collections::BTreeSet<_> = final_plan
+                .stages
+                .iter()
+                .filter_map(|stage| stage.stage)
+                .collect();
+            assert!(final_plan
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.inputs)
+                .all(|id| ids.contains(id)));
+            if mode != ExecutionMode::Single {
+                assert!(info.stats.remote_execution_tasks > 0);
+                assert!(!history.tasks.is_empty());
+                assert!(history
+                    .tasks
+                    .iter()
+                    .any(|task| task.output_rows.is_some_and(|rows| rows > 0)));
+                assert!(final_plan.stages.len() >= history.initial_plan.stages.len());
+                if mode == ExecutionMode::Scales {
+                    assert!(history
+                        .events
+                        .iter()
+                        .any(|event| event.kind == EventKind::StageCommitted));
+                    assert!(history.tasks.iter().all(|task| task.attempt.is_some()));
+                }
+            }
+            // History uses node routing even when a different node serves it.
+            let other = &pool.nodes[1 - owner];
+            let response = pool
+                .client
+                .get(format!(
+                    "{}/api/v1/queries/{}/history",
+                    other.base, info.query_id
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-lance-query-owner"], receiver.id);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let forwarded: Value = response.json().await.unwrap();
+            assert_eq!(forwarded["summary"]["query_id"], info.query_id);
+        }
+    }
+    pool.nodes[1].opener.exhausted.store(1, Ordering::SeqCst);
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert_eq!(common::row_multiset(&rows), common::row_multiset(&expected));
+    assert!(info.stats.task_retries > 0);
+    let history = pool.nodes[0]
+        .service
+        .query_history(&info.query_id)
+        .await
+        .unwrap();
+    assert!(history
+        .events
+        .iter()
+        .any(|event| event.kind == EventKind::TaskFailed
+            && event.error_code == Some(ErrorCode::ResourcesExhausted)));
+    assert!(history
+        .events
+        .iter()
+        .any(|event| event.kind == EventKind::TaskRetried));
+    assert!(history
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::TaskStarted)
+        .all(|event| event.stage.is_some() && event.task.is_some() && event.attempt.is_some()));
+    let text = serde_json::to_string(&history).unwrap();
+    assert!(!text.contains("injected:"));
+    assert!(!text.contains(history_dir.path().to_str().unwrap()));
+    assert!(!text.contains(intermediate.path().to_str().unwrap()));
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_marks_omitted_distributed_task_profiles() {
+    let history_dir = tempfile::tempdir().unwrap();
+    let intermediate = tempfile::tempdir().unwrap();
+    let mut history = HistoryConfig::new(history_dir.path());
+    history.max_task_profiles = 1;
+    let pool = Pool::start(PoolOptions {
+        history: Some(history),
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    for mode in [ExecutionMode::Streaming, ExecutionMode::Scales] {
+        let (info, _) = run(
+            &pool.nodes[0],
+            "SELECT k, count(*) FROM t GROUP BY k ORDER BY k",
+            mode,
+        )
+        .await
+        .unwrap();
+        assert!(info.stats.execution_tasks > 1);
+        let history = pool.nodes[0]
+            .service
+            .query_history(&info.query_id)
+            .await
+            .unwrap();
+        assert_eq!(history.tasks.len(), 1);
+        assert!(history.truncated);
+    }
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
 }
 
 fn pool_config(members: &[PoolMember], secret: Option<&str>) -> PoolConfig {
