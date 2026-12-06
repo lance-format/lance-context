@@ -20,6 +20,7 @@ use datafusion_distributed::{
 
 use crate::codec::LanceQueryCodec;
 use crate::pool::PoolChannels;
+use crate::resources::QueryMemoryRegistry;
 use crate::source::LanceScanExec;
 
 extensions_options! {
@@ -100,7 +101,7 @@ extensions_options! {
     pub struct LanceSessionOptions {
         /// Session time zone, e.g. `+00:00`.
         pub time_zone: String, default = "+00:00".to_string()
-        /// Id of the query the task belongs to, for diagnostics.
+        /// Logical SQL query id for diagnostics and shared worker budgets.
         pub query_id: String, default = String::new()
     }
 }
@@ -122,6 +123,7 @@ pub struct LanceWorkerSessionBuilder {
     codec: Arc<LanceQueryCodec>,
     channels: Option<PoolChannels>,
     max_tasks: Option<usize>,
+    memory: Option<Arc<QueryMemoryRegistry>>,
 }
 
 impl std::fmt::Debug for LanceWorkerSessionBuilder {
@@ -129,6 +131,7 @@ impl std::fmt::Debug for LanceWorkerSessionBuilder {
         f.debug_struct("LanceWorkerSessionBuilder")
             .field("channels", &self.channels)
             .field("max_tasks", &self.max_tasks)
+            .field("memory", &self.memory)
             .finish()
     }
 }
@@ -139,6 +142,7 @@ impl LanceWorkerSessionBuilder {
             codec,
             channels: None,
             max_tasks: None,
+            memory: None,
         }
     }
 
@@ -151,6 +155,11 @@ impl LanceWorkerSessionBuilder {
     /// The task limit named in rejections.
     pub fn with_task_limit(mut self, max_tasks: usize) -> Self {
         self.max_tasks = Some(max_tasks);
+        self
+    }
+
+    pub(crate) fn with_query_memory(mut self, memory: Arc<QueryMemoryRegistry>) -> Self {
+        self.memory = Some(memory);
         self
     }
 }
@@ -187,6 +196,39 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
             .unwrap_or_default();
         tracing::debug!(query = %options.query_id, "starting a distributed task");
         config.options_mut().execution.time_zone = Some(options.time_zone);
+        if let Some(memory) = &self.memory {
+            builder = builder.with_runtime_env(
+                memory
+                    .runtime(&options.query_id)
+                    .map_err(crate::error::wire_error)?,
+            );
+        }
         Ok(builder.build())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::execution::runtime_env::RuntimeEnv;
+
+    use super::*;
+    use crate::error::{ErrorCode, QueryError};
+    use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+
+    #[tokio::test]
+    async fn worker_sessions_cannot_omit_the_query_identity_to_bypass_its_budget() {
+        let codec = Arc::new(LanceQueryCodec::new(Arc::new(LanceDatasetOpener::new(
+            DatasetOpenerConfig::default(),
+        ))));
+        let memory = Arc::new(QueryMemoryRegistry::new(
+            Arc::new(RuntimeEnv::default()),
+            Some(1),
+        ));
+        let error = LanceWorkerSessionBuilder::new(codec)
+            .with_query_memory(memory)
+            .build_session_state(WorkerQueryContext::default())
+            .await
+            .unwrap_err();
+        assert_eq!(QueryError::from(error).code, ErrorCode::InvalidRequest);
     }
 }

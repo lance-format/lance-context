@@ -527,6 +527,97 @@ async fn two_processes_share_distributed_queries() {
     assert_eq!(actual["rows"], expected["rows"]);
 }
 
+/// A remote owner cannot bypass a worker's operator or native allocation
+/// budget. Streaming reports the refusal; replayable staged tasks can move
+/// to the other process without duplicating output or leaking reservations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_memory_limits_are_enforced_across_processes() {
+    for limit in [
+        "SQL_QUERY_MEMORY_LIMIT_BYTES",
+        "SQL_NATIVE_MEMORY_LIMIT_BYTES",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let intermediate = dir.path().join("intermediate");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&intermediate).unwrap();
+        let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
+        let pool = ports
+            .iter()
+            .enumerate()
+            .map(|(i, (http, worker))| {
+                format!("node-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let mut nodes: Vec<Node> = ports
+            .iter()
+            .enumerate()
+            .map(|(i, (http, worker))| {
+                let env = if i == 1 { vec![(limit, "1")] } else { vec![] };
+                Node::spawn_with(&format!("node-{i}"), &data_dir, *http, *worker, &pool, &env)
+            })
+            .collect();
+        for node in &mut nodes {
+            node.wait_healthy(&client).await;
+        }
+        wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+        create_store(&client, &nodes[0]).await;
+        let sql = QUERIES[1];
+        let (_, expected) = run(&client, &nodes[0], sql, "single").await;
+
+        let admitted = tasks_admitted(&client, &nodes[1]).await;
+        let (status, submitted) = send(
+            client
+                .post(nodes[0].url("/api/v1/sql"))
+                .json(&json!({"sql": sql, "execution": "streaming"})),
+        )
+        .await;
+        assert_eq!(status, 202, "{limit}: {submitted}");
+        assert_eq!(submitted["execution"]["mode"], "streaming");
+        let (status, result) =
+            send(client.get(nodes[0].url(submitted["results_url"].as_str().unwrap()))).await;
+        assert_eq!(status, 503, "{limit}: {result}");
+        assert_eq!(result["error"]["code"], "resources_exhausted", "{result}");
+        assert!(
+            result["error"]["message"].as_str().unwrap().contains(limit),
+            "{limit}: {result}"
+        );
+        assert!(tasks_admitted(&client, &nodes[1]).await > admitted);
+        let (status, state) =
+            send(client.get(nodes[1].url(submitted["status_url"].as_str().unwrap()))).await;
+        assert_eq!(status, 200, "{state}");
+        assert_eq!(state["state"], "failed", "{state}");
+
+        // The constrained process participates, refuses its first attempts,
+        // and the surviving attempts return exactly the single-mode rows.
+        let (submitted, staged) = run(&client, &nodes[0], sql, "scales").await;
+        assert_eq!(submitted["execution"]["mode"], "scales");
+        assert_eq!(staged["rows"], expected["rows"], "{limit}: {staged}");
+        assert!(staged["stats"]["task_retries"].as_u64().unwrap() > 0);
+        run(&client, &nodes[1], "SELECT 1", "single").await;
+
+        let start = Instant::now();
+        loop {
+            let a = pool_status(&client, &nodes[0]).await;
+            let b = pool_status(&client, &nodes[1]).await;
+            let empty = std::fs::read_dir(&intermediate).unwrap().next().is_none();
+            if a["worker"]["running_tasks"] == 0 && b["worker"]["running_tasks"] == 0 && empty {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "{limit}: outstanding tasks or intermediate output: {a} {b}, empty={empty}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 /// SIGTERM drains a member: it takes no new queries and tells the other
 /// member, which places no new tasks on it, while the query it owns keeps
 /// running with its result stream open. At the drain's deadline the query is

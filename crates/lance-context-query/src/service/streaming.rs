@@ -210,6 +210,8 @@ impl PoolContext {
         query_id: &str,
         route: impl RouteTasksHandler,
     ) -> Result<SessionState, QueryError> {
+        self.worker
+            .register_query_memory(query_id, prepared.memory())?;
         let base = prepared.session().state();
         let options = base.config().options();
         let session = LanceSessionOptions {

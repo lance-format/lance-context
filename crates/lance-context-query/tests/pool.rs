@@ -134,7 +134,11 @@ impl Fixture {
         Self { dir }
     }
 
-    fn engine(&self, opener: Arc<CountingOpener>) -> QueryEngine {
+    fn engine(
+        &self,
+        opener: Arc<CountingOpener>,
+        query_memory_limit: Option<usize>,
+    ) -> QueryEngine {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
             .with_table("generic", "t", path("t.lance"))
@@ -142,6 +146,7 @@ impl Fixture {
         let config = EngineConfig {
             batch_size: 100,
             target_partitions: 2,
+            query_memory_limit,
             ..Default::default()
         };
         QueryEngine::new(
@@ -166,6 +171,8 @@ struct PoolOptions {
     auto_scales: bool,
     max_tasks: usize,
     max_running_queries: usize,
+    /// Node `i`'s per-query operator limit; none for nodes past the end.
+    query_memory_limits: Vec<Option<usize>>,
     /// Node `i`'s pool secret; none for nodes past the end.
     secrets: Vec<&'static str>,
     /// Staged execution, on every node but those in `unstaged`.
@@ -182,6 +189,7 @@ impl Default for PoolOptions {
             auto_scales: false,
             max_tasks: 256,
             max_running_queries: 4,
+            query_memory_limits: Vec::new(),
             secrets: Vec::new(),
             scales: None,
             unstaged: Vec::new(),
@@ -272,7 +280,10 @@ async fn start_node(
     };
     let runtime = QueryRuntime::dedicated(&format!("pool-{id}"), 2).unwrap();
     let service = QueryService::with_pool(
-        fixture.engine(Arc::clone(&opener)),
+        fixture.engine(
+            Arc::clone(&opener),
+            options.query_memory_limits.get(index).copied().flatten(),
+        ),
         runtime,
         service_config(&id, options),
         setup,
@@ -917,6 +928,58 @@ async fn native_worker_pressure_is_classified_and_scales_can_retry_elsewhere() {
         .await
         .unwrap();
     assert_eq!(common::row_multiset(&actual), expected);
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_query_memory_limits_apply_to_remote_tasks_and_scales_retries() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        query_memory_limits: vec![None, Some(1)],
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, count(*), sum(v) FROM t GROUP BY k";
+    let expected = common::row_multiset(&reference(sql).await);
+    let (_, actual) = run(&pool.nodes[0], sql, ExecutionMode::Single)
+        .await
+        .unwrap();
+    assert_eq!(common::row_multiset(&actual), expected);
+
+    // The limit already applies when the constrained node owns the query.
+    let error = run(&pool.nodes[1], sql, ExecutionMode::Single)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+    assert!(error.message.contains("SQL_QUERY_MEMORY_LIMIT_BYTES"));
+    pool.wait_until_idle().await;
+
+    // Tasks for another owner must use that same per-query limit. The
+    // owner's unlimited pool must not mask remote aggregate allocations.
+    let opens = pool.nodes[1].opener.opens();
+    let error = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap_err();
+    assert!(pool.nodes[1].opener.opens() > opens);
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+    assert!(error.message.contains("SQL_QUERY_MEMORY_LIMIT_BYTES"));
+    pool.wait_until_idle().await;
+
+    let (info, actual) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+        .await
+        .unwrap();
+    assert!(info.stats.task_retries > 0, "{:?}", info.stats);
+    assert_ran_staged(&info);
+    assert_eq!(common::row_multiset(&actual), expected);
+    pool.wait_until_idle().await;
+    wait_until_removed(intermediate.path()).await;
+
+    // Refusal must release tasks and leave the constrained node usable for
+    // queries that do not need operator reservations.
+    run(&pool.nodes[1], "SELECT 1", ExecutionMode::Single)
+        .await
+        .unwrap();
     pool.wait_until_idle().await;
 }
 

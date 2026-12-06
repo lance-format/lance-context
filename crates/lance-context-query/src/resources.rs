@@ -10,8 +10,10 @@
 //! limit; cache weights and result/exchange buffer limits still apply.
 
 mod native;
+mod registry;
 
 pub use native::{default_native_memory_limit, LanceNativeMemoryPool};
+pub(crate) use registry::QueryMemoryRegistry;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
