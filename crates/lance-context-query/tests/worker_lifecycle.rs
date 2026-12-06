@@ -38,6 +38,9 @@ use tonic::server::NamedService;
 use url::Url;
 use uuid::Uuid;
 
+#[path = "worker_lifecycle/network_memory.rs"]
+mod network_memory;
+
 fn pool(port: u16) -> Arc<NodePool> {
     let member =
         PoolMember::parse(&format!("n=http://127.0.0.1:1,http://127.0.0.1:{port}")).unwrap();
@@ -106,17 +109,25 @@ struct RegisteredTask {
 }
 
 async fn register(client: &mut dyn WorkerChannel, url: &Url) -> Result<RegisteredTask> {
+    let plan = SessionContext::new()
+        .sql("SELECT 7::BIGINT AS value")
+        .await?
+        .create_physical_plan()
+        .await?;
+    register_plan(client, url, plan).await
+}
+
+async fn register_plan(
+    client: &mut dyn WorkerChannel,
+    url: &Url,
+    plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> Result<RegisteredTask> {
     let query_id = Uuid::new_v4();
     let key = TaskKey {
         query_id,
         stage_id: 0,
         task_number: 0,
     };
-    let plan = SessionContext::new()
-        .sql("SELECT 7::BIGINT AS value")
-        .await?
-        .create_physical_plan()
-        .await?;
     let plan_proto =
         PhysicalPlanNode::try_from_physical_plan(plan, &DefaultPhysicalExtensionCodec {})?
             .encode_to_vec();

@@ -197,6 +197,26 @@ endpoint (gRPC) that runs distributed tasks for every member's queries.
 Queries are submitted to any member; that member owns the query, plans it,
 coordinates its tasks across the ready members, and holds its results.
 
+Receive queues charge encoded Arrow Flight messages to the receiving query's
+DataFusion memory pool. A message that exceeds the remaining query or node
+budget fails explicitly with `resources_exhausted`; dropping a partition
+releases its queued bytes even when that partition was never polled. A live
+unpolled partition still applies backpressure to its shared connection.
+
+Pool clients cap each outgoing task/control message at 64 MiB and each incoming
+gRPC message at 32 MiB. Embedders can set positive `PoolConfig.max_request_bytes`
+and `max_response_bytes` limits. Worker endpoints enforce their own limits as
+well. Oversized messages fail the query; a client-side encoding refusal can
+surface as a transport error under the pinned Tonic version. These limits
+bound message sizes and queued encoded bytes, not Arrow decompression, HTTP/2
+allocations or total RSS. Keep the memory headroom described above.
+
+Worker protocol revision 6 requires the receive-budget backports on every pool
+member. Earlier revisions are refused before task dispatch. Standalone SQL and
+disabled SQL do not start a worker listener.
+The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/95b2e41f11b8223501064c79483d4701310be911/BACKPORT.md)
+without changing the resolved DataFusion 54 / Arrow 58 versions or features.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `SQL_POOL` | unset | `;`-separated members, each `<node_id>=<http_url>,<worker_url>`. Unset: queries run on the receiving node only. |

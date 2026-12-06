@@ -1966,8 +1966,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0e671214b022ef27aa3ec502088f4ead6bb5586b309ff76eb60818b36362d97"
+source = "git+https://github.com/jja725/datafusion-distributed?rev=95b2e41f11b8223501064c79483d4701310be911#95b2e41f11b8223501064c79483d4701310be911"
 dependencies = [
  "arrow-flight",
  "arrow-ipc",

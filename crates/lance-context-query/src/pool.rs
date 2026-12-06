@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use datafusion::common::DataFusionError;
-use datafusion_distributed::grpc::{create_worker_client, BoxCloneSyncChannel};
+use datafusion_distributed::grpc::{BoxCloneSyncChannel, WorkerServiceClient};
 use datafusion_distributed::{
     ChannelResolver, GetWorkerInfoRequest, WorkerChannel, WorkerResolver,
 };
@@ -55,13 +55,13 @@ use crate::worker_reservations::{
 };
 
 /// Nodes only exchange tasks with this protocol. Bump the wire revision for
-/// incompatible transport changes, and keep the codec/dependency revisions
+/// incompatible transport behavior, and keep the codec/dependency revisions
 /// aligned with the pinned implementation. Custom function semantics require
 /// a distinct version too.
 pub const PROTOCOL_VERSION: &str = concat!(
     "lance-context-query/",
     env!("CARGO_PKG_VERSION"),
-    " worker/5 codec/1 datafusion-distributed/3.0.0",
+    " worker/6 codec/1 datafusion-distributed/3.0.0",
     " datafusion/54.1.0 arrow/58.3.0 lance/14.0.3"
 );
 
@@ -156,6 +156,11 @@ pub struct PoolConfig {
     pub secret: Option<PoolSecret>,
     /// Bound on establishing a worker connection.
     pub connect_timeout: Duration,
+    /// Largest encoded task/control message sent to a worker (64 MiB by default).
+    pub max_request_bytes: usize,
+    /// Largest received gRPC message, checked before protobuf decoding (32 MiB
+    /// by default). This is separate from Arrow decompression and queue budgets.
+    pub max_response_bytes: usize,
     /// HTTP/2 pings on worker connections; a peer that does not answer within
     /// the timeout fails the streams on that connection.
     pub keepalive_interval: Duration,
@@ -167,11 +172,14 @@ pub struct PoolConfig {
 
 impl PoolConfig {
     pub fn new(members: Vec<PoolMember>) -> Self {
+        let worker = crate::worker::WorkerConfig::default();
         Self {
             members,
             registration: None,
             secret: None,
             connect_timeout: Duration::from_secs(2),
+            max_request_bytes: worker.max_request_bytes,
+            max_response_bytes: worker.max_message_bytes.saturating_mul(2),
             keepalive_interval: Duration::from_secs(10),
             keepalive_timeout: Duration::from_secs(20),
             probe_interval: Duration::from_secs(5),
@@ -289,6 +297,11 @@ impl NodePool {
         if config.probe_interval.is_zero() || config.probe_timeout.is_zero() {
             return Err(QueryError::invalid_request(
                 "worker probe intervals must be positive",
+            ));
+        }
+        if config.max_request_bytes == 0 || config.max_response_bytes == 0 {
+            return Err(QueryError::invalid_request(
+                "worker request and response message limits must be positive",
             ));
         }
         if let Some(registration) = &config.registration {
@@ -957,6 +970,8 @@ struct ChannelsInner {
     authorization: Option<http::HeaderValue>,
     protocol: http::HeaderValue,
     connect_timeout: Duration,
+    max_request_bytes: usize,
+    max_response_bytes: usize,
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
     channels: Mutex<lru::LruCache<Url, Channel>>,
@@ -1005,6 +1020,8 @@ impl PoolChannels {
                 authorization: config.secret.as_ref().map(PoolSecret::authorization),
                 protocol,
                 connect_timeout: config.connect_timeout,
+                max_request_bytes: config.max_request_bytes,
+                max_response_bytes: config.max_response_bytes,
                 keepalive_interval: config.keepalive_interval,
                 keepalive_timeout: config.keepalive_timeout,
             }),
@@ -1172,14 +1189,14 @@ impl PoolChannels {
     /// the version body and discards tonic response metadata.
     async fn worker_info(&self, url: &Url) -> Result<(String, http::HeaderMap), DataFusionError> {
         let response_headers = Arc::new(Mutex::new(None));
-        let mut client = create_worker_client(BoxCloneSyncChannel::new(WorkerTransport {
+        let mut client = self.worker_client(WorkerTransport {
             inner: self.channel(url)?,
             authorization: self.inner.authorization.clone(),
             protocol: self.inner.protocol.clone(),
             instance: None,
             reservation: None,
             response_headers: Some(Arc::clone(&response_headers)),
-        }));
+        });
         let version = client
             .get_worker_info(GetWorkerInfoRequest {})
             .await?
@@ -1190,6 +1207,14 @@ impl PoolChannels {
             .take()
             .unwrap_or_default();
         Ok((version, headers))
+    }
+
+    fn worker_client(&self, transport: WorkerTransport) -> Box<dyn WorkerChannel> {
+        Box::new(
+            WorkerServiceClient::new(BoxCloneSyncChannel::new(transport))
+                .max_encoding_message_size(self.inner.max_request_bytes)
+                .max_decoding_message_size(self.inner.max_response_bytes),
+        )
     }
 }
 
@@ -1217,9 +1242,7 @@ impl ChannelResolver for PoolChannels {
                     })
             })
             .transpose()?;
-        Ok(create_worker_client(BoxCloneSyncChannel::new(
-            self.transport(url, reservation)?,
-        )))
+        Ok(self.worker_client(self.transport(url, reservation)?))
     }
 }
 
