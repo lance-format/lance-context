@@ -223,7 +223,8 @@ async fn materialize(
                 spec,
                 Arc::clone(runtime),
             )
-            .unwrap(),
+            .unwrap()
+            .with_metrics_capture(true),
         );
         // The head runs its plan as its own task, whatever the context says:
         // it is sent as the only task of a stage of its own.
@@ -568,7 +569,8 @@ async fn codec_round_trips_the_staged_nodes() {
         spec.clone(),
         Arc::clone(&runtime),
     )
-    .unwrap();
+    .unwrap()
+    .with_metrics_capture(true);
     let plan_bytes = head.plan_bytes().clone();
     // The task's plan is not a child: it is not touched by the plans
     // around it.
@@ -579,6 +581,7 @@ async fn codec_round_trips_the_staged_nodes() {
     let decoded = decoded.downcast_ref::<MaterializeExec>().unwrap();
     assert_eq!(decoded.spec(), &spec);
     assert_eq!(decoded.plan_bytes(), &plan_bytes);
+    assert!(decoded.captures_metrics());
     let task_plan = decoded.decode_plan(&context).unwrap();
     assert!(task_plan.downcast_ref::<EmptyExec>().is_some());
 

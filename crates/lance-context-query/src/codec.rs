@@ -84,6 +84,14 @@ pub struct MaterializeProto {
     pub plan: bytes::Bytes,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MaterializeSpec {
+    #[serde(flatten)]
+    output: TaskOutputSpec,
+    #[serde(default)]
+    capture_metrics: bool,
+}
+
 /// Wire form of [`MaterializedReadExec`].
 #[derive(Clone, PartialEq, Message)]
 pub struct MaterializedReadProto {
@@ -273,12 +281,11 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                 if !inputs.is_empty() {
                     return internal_err!("MaterializeExec has no inputs, got {}", inputs.len());
                 }
-                let spec: TaskOutputSpec = from_json(&materialize.spec, "MaterializeExec")?;
-                Ok(Arc::new(MaterializeExec::encoded(
-                    materialize.plan,
-                    spec,
-                    self.scales_runtime()?,
-                )))
+                let spec: MaterializeSpec = from_json(&materialize.spec, "MaterializeExec")?;
+                Ok(Arc::new(
+                    MaterializeExec::encoded(materialize.plan, spec.output, self.scales_runtime()?)
+                        .with_metrics_capture(spec.capture_metrics),
+                ))
             }
             Some(query_plan_node_proto::Node::MaterializedRead(read)) => {
                 if !inputs.is_empty() {
@@ -344,7 +351,10 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
             query_plan_node_proto::Node::LanceScan(Self::encode_scan(scan.spec())?)
         } else if let Some(materialize) = node.downcast_ref::<MaterializeExec>() {
             query_plan_node_proto::Node::Materialize(MaterializeProto {
-                spec: to_json(materialize.spec())?,
+                spec: to_json(&MaterializeSpec {
+                    output: materialize.spec().clone(),
+                    capture_metrics: materialize.captures_metrics(),
+                })?,
                 plan: materialize.plan_bytes().clone(),
             })
         } else if let Some(variants) = node.downcast_ref::<TaskVariantsExec>() {

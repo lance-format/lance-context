@@ -418,6 +418,15 @@ async fn query_history_survives_owner_crash_and_records_graceful_shutdown() {
         if mode != "single" {
             assert!(!history["tasks"].as_array().unwrap().is_empty());
         }
+        if mode == "scales" {
+            let tasks = history["tasks"].as_array().unwrap();
+            assert!(tasks.iter().all(|task| task["attempt"].is_string()));
+            assert!(tasks.iter().any(|task| task["compute_nanos"]
+                .as_u64()
+                .is_some_and(|value| value > 0)));
+            assert!(tasks.iter().any(|task| task["spill_bytes"].is_u64()));
+            assert!(!history["truncated"].as_bool().unwrap());
+        }
         finished.push(submitted);
     }
     let endless = "SELECT value FROM generate_series(1, 1000000000000)";

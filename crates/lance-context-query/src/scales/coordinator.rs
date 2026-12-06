@@ -93,7 +93,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::exec::{
-    producer_tasks_read, specialize_for_task, written_objects, ExchangeKind, MaterializeExec,
+    producer_tasks_read, specialize_for_task, written_output, ExchangeKind, MaterializeExec,
     MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
 };
 use super::faults::FaultInjector;
@@ -1114,6 +1114,7 @@ impl Coordinator {
         };
         let expected_partitions = plan.partitions;
         let head = MaterializeExec::encoded(plan.bytes, spec, Arc::clone(&self.runtime))
+            .with_metrics_capture(self.progress.recorder().is_some())
             .with_worker(worker.clone());
         let result = async {
             let query = one_task_query(head)?;
@@ -1124,7 +1125,8 @@ impl Coordinator {
             self.progress
                 .attempt_started(&worker != self.placement.owner(), &attempt);
             let batches = collect(query, Arc::clone(context)).await?;
-            let partitions = written_objects(&batches).map_err(QueryError::into_datafusion)?;
+            let output = written_output(&batches).map_err(QueryError::into_datafusion)?;
+            let partitions = &output.partitions;
             if partitions.len() != expected_partitions {
                 return Err(DataFusionError::Execution(
                     "a staged task did not report every planned output partition".into(),
@@ -1156,21 +1158,25 @@ impl Coordinator {
                     "a staged task reported output outside its indexed attempt".into(),
                 ));
             }
-            Ok(partitions)
+            Ok(output)
         }
         .await;
         match result {
-            Ok(partitions) => {
+            Ok(output) => {
+                let partitions = output.partitions;
                 if let Some(history) = self.progress.recorder() {
-                    history.task_profile(TaskProfile {
-                        stage: attempt.stage,
-                        task: attempt.task.to_string(),
-                        attempt: Some(attempt.attempt.to_string()),
-                        output_rows: Some(partitions.iter().map(|part| part.rows).sum()),
-                        exchange_bytes: Some(super::storage::output_bytes(&partitions)),
-                        compute_nanos: None,
-                        spill_bytes: None,
-                    });
+                    history.task_profile(
+                        TaskProfile {
+                            stage: attempt.stage,
+                            task: attempt.task.to_string(),
+                            attempt: Some(attempt.attempt.to_string()),
+                            output_rows: Some(partitions.iter().map(|part| part.rows).sum()),
+                            exchange_bytes: Some(super::storage::output_bytes(&partitions)),
+                            compute_nanos: output.measurements.compute_nanos,
+                            spill_bytes: output.measurements.spill_bytes,
+                        },
+                        output.measurements.truncated,
+                    );
                     history.event(
                         EventKind::TaskFinished,
                         Some(attempt.stage),
