@@ -41,6 +41,9 @@ use uuid::Uuid;
 #[path = "worker_lifecycle/network_memory.rs"]
 mod network_memory;
 
+#[path = "worker_lifecycle/flight_chunks.rs"]
+mod flight_chunks;
+
 fn pool(port: u16) -> Arc<NodePool> {
     let member =
         PoolMember::parse(&format!("n=http://127.0.0.1:1,http://127.0.0.1:{port}")).unwrap();
@@ -58,21 +61,24 @@ struct Server {
 
 impl Server {
     fn start(listener: TcpListener, pool: &NodePool) -> Self {
+        Self::start_with_config(
+            listener,
+            pool,
+            WorkerConfig {
+                max_tasks: 4,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn start_with_config(listener: TcpListener, pool: &NodePool, config: WorkerConfig) -> Self {
         let engine = QueryEngine::new(
             EngineConfig::default(),
             Arc::new(StaticDirectory::new()),
             Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
             Arc::new(RuntimeEnv::default()),
         );
-        let worker = NodeWorker::new(
-            &engine,
-            Some(pool.channels()),
-            WorkerConfig {
-                max_tasks: 4,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let worker = NodeWorker::new(&engine, Some(pool.channels()), config).unwrap();
         let stop = CancellationToken::new();
         let server = worker.clone();
         let shutdown = stop.clone().cancelled_owned();
@@ -122,6 +128,15 @@ async fn register_plan(
     url: &Url,
     plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 ) -> Result<RegisteredTask> {
+    register_plan_with_headers(client, url, plan, http::HeaderMap::new()).await
+}
+
+async fn register_plan_with_headers(
+    client: &mut dyn WorkerChannel,
+    url: &Url,
+    plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    mut headers: http::HeaderMap,
+) -> Result<RegisteredTask> {
     let query_id = Uuid::new_v4();
     let key = TaskKey {
         query_id,
@@ -141,7 +156,6 @@ async fn register_plan(
     });
     // DFD 3.0's option propagation helper is private. This is its observed
     // header format, consumed by LanceWorkerSessionBuilder on the worker.
-    let mut headers = http::HeaderMap::new();
     headers.insert(
         "x-datafusion-distributed-config-lance_query.query_id",
         query_id.to_string().parse().unwrap(),

@@ -225,6 +225,12 @@ surface as a transport error under the pinned Tonic version. These limits
 bound message sizes and queued encoded bytes, not Arrow decompression, HTTP/2
 allocations or total RSS. Keep the memory headroom described above.
 
+Workers target 16 MiB Flight chunks by default (`WorkerConfig.max_message_bytes`)
+and enforce a separate transport cap of twice that value. Splittable batches
+retain every row and their order across chunks, including compressed output.
+The chunk target is approximate: a single large value or dictionary may not be
+splittable and can still fail the transport cap explicitly.
+
 Worker protocol revision 6 requires the receive-budget backports on every pool
 member. Earlier revisions are refused before task dispatch. Standalone SQL and
 disabled SQL do not start a worker listener.

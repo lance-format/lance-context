@@ -74,7 +74,8 @@ pub struct WorkerConfig {
     pub max_queued_requests: usize,
     /// Maximum time a request may wait for worker capacity.
     pub max_queue_wait: Duration,
-    /// Largest Arrow Flight message a task sends; larger batches are split.
+    /// Approximate Arrow Flight chunk target. The transport cap is twice this
+    /// value; an indivisible row or dictionary can still exceed it and fail.
     pub max_message_bytes: usize,
     /// Largest message the endpoint accepts (plans and work units).
     pub max_request_bytes: usize,
