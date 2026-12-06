@@ -22,6 +22,104 @@ impl Reservation for Charge {
     }
 }
 
+#[tokio::test]
+async fn record_packing_preserves_split_receipts_and_prefix_fences() -> Result<()> {
+    use futures::FutureExt;
+
+    let buffer = Buffer::new(
+        Arc::new(TestPool), 1 << 20, PathBuf::new(), 0, Arc::new(Metrics::default()),
+    )?;
+    buffer.register(0);
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)]));
+    let a = RecordBatch::try_new(schema.clone(), vec![Arc::new(UInt32Array::from_iter_values(0..120))])?;
+    let b = RecordBatch::try_new(schema, vec![Arc::new(UInt32Array::from_iter_values(120..240))])?;
+    let original = b.column(0).as_any().downcast_ref::<UInt32Array>().unwrap().values().as_ptr();
+    let stamp = buffer.commit_stamp()?.unwrap();
+    let mut dependencies = CommitDependencies::default();
+    dependencies.include(&stamp);
+    buffer.push_tracked(0, a, None).await?;
+    buffer.push_tracked(0, b, Some(stamp.clone())).await?;
+    let first = buffer.pull(0, 191, 1 << 20).await?.unwrap();
+    assert_eq!(first.rows, 191);
+    assert_eq!(first.min_seq, 1);
+    assert_eq!(first.batches[1].column(0).as_any().downcast_ref::<UInt32Array>().unwrap().values().as_ptr(), original);
+    // A draining checkpoint must not wait for the remaining 49 rows to fill.
+    let drain = buffer.drained_through(2);
+    tokio::pin!(drain);
+    assert!(drain.as_mut().now_or_never().is_none());
+    let second = buffer.pull(0, 191, 1 << 20).await?.unwrap();
+    assert_eq!(second.rows, 49);
+    assert_eq!(second.min_seq, 2);
+    let start = std::time::Instant::now();
+    // A different lane may commit the tail before the head.
+    second.stamps[0].committed(start);
+    buffer.done(second.min_seq);
+    assert!(dependencies.ready_at(start).is_none());
+    assert!(drain.as_mut().now_or_never().is_none());
+    let finished = std::time::Instant::now();
+    first.stamps[0].committed(finished);
+    buffer.done(first.min_seq);
+    drain.await?;
+    assert_eq!(dependencies.ready_at(start), Some(finished));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_split_never_completes_the_original_receipt() -> Result<()> {
+    use futures::FutureExt;
+
+    let buffer = Buffer::new(
+        Arc::new(TestPool), 1 << 20, PathBuf::new(), 0, Arc::new(Metrics::default()),
+    )?;
+    buffer.register(0);
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(UInt32Array::from_iter_values(0..120))])?;
+    let stamp = buffer.commit_stamp()?.unwrap();
+    buffer.push_tracked(0, batch.clone(), None).await?;
+    buffer.push_tracked(0, batch, Some(stamp.clone())).await?;
+    let first = buffer.pull(0, 191, 1 << 20).await?.unwrap();
+    assert!(buffer.drained_through(2).now_or_never().is_none());
+    let at = std::time::Instant::now();
+    first.stamps[0].committed(at);
+    buffer.done(first.min_seq);
+    // The tail stays buffered with the original sequence until a lane can
+    // retry it; a terminal failure must surface, never invent a commit time.
+    assert!(stamp.time.get().is_none());
+    assert!(buffer.drained_through(2).now_or_never().is_none());
+    buffer.fail(anyhow::anyhow!("tail commit failed"));
+    assert!(buffer.drained_through(2).await.is_err());
+    assert!(stamp.time.get().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_packing_counts_the_tail_backing_against_the_byte_cap() -> Result<()> {
+    let buffer = Buffer::new(
+        Arc::new(TestPool), 1 << 20, PathBuf::new(), 0, Arc::new(Metrics::default()),
+    )?;
+    buffer.register(0);
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(UInt32Array::from_iter_values(0..120))])?;
+    let bytes = batch.get_array_memory_size();
+    buffer.push_tracked(0, batch.clone(), None).await?;
+    buffer.push_tracked(0, batch, None).await?;
+    let first = buffer.pull(0, 191, 2 * bytes).await?.unwrap();
+    assert_eq!(first.rows, 191);
+    buffer.done(first.min_seq);
+    let next = RecordBatch::try_new(schema, vec![Arc::new(UInt32Array::from_iter_values(0..190))])?;
+    assert!(next.get_array_memory_size() > bytes);
+    buffer.push_tracked(0, next, None).await?;
+    // The 49-row tail still retains all 120 rows of backing storage. Adding
+    // the next entry would exceed the byte budget, despite fitting by rows
+    // after another slice. Keep it out; the lane slot charges bytes, not rows.
+    let tail = buffer.pull(0, 191, 2 * bytes).await?.unwrap();
+    assert_eq!(tail.rows, 49);
+    assert_eq!(tail.batches[0].get_array_memory_size(), bytes);
+    buffer.done(tail.min_seq);
+    assert_eq!(buffer.pull(0, 191, 2 * bytes).await?.unwrap().rows, 190);
+    Ok(())
+}
+
 fn producer(spec: TurnIngestionSpec, cache: Arc<AppliedKeyCache>) -> Result<StreamingProducer> {
     let metrics = Arc::new(Metrics::default());
     let pool = Arc::new(TestPool);
