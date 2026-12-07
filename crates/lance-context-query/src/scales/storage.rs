@@ -59,6 +59,7 @@ use crate::error::{wire_error, ErrorCode, QueryError};
 use super::indexed::{PartitionIndex, ShuffleConfig};
 
 mod manifest;
+mod manifest_read;
 
 #[cfg(test)]
 mod cleanup_tests;

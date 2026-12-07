@@ -560,6 +560,14 @@ owner drops it. Insufficient capacity fails explicitly before publication,
 including when committing a recovered generation. This does not account for
 the retained manifest metadata or a provider's separate working buffers.
 
+When a generation was already committed, the owner also admits its fixed read
+buffer and one response chunk before fetching the manifest body. Reads use
+bounded ranges pinned to the observed object ETag/version. Changed, short,
+oversized or failed responses return an error. Cancellation releases the buffer
+and fetch slot; encoded bytes retain their memory charge through parsing.
+Decoded metadata, parser working memory and provider allocations remain separate
+from this read-buffer accounting. The low-level storage read API is unchanged.
+
 Waiting staged tasks share their stage plan. Each attempt obtains a running slot
 before specializing and encoding that plan, so queued tasks do not retain their
 own encoded plans. The fixed encoding buffer is admitted to the query's operator

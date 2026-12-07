@@ -773,7 +773,12 @@ impl Coordinator {
         } else {
             // Committed before: the first commit stands.
             storage
-                .read_manifest(&self.query, manifest.stage, manifest.generation)
+                .read_manifest_with_memory(
+                    &self.query,
+                    manifest.stage,
+                    manifest.generation,
+                    context.memory_pool(),
+                )
                 .await?
                 .ok_or_else(|| {
                     QueryError::new(
