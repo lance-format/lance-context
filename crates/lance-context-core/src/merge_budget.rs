@@ -28,7 +28,7 @@
 //! An oversized generation can still proceed when it is the sole holder.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::{fmt::Debug, future::Future, pin::Pin};
 
 use tokio::sync::Semaphore;
@@ -50,6 +50,14 @@ pub trait MemoryPool: Debug + Send + Sync {
         &self,
         bytes: usize,
     ) -> Pin<Box<dyn Future<Output = Box<dyn MemoryReservation>> + Send + '_>>;
+    /// Register with the executor's existing cache reclamation path. The
+    /// adapter retains its bridge, but must not keep the cache owner alive.
+    fn register_cache(&self, cache: Weak<dyn MemoryCache>);
+}
+
+/// Best-effort reclamation on the executor's existing blocking reclaim path.
+pub trait MemoryCache: Send + Sync {
+    fn reclaim(&self, bytes: usize);
 }
 
 /// A unique charge for actual retained allocations. Shrink follows buffer
@@ -150,6 +158,12 @@ impl MergeMemoryBudget {
 
     pub fn uses_external_pool(&self) -> bool {
         self.pool.is_some()
+    }
+
+    pub fn register_cache(&self, cache: Weak<dyn MemoryCache>) {
+        if let Some(pool) = &self.pool {
+            pool.register_cache(cache);
+        }
     }
 
     /// Admission capacity in bytes. Standalone limits round up to whole MiB;
