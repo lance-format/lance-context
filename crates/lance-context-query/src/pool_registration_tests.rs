@@ -111,6 +111,7 @@ async fn membership_churn_reclaims_cached_channels_and_keeps_task_snapshots() {
     let old = pool.channels().snapshot();
     let old_url = pin_worker_url(b.member.worker_url.clone(), b.instance_id);
     let _active = old.channel(&old_url).unwrap();
+    let _active_control = old.control_channel(&old_url).unwrap();
     for revision in 2..200 {
         let next = record("b", 2000 + revision as u16 * 2);
         pool.apply_registration(
@@ -121,15 +122,22 @@ async fn membership_churn_reclaims_cached_channels_and_keeps_task_snapshots() {
         .unwrap();
         let current = pin_worker_url(next.member.worker_url.clone(), next.instance_id);
         pool.channels().channel(&current).unwrap();
+        pool.channels().control_channel(&current).unwrap();
         // A live task's original route remains authorized. New queries must
         // use the current membership, and arbitrary addresses stay refused.
         old.channel(&old_url).unwrap();
+        old.control_channel(&old_url).unwrap();
         assert!(pool.channels().channel(&old_url).is_err());
+        assert!(pool.channels().control_channel(&old_url).is_err());
         assert!(pool.channels.inner.channels.lock().unwrap().len() <= 3);
+        assert!(pool.channels.inner.control_channels.lock().unwrap().len() <= 3);
         assert_eq!(pool.size(), 2);
     }
     assert!(old
         .channel(&Url::parse("http://127.0.0.1:9").unwrap())
+        .is_err());
+    assert!(old
+        .control_channel(&Url::parse("http://127.0.0.1:9").unwrap())
         .is_err());
 }
 

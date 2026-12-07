@@ -23,6 +23,10 @@ use tonic::codegen::http::HeaderValue;
 use url::Url;
 use uuid::Uuid;
 
+#[cfg(test)]
+#[path = "pipeline_runtime_tests.rs"]
+mod runtime_tests;
+
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{NodePool, PoolChannels, ReservationTokens};
 use crate::worker_protocol::split_worker_url;
@@ -298,7 +302,8 @@ fn maintain(
     cancel: CancellationToken,
     errors: mpsc::Sender<QueryError>,
 ) {
-    tokio::spawn(async move {
+    let maintenance = channels.clone();
+    maintenance.spawn_control(async move {
         let mut renewal = first_renewal;
         loop {
             tokio::select! {
