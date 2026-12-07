@@ -581,6 +581,14 @@ before it returned rows; an output lost after that fails the query with
 `intermediate_missing`. Recomputations count against
 `SQL_SCALES_TASK_ATTEMPTS` like retries, and never extend the deadline.
 
+Recovery consumes stage listings incrementally and retains presence and size
+information only for physical objects named by the selected committed
+manifest. Shared data/index files are tracked once, and abandoned attempts do
+not grow that inventory. Listing errors still fail explicitly, including an
+error after all expected files were seen. This bounds additional recovery
+tracking by committed metadata; manifests and provider listing buffers retain
+their own allocation behavior.
+
 When the query ends, however it ends, its intermediate outputs are removed
 (and once more a few seconds later, for attempts that were still running).
 For outputs left after owner loss or late writes, each query directory carries
