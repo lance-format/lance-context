@@ -36,6 +36,8 @@ use std::{
     time::Instant,
 };
 
+mod record_runs;
+
 /// Opt-in owner batch pipeline configuration.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -517,6 +519,26 @@ async fn push_blocking(
     .map_err(|e| anyhow::anyhow!("key run task failed: {e}"))?
 }
 
+/// Admission point that prevented a sorted body run.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordRunRefusalStage {
+    Ordinals,
+    Refetch,
+    FlushWorkspace,
+    MergeWorkspace,
+}
+
+/// Snapshot of the existing apply budget when the run path falls back.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordRunRefusal {
+    stage: RecordRunRefusalStage,
+    workspace_bytes: Option<usize>,
+    record_body_bytes: Option<u64>,
+    reserved_bytes: usize,
+    limit_bytes: usize,
+}
+
 /// Rolling stage metrics for the owner batch pipeline.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct OwnerBatchObservation {
@@ -576,9 +598,18 @@ pub struct OwnerBatchObservation {
     pub write_fetch_wall_us: u64,
     pub write_gather_us: u64,
     pub write_consumer_us: u64,
-    /// Fragments written through the read-once vs windowed refetch path.
+    /// Fragments initially admitted to the all-RAM vs bounded publication path.
     pub write_read_once: u64,
     pub write_windowed: u64,
+    /// Windowed publications whose bodies were loaded once into sorted runs.
+    pub write_record_runs: u64,
+    /// Admission refused the run path before output; used the existing windows.
+    pub write_record_run_fallbacks: u64,
+    pub last_record_run_refusal: Option<RecordRunRefusal>,
+    /// Run formation/spill and merge wall times (not CPU times).
+    pub write_record_run_spill_us: u64,
+    pub write_record_run_merge_us: u64,
+    pub write_record_run_spill_bytes: u64,
     /// Commit (resolve prepared) total and its `checkpoint::load` base part.
     pub commit_us: u64,
     pub commit_base_us: u64,
@@ -1161,6 +1192,12 @@ impl Locate {
 
 type FetchedBodies = BTreeMap<u64, (Vec<RecordBatch>, MergeReservation)>;
 
+/// Keep the source bodies or the admitted merge workspace alive through encoding.
+struct WindowCharge {
+    _bodies: FetchedBodies,
+    _merge: Option<Arc<MergeReservation>>,
+}
+
 /// Gathered output batches the window producer may run ahead of the writer.
 const WINDOW_PIPELINE_DEPTH: usize = 2;
 
@@ -1184,9 +1221,13 @@ async fn produce_windows(
     mut merge: KeyMerge,
     schema: SchemaRef,
     refetch_bytes: u64,
-    tx: tokio::sync::mpsc::Sender<Result<(RecordBatch, FetchedBodies)>>,
+    tx: tokio::sync::mpsc::Sender<Result<(RecordBatch, WindowCharge)>>,
 ) {
     let result = async {
+        match record_runs::prepare(&service, &frozen, merge, &schema).await? {
+            record_runs::Prepared::Runs(runs) => return runs.send(&service, &tx).await,
+            record_runs::Prepared::Windows(original) => merge = original,
+        }
         let mut pending: Option<SortKey> = None;
         loop {
             let mut window = Vec::<(u64, u32)>::new();
@@ -1232,7 +1273,7 @@ async fn produce_windows(
                     metrics.observed.clustered_chunks += 1;
                 }
                 start = end;
-                if tx.send(Ok((batch, fetched))).await.is_err() {
+                if tx.send(Ok((batch, WindowCharge { _bodies: fetched, _merge: None }))).await.is_err() {
                     // Consumer dropped the stream.
                     return anyhow::Ok(());
                 }
