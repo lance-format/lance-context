@@ -598,16 +598,18 @@ impl Service {
         let stored_spec = crate::turn_ingestion::TurnIngestionSpec::from_schema(&narrow_schema)?;
         let immutable = single_body::is_schema(&ingress.schema);
         // Read-ahead must not occupy the capacity needed to apply its own head.
-        // These two budgets partition, rather than increase, configured apply memory.
+        // Standalone budgets partition configured apply memory. An embedding
+        // executor supplies shared admission instead: retain only these batch
+        // targets, without creating private frame or lookup capacity.
         let (apply_budget, lookup_budget) = if immutable {
-            let (frames, lookup) = single_body::budget_parts(apply_budget.limit())?;
+            let (frames, lookup) = single_body::budget_parts(apply_budget.batch_limit())?;
             // Optional dedicated lookup memory (TRACE_BODY_LOOKUP_MEMORY_BYTES),
             // added on top of the apply budget: keys per history scan scale with
             // it while the per-scan fixed cost stays the same.
             let lookup = lookup.max(single_body::lookup_memory_override());
             (
-                MergeMemoryBudget::new(frames),
-                Some(MergeMemoryBudget::new(lookup)),
+                apply_budget.for_batch_limit(frames),
+                Some(apply_budget.for_batch_limit(lookup)),
             )
         } else {
             (apply_budget, None)

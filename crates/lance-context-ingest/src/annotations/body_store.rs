@@ -169,12 +169,13 @@ impl BodyStore {
                 return Ok(Lookup::Miss);
             }
             match &entry.body {
-                Body::Ram { batches, .. } => {
-                    let empty = self
-                        .budget
-                        .try_reserve(0)
-                        .context("zero-byte reservation refused")?;
-                    return Ok(Lookup::Hit(batches.clone(), empty));
+                Body::Ram {
+                    batches,
+                    _reservation,
+                } => {
+                    // Evicting the cache entry must not release admission while
+                    // a publication still retains its Arrow backing.
+                    return Ok(Lookup::Hit(batches.clone(), _reservation.share()));
                 }
                 Body::Spilled { path, bytes } => (path.clone(), *bytes),
             }

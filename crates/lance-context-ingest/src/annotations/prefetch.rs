@@ -302,7 +302,7 @@ fn key_window(service: &Service) -> usize {
     let limit = service
         .lookup_budget
         .as_ref()
-        .map_or(0, |budget| budget.limit() / windows);
+        .map_or(0, |budget| budget.batch_limit() / windows);
     limit.min(test_key_window(service))
 }
 
