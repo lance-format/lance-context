@@ -67,6 +67,8 @@ wrong results) are recorded like every other run and never dropped.
 | Field | Meaning |
 | --- | --- |
 | `label`, `mode`, `query`, `stream`, `iteration`, `warmup`, `started_at` | Which run this is. |
+| `sql` | Exact submitted SQL, including Q11's scale-dependent fraction and the read-only Q15 CTE. |
+| `schema` | Complete schema from the result stream: field names, types, nullability and JSON encodings. Omitted if no schema arrived. |
 | `endpoint`, `query_id`, `owner`, `execution` | Where it ran: the receiving node, the owner, and the routing decision (backend, reason, estimate, distribution). |
 | `bindings`, `estimate` | The table versions it read and the planner's estimate. |
 | `submit_ms` | The submission round trip: parsing, binding, planning and admission. |
@@ -75,6 +77,10 @@ wrong results) are recorded like every other run and never dropped.
 | `row_count`, `result_bytes` | Rows returned and NDJSON bytes received. |
 | `stats` | The server's statistics: planning, queueing, first-batch and execution times, rows, batches and bytes produced, distributed tasks (remote ones too), shuffle bytes and per-stage rows (task skew). |
 | `error`, `verified`, `mismatch` | The failure, or the verification result. |
+
+Older samples without `sql` or `schema` remain readable; these missing fields
+represent unavailable evidence. The samples retain query text so that statements,
+parameters and result types can be compared across modes and revisions.
 
 The summary has, per mode and query, the runs, failures, wrong results,
 error codes and backends, and the median, quartiles and range of the

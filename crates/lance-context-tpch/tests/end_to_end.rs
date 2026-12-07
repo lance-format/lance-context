@@ -336,11 +336,28 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     assert_eq!(samples.len(), 44);
     assert_eq!(sink.0.lock().unwrap().len(), 44);
     assert_all_right(&samples);
+    let schemas: BTreeMap<_, _> = samples
+        .iter()
+        .filter(|sample| sample.mode == "single")
+        .map(|sample| (sample.query, sample.run.schema.clone()))
+        .collect();
+    assert_eq!(schemas.len(), 22);
     for sample in &samples {
         assert_eq!(sample.run.execution["mode"], "single", "Q{}", sample.query);
         // Each query's tables are pinned to the fixture's versions.
         let bindings = sample.run.bindings.as_array().unwrap();
         let query = &QUERIES[usize::from(sample.query) - 1];
+        let fields = sample.run.schema["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), answers[&sample.query].columns.len());
+        assert!(fields.iter().all(|field| field["type"].is_string()
+            && field["nullable"].is_boolean()
+            && field["encoding"].is_string()));
+        assert_eq!(schemas[&sample.query], sample.run.schema);
+        // The serialized artifact retains the actual scaled SQL and complete
+        // result schema, even though row buffers/column names are transient.
+        let stored = serde_json::to_value(sample).unwrap();
+        assert_eq!(stored["sql"], query.sql_at(SCALE_FACTOR).as_ref());
+        assert_eq!(stored["schema"], sample.run.schema);
         assert_eq!(bindings.len(), query.tables.len(), "Q{}", sample.query);
         assert!(bindings.iter().all(|binding| binding["version"] == 2));
         let stats = &sample.run.stats;
@@ -349,6 +366,15 @@ async fn every_query_matches_the_reference_single_and_distributed() {
         assert_eq!(sample.run.row_count, stats["rows"].as_u64().unwrap());
         assert!(sample.run.total_ms >= sample.run.submit_ms);
     }
+    // Historical samples remain readable, with unavailable evidence unknown.
+    let mut legacy = serde_json::to_value(&samples[0]).unwrap();
+    let fields = legacy.as_object_mut().unwrap();
+    fields.remove("sql");
+    fields.remove("schema");
+    let legacy: run::Sample = serde_json::from_value(legacy).unwrap();
+    assert!(legacy.ok());
+    assert!(legacy.run.sql.is_none());
+    assert!(legacy.run.schema.is_null());
     drop(nodes);
 
     // Two nodes: forced streaming and staged execution distribute the
@@ -380,6 +406,18 @@ async fn every_query_matches_the_reference_single_and_distributed() {
         .await
         .unwrap();
     assert_all_right(&samples);
+    for sample in &samples {
+        let query = &QUERIES[usize::from(sample.query) - 1];
+        assert_eq!(
+            sample.run.sql.as_deref(),
+            Some(query.sql_at(SCALE_FACTOR).as_ref())
+        );
+        assert_eq!(
+            schemas[&sample.query], sample.run.schema,
+            "{} Q{}",
+            sample.mode, sample.query
+        );
+    }
     for mode in ["streaming", "scales"] {
         let distributed: Vec<u8> = samples
             .iter()

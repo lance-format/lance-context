@@ -36,6 +36,10 @@ pub struct Submission {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryRun {
     pub endpoint: String,
+    /// Exact submitted statement, including scale-dependent parameters.
+    /// Absent in samples written by older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_id: Option<String>,
     /// The submission's HTTP status.
@@ -49,6 +53,10 @@ pub struct QueryRun {
     pub bindings: Value,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub estimate: Value,
+    /// Complete schema received in the NDJSON stream, including types and
+    /// encodings. Absent before a schema arrives and in older samples.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub schema: Value,
     /// Submission round trip.
     pub submit_ms: f64,
     /// From submission to the first rows received.
@@ -119,6 +127,7 @@ impl Client {
         let started = Instant::now();
         let mut run = QueryRun {
             endpoint: endpoint.to_string(),
+            sql: Some(submission.sql.clone()),
             ..Default::default()
         };
         // The server ends every query by its deadline; a node that stops
@@ -238,7 +247,8 @@ impl Client {
         let record: Value = serde_json::from_slice(line).context("an unreadable NDJSON record")?;
         match record["type"].as_str() {
             Some("schema") => {
-                run.columns = record["schema"]["fields"]
+                run.schema = record["schema"].clone();
+                run.columns = run.schema["fields"]
                     .as_array()
                     .map(|fields| {
                         fields
