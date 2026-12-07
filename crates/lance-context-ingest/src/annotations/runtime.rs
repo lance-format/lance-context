@@ -844,7 +844,8 @@ impl Publisher {
                     && source.records < self.options.max_records))
                 && !self.service.write_batch_full()
                 && self.service.shared.progress.borrow().backpressure.is_none()
-                && started.elapsed() < self.options.max_batch_wait
+                && (!self.options.annotation_partial_flush_on_timeout
+                    || started.elapsed() < self.options.max_batch_wait)
                 && !self.service.retirement_demanded()
             {
                 self.idle = true;
