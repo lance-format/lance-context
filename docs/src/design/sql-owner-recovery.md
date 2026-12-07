@@ -36,8 +36,9 @@ What the owner holds, and whether it outlives the owner:
 | Streaming exchanges between tasks | Live gRPC streams | No |
 | `scales` task outputs and stage manifests | Intermediate storage; each task attempt writes its own objects, and each stage generation's manifest is created once (`put_if_absent`) | Yes, until swept |
 | Lineage of `scales` stages (which tasks produced what, generations) | Owner memory, partly in the manifests | Partly |
+| Diagnostic query/stage/task history, when `SQL_HISTORY_DIR` is configured | Bounded, optionally redacted snapshots on node-local disk | Survives a restart on the same retained directory; not an executable query record |
 | Results not yet delivered (JSON buffer, NDJSON stream position) | Owner memory | No |
-| Replayable results (`"replayable": true`) | Spool on the owner's local disk | No: a restarted node removes it |
+| Replayable client results | Not implemented; there is no `replayable` request option or result spool | No |
 | Admission slot, memory reservation, task slots | Owner and workers | Released when it stops |
 
 ## What a takeover needs
@@ -63,25 +64,35 @@ runs, in the intermediate storage under the query's prefix:
 A takeover re-plans from this record and must arrive at the same stages:
 the record also keeps a fingerprint of the distributed plan (stage
 boundaries, partitioning, task count), and a takeover whose plan differs
-fails with `owner_lost` instead of reusing outputs. Volatile functions
-(`random()`, `uuid()`) do not prevent a takeover, since the new owner
-either adopts a stage's committed output or runs the stage itself. Only a
-stage that has to run again after consumers read its earlier output must
-be reproducible, the rule recomputation from lineage already applies.
+fails with `owner_lost` instead of reusing outputs. Re-execution must satisfy
+the existing replayability rules; binding source versions alone does not
+make volatile functions or UDFs reproducible. Previously committed outputs
+can be adopted only after their identity and contents are verified. If a
+missing output requires replay of ineligible work, the takeover must fail
+explicitly rather than substitute a newly evaluated result.
 
 ### 2. Ownership fencing
 
 At most one process may act as the owner of a query at a time, including
 when the old owner is not dead but paused or partitioned from the pool.
 
-- **Epochs.** The record names an owner epoch, starting at 0. A takeover
-  creates `<query>/owner-e<n+1>.json` with `put_if_absent`, which the
-  intermediate storage already provides for stage manifests. Exactly one
-  claimant wins each epoch.
-- **Leases.** The owner renews its epoch every lease period (for example
+- **Epochs and one current-owner record.** The record names an owner epoch,
+  starting at 0. Renewal and takeover must conditionally replace the same
+  `<query>/owner.json` record against its observed storage revision. A
+  takeover increments the epoch; a renewal preserves the epoch and owner
+  identity. A successful competing update invalidates the other operation's
+  expected revision. Creating separate `owner-e<n+1>.json` objects with
+  `put_if_absent` alone cannot arbitrate a renewal racing with a takeover.
+  Validate the store's conditional-replacement and read-consistency contract
+  before enabling recovery; immutable epoch records may retain history but
+  do not independently grant ownership.
+- **Leases.** The owner renews its lease every lease period (for example
   10 seconds; one conditional write per running query per period). A claim
-  for epoch n+1 is valid only after epoch n's lease has expired by more than
-  the allowed clock skew.
+  for epoch n+1 requires the observed epoch n lease to have expired beyond
+  the documented clock uncertainty, and its conditional replacement must
+  still succeed. A conflicting renewal requires a fresh read and expiry
+  check. A paused or disconnected owner must stop publishing when it can
+  no longer prove its lease is valid; it cannot renew a superseded epoch.
 - **Epoch-scoped commits.** Stage manifests carry the epoch in their name
   (`s<stage>/manifest-e<epoch>-g<generation>.json`). A new owner adopts the
   previous epoch's committed manifests explicitly, by copying them into its
@@ -91,9 +102,11 @@ when the old owner is not dead but paused or partitioned from the pool.
 - **Fenced tasks.** Task requests carry the query's epoch. A worker that has
   seen epoch n+1 of a query rejects epoch n's tasks, and outputs written by
   epoch n's attempts are never in an epoch n+1 manifest unless adopted.
-- **Fenced delivery.** Before delivering results, and every lease period
-  while delivering them, an owner checks that its epoch is still current. A
-  fenced owner ends its streams with `owner_lost`.
+- **Fenced delivery.** Delivery requires a current, unexpired lease. Check
+  it before publishing result chunks, committing a result manifest or
+  emitting a success terminal record, including after a pause or delayed
+  write. A fenced owner ends its streams with `owner_lost`; a stale owner
+  must not turn a partial result into success.
 
 ### 3. Restart and reconciliation
 
@@ -134,8 +147,8 @@ been published to a client, no other attempt's rows may follow them. So:
   the old owner. The new owner cannot continue it, so the query fails with
   `owner_lost`, unless the query is replayable from a shared spool (next
   point).
-- **Replayable queries:** the result spool would have to move from the
-  owner's local disk to shared storage, with a result manifest committed
+- **Replayable queries:** a separately bounded shared result spool would
+  be required, with expiry and a result manifest committed
   under the owner epoch (chunks, row counts, offsets). A new owner could then
   serve `?offset=N` from the committed chunks, and continue a query whose
   results were partially spooled only if its last stage is reproducible.
@@ -152,9 +165,10 @@ cover `scales` queries only.
 
 ## Cost
 
-- **Per query:** one record write, one lease write per lease period, a
-  conditional create per epoch, and the record read on requests that find
-  the owner gone. Negligible for queries long enough to run in `scales`;
+- **Per query:** one record write, one conditional lease update per lease
+  period, a conditional owner-record replacement per takeover, and a read on
+  requests that find the owner gone. Measure these costs against the long
+  queries that need recovery;
   the record would not be written for `single` and `streaming` queries.
 - **Code:** the coordinator's commit paths (epoch-scoped manifests,
   adoption), the worker protocol (epoch on every task, rejection of stale
@@ -171,16 +185,16 @@ cover `scales` queries only.
 
 **Not now.** Owner recovery pays off when losing a query's owner loses more
 work than the machinery costs, and when that happens often enough to matter.
-Today:
+The decision depends on the availability requirements below, not on treating
+an individual development benchmark as a current performance guarantee:
 
-- At TPC-H scale factor 100 every query takes under a minute on one
-  15-core node.
-  `auto` selects `scales` only for queries estimated at an hour or more on
+- `auto` selects `scales` only for queries estimated at an hour or more on
   a reference node, and only with `SQL_AUTO_SCALES`, which is off by
-  default until `scales` is validated at scale.
-- The common cause of an owner stopping is a planned restart, which a
-  drain handles without any durable state: stop admitting queries, let
-  running ones finish within their deadlines, then stop. Today a shutdown
+  default until `scales` is validated at scale. Estimates and individual
+  SF100 runs do not establish the frequency or cost of production owner loss.
+- Planned restarts can be handled by a drain without durable query state:
+  stop admitting queries, let running ones finish within their deadlines,
+  then stop. Today a shutdown
   cancels running queries with `shutting_down` at once.
 
 Revisit owner recovery when all of these hold:
