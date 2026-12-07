@@ -1066,8 +1066,6 @@ enum RunSource {
         cursor: Option<RunCursor>,
     },
     Ram(std::vec::IntoIter<SortKey>),
-    /// Already ordered ordinals retained while attempting the body-run path.
-    Ordered(std::vec::IntoIter<(u64, u32)>),
 }
 
 /// Position in one spilled run batch.
@@ -1128,9 +1126,6 @@ impl KeyMerge {
                 }
             },
             RunSource::Ram(keys) => keys.next(),
-            RunSource::Ordered(rows) => rows.next().map(|(index, row)| SortKey {
-                routing: String::new(), id: String::new(), index, row,
-            }),
         };
         if let Some(key) = next {
             self.heap.push(std::cmp::Reverse((key, at)));

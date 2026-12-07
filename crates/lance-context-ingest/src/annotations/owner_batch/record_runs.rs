@@ -38,24 +38,72 @@ pub(super) async fn prepare(
     let Some(keys) = admit(service, bytes) else {
         return Ok(Prepared::Windows(merge));
     };
-    let mut ordered = Vec::new();
-    while let Some(key) = merge.next()? {
-        ordered.push((key.index, key.row));
-    }
-    drop(merge);
-    let prepared = build(service, frozen, schema, &options, &dir, &ordered, keys).await?;
-    let mut metrics = service.shared.batch_metrics.lock().unwrap();
+    let (ordered, keys) = tokio::task::spawn_blocking(move || {
+        let mut ordered = Vec::new();
+        while let Some(key) = merge.next()? {
+            ordered.push((key.index, key.row));
+        }
+        anyhow::Ok((ordered, Arc::new(keys)))
+    })
+    .await
+    .context("body run ordinal task failed")??;
+    let prepared = build(
+        service,
+        frozen,
+        schema,
+        &options,
+        &dir,
+        &ordered,
+        keys.clone(),
+    )
+    .await?;
     if let Some(runs) = prepared {
-        metrics.observed.write_record_runs += 1;
+        service
+            .shared
+            .batch_metrics
+            .lock()
+            .unwrap()
+            .observed
+            .write_record_runs += 1;
         Ok(Prepared::Runs(runs))
     } else {
-        metrics.observed.write_record_run_fallbacks += 1;
-        let mut original = KeyMerge {
-            _files: Vec::new(),
-            sources: vec![RunSource::Ordered(ordered.into_iter())],
-            heap: BinaryHeap::new(),
-        };
-        original.refill(0)?;
+        service
+            .shared
+            .batch_metrics
+            .lock()
+            .unwrap()
+            .observed
+            .write_record_run_fallbacks += 1;
+        // Retaining the whole ordinal vector would either lose its charge or
+        // hold admission needed by the old path. Spill it in its existing order
+        // and return the original bounded IPC cursor before releasing the charge.
+        let original = tokio::task::spawn_blocking(move || {
+            let _keys = keys;
+            let rows: Vec<_> = ordered
+                .into_iter()
+                .map(|(index, row)| SortKey {
+                    routing: String::new(),
+                    id: String::new(),
+                    index,
+                    row,
+                })
+                .collect();
+            let file = spill_run(&dir, &rows)?;
+            drop(rows);
+            let reader = open_ipc(&file.path)?;
+            let mut original = KeyMerge {
+                _files: vec![file],
+                sources: vec![RunSource::File {
+                    reader,
+                    cursor: None,
+                }],
+                heap: BinaryHeap::new(),
+            };
+            original.refill(0)?;
+            anyhow::Ok(original)
+        })
+        .await
+        .context("body run fallback spill task failed")??;
         Ok(Prepared::Windows(original))
     }
 }
@@ -78,9 +126,8 @@ async fn build(
     options: &Options,
     dir: &Path,
     ordered: &[(u64, u32)],
-    keys: MergeReservation,
+    keys: Arc<MergeReservation>,
 ) -> Result<Option<BodyMerge>> {
-    let keys = Arc::new(keys);
     let mut needed = BTreeMap::<u64, Vec<(usize, u32)>>::new();
     for (rank, &(index, row)) in ordered.iter().enumerate() {
         needed.entry(index).or_default().push((rank, row));
