@@ -48,8 +48,8 @@
 //! or running when another task failed the query) can still create objects
 //! or, on a local file system, directories until their workers see the
 //! cancellation. Whatever is left after that, or when the owner stopped
-//! first, is swept: by the owner's node when it starts again, or by every
-//! member once it is older than the retention.
+//! first, is swept after a member has observed it for at least both the
+//! owner's encoded retention and its own retention, using a monotonic clock.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -123,8 +123,9 @@ pub struct ScalesConfig {
     pub task_attempts: u32,
     /// Tasks of one query running at once; 0: one per ready pool member.
     pub max_running_tasks: usize,
-    /// Intermediate outputs of queries that no longer run are removed once
-    /// their newest object is this old. Longer than any query may live.
+    /// Minimum monotonic observation age before automatic orphan cleanup.
+    /// Carried with this owner's outputs; must exceed the entire query lifetime.
+    /// A sweeping member also waits at least its own configured retention.
     pub retention: Duration,
     /// Faults to inject into staged execution on this node (tests and fault
     /// drills; see [`FaultInjector`]).
@@ -1140,6 +1141,7 @@ impl Coordinator {
     ) -> Result<CommittedTask, Box<AttemptFailure>> {
         let spec = TaskOutputSpec {
             storage_uri: self.config.storage_uri.clone(),
+            retention: self.config.retention,
             attempt: attempt.clone(),
             task_count: stage.tasks,
             compression: self.config.compression,
@@ -1167,7 +1169,7 @@ impl Coordinator {
             }
             let storage = self
                 .runtime
-                .storage(&self.config.storage_uri)
+                .query_storage(&self.config.storage_uri, self.config.retention)
                 .await
                 .map_err(QueryError::into_datafusion)?;
             let prefix = format!("{}/", storage.attempt_prefix(&attempt));
@@ -1270,9 +1272,10 @@ impl Coordinator {
     fn remove_attempt(&self, attempt: AttemptId) {
         let runtime = Arc::clone(&self.runtime);
         let uri = self.config.storage_uri.clone();
+        let retention = self.config.retention;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Ok(storage) = runtime.storage(&uri).await {
+                if let Ok(storage) = runtime.query_storage(&uri, retention).await {
                     let _ = storage.remove_attempt(&attempt).await;
                 }
             });
@@ -1306,6 +1309,7 @@ struct RemoveOnDrop {
     runtime: Arc<ScalesRuntime>,
     uri: String,
     query: String,
+    retention: Duration,
 }
 
 impl Drop for RemoveOnDrop {
@@ -1316,6 +1320,7 @@ impl Drop for RemoveOnDrop {
         let runtime = Arc::clone(&self.runtime);
         let uri = std::mem::take(&mut self.uri);
         let query = std::mem::take(&mut self.query);
+        let retention = self.retention;
         // The guard moves into the task, so a task dropped before it runs
         // (when the runtime shuts down) is not counted any more.
         let pending = runtime.removal();
@@ -1330,7 +1335,7 @@ impl Drop for RemoveOnDrop {
                 if pass > 0 {
                     tokio::time::sleep(LATE_WRITE_GRACE).await;
                 }
-                let removed = match runtime.storage(&uri).await {
+                let removed = match runtime.query_storage(&uri, retention).await {
                     Ok(storage) => storage.remove_query(&query).await,
                     Err(error) => Err(error),
                 };
@@ -1539,6 +1544,7 @@ impl ExecutionPlan for ScalesExec {
             runtime: Arc::clone(&self.runtime),
             uri: self.config.storage_uri.clone(),
             query: self.query.clone(),
+            retention: self.config.retention,
         };
         let head = Arc::clone(&self.head);
         let executed = Arc::clone(&self.executed);
@@ -1547,7 +1553,10 @@ impl ExecutionPlan for ScalesExec {
             let timer = staging_time.timer();
             let storage = coordinator
                 .runtime
-                .storage(&coordinator.config.storage_uri)
+                .query_storage(
+                    &coordinator.config.storage_uri,
+                    coordinator.config.retention,
+                )
                 .await
                 .map_err(QueryError::into_datafusion)?;
             futures::future::try_join_all(

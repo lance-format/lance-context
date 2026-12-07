@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, StringArray, UInt64Array};
@@ -169,6 +170,15 @@ impl ScalesRuntime {
         .with_shuffle_config(self.shuffle.clone())?;
         stores.insert(uri.to_string(), storage.clone());
         Ok(storage)
+    }
+
+    /// A query's view of the cached store, with its owner's lifetime contract.
+    pub async fn query_storage(
+        &self,
+        uri: &str,
+        retention: Duration,
+    ) -> Result<ScalesStorage, QueryError> {
+        self.storage(uri).await?.with_retention(retention)
     }
 }
 
@@ -585,6 +595,9 @@ fn read_object(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutputSpec {
     pub storage_uri: String,
+    /// Owner's lifetime bound, independent of the worker's local settings.
+    /// Must exceed the entire query deadline; never default a missing value.
+    pub retention: Duration,
     pub attempt: AttemptId,
     /// Tasks of the stage; the task's index is `attempt.task`.
     pub task_count: usize,
@@ -948,7 +961,7 @@ impl ExecutionPlan for MaterializeExec {
                 return Err(wire_error(error));
             }
             let storage = runtime
-                .storage(&spec.storage_uri)
+                .query_storage(&spec.storage_uri, spec.retention)
                 .await
                 .map_err(wire_error)?;
             let schema = input.schema();

@@ -263,7 +263,7 @@ backpressure between encoded chunks. It retains the input batch until its slices
 are consumed; dictionary compaction and IPC/compression workspace remain outside
 the encoded-message admission described above.
 
-Worker protocol revision 11 includes the send/receive/decode-budget backports,
+Worker protocol revision 12 includes the send/receive/decode-budget backports,
 incremental chunk encoding, staged attempt measurements and staged query output
 budget calls. Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
@@ -298,7 +298,7 @@ without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 | `SQL_SCALES_MAX_FETCHES` | `8` | Concurrent intermediate object reads per node and configured store, shared across staged queries; 1 to 1024. Waiting readers remain cancellable. |
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
 | `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member. |
-| `SQL_SCALES_RETENTION_SECONDS` | `86400` | Intermediate outputs a staged query left behind (its owner stopped before removing them, and its node did not start again) are removed once this old; must exceed `SQL_MAX_TIMEOUT_MS`. |
+| `SQL_SCALES_RETENTION_SECONDS` | `86400` | Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed `SQL_MAX_TIMEOUT_MS`. |
 | `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted) and `duplicate` (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
 A task can read anything the member's storage settings can open, so the worker
@@ -538,7 +538,7 @@ storage controls.
 `charged_output_bytes` reports these conservative charges, including manifests
 and failed writes; `shuffle_bytes` continues to report committed task outputs.
 EXPLAIN shows `query_output_limit_bytes`, and EXPLAIN ANALYZE includes the charged
-total. Pool members use worker protocol revision 11 so an older worker cannot
+total. Pool members use worker protocol revision 12 so an older worker cannot
 silently omit the budget calls.
 
 One encoder drains all output partitions, keeping their individual order.
@@ -583,13 +583,40 @@ before it returned rows; an output lost after that fails the query with
 
 When the query ends, however it ends, its intermediate outputs are removed
 (and once more a few seconds later, for attempts that were still running).
-A query does not outlive its owner's process: when an owner stops before
-removing them, its node removes them as soon as it starts again, and every
-member removes what is still left once it is older than
-`SQL_SCALES_RETENTION_SECONDS`. Since a node that starts removes what every
-earlier process with its node ID left, give each pool its own intermediate
-storage. Stages run to completion before the next
-starts, so a staged query is slower than a streaming one, in exchange for
+For outputs left after owner loss or late writes, each query directory carries
+the owner's `SQL_SCALES_RETENTION_SECONDS`. A member waits at least the larger
+of that duration and its own retention, measured with a monotonic clock from
+when it first receives an object listing entry for that directory. Different
+node settings and object-store clock skew cannot shorten this wait. Retention
+must exceed the owner's whole query deadline, including queueing, retries and
+result delivery; low-level `ScalesExec` callers must enforce the same lifetime
+bound and never reuse query IDs. Locally live queries are always kept. A matching
+node name with a different process UUID does not prove that the older owner died.
+Restarting a cleaner discards its observations and starts a full new wait.
+
+The cleaner tracks at most 1,024 query directories, reads at most 1,024 object
+entries and removes at most 32 query prefixes per tick, with a 30-second async
+sweep timeout. A listing stream resumes across ticks, including on unordered
+stores. Once tracking is full, other prefixes wait for space; cleanup is eventual
+after writes quiesce, rather than a bucket-wide capacity bound. Failed or cancelled
+removals retain their observations for retry. Late writes recreating a cleaned
+prefix carry the same lifetime declaration and can be discovered again. Empty
+multipart uploads still need the bucket lifecycle policy described above.
+
+**Upgrading the query pool:** worker protocol revision 12 carries the owner
+retention in materialization plans. Output directories use
+`=v1=<seconds>=<nanoseconds>=<query-id>`; public IDs, Arrow/index objects, manifests
+and Lance dataset formats are unchanged. New automatic cleaners preserve legacy
+or unrecognized directories. An older cleaner can still delete new directories
+according to its shorter local retention, even when task protocol checks reject
+it. Drain and stop every old query-pool process before reusing its private
+intermediate prefix, or configure a new private prefix for the upgraded pool.
+Retire legacy data only after every old query and writer has ended. The explicit
+low-level `ScalesStorage::sweep` API retains its caller-controlled timestamp
+contract; it is not the service's automatic cleaner.
+
+Stages run to completion before the next starts, so a staged query is slower
+than a streaming one, in exchange for
 surviving the loss of a member, a failed task or lost intermediate outputs.
 `auto` selects `scales` only with `SQL_AUTO_SCALES` on.
 
@@ -991,7 +1018,7 @@ On SIGTERM (or Ctrl+C) a node drains before it stops:
   staged queries that ended are removed (a few seconds after the last one
   ended), or after `SQL_DRAIN_TIMEOUT_MS`, it stops: queries still open are
   cancelled with `shutting_down`. What their intermediate outputs leave
-  behind, the node removes when it starts again. Tasks still
+  behind are reclaimed after the owner-aware retention interval. Tasks still
   running for other members' queries end with the process, and those queries
   fail with an explicit error, or, in `scales` mode, retry the task on
   another member.

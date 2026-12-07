@@ -19,6 +19,9 @@ mod storage_quota;
 #[path = "pool_multipartition/mod.rs"]
 mod multipartition;
 
+#[path = "pool_retention/mod.rs"]
+mod retention;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -191,6 +194,8 @@ struct PoolOptions {
     secrets: Vec<&'static str>,
     /// Staged execution, on every node but those in `unstaged`.
     scales: Option<ScalesConfig>,
+    /// Per-owner lifetimes can differ across members.
+    retentions: Vec<Duration>,
     unstaged: Vec<usize>,
     history: Option<HistoryConfig>,
 }
@@ -211,6 +216,7 @@ impl Default for PoolOptions {
             query_memory_limits: Vec::new(),
             secrets: Vec::new(),
             scales: None,
+            retentions: Vec::new(),
             unstaged: Vec::new(),
             history: None,
         }
@@ -490,7 +496,13 @@ async fn start_node(
         scales: options
             .scales
             .clone()
-            .filter(|_| !options.unstaged.contains(&index)),
+            .filter(|_| !options.unstaged.contains(&index))
+            .map(|mut config| {
+                if let Some(retention) = options.retentions.get(index) {
+                    config.retention = *retention;
+                }
+                config
+            }),
         listener: worker,
     };
     let runtime = QueryRuntime::dedicated(&format!("pool-{id}"), 2).unwrap();
@@ -2450,11 +2462,10 @@ async fn cancelled_staged_queries_release_their_tasks_and_outputs() {
     wait_until_removed(intermediate.path()).await;
 }
 
-/// A node that starts removes at once the intermediate outputs its earlier
-/// processes left (their queries ended with them), and leaves those of
-/// other nodes until they are older than the retention.
+/// A matching node name is not proof of process death. Keep earlier IDs and
+/// legacy directories while normal staged queries clean up only their own data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_that_starts_removes_what_its_earlier_processes_left() {
+async fn a_node_that_starts_preserves_other_instances_and_legacy_outputs() {
     let intermediate = tempfile::tempdir().unwrap();
     let earlier = [
         QueryId::new("node-0", &new_instance_id()).to_string(),
@@ -2465,8 +2476,9 @@ async fn a_node_that_starts_removes_what_its_earlier_processes_left() {
         QueryId::new("node-9", &new_instance_id()).to_string(),
         "not-a-query".to_string(),
     ];
+    kept.extend(earlier);
     kept.sort();
-    for query in earlier.iter().chain(&kept) {
+    for query in &kept {
         let attempt = intermediate.path().join(query).join("s1/t0/a0");
         std::fs::create_dir_all(&attempt).unwrap();
         std::fs::write(attempt.join("p0.arrow"), b"left behind").unwrap();
