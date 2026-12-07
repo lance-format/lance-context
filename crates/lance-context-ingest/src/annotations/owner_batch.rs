@@ -585,8 +585,6 @@ pub struct OwnerBatchObservation {
     pub write_record_runs: u64,
     /// Admission refused the run path before output; used the existing windows.
     pub write_record_run_fallbacks: u64,
-    /// Runs were formed, but the final merge workspace could not be admitted.
-    pub write_record_run_merge_admission_failures: u64,
     /// Run formation/spill and merge wall times (not CPU times).
     pub write_record_run_spill_us: u64,
     pub write_record_run_merge_us: u64,

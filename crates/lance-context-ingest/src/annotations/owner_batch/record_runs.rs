@@ -2,7 +2,7 @@
 //! The existing all-RAM path runs first. This path batches spill writes and
 //! never waits for admission while retaining another body or merge workspace.
 use super::*;
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::{cmp::Reverse, collections::BinaryHeap, mem::size_of};
 
 pub(super) enum Prepared {
     Runs(BodyMerge),
@@ -14,10 +14,6 @@ struct Run {
     ranks: Vec<usize>,
     max_batch_bytes: usize,
 }
-
-// The fallback writes ordinals in bounded IPC batches, without materializing
-// a second, full-size Vec<SortKey>. Include its encoding and file buffers.
-const ORDINAL_WORKSPACE: usize = 2 * SPILL_IO_BUFFER + SPILL_BATCH_ROWS * 64;
 
 /// Attempt the run path before emitting anything. Under admission pressure,
 /// release its scratch files and bodies and retain the original ordered input.
@@ -36,10 +32,7 @@ pub(super) async fn prepare(
         return Ok(Prepared::Windows(merge));
     };
     // Covers ordered pairs, the per-record map and run ordinal vectors.
-    let Some(bytes) = (frozen.rows() as usize)
-        .checked_mul(128)
-        .and_then(|bytes| bytes.checked_add(ORDINAL_WORKSPACE))
-    else {
+    let Some(bytes) = (frozen.rows() as usize).checked_mul(128) else {
         return Ok(Prepared::Windows(merge));
     };
     let Some(keys) = admit(service, bytes) else {
@@ -65,58 +58,53 @@ pub(super) async fn prepare(
     )
     .await?;
     if let Some(runs) = prepared {
-        // Formation has consumed `needed`, fetched bodies and gather rows.
-        // Holding their 128-byte-per-row estimate throughout merge admission
-        // could reject a merge even after every body run was written.
-        let rank_bytes = runs
+        let ranks_bytes = runs
             .iter()
-            .map(|run| run.ranks.capacity() * std::mem::size_of::<usize>())
+            .map(|run| run.ranks.capacity().saturating_mul(size_of::<usize>()))
             .sum::<usize>();
-        let run_metadata = runs.capacity()
-            * (std::mem::size_of::<Run>()
-                + std::mem::size_of::<Cursor>()
-                + std::mem::size_of::<(usize, usize)>())
-            + runs
-                .iter()
-                .map(|run| run.file.path.as_os_str().len())
-                .sum::<usize>();
-        let ordered_bytes = ordered.capacity() * std::mem::size_of::<(u64, u32)>();
+        let run_bytes =
+            ranks_bytes.saturating_add(runs.capacity().saturating_mul(size_of::<Run>()));
+        let ordinal_bytes = ordered.capacity().saturating_mul(size_of::<(u64, u32)>());
+        // Run generation has dropped its per-record map and gather inputs.
+        // Keep the ordinals charged until merge admission succeeds or they
+        // have been handed to the fallback.
+        let fallback_bytes = ordered
+            .len()
+            .min(SPILL_BATCH_ROWS)
+            .saturating_mul(64)
+            .saturating_add(2 * SPILL_IO_BUFFER);
         Arc::get_mut(&mut keys)
-            .expect("body run formation joined")
-            .shrink_to(ordered_bytes + rank_bytes + run_metadata + ORDINAL_WORKSPACE);
-        let largest = runs
+            .expect("run generation finished")
+            .shrink_to(
+                run_bytes
+                    .saturating_add(ordinal_bytes)
+                    .saturating_add(fallback_bytes),
+            );
+
+        let largest = runs.iter().map(|r| r.max_batch_bytes).max().unwrap_or(1);
+        let retained_limit = largest.saturating_mul(2);
+        let cursors = runs
             .iter()
-            .map(|run| run.max_batch_bytes)
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        let cursors: usize = runs
-            .iter()
-            .map(|run| {
-                run.max_batch_bytes
-                    .saturating_mul(2)
-                    .saturating_add(SPILL_IO_BUFFER)
-            })
-            .sum();
-        // Retain the cursor/decode allowance and the bounded output channel's
-        // live batches. Releasing dead ordinal workspace is not permission to
-        // stop accounting for buffers still used by the encoder.
-        let workspace =
-            cursors.saturating_add(largest.saturating_mul(2 * (WINDOW_PIPELINE_DEPTH + 4)));
+            .map(|run| run.max_batch_bytes.saturating_add(SPILL_IO_BUFFER))
+            .sum::<usize>()
+            .saturating_add(
+                runs.len()
+                    .saturating_mul(size_of::<Cursor>() + 2 * size_of::<(usize, usize)>()),
+            );
+        // Each cursor retains one batch. Allow one in-flight decode, retained
+        // gather inputs, and one output per channel slot plus producer and
+        // consumer. Cursors do not decode concurrently.
+        let workspace = cursors
+            .saturating_add(largest)
+            .saturating_add(retained_limit.saturating_mul(WINDOW_PIPELINE_DEPTH + 3));
         if let Some(charge) = admit(service, workspace) {
             drop(ordered);
             Arc::get_mut(&mut keys)
-                .expect("body run formation joined")
-                .shrink_to(rank_bytes + run_metadata);
+                .expect("run generation finished")
+                .shrink_to(run_bytes);
             let chunk_rows = options.cluster_rows.max(1);
-            let runs = tokio::task::spawn_blocking(move || {
-                BodyMerge::open(
-                    runs,
-                    chunk_rows,
-                    largest.saturating_mul(2),
-                    Arc::new(charge),
-                    keys,
-                )
+            let merged = tokio::task::spawn_blocking(move || {
+                BodyMerge::open(runs, chunk_rows, retained_limit, Arc::new(charge), keys)
             })
             .await
             .context("body run open task failed")??;
@@ -127,20 +115,18 @@ pub(super) async fn prepare(
                 .unwrap()
                 .observed
                 .write_record_runs += 1;
-            return Ok(Prepared::Runs(runs));
+            return Ok(Prepared::Runs(merged));
         }
-        service
-            .shared
-            .batch_metrics
-            .lock()
-            .unwrap()
-            .observed
-            .write_record_run_merge_admission_failures += 1;
-        drop(runs);
-        Arc::get_mut(&mut keys)
-            .expect("body runs released")
-            .shrink_to(ordered_bytes + ORDINAL_WORKSPACE);
     }
+    fallback(service, dir, ordered, keys).await
+}
+
+async fn fallback(
+    service: &Service,
+    dir: PathBuf,
+    ordered: Vec<(u64, u32)>,
+    keys: Arc<MergeReservation>,
+) -> Result<Prepared> {
     service
         .shared
         .batch_metrics
@@ -152,21 +138,29 @@ pub(super) async fn prepare(
     // hold admission needed by the old path. Spill it in its existing order
     // and return the original bounded IPC cursor before releasing the charge.
     let original = tokio::task::spawn_blocking(move || {
+        use arrow_array::{StringArray, UInt32Array, UInt64Array};
+
         let _keys = keys;
         let schema = run_schema();
-        let batches = ordered.chunks(SPILL_BATCH_ROWS).map(|chunk| {
-            use arrow_array::{StringArray, UInt32Array, UInt64Array};
-            Ok(RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(StringArray::from_iter_values(chunk.iter().map(|_| ""))),
-                    Arc::new(StringArray::from_iter_values(chunk.iter().map(|_| ""))),
-                    Arc::new(UInt64Array::from_iter_values(chunk.iter().map(|row| row.0))),
-                    Arc::new(UInt32Array::from_iter_values(chunk.iter().map(|row| row.1))),
-                ],
-            )?)
-        });
-        let file = write_ipc(&dir, &schema, batches)?;
+        let file = write_ipc(
+            &dir,
+            &schema,
+            ordered.chunks(SPILL_BATCH_ROWS).map(|chunk| {
+                Ok(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(StringArray::from_iter_values(chunk.iter().map(|_| ""))),
+                        Arc::new(StringArray::from_iter_values(chunk.iter().map(|_| ""))),
+                        Arc::new(UInt64Array::from_iter_values(
+                            chunk.iter().map(|&(index, _)| index),
+                        )),
+                        Arc::new(UInt32Array::from_iter_values(
+                            chunk.iter().map(|&(_, row)| row),
+                        )),
+                    ],
+                )?)
+            }),
+        )?;
         drop(ordered);
         let reader = open_ipc(&file.path)?;
         let mut original = KeyMerge {
