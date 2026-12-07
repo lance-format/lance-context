@@ -88,12 +88,19 @@ fn weights(fragments: &[FragmentWork]) -> Vec<u64> {
 /// is deterministic. Groups can be empty when there are fewer fragments than
 /// groups; every group lists its fragment ids in ascending order.
 pub fn split_fragments(fragments: &[FragmentWork], groups: usize) -> Vec<Vec<u64>> {
+    split_weighted(
+        fragments,
+        groups,
+        weights(fragments).into_iter().map(u128::from).collect(),
+    )
+}
+
+fn split_weighted(fragments: &[FragmentWork], groups: usize, weights: Vec<u128>) -> Vec<Vec<u64>> {
     let groups = groups.max(1);
     let mut result = vec![Vec::new(); groups];
     if fragments.is_empty() {
         return result;
     }
-    let weights = weights(fragments);
     let mut order: Vec<usize> = (0..fragments.len()).collect();
     order.sort_by(|a, b| {
         weights[*b]
@@ -106,7 +113,7 @@ pub fn split_fragments(fragments: &[FragmentWork], groups: usize) -> Vec<Vec<u64
     for index in order {
         let Reverse((load, group)) = heap.pop().expect("at least one group");
         result[group].push(fragments[index].id);
-        heap.push(Reverse((load + weights[index] as u128, group)));
+        heap.push(Reverse((load.saturating_add(weights[index]), group)));
     }
     for group in &mut result {
         group.sort_unstable();
@@ -122,7 +129,49 @@ pub fn split_for_tasks(
     tasks: usize,
     partitions: usize,
 ) -> Vec<Vec<Vec<u64>>> {
-    let by_task = split_fragments(fragments, tasks);
+    split_tasks(fragments, tasks, partitions, split_fragments)
+}
+
+/// Balance both projected bytes and pre-filter live rows against explicit work
+/// targets. Rows are a CPU-work proxy, not a measured cost or a hard per-task
+/// bound: an indivisible fragment may exceed either target. Missing estimates
+/// retain the ordinary bytes/rows/equal fallback without inventing statistics.
+pub fn split_for_tasks_with_work_targets(
+    fragments: &[FragmentWork],
+    tasks: usize,
+    partitions: usize,
+    bytes_per_task: usize,
+    cpu_rows_per_task: usize,
+) -> Vec<Vec<Vec<u64>>> {
+    split_tasks(fragments, tasks, partitions, |fragments, groups| {
+        let weights = if cpu_rows_per_task > 0
+            && fragments
+                .iter()
+                .all(|f| f.bytes.is_some() && f.rows.is_some())
+        {
+            fragments
+                .iter()
+                .map(|f| {
+                    // A common denominator avoids rounding away small fragments.
+                    (u128::from(f.bytes.unwrap_or(0)) * cpu_rows_per_task as u128)
+                        .max(u128::from(f.rows.unwrap_or(0)) * bytes_per_task.max(1) as u128)
+                        .max(1)
+                })
+                .collect()
+        } else {
+            weights(fragments).into_iter().map(u128::from).collect()
+        };
+        split_weighted(fragments, groups, weights)
+    })
+}
+
+fn split_tasks(
+    fragments: &[FragmentWork],
+    tasks: usize,
+    partitions: usize,
+    split: impl Fn(&[FragmentWork], usize) -> Vec<Vec<u64>>,
+) -> Vec<Vec<Vec<u64>>> {
+    let by_task = split(fragments, tasks);
     by_task
         .into_iter()
         .map(|ids| {
@@ -132,7 +181,7 @@ pub fn split_for_tasks(
                 .filter(|f| ids.contains(&f.id))
                 .copied()
                 .collect();
-            split_fragments(&subset, partitions)
+            split(&subset, partitions)
         })
         .collect()
 }
@@ -241,6 +290,92 @@ mod tests {
         let unknown: Vec<_> = (0..6).map(|id| work(id, None, None)).collect();
         let split = split_fragments(&unknown, 3);
         assert!(split.iter().all(|group| group.len() == 2));
+    }
+
+    #[test]
+    fn work_targets_balance_row_skew_that_equal_bytes_cannot_show() {
+        let fragments = vec![
+            work(1, Some(100), Some(10_000)),
+            work(2, Some(100), Some(1)),
+            work(3, Some(100), Some(10_000)),
+            work(4, Some(100), Some(1)),
+        ];
+        let byte_only = split_for_tasks(&fragments, 2, 1);
+        let balanced = split_for_tasks_with_work_targets(&fragments, 2, 1, 1_000, 1_000);
+        let rows = |tasks: &[Vec<Vec<u64>>]| -> Vec<u64> {
+            tasks
+                .iter()
+                .map(|task| {
+                    task.iter()
+                        .flatten()
+                        .map(|id| {
+                            fragments
+                                .iter()
+                                .find(|f| f.id == *id)
+                                .unwrap()
+                                .rows
+                                .unwrap()
+                        })
+                        .sum()
+                })
+                .collect()
+        };
+        assert_eq!(rows(&byte_only), vec![20_000, 2]);
+        assert_eq!(rows(&balanced), vec![10_001, 10_001]);
+        verify_disjoint_cover(fragments.iter().map(|f| f.id), balanced.iter().flatten()).unwrap();
+        let mut reversed = fragments.clone();
+        reversed.reverse();
+        assert_eq!(
+            balanced,
+            split_for_tasks_with_work_targets(&reversed, 2, 1, 1_000, 1_000),
+        );
+    }
+
+    #[test]
+    fn work_targets_keep_default_and_missing_statistics_fallbacks() {
+        let cases = [
+            vec![work(0, Some(80), Some(1)), work(1, Some(2), Some(100))],
+            vec![work(0, None, Some(80)), work(1, Some(2), Some(1))],
+            vec![work(0, Some(80), None), work(1, Some(2), Some(1))],
+            vec![work(0, None, None), work(1, Some(2), Some(1))],
+        ];
+        for fragments in cases {
+            let original = split_for_tasks(&fragments, 3, 2);
+            assert_eq!(
+                split_for_tasks_with_work_targets(&fragments, 3, 2, 10, 0),
+                original,
+            );
+            if fragments
+                .iter()
+                .any(|f| f.bytes.is_none() || f.rows.is_none())
+            {
+                assert_eq!(
+                    split_for_tasks_with_work_targets(&fragments, 3, 2, 10, 1),
+                    original,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn work_targets_cover_empty_oversized_and_extreme_fragments() {
+        let fragments: Vec<_> = (0..7)
+            .map(|id| work(id, Some(u64::MAX - id), Some(u64::MAX - id)))
+            .collect();
+        for (tasks, partitions) in [(0, 0), (1, 3), (3, 2), (10, 4)] {
+            let split = split_for_tasks_with_work_targets(
+                &fragments,
+                tasks,
+                partitions,
+                usize::MAX,
+                usize::MAX,
+            );
+            assert_eq!(split.len(), tasks.max(1));
+            assert!(split.iter().all(|task| task.len() == partitions.max(1)));
+            verify_disjoint_cover(fragments.iter().map(|f| f.id), split.iter().flatten()).unwrap();
+        }
+        let empty = split_for_tasks_with_work_targets(&[], 3, 2, 0, 1);
+        assert_eq!(empty, vec![vec![Vec::<u64>::new(); 2]; 3]);
     }
 
     #[test]

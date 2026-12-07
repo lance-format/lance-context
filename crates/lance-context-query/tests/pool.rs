@@ -34,6 +34,7 @@ use datafusion_distributed::GetWorkerInfoRequest;
 use lance::dataset::NewColumnTransform;
 use lance::Dataset;
 use lance_context_query::catalog::StaticDirectory;
+use lance_context_query::distributed::LanceDistributedConfig;
 use lance_context_query::engine::{EngineConfig, QueryEngine, QueryRequest, VersionPin};
 use lance_context_query::error::{ErrorCode, QueryError, SourceError};
 use lance_context_query::history::{EventKind, HistoryConfig, Outcome};
@@ -176,6 +177,7 @@ struct PoolOptions {
     registry: Option<Arc<dyn lance_context_query::pool_registration::WorkerRegistry>>,
     nodes: usize,
     target_partitions: usize,
+    scan: Option<LanceDistributedConfig>,
     /// Estimated seconds below which auto runs a query locally.
     single_max_estimated_seconds: f64,
     /// Estimated seconds from which a query is a scales candidate (ten
@@ -206,6 +208,7 @@ impl Default for PoolOptions {
             registry: None,
             nodes: 2,
             target_partitions: 2,
+            scan: None,
             single_max_estimated_seconds: 600.0,
             streaming_max_estimated_seconds: None,
             auto_scales: false,
@@ -492,7 +495,13 @@ async fn start_node(
             max_queued_requests: options.max_queued_requests,
             ..Default::default()
         },
-        streaming: streaming_config(),
+        streaming: {
+            let mut config = streaming_config();
+            if let Some(scan) = &options.scan {
+                config.scan = scan.clone();
+            }
+            config
+        },
         scales: options
             .scales
             .clone()

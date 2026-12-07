@@ -1,8 +1,9 @@
 //! DataFusion Distributed hooks for Lance scan leaves.
 //!
 //! The desired-task-count handler sizes a stage from the scan's estimated
-//! bytes; the scale-up handler splits the leaf into per-task variants with
-//! disjoint fragment assignments that cover the whole input.
+//! bytes and optional pre-filter row target; the scale-up handler splits the
+//! leaf into per-task variants with disjoint fragment assignments that cover
+//! the whole input.
 
 use std::sync::Arc;
 
@@ -31,6 +32,9 @@ extensions_options! {
         pub bytes_per_task: usize, default = 256 * 1024 * 1024
         /// Live rows one task should scan when byte sizes are unknown.
         pub rows_per_task: usize, default = 8 * 1024 * 1024
+        /// Optional pre-filter live-row target, even when byte estimates are
+        /// available. A CPU-work proxy; zero keeps byte-first sizing.
+        pub cpu_rows_per_task: usize, default = 0
         /// Tasks requested for a scan whose size is entirely unknown.
         pub unknown_size_tasks: usize, default = 1
     }
@@ -50,8 +54,9 @@ fn config(session_config: &SessionConfig) -> LanceDistributedConfig {
 }
 
 /// The number of tasks a Lance scan asks for: proportional to its estimated
-/// size, at least one, and never more than its fragment count (fragments are
-/// the unit of assignment).
+/// size and optional pre-filter row target, at least one, and never more than
+/// its fragment count (fragments are the unit of assignment). A row target is
+/// a work proxy, not a measured CPU time or a per-task memory guarantee.
 pub fn desired_task_count(scan: &LanceScanExec, cfg: &LanceDistributedConfig) -> usize {
     let fragments = scan.spec().fragment_count();
     if fragments <= 1 {
@@ -59,14 +64,27 @@ pub fn desired_task_count(scan: &LanceScanExec, cfg: &LanceDistributedConfig) ->
     }
     let by_work = scan.work().and_then(|work| {
         if let Some(bytes) = work.bytes() {
-            Some(bytes.div_ceil(cfg.bytes_per_task.max(1) as u64) as usize)
+            Some(
+                usize::try_from(bytes.div_ceil(cfg.bytes_per_task.max(1) as u64))
+                    .unwrap_or(usize::MAX),
+            )
         } else {
-            work.rows()
-                .map(|rows| rows.div_ceil(cfg.rows_per_task.max(1) as u64) as usize)
+            work.rows().map(|rows| {
+                usize::try_from(rows.div_ceil(cfg.rows_per_task.max(1) as u64))
+                    .unwrap_or(usize::MAX)
+            })
         }
     });
+    let by_rows = if cfg.cpu_rows_per_task > 0 {
+        scan.work().and_then(|work| work.rows()).map(|rows| {
+            usize::try_from(rows.div_ceil(cfg.cpu_rows_per_task as u64)).unwrap_or(usize::MAX)
+        })
+    } else {
+        None
+    };
     by_work
         .unwrap_or(cfg.unknown_size_tasks)
+        .max(by_rows.unwrap_or(0))
         .clamp(1, fragments)
 }
 
@@ -84,13 +102,20 @@ pub fn lance_scale_up_leaf_node(
     event: ScaleUpLeafNodeEvent,
 ) -> Option<Result<ScaleUpLeafNodeEventResponse>> {
     let scan = event.plan.downcast_ref::<LanceScanExec>()?;
-    let result = scan.split_for_tasks(event.task_count).and_then(|variants| {
-        let variants = variants
-            .into_iter()
-            .map(|variant| Arc::new(variant) as Arc<dyn ExecutionPlan>);
-        let leaf = DistributedLeafExec::try_new(Arc::clone(event.plan), variants)?;
-        Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(leaf)))
-    });
+    let config = config(event.session_config);
+    let result = scan
+        .split_for_tasks_with_work_targets(
+            event.task_count,
+            config.bytes_per_task,
+            config.cpu_rows_per_task,
+        )
+        .and_then(|variants| {
+            let variants = variants
+                .into_iter()
+                .map(|variant| Arc::new(variant) as Arc<dyn ExecutionPlan>);
+            let leaf = DistributedLeafExec::try_new(Arc::clone(event.plan), variants)?;
+            Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(leaf)))
+        });
     Some(result)
 }
 
@@ -231,7 +256,82 @@ mod tests {
 
     use super::*;
     use crate::error::{ErrorCode, QueryError};
-    use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+    use crate::source::{
+        DatasetOpenerConfig, FragmentWork, LanceDatasetOpener, LanceScanSpec, ScanWork, VersionRef,
+    };
+
+    fn sizing_scan(rows: Option<u64>, bytes: Option<u64>) -> LanceScanExec {
+        LanceScanExec::new(
+            LanceScanSpec {
+                table: "sizing".into(),
+                dataset: VersionRef {
+                    uri: "memory://sizing".into(),
+                    version: 1,
+                    manifest_timestamp_nanos: 1,
+                },
+                columns: Vec::new(),
+                filter: None,
+                limit: None,
+                partitions: vec![vec![0, 1, 2, 3]],
+                schema: Arc::new(arrow_schema::Schema::empty()),
+                options: Default::default(),
+            },
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Some(ScanWork {
+                fragments: (0..4).map(|id| FragmentWork { id, rows, bytes }).collect(),
+                // Selective output does not remove the CPU work of scanning
+                // and evaluating the filter over its input rows.
+                filter_selectivity: Some(0.0),
+                filter_sample: None,
+            }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scan_work_sizing_counts_rows_even_when_projected_bytes_are_small() {
+        let scan = sizing_scan(Some(1_000), Some(10));
+        let mut cfg = LanceDistributedConfig {
+            bytes_per_task: usize::MAX,
+            ..Default::default()
+        };
+        assert_eq!(desired_task_count(&scan, &cfg), 1);
+        cfg.cpu_rows_per_task = 2_500;
+        assert_eq!(desired_task_count(&scan, &cfg), 2);
+        cfg.cpu_rows_per_task = 1;
+        assert_eq!(desired_task_count(&scan, &cfg), 4);
+        cfg.cpu_rows_per_task = usize::MAX;
+        assert_eq!(desired_task_count(&scan, &cfg), 1);
+    }
+
+    #[test]
+    fn scan_work_sizing_preserves_unknown_statistics_and_fallbacks() {
+        let mut cfg = LanceDistributedConfig {
+            bytes_per_task: usize::MAX,
+            cpu_rows_per_task: 2_500,
+            unknown_size_tasks: 3,
+            ..Default::default()
+        };
+        assert_eq!(desired_task_count(&sizing_scan(Some(1_000), None), &cfg), 2);
+        assert_eq!(desired_task_count(&sizing_scan(None, Some(10)), &cfg), 1);
+        assert_eq!(desired_task_count(&sizing_scan(None, None), &cfg), 3);
+        cfg.cpu_rows_per_task = 0;
+        cfg.rows_per_task = 1_000;
+        assert_eq!(desired_task_count(&sizing_scan(Some(1_000), None), &cfg), 4);
+    }
+
+    #[test]
+    fn scan_work_sizing_clamps_extreme_statistics_and_zero_byte_targets() {
+        let scan = sizing_scan(Some(u64::MAX), Some(u64::MAX));
+        let cfg = LanceDistributedConfig {
+            bytes_per_task: 0,
+            cpu_rows_per_task: 1,
+            ..Default::default()
+        };
+        assert_eq!(desired_task_count(&scan, &cfg), 4);
+        let empty = sizing_scan(Some(0), Some(0));
+        assert_eq!(desired_task_count(&empty, &cfg), 1);
+    }
 
     #[tokio::test]
     async fn worker_sessions_cannot_omit_the_query_identity_to_bypass_its_budget() {

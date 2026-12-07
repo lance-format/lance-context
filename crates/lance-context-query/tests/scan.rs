@@ -392,6 +392,77 @@ async fn task_variants_cover_the_input_exactly_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_sized_task_variants_keep_snapshot_coverage_across_the_codec() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+    let mut latest = common::build(&uri).await;
+    let bound = bind(&uri, None).await;
+    let version = bound.reference.clone();
+    // The distributed variants must continue reading the selected version,
+    // including its partial index and deletion masks, after another commit.
+    latest.delete("id < 500").await.unwrap();
+    assert!(latest.version().version > version.version);
+    let opener = opener();
+    let codec = LanceQueryCodec::new(opener.clone());
+    let lance = context_for(bound, opener);
+    let reference = common::reference_context(TABLE);
+    for sql in [
+        "SELECT id FROM t WHERE k IS NULL OR k < 10",
+        "SELECT id FROM t WHERE s LIKE 's1%' OR v > 500",
+        "SELECT id FROM t WHERE id < 0",
+    ] {
+        let expected = run(&reference, sql).await.unwrap();
+        let mut expected: Vec<i64> = expected
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        expected.sort_unstable();
+        let plan = lance
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let scan = find_scan(&plan).unwrap();
+        let scan = scan.downcast_ref::<LanceScanExec>().unwrap();
+        for tasks in [1, 2, 6] {
+            let variants = scan
+                .split_for_tasks_with_work_targets(tasks, usize::MAX, 128)
+                .unwrap();
+            assert_eq!(variants.len(), tasks);
+            let mut actual = Vec::new();
+            for variant in variants {
+                assert_eq!(variant.spec().dataset, version);
+                assert_eq!(
+                    variant.properties().partitioning.partition_count(),
+                    scan.properties().partitioning.partition_count(),
+                );
+                let expected_spec = variant.spec().clone();
+                let mut bytes = Vec::new();
+                codec.try_encode(Arc::new(variant), &mut bytes).unwrap();
+                let decoded = codec.try_decode(&bytes, &[], &lance.task_ctx()).unwrap();
+                assert_eq!(
+                    decoded.downcast_ref::<LanceScanExec>().unwrap().spec(),
+                    &expected_spec
+                );
+                actual.extend(ids_of(decoded, lance.task_ctx()).await);
+            }
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{sql}; {tasks} tasks");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bound_version_ignores_later_commits() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
