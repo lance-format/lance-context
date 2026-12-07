@@ -166,6 +166,8 @@ pub struct AppliedKeyCache {
     disk: Option<rocksdb::DB>,
     metrics: CacheMetrics,
     pending: Mutex<PendingKeys>,
+    /// Set once the RAM tier was refilled from the disk tier after open.
+    ram_preloaded: std::sync::atomic::AtomicBool,
 }
 
 /// In-flight key layer: keys of turns this process has admitted to the shared
@@ -329,7 +331,47 @@ impl AppliedKeyCache {
             disk,
             metrics: CacheMetrics::default(),
             pending: Mutex::default(),
+            ram_preloaded: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Refill the RAM tier from the persisted disk tier once after a
+    /// restart, up to its capacity. Warm skips fragments already recorded in
+    /// `warmed_through`, so without this every history key stays a RocksDB
+    /// probe until it is hit once (prod 1253: +7.3M PVC hits vs +1.2M RAM
+    /// hits in 161 s, warm_rows +0). Sequential scan of local PVC; stops at
+    /// capacity or `stop`.
+    pub fn preload_ram(&self, stop: &std::sync::atomic::AtomicBool) -> Result<u64> {
+        if self.ram_preloaded.swap(true, Relaxed) {
+            return Ok(0);
+        }
+        #[cfg(feature = "applied-key-cache")]
+        if let Some(db) = &self.disk {
+            let mut loaded = 0u64;
+            let mut chunk: Vec<Key> = Vec::with_capacity(DISK_PROBE_CHUNK);
+            for item in db.iterator(rocksdb::IteratorMode::Start) {
+                let (key, _) = item?;
+                if key.len() != 16 {
+                    continue; // scope/warm metadata
+                }
+                let mut bytes = [0u8; 16];
+                bytes.copy_from_slice(&key);
+                chunk.push(Key::from_be_bytes(bytes));
+                if chunk.len() == DISK_PROBE_CHUNK {
+                    self.promote(&chunk);
+                    loaded += chunk.len() as u64;
+                    chunk.clear();
+                    if loaded as usize >= self.capacity || stop.load(Relaxed) {
+                        return Ok(loaded);
+                    }
+                }
+            }
+            loaded += chunk.len() as u64;
+            self.promote(&chunk);
+            return Ok(loaded);
+        }
+        let _ = stop;
+        Ok(0)
     }
 
     fn scope(&self, bucket: u32) -> Result<&(Scope, [u8; 16])> {
@@ -946,6 +988,16 @@ impl AppliedKeyCache {
     ) -> Result<()> {
         use futures::{StreamExt, TryStreamExt};
         let (scope, digest) = self.scope(shard)?.clone();
+        if !self.ram_preloaded.load(Relaxed) {
+            let cache = std::sync::Arc::clone(self);
+            let started = std::time::Instant::now();
+            let loaded = tokio::task::spawn_blocking(move || {
+                cache.preload_ram(&std::sync::atomic::AtomicBool::new(false))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("applied-key RAM preload task: {e}"))??;
+            eprintln!("{}", serde_json::json!({"operation":"applied_key_ram_preloaded","shard":shard,"loaded":loaded,"seconds":started.elapsed().as_secs_f64()}));
+        }
         anyhow::ensure!(
             selected.table == scope.table
                 && selected.incarnation == scope.incarnation
