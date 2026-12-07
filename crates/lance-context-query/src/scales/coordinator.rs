@@ -935,7 +935,9 @@ impl Coordinator {
             let mut lost: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
             for &input in inputs {
                 let manifest = self.manifest(input)?;
-                let present = storage.stage_objects(&self.query, input).await?;
+                let present = storage
+                    .committed_stage_objects(&self.query, input, &manifest)
+                    .await?;
                 for task in &manifest.tasks {
                     let damaged = task.partitions.iter().any(|object| {
                         object.stored_objects().any(|(path, bytes)| {
