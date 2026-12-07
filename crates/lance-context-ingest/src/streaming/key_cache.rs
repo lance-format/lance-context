@@ -997,6 +997,12 @@ impl AppliedKeyCache {
     ) -> Result<()> {
         use futures::{StreamExt, TryStreamExt};
         let (scope, digest) = self.scope(shard)?.clone();
+        anyhow::ensure!(
+            selected.table == scope.table
+                && selected.incarnation == scope.incarnation
+                && dataset.version().version == selected.manifest.version,
+            "applied-key warm source is not this shard's selected identity"
+        );
         if !self.ram_preloaded.load(Relaxed) {
             let cache = std::sync::Arc::clone(self);
             let started = std::time::Instant::now();
@@ -1028,12 +1034,6 @@ impl AppliedKeyCache {
             }
             eprintln!("{}", serde_json::json!({"operation":"applied_key_ram_preloaded","shard":shard,"loaded":loaded,"seconds":started.elapsed().as_secs_f64()}));
         }
-        anyhow::ensure!(
-            selected.table == scope.table
-                && selected.incarnation == scope.incarnation
-                && dataset.version().version == selected.manifest.version,
-            "applied-key warm source is not this shard's selected identity"
-        );
         let resume = self.warmed_through(shard)?;
         let mut fragments: Vec<_> = dataset
             .get_fragments()
