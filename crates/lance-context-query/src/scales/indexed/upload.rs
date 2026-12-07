@@ -11,6 +11,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use object_store::path::Path;
 use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt, PutMode, PutPayload};
 
+use super::super::quota::OutputCharge;
 use super::super::storage::write_failure;
 use super::exhausted;
 
@@ -29,6 +30,7 @@ pub(super) struct Upload {
     reservation: Option<MemoryReservation>,
     parts: usize,
     bytes: u64,
+    budget: Option<OutputCharge>,
 }
 
 impl Upload {
@@ -52,7 +54,13 @@ impl Upload {
             reservation: Some(reservation),
             parts: 0,
             bytes: 0,
+            budget: None,
         })
+    }
+
+    pub(super) fn with_budget(mut self, budget: Option<OutputCharge>) -> Self {
+        self.budget = budget;
+        self
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -79,6 +87,9 @@ impl Upload {
         if self.parts == MAX_PARTS {
             return Err(exhausted("shuffle output exceeds the multipart part limit"));
         }
+        if let Some(budget) = &self.budget {
+            budget.debit(self.buffer.len() as u64).await?;
+        }
         if self.upload.is_none() {
             self.upload = Some(
                 self.store
@@ -104,6 +115,9 @@ impl Upload {
         if self.upload.is_none() {
             // Includes an empty task's data object. Small outputs need no
             // multipart session and never exceed the admitted part buffer.
+            if let Some(budget) = &self.budget {
+                budget.debit(self.buffer.len() as u64).await?;
+            }
             let body = std::mem::take(&mut self.buffer);
             self.store
                 .put_opts(&self.path, PutPayload::from(body), PutMode::Create.into())

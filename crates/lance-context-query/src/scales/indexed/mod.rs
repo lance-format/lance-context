@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::quota::OutputCharge;
 use super::storage::{AttemptId, ObjectCompression, PartitionObject, ScalesStorage};
 use crate::error::{wire_error, ErrorCode, QueryError};
 
@@ -247,6 +248,19 @@ impl ScalesStorage {
         compression: ObjectCompression,
         pool: Arc<dyn MemoryPool>,
     ) -> Result<Vec<PartitionObject>> {
+        self.write_indexed_with_budget(attempt, schema, streams, compression, pool, None)
+            .await
+    }
+
+    pub(crate) async fn write_indexed_with_budget(
+        &self,
+        attempt: &AttemptId,
+        schema: SchemaRef,
+        streams: Vec<SendableRecordBatchStream>,
+        compression: ObjectCompression,
+        pool: Arc<dyn MemoryPool>,
+        budget: Option<OutputCharge>,
+    ) -> Result<Vec<PartitionObject>> {
         let count = streams.len();
         if count == 0 || count > MAX_OUTPUT_PARTITIONS {
             return Err(exhausted("scales output partition count exceeds its bound"));
@@ -273,13 +287,15 @@ impl ScalesStorage {
             data_path.clone(),
             part_bytes,
             &pool,
-        )?;
+        )?
+        .with_budget(budget.clone());
         let mut index = upload::Upload::new(
             Arc::clone(&self.store.inner),
             index_path.clone(),
             part_bytes,
             &pool,
-        )?;
+        )?
+        .with_budget(budget);
         let mut index_digest = Sha256::new();
         let mut header = [0; HEADER_BYTES];
         header[..8].copy_from_slice(INDEX_MAGIC);

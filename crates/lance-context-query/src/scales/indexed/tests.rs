@@ -12,6 +12,7 @@ use datafusion::physical_plan::common::collect;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::io::ObjectStoreRegistry;
+use object_store::ObjectStoreExt;
 use sha2::{Digest, Sha256};
 
 use super::super::storage::{AttemptId, ObjectCompression, PartitionObject, ScalesStorage};
@@ -76,6 +77,125 @@ async fn write(
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn repeated_attempt_outputs_share_the_query_budget_and_keep_committed_bytes() {
+    use crate::scales::quota::{OutputCharge, StorageBudgets};
+    use crate::scales::storage::output_bytes;
+
+    let reference_dir = tempfile::tempdir().unwrap();
+    let reference = storage(&reference_dir).await;
+    let rows = batch(vec![Some(1), None, Some(3)]);
+    // Both data and index uploads reserve a part buffer and multipart metadata.
+    // This test constrains output bytes, independently of encoder admission.
+    let memory = pool(32 * 1024 * 1024);
+    let objects = write(
+        &reference,
+        schema(),
+        vec![vec![rows.clone()]],
+        ObjectCompression::None,
+        Arc::clone(&memory),
+    )
+    .await;
+    let one_output = output_bytes(&objects);
+    let limit = one_output * 2 - 1;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let budgets = Arc::new(StorageBudgets::default());
+    let registration = budgets.register(&attempt().query, limit).unwrap();
+    let charge = OutputCharge::Local {
+        registry: budgets,
+        reference: registration.reference(url::Url::parse("http://127.0.0.1:1234").unwrap()),
+    };
+    let written = storage
+        .write_indexed_with_budget(
+            &attempt(),
+            schema(),
+            vec![stream(schema(), vec![rows.clone()])],
+            ObjectCompression::None,
+            Arc::clone(&memory),
+            Some(charge.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(registration.budget().charged(), one_output);
+    // Even another execution with the SAME attempt identity must be charged.
+    let error = storage
+        .write_indexed_with_budget(
+            &attempt(),
+            schema(),
+            vec![stream(schema(), vec![rows])],
+            ObjectCompression::None,
+            Arc::clone(&memory),
+            Some(charge),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        QueryError::from_datafusion(&error).code,
+        ErrorCode::ResourcesExhausted
+    );
+    let files: Vec<_> = storage
+        .store
+        .inner
+        .list(Some(&storage.root))
+        .try_collect()
+        .await
+        .unwrap();
+    let stored_bytes: u64 = files.iter().map(|file| file.size).sum();
+    assert!(stored_bytes <= limit);
+    assert_eq!(stored_bytes, registration.budget().charged());
+    assert_eq!(written[0].rows, 3);
+    assert!(storage
+        .store
+        .inner
+        .head(&written[0].path.as_str().into())
+        .await
+        .is_ok());
+    storage.remove_query(&attempt().query).await.unwrap();
+    assert_eq!(registration.budget().charged(), stored_bytes);
+    assert_eq!(memory.reserved(), 0);
+}
+
+#[tokio::test]
+async fn manifest_publication_also_requires_query_output_capacity() {
+    use crate::scales::quota::StorageBudgets;
+    use crate::scales::StageManifest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let manifest = StageManifest {
+        query: attempt().query,
+        stage: 1,
+        generation: 0,
+        tasks: vec![],
+    };
+    let bytes = serde_json::to_vec(&manifest).unwrap().len() as u64;
+    let budgets = Arc::new(StorageBudgets::default());
+    let too_small = budgets.register(&manifest.query, bytes - 1).unwrap();
+    let error = storage
+        .commit_manifest_with_budget(&manifest, Some(too_small.budget()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted);
+    assert!(storage
+        .read_manifest(&manifest.query, 1, 0)
+        .await
+        .unwrap()
+        .is_none());
+    drop(too_small);
+    let fits = budgets.register(&manifest.query, bytes).unwrap();
+    assert!(storage
+        .commit_manifest_with_budget(&manifest, Some(fits.budget()))
+        .await
+        .unwrap());
+    assert_eq!(fits.budget().charged(), bytes);
+    assert_eq!(
+        storage.read_manifest(&manifest.query, 1, 0).await.unwrap(),
+        Some(manifest)
+    );
 }
 
 #[tokio::test]

@@ -258,6 +258,7 @@ mod tests {
                 task_retries: 2,
                 recomputed_tasks: 3,
                 shuffle_bytes: Some(17_931),
+                charged_output_bytes: None,
                 stages: Vec::new(),
             };
             query_finished(

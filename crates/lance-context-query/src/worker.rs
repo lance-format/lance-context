@@ -153,6 +153,7 @@ pub struct NodeWorker {
     registration: Option<RegistrationGate>,
     tasks: Arc<Semaphore>,
     reservations: Arc<WorkerReservations>,
+    storage_budgets: Option<Arc<crate::scales::quota::StorageBudgets>>,
     counters: Arc<Counters>,
     /// Required on every call when the pool has a secret.
     authorization: Option<http::HeaderValue>,
@@ -239,6 +240,7 @@ impl NodeWorker {
             Arc::clone(engine.runtime()),
             engine.config().query_memory_limit,
         ));
+        let storage_budgets = codec.storage_budgets();
         let mut builder = LanceWorkerSessionBuilder::new(codec)
             .with_task_limit(config.max_tasks)
             .with_query_memory(Arc::clone(&memory));
@@ -256,6 +258,7 @@ impl NodeWorker {
             registration,
             tasks,
             reservations,
+            storage_budgets,
             counters: Arc::default(),
             authorization,
             draining,
@@ -346,6 +349,11 @@ impl NodeWorker {
                 .max_encoding_message_size(self.config.max_message_bytes.saturating_mul(2)),
         );
         let reservations = self.guard(ReservationServer::new(Arc::clone(&self.reservations)));
+        let storage_budgets = self.storage_budgets.as_ref().map(|budgets| {
+            self.guard(crate::scales::quota::StorageBudgetServer::new(Arc::clone(
+                budgets,
+            )))
+        });
         let server = tonic::transport::Server::builder()
             .max_concurrent_streams(self.config.max_concurrent_streams)
             .http2_keepalive_interval(Some(self.config.keepalive_interval))
@@ -353,6 +361,7 @@ impl NodeWorker {
             .tcp_nodelay(true)
             .add_service(service)
             .add_service(reservations)
+            .add_optional_service(storage_budgets)
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown);
         tokio::pin!(server);
         let mut reaper = tokio::time::interval(self.reservations.reap_interval());
@@ -776,6 +785,58 @@ mod tests {
         }
         assert_eq!(worker.stats().calls_refused, 0);
         stop.cancel();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn storage_budget_calls_obey_worker_fences_and_query_lifetime() {
+        use crate::scales::quota::{StorageBudgets, StorageDebit};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let channels = pool(port, Some(SECRET)).channels();
+        let budgets = Arc::new(StorageBudgets::default());
+        let registration = budgets.register("query", 8).unwrap();
+        let mut worker =
+            NodeWorker::new(&engine(), Some(channels.clone()), WorkerConfig::default()).unwrap();
+        worker.storage_budgets = Some(Arc::clone(&budgets));
+        let plain_url = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let url = worker.pinned_url(plain_url.clone());
+        let reference = registration.reference(url.clone());
+        let request = || StorageDebit {
+            query: reference.query.clone(),
+            token: reference.token.to_string(),
+            bytes: 4,
+        };
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone().cancelled_owned();
+        let server = tokio::spawn(async move { worker.serve(listener, shutdown).await });
+        channels.storage_debit(&url, request()).await.unwrap();
+        assert_eq!(registration.budget().charged(), 4);
+        let error = channels
+            .storage_debit(&plain_url, request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(
+            error.message.contains("does not pin a process instance"),
+            "{error:?}"
+        );
+        let error = pool(port, None)
+            .channels()
+            .storage_debit(&url, request())
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("secret"), "{error:?}");
+        assert_eq!(registration.budget().charged(), 4);
+        drop(registration);
+        let error = channels.storage_debit(&url, request()).await.unwrap_err();
+        assert!(error.message.contains("no longer active"), "{error:?}");
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

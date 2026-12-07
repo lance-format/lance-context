@@ -206,6 +206,7 @@ async fn materialize(
     let mut committed = Vec::new();
     for task in 0..tasks {
         let spec = TaskOutputSpec {
+            output_budget: None,
             storage_uri: uri.to_string(),
             attempt: AttemptId {
                 query: QUERY.into(),
@@ -552,6 +553,11 @@ async fn codec_round_trips_the_staged_nodes() {
     );
 
     let spec = TaskOutputSpec {
+        output_budget: Some(lance_context_query::scales::StorageBudgetRef {
+            owner: url::Url::parse("http://127.0.0.1:1234").unwrap(),
+            query: QUERY.into(),
+            token: uuid::Uuid::new_v4(),
+        }),
         storage_uri: "s3://bucket/scales".into(),
         attempt: AttemptId {
             query: QUERY.into(),

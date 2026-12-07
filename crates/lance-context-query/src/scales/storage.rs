@@ -439,6 +439,14 @@ impl ScalesStorage {
     /// generation was already committed (by a previous owner of the query);
     /// the committed one stands.
     pub async fn commit_manifest(&self, manifest: &StageManifest) -> Result<bool, QueryError> {
+        self.commit_manifest_with_budget(manifest, None).await
+    }
+
+    pub(super) async fn commit_manifest_with_budget(
+        &self,
+        manifest: &StageManifest,
+        budget: Option<&super::quota::StorageBudget>,
+    ) -> Result<bool, QueryError> {
         let path = self.manifest_path(&manifest.query, manifest.stage, manifest.generation);
         let body = serde_json::to_vec(manifest).map_err(|error| {
             QueryError::new(
@@ -446,6 +454,9 @@ impl ScalesStorage {
                 format!("cannot encode a manifest: {error}"),
             )
         })?;
+        if let Some(budget) = budget {
+            budget.debit(body.len() as u64)?;
+        }
         match self
             .store
             .put_if_absent(&path, PutPayload::from(body))

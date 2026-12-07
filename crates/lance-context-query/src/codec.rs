@@ -168,6 +168,10 @@ impl LanceQueryCodec {
         self
     }
 
+    pub(crate) fn storage_budgets(&self) -> Option<Arc<crate::scales::quota::StorageBudgets>> {
+        self.scales.as_ref().map(|runtime| runtime.output_budgets())
+    }
+
     fn scales_runtime(&self) -> Result<Arc<ScalesRuntime>> {
         // A pool misconfiguration, not the query's fault: the code travels
         // with the error to the query's owner.
