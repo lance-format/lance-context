@@ -100,7 +100,7 @@ pub(crate) async fn reservation_call(
 // The workspace already uses prost and tonic. This codec is the ordinary
 // protobuf message encoding, keeping this narrow control service independent
 // of DFD's generated/private protobuf bindings.
-struct ProstCodec<E, D>(PhantomData<fn() -> (E, D)>);
+pub(crate) struct ProstCodec<E, D>(PhantomData<fn() -> (E, D)>);
 
 impl<E, D> Default for ProstCodec<E, D> {
     fn default() -> Self {
@@ -133,7 +133,7 @@ impl<E: Message, D> Encoder for ProstCodec<E, D> {
 
     fn encode(&mut self, item: E, buffer: &mut EncodeBuf<'_>) -> Result<(), Status> {
         item.encode(buffer)
-            .map_err(|error| Status::internal(format!("invalid reservation message: {error}")))
+            .map_err(|error| Status::internal(format!("invalid control message: {error}")))
     }
 }
 
@@ -142,8 +142,8 @@ impl<E, D: Message + Default> Decoder for ProstCodec<E, D> {
     type Error = Status;
 
     fn decode(&mut self, buffer: &mut DecodeBuf<'_>) -> Result<Option<D>, Status> {
-        D::decode(buffer).map(Some).map_err(|error| {
-            Status::invalid_argument(format!("invalid reservation message: {error}"))
-        })
+        D::decode(buffer)
+            .map(Some)
+            .map_err(|error| Status::invalid_argument(format!("invalid control message: {error}")))
     }
 }

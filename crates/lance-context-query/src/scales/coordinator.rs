@@ -97,6 +97,7 @@ use super::exec::{
     MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
 };
 use super::faults::FaultInjector;
+use super::quota::{BudgetRegistration, StorageBudget};
 use super::storage::{AttemptId, CommittedTask, ObjectCompression, ScalesStorage, StageManifest};
 use crate::error::{find_error, ErrorCode, QueryError};
 use crate::history::{EventKind, Recorder, TaskProfile};
@@ -115,6 +116,9 @@ pub struct ScalesConfig {
     pub compression: ObjectCompression,
     /// Node-owned indexed shuffle upload/fetch bounds.
     pub shuffle: super::ShuffleConfig,
+    /// Total data, index and manifest bytes charged before writes across all
+    /// workers and attempts of one query. Failed writes are not refunded.
+    pub max_query_output_bytes: u64,
     /// Attempts a task gets before its query fails (1: no retries).
     pub task_attempts: u32,
     /// Tasks of one query running at once; 0: one per ready pool member.
@@ -134,6 +138,7 @@ impl fmt::Debug for ScalesConfig {
             .field("has_storage_options", &self.storage_options.is_some())
             .field("compression", &self.compression)
             .field("shuffle", &self.shuffle)
+            .field("max_query_output_bytes", &self.max_query_output_bytes)
             .field("task_attempts", &self.task_attempts)
             .field("max_running_tasks", &self.max_running_tasks)
             .field("retention", &self.retention)
@@ -149,6 +154,7 @@ impl ScalesConfig {
             storage_options: None,
             compression: ObjectCompression::default(),
             shuffle: super::ShuffleConfig::default(),
+            max_query_output_bytes: 64 * 1024 * 1024 * 1024,
             task_attempts: 3,
             max_running_tasks: 0,
             retention: Duration::from_secs(24 * 60 * 60),
@@ -158,6 +164,11 @@ impl ScalesConfig {
 
     pub fn validate(&self) -> Result<(), QueryError> {
         self.shuffle.validate()?;
+        if self.max_query_output_bytes == 0 {
+            return Err(QueryError::invalid_request(
+                "the scales query output limit must be positive",
+            ));
+        }
         if self.storage_uri.trim().is_empty() {
             return Err(QueryError::invalid_request(
                 "staged execution needs an intermediate storage URI",
@@ -202,6 +213,9 @@ pub struct StageSummary {
 /// What a staged query has done so far.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProgressSnapshot {
+    /// Charged output bytes, including incomplete/failed writes and manifests.
+    /// This is a conservative write budget, not current live storage usage.
+    pub charged_output_bytes: u64,
     /// Task attempts started, and those of them on other members than the
     /// owner.
     pub attempts: u64,
@@ -222,6 +236,7 @@ pub struct ProgressSnapshot {
 pub struct ScalesProgress {
     inner: Mutex<ProgressSnapshot>,
     history: Mutex<Option<Weak<Recorder>>>,
+    output_budget: Mutex<Option<Arc<StorageBudget>>>,
 }
 
 impl ScalesProgress {
@@ -237,7 +252,16 @@ impl ScalesProgress {
             .and_then(Weak::upgrade)
     }
     pub fn snapshot(&self) -> ProgressSnapshot {
-        self.lock().clone()
+        let mut snapshot = self.lock().clone();
+        if let Some(budget) = self
+            .output_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            snapshot.charged_output_bytes = budget.charged();
+        }
+        snapshot
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ProgressSnapshot> {
@@ -665,6 +689,7 @@ struct Coordinator {
     next_attempts: Mutex<HashMap<(usize, usize), u32>>,
     /// Repairs of lost outputs run one at a time.
     repairing: tokio::sync::Mutex<()>,
+    output_budget: BudgetRegistration,
 }
 
 impl Coordinator {
@@ -742,7 +767,10 @@ impl Coordinator {
         manifest: StageManifest,
         storage: &ScalesStorage,
     ) -> Result<(), QueryError> {
-        let manifest = if storage.commit_manifest(&manifest).await? {
+        let manifest = if storage
+            .commit_manifest_with_budget(&manifest, Some(self.output_budget.budget()))
+            .await?
+        {
             manifest
         } else {
             // Committed before: the first commit stands.
@@ -1018,6 +1046,7 @@ impl Coordinator {
         let mut failed_on: Vec<Url> = Vec::new();
         let mut tries = 0;
         loop {
+            self.output_budget.budget().ensure_available()?;
             let attempt = self.attempt_id(stage.num, task);
             let worker = self.place(&failed_on)?;
             let duplicate = self
@@ -1052,6 +1081,9 @@ impl Coordinator {
                 self.attempt(stage, attempt, worker, plan.clone(), context)
                     .await
             };
+            // A successful duplicate must not conceal another attempt's
+            // query-wide quota refusal, nor may an uncertain RPC retry it.
+            self.output_budget.budget().ensure_available()?;
             let AttemptFailure { worker, error } = match result {
                 Ok(output) => return Ok(TaskOutcome::Done(output)),
                 Err(failure) => *failure,
@@ -1111,6 +1143,7 @@ impl Coordinator {
             attempt: attempt.clone(),
             task_count: stage.tasks,
             compression: self.config.compression,
+            output_budget: Some(self.output_budget.reference(self.placement.owner().clone())),
         };
         let expected_partitions = plan.partitions;
         let head = MaterializeExec::encoded(plan.bytes, spec, Arc::clone(&self.runtime))
@@ -1390,16 +1423,20 @@ impl DisplayAs for ScalesExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ScalesExec: storage={}, compression={:?}, task_attempts={}",
-            self.config.storage_uri, self.config.compression, self.config.task_attempts
+            "ScalesExec: storage={}, compression={:?}, task_attempts={}, query_output_limit_bytes={}",
+            self.config.storage_uri, self.config.compression, self.config.task_attempts,
+            self.config.max_query_output_bytes,
         )?;
         // After execution (EXPLAIN ANALYZE), what the stages did.
         let progress = self.progress.snapshot();
         if progress.attempts > 0 {
             write!(
                 f,
-                ", attempts={}, remote_attempts={}, retries={}",
-                progress.attempts, progress.remote_attempts, progress.retries
+                ", attempts={}, remote_attempts={}, retries={}, charged_output_bytes={}",
+                progress.attempts,
+                progress.remote_attempts,
+                progress.retries,
+                progress.charged_output_bytes,
             )?;
             if progress.recomputed_tasks > 0 || progress.head_restarts > 0 {
                 write!(
@@ -1474,6 +1511,16 @@ impl ExecutionPlan for ScalesExec {
             0 => ready,
             limit => limit,
         };
+        let output_budget = self
+            .runtime
+            .output_budgets()
+            .register(&self.query, self.config.max_query_output_bytes)
+            .map_err(QueryError::into_datafusion)?;
+        *self
+            .progress
+            .output_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(output_budget.budget()));
         let coordinator = Arc::new(Coordinator {
             query: self.query.clone(),
             config: self.config.clone(),
@@ -1486,6 +1533,7 @@ impl ExecutionPlan for ScalesExec {
             manifests: Mutex::new(HashMap::new()),
             next_attempts: Mutex::new(HashMap::new()),
             repairing: tokio::sync::Mutex::new(()),
+            output_budget,
         });
         let cleanup = RemoveOnDrop {
             runtime: Arc::clone(&self.runtime),
@@ -1531,12 +1579,21 @@ impl ExecutionPlan for ScalesExec {
                 let error = match batches.next().await {
                     Some(Err(error)) => error,
                     first => {
+                        coordinator
+                            .output_budget
+                            .finish()
+                            .map_err(QueryError::into_datafusion)?;
                         let _ = executed.set(running);
                         return Ok::<_, DataFusionError>(
                             futures::stream::iter(first).chain(batches).boxed(),
                         );
                     }
                 };
+                coordinator
+                    .output_budget
+                    .budget()
+                    .ensure_available()
+                    .map_err(QueryError::into_datafusion)?;
                 let classified = QueryError::from_datafusion(&error);
                 let missing = classified.code == ErrorCode::IntermediateMissing;
                 if restarts >= coordinator.config.task_attempts
@@ -1582,6 +1639,87 @@ impl ExecutionPlan for ScalesExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn head_checks_output_refusal_before_returning_rows_or_empty_success() {
+        use datafusion::arrow::array::Int32Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use lance::io::ObjectStoreRegistry;
+
+        #[derive(Debug)]
+        struct Local(Url);
+
+        impl TaskPlacement for Local {
+            fn owner(&self) -> &Url {
+                &self.0
+            }
+
+            fn ready_workers(&self) -> Vec<Url> {
+                vec![self.0.clone()]
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(ScalesRuntime::new(
+            Arc::new(ObjectStoreRegistry::default()),
+            None,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let heads: [Arc<dyn ExecutionPlan>; 2] = [
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap(),
+        ];
+        for (index, head) in heads.into_iter().enumerate() {
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(head));
+            let mut config = ScalesConfig::new(directory.path().to_str().unwrap());
+            config.max_query_output_bytes = 8;
+            let exec = ScalesExec::try_new(
+                &plan,
+                format!("head-quota-{index}"),
+                config,
+                Arc::clone(&runtime),
+                Arc::new(Local(Url::parse("http://127.0.0.1:1234").unwrap())),
+            )
+            .unwrap();
+            let stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
+            // Stages have completed, but a delayed write can still be refused
+            // while the head prepares its first batch (or an empty result).
+            let budget = Arc::clone(
+                exec.progress
+                    .output_budget
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap(),
+            );
+            assert_eq!(
+                budget.debit(9).unwrap_err().code,
+                ErrorCode::ResourcesExhausted
+            );
+            let error = datafusion::physical_plan::common::collect(stream)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                QueryError::from_datafusion(&error).code,
+                ErrorCode::ResourcesExhausted
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runtime.pending_removals() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     fn classify(error: DataFusionError) -> bool {
         let classified = QueryError::from_datafusion(&error);

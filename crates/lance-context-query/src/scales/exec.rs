@@ -44,6 +44,7 @@ use url::Url;
 use super::faults::FaultInjector;
 use super::indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
 use super::measurements::{self, TaskMeasurements};
+use super::quota::{OutputCharge, StorageBudgetRef, StorageBudgets};
 use super::storage::{
     output_bytes, AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
 };
@@ -63,6 +64,7 @@ pub struct ScalesRuntime {
     shuffle: ShuffleConfig,
     /// Removals of ended queries' intermediate objects still to finish.
     removals: Arc<AtomicUsize>,
+    budgets: Arc<StorageBudgets>,
 }
 
 /// A pending removal of intermediate objects, counted until dropped.
@@ -97,6 +99,7 @@ impl ScalesRuntime {
             stores: tokio::sync::Mutex::new(HashMap::new()),
             shuffle: ShuffleConfig::default(),
             removals: Arc::default(),
+            budgets: Arc::default(),
         }
     }
 
@@ -104,6 +107,10 @@ impl ScalesRuntime {
     /// finish (a node that drains waits for them).
     pub fn pending_removals(&self) -> usize {
         self.removals.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn output_budgets(&self) -> Arc<StorageBudgets> {
+        Arc::clone(&self.budgets)
     }
 
     /// Count a removal until the returned guard is dropped.
@@ -582,6 +589,10 @@ pub struct TaskOutputSpec {
     /// Tasks of the stage; the task's index is `attempt.task`.
     pub task_count: usize,
     pub compression: ObjectCompression,
+    /// QueryService tasks charge their owner's aggregate budget before writes.
+    /// None is for independently used low-level materialization plans only.
+    #[serde(default)]
+    pub output_budget: Option<StorageBudgetRef>,
 }
 
 /// The schema of what [`MaterializeExec`] returns: one row per output
@@ -910,6 +921,19 @@ impl ExecutionPlan for MaterializeExec {
         let written_rows = MetricBuilder::new(&self.metrics).output_rows(0);
         let written_bytes = MetricBuilder::new(&self.metrics).counter("bytes_written", 0);
         let stream = futures::stream::once(async move {
+            let budget = spec
+                .output_budget
+                .as_ref()
+                .map(|reference| {
+                    if reference.query != spec.attempt.query {
+                        return Err(wire_error(QueryError::new(
+                            ErrorCode::Internal,
+                            "a staged output budget belongs to a different query",
+                        )));
+                    }
+                    OutputCharge::new(runtime.output_budgets(), reference.clone(), &task_context)
+                })
+                .transpose()?;
             let faults = runtime.faults().cloned();
             if let Some(delay) = faults
                 .as_ref()
@@ -946,12 +970,13 @@ impl ExecutionPlan for MaterializeExec {
                 streams.push(stream);
             }
             let objects = storage
-                .write_indexed(
+                .write_indexed_with_budget(
                     &spec.attempt,
                     schema,
                     streams,
                     spec.compression,
                     Arc::clone(task_context.memory_pool()),
+                    budget,
                 )
                 .await?;
             for object in &objects {

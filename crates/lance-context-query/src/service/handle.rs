@@ -117,6 +117,10 @@ pub struct QueryStats {
     /// distributed query's task metrics arrive, and when some never do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shuffle_bytes: Option<u64>,
+    /// Data, index and manifest bytes charged to a staged query's write budget,
+    /// including failed attempts. This is not current retained storage usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charged_output_bytes: Option<u64>,
     /// The stages of a distributed query, once its task metrics arrived.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageStats>,
@@ -148,6 +152,7 @@ pub struct ExecutionCounters {
     pub task_retries: u64,
     pub recomputed_tasks: u64,
     pub shuffle_bytes: Option<u64>,
+    pub charged_output_bytes: Option<u64>,
     pub stages: Vec<StageStats>,
 }
 
@@ -437,6 +442,7 @@ impl QueryHandle {
             task_retries: progress.counters.task_retries,
             recomputed_tasks: progress.counters.recomputed_tasks,
             shuffle_bytes: progress.counters.shuffle_bytes,
+            charged_output_bytes: progress.counters.charged_output_bytes,
             stages: progress.counters.stages.clone(),
             peak_memory_bytes: self.meta.memory.peak() as u64,
         };

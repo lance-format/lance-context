@@ -203,6 +203,9 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
         }
         crate::functions::replace_in(&mut builder);
         let config = builder.config().get_or_insert_default();
+        if let Some(channels) = &self.channels {
+            *config = config.clone().with_extension(Arc::new(channels.snapshot()));
+        }
         let options = config
             .options()
             .extensions

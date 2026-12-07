@@ -13,6 +13,9 @@
 
 mod common;
 
+#[path = "pool_storage_quota/mod.rs"]
+mod storage_quota;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

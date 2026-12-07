@@ -248,3 +248,40 @@ async fn small_conditional_uploads_do_not_overwrite_existing_objects() {
     );
     assert_eq!(memory.reserved(), 0);
 }
+
+#[tokio::test]
+async fn cancelled_parts_remain_charged_and_a_retry_cannot_spend_them_again() {
+    use crate::scales::quota::StorageBudgets;
+
+    let budgets = Arc::new(StorageBudgets::default());
+    let registration = budgets.register("query", 4).unwrap();
+    let charge = OutputCharge::Local {
+        registry: budgets,
+        reference: registration.reference(url::Url::parse("http://127.0.0.1:1234").unwrap()),
+    };
+    let (upload, state, memory) = controlled(Failure::None);
+    let mut upload = upload.with_budget(Some(charge.clone()));
+    let task = tokio::spawn(async move { upload.write(b"0123").await });
+    signaled(&state.started).await;
+    assert_eq!(registration.budget().charged(), 4);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    signaled(&state.abort_started).await;
+    // Neither cancellation nor a completed abort creates a new allowance.
+    state.abort_gate.add_permits(1);
+    released(&memory).await;
+    assert_eq!(registration.budget().charged(), 4);
+
+    let (retry, retry_state, retry_memory) = controlled(Failure::None);
+    let mut retry = retry.with_budget(Some(charge));
+    let error = retry.write(b"4567").await.unwrap_err();
+    assert_eq!(
+        QueryError::from_datafusion(&error).code,
+        ErrorCode::ResourcesExhausted
+    );
+    assert_eq!(retry_state.calls.load(Ordering::SeqCst), 0);
+    drop(retry);
+    signaled(&retry_state.abort_started).await;
+    retry_state.abort_gate.add_permits(1);
+    released(&retry_memory).await;
+}

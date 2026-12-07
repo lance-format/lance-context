@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 pub(crate) use admission::CapacityPermit;
 use admission::TaskQueue;
-pub(crate) use transport::{reservation_call, ReservationServer};
+pub(crate) use transport::{reservation_call, ProstCodec, ReservationServer};
 
 pub(crate) const RESERVATION_HEADER: &str = "x-lance-query-reservation";
 pub(crate) const QUERY_ID_HEADER: &str = "x-datafusion-distributed-config-lance_query.query_id";

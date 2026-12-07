@@ -61,7 +61,7 @@ use crate::worker_reservations::{
 pub const PROTOCOL_VERSION: &str = concat!(
     "lance-context-query/",
     env!("CARGO_PKG_VERSION"),
-    " worker/10 codec/1 datafusion-distributed/3.0.0",
+    " worker/11 codec/1 datafusion-distributed/3.0.0",
     " datafusion/54.1.0 arrow/58.3.0 lance/14.0.3"
 );
 
@@ -1163,6 +1163,31 @@ impl PoolChannels {
                 format!("worker capacity reservation failed: {}", status.message()),
             )
         })
+    }
+
+    pub(crate) async fn storage_debit(
+        &self,
+        url: &Url,
+        request: crate::scales::quota::StorageDebit,
+    ) -> Result<(), QueryError> {
+        let channel = self.control_channel(url).map_err(QueryError::from)?;
+        let transport = self
+            .transport(url, None, channel)
+            .map_err(QueryError::from)?;
+        // A timeout may already have consumed bytes. Never retry this charge or
+        // refund it merely because its response was lost.
+        tokio::time::timeout(
+            self.inner.connect_timeout.max(Duration::from_secs(2)),
+            crate::scales::quota::debit_call(transport, request),
+        )
+        .await
+        .map_err(|_| {
+            QueryError::new(
+                ErrorCode::IntermediateUnavailable,
+                "scales output budget charge timed out",
+            )
+        })?
+        .map_err(crate::scales::quota::debit_error)
     }
 
     fn transport(

@@ -263,9 +263,9 @@ backpressure between encoded chunks. It retains the input batch until its slices
 are consumed; dictionary compaction and IPC/compression workspace remain outside
 the encoded-message admission described above.
 
-Worker protocol revision 10 requires the send/receive/decode-budget backports,
-incremental chunk encoding and the staged attempt measurement report on every
-pool member. Earlier revisions are refused
+Worker protocol revision 11 includes the send/receive/decode-budget backports,
+incremental chunk encoding, staged attempt measurements and staged query output
+budget calls. Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
 listener.
 The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/e6491062e5016775bf8b8ecee67aa919414bc23c/BACKPORT.md)
@@ -294,6 +294,7 @@ without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 | `SQL_SCALES_STORAGE` | unset | Intermediate storage of staged (`scales`) execution: an object store URI (`s3://bucket/prefix`, ...) or a directory every member reads and writes, the same on every member and used by no other pool, opened with the member's storage credentials from its environment. Unset: `scales` is unavailable on this node. |
 | `SQL_SCALES_COMPRESSION` | `lz4` | Compression of intermediate outputs: `lz4`, `zstd` or `none`. |
 | `SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES` | `68719476736` (64 GiB) | Maximum data plus index bytes one staged task attempt writes; 16 bytes to 5 TiB. Each worker enforces its own limit. This is a per-attempt limit, not a query-wide shared-storage quota. |
+| `SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES` | `68719476736` (64 GiB) | Positive byte budget for all data, index and manifest writes of one staged query across workers, stages and attempts. Charges precede writes and are not refunded during the query, including on failure, cancellation or cleanup. |
 | `SQL_SCALES_MAX_FETCHES` | `8` | Concurrent intermediate object reads per node and configured store, shared across staged queries; 1 to 1024. Waiting readers remain cancellable. |
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
 | `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member. |
@@ -520,6 +521,26 @@ cannot overwrite previously reported files. Both objects must finish before
 the task can report success and the owner can publish its stage manifest.
 Exchange byte statistics include the shared index once per task.
 
+The owner also enforces `SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES` across the entire
+query. Each object write or multipart part charges its bytes before storage I/O;
+stage manifests use the same budget. Failed, duplicate and recomputed attempts
+consume that budget too. A lost response or cancelled write can leave stored
+bytes, so its charge stays until the query ends even if cleanup succeeds.
+Quota exhaustion fails explicitly with `resources_exhausted`; a refused charge
+also rejects smaller later writes, retries and competing attempts. Stopping staging
+revokes further charges; a late writer can finish only writes already charged.
+Before returning the head's first batch or empty result, the owner checks for a
+late refusal and revokes charges under the same lock.
+This bounds one query's attempted output payloads. Bucket-wide capacity across
+queries, provider metadata, and the lifetime of orphaned objects remain separate
+storage controls.
+
+`charged_output_bytes` reports these conservative charges, including manifests
+and failed writes; `shuffle_bytes` continues to report committed task outputs.
+EXPLAIN shows `query_output_limit_bytes`, and EXPLAIN ANALYZE includes the charged
+total. Pool members use worker protocol revision 11 so an older worker cannot
+silently omit the budget calls.
+
 One encoder drains all output partitions, keeping their individual order.
 The data and index uploads each hold one admitted part buffer and at most one
 part in flight. Part sizes are at least 5 MiB and grow with the configured
@@ -718,6 +739,7 @@ the query ran:
 | `task_retries` | Staged task attempts that failed and ran again; `0` for other modes. |
 | `recomputed_tasks` | Staged tasks that ran again because committed intermediate outputs were lost: the tasks that wrote them, and consumer tasks whose inputs changed; `0` for other modes. |
 | `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. `0` for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived. |
+| `charged_output_bytes` | For staged queries, cumulative data, index and manifest bytes charged before writes across all workers and attempts. Includes failed/cancelled writes and remains charged after cleanup. This is the write budget's usage, not currently retained storage. |
 | `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks`, the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew) and its `shuffle_bytes`. |
 
 A streaming stage of one task runs on the owner. A larger stage places its

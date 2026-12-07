@@ -154,6 +154,7 @@ impl TaskPlacements {
             task_retries: 0,
             recomputed_tasks: 0,
             shuffle_bytes: None,
+            charged_output_bytes: None,
             stages: Vec::new(),
         }
     }
