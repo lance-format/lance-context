@@ -697,7 +697,7 @@ impl Service {
         let batch = WriteBatch::open(options, &owner)?;
         let store = super::body_store::BodyStore::open(batch.dir.as_deref(), self.apply_budget.clone())?;
         *self.shared.write_batch.lock().unwrap() = Some(batch);
-        *self.shared.body_store.lock().unwrap() = Some(Arc::new(store));
+        *self.shared.body_store.lock().unwrap() = Some(store);
         self.shared.batch_metrics.lock().unwrap().observed.enabled = true;
         Ok(())
     }

@@ -7,10 +7,10 @@
 //!
 //! * Keyed by WAL index and verified against `BatchMeta.digest` (and the full
 //!   metadata) on every read, so a reused index can never serve a stale body.
-//! * RAM is charged to the shared apply budget (`MergeMemoryBudget`), the same
-//!   global pool every owner uses. The store never takes more than half of
-//!   that pool, so apply/lookup admission keeps headroom. There is no per
-//!   source or per bucket cap; the bound is global.
+//! * RAM is charged to the apply budget (`MergeMemoryBudget`). With executor
+//!   admission, all owners share the actual pool and RAM bodies spill on its
+//!   existing cache reclamation path. Standalone owners retain their half-budget
+//!   cache policy so their independent apply/lookup budgets keep headroom.
 //! * Over budget, bodies are spilled to `<owner spill dir>/bodies` as Arrow
 //!   IPC files (the owner batch `spill_dir`, normally the executor PVC).
 //! * Records whose ordered apply found no survivors are evicted at apply.
@@ -55,6 +55,7 @@ pub(super) struct BodyStore {
     dir: Option<PathBuf>,
     budget: Arc<MergeMemoryBudget>,
     entries: Mutex<BTreeMap<u64, Entry>>,
+    reclaiming: Mutex<()>,
 }
 
 pub(super) enum Lookup {
@@ -66,7 +67,7 @@ pub(super) enum Lookup {
 
 impl BodyStore {
     /// `dir` is the owner's spill directory; `bodies/` below it is cleared.
-    pub fn open(dir: Option<&Path>, budget: Arc<MergeMemoryBudget>) -> Result<Self> {
+    pub fn open(dir: Option<&Path>, budget: Arc<MergeMemoryBudget>) -> Result<Arc<Self>> {
         let dir = match dir {
             Some(root) => {
                 let dir = root.join("bodies");
@@ -80,11 +81,15 @@ impl BodyStore {
             }
             None => None,
         };
-        Ok(Self {
+        let store = Arc::new(Self {
             dir,
             budget,
             entries: Mutex::new(BTreeMap::new()),
-        })
+            reclaiming: Mutex::new(()),
+        });
+        let cache: Arc<dyn lance_context_core::merge_budget::MemoryCache> = store.clone();
+        store.budget.register_cache(Arc::downgrade(&cache));
+        Ok(store)
     }
 
     pub fn contains(&self, index: u64, meta: &BatchMeta) -> bool {
@@ -114,16 +119,20 @@ impl BodyStore {
         index: u64,
         meta: BatchMeta,
         batches: Vec<RecordBatch>,
+        transferred: Option<MergeReservation>,
+        _source: lance_context_core::merge_budget::MergeReservationHold,
     ) -> Result<u64> {
         if self.contains(index, &meta) {
             return Ok(0);
         }
         let size: usize = batches.iter().map(|b| b.get_array_memory_size()).sum();
         let limit = self.budget.limit();
-        // Never take more than half the shared pool: apply and lookup admit
-        // from the same budget and must keep making progress.
-        let fits = self.budget.reserved().saturating_add(size) <= limit / 2;
-        let reservation = if fits {
+        // Shared admission moves the decoded backing's existing charge here.
+        // Never acquire another charge for the same Arrow allocation. Without
+        // a transferable charge, keep the source hold through the PVC write.
+        let reservation = if self.budget.uses_external_pool() {
+            transferred
+        } else if self.budget.reserved().saturating_add(size) <= limit / 2 {
             self.budget.try_reserve(size)
         } else {
             None
@@ -169,12 +178,13 @@ impl BodyStore {
                 return Ok(Lookup::Miss);
             }
             match &entry.body {
-                Body::Ram { batches, .. } => {
-                    let empty = self
-                        .budget
-                        .try_reserve(0)
-                        .context("zero-byte reservation refused")?;
-                    return Ok(Lookup::Hit(batches.clone(), empty));
+                Body::Ram {
+                    batches,
+                    _reservation,
+                } => {
+                    // Evicting the cache entry must not release admission while
+                    // a publication still retains its Arrow backing.
+                    return Ok(Lookup::Hit(batches.clone(), _reservation.share()));
                 }
                 Body::Spilled { path, bytes } => (path.clone(), *bytes),
             }
@@ -214,6 +224,79 @@ impl BodyStore {
     }
 }
 
+impl lance_context_core::merge_budget::MemoryCache for BodyStore {
+    fn reclaim(&self, bytes: usize) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
+        let Ok(_reclaiming) = self.reclaiming.try_lock() else {
+            return;
+        };
+        let keys: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&index, entry)| matches!(&entry.body, Body::Ram { .. }).then_some(index))
+            .collect();
+        let mut spilled = 0usize;
+        for index in keys {
+            if spilled >= bytes {
+                break;
+            }
+            let (meta, batches, hold, size) = {
+                let entries = self.entries.lock().unwrap();
+                let Some(entry) = entries.get(&index) else {
+                    continue;
+                };
+                let Body::Ram {
+                    batches,
+                    _reservation,
+                } = &entry.body
+                else {
+                    continue;
+                };
+                (
+                    entry.meta.clone(),
+                    batches.clone(),
+                    _reservation.retain(),
+                    _reservation.bytes(),
+                )
+            };
+            // Do not hold the cache map lock over remote-PVC I/O. The backing
+            // stays charged until both this write and any publication aliases
+            // have released it. A concurrent retirement must not be reinserted.
+            let path = dir.join(format!("{index}-{}.arrow", Uuid::new_v4()));
+            let written = write_ipc(&path, &batches);
+            drop(batches);
+            let old = if let Ok(disk_bytes) = written {
+                let mut entries = self.entries.lock().unwrap();
+                entries
+                    .get_mut(&index)
+                    .filter(|entry| entry.meta == meta && matches!(&entry.body, Body::Ram { .. }))
+                    .map(|entry| {
+                        std::mem::replace(
+                            &mut entry.body,
+                            Body::Spilled {
+                                path: path.clone(),
+                                bytes: disk_bytes,
+                            },
+                        )
+                    })
+            } else {
+                None
+            };
+            if old.is_some() {
+                spilled = spilled.saturating_add(size);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+            drop(old);
+            drop(hold);
+        }
+    }
+}
+
 fn write_ipc(path: &Path, batches: &[RecordBatch]) -> Result<u64> {
     let schema = batches
         .first()
@@ -237,8 +320,8 @@ fn write_ipc(path: &Path, batches: &[RecordBatch]) -> Result<u64> {
 }
 
 fn read_ipc(path: &Path) -> Result<Vec<RecordBatch>> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("open body spill {}", path.display()))?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("open body spill {}", path.display()))?;
     let reader =
         arrow_ipc::reader::FileReader::try_new(BufReader::with_capacity(IO_BUFFER, file), None)?;
     reader
@@ -253,23 +336,34 @@ impl Service {
 
     /// Collect stage: keep the decoded body of an owner batch record before
     /// its keys-only `drop_body`. Failure only costs a later WAL fetch.
-    pub(super) async fn stash_body(&self, pending: &Pending) {
+    pub(super) async fn stash_body(&self, pending: &mut Pending) {
         let Some(store) = self.body_store() else {
             return;
         };
-        let mixed::Decoded::Creates { bodies, .. } = &pending.decoded else {
+        let mixed::Decoded::Creates { bodies, .. } = &mut pending.decoded else {
             return;
         };
         if pending.keys_only || bodies.is_empty() || store.contains(pending.index, &pending.meta) {
             return;
         }
-        let (index, meta, batches) = (pending.index, pending.meta.clone(), bodies.clone());
-        let put = tokio::task::spawn_blocking(move || store.put_blocking(index, meta, batches)).await;
+        let size = bodies.iter().map(RecordBatch::get_array_memory_size).sum();
+        let mut transferred = pending._reservation.split_off(size);
+        if let Some(charge) = &mut transferred {
+            charge.set_backed_bytes(size);
+        }
+        let source = pending._reservation.retain();
+        let (index, meta, batches) = (pending.index, pending.meta.clone(), std::mem::take(bodies));
+        let put = tokio::task::spawn_blocking(move || {
+            store.put_blocking(index, meta, batches, transferred, source)
+        })
+        .await;
         match put {
             Ok(Ok(spilled)) if spilled > 0 => {
                 let mut metrics = self.shared.batch_metrics.lock().unwrap();
-                metrics.observed.body_store_spilled_bytes =
-                    metrics.observed.body_store_spilled_bytes.saturating_add(spilled);
+                metrics.observed.body_store_spilled_bytes = metrics
+                    .observed
+                    .body_store_spilled_bytes
+                    .saturating_add(spilled);
             }
             Ok(Ok(_)) => {}
             Ok(Err(error)) => self.warn_body_store(&format!("body store spill failed: {error:#}")),

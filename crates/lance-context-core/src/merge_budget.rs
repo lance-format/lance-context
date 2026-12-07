@@ -28,7 +28,8 @@
 //! An oversized generation can still proceed when it is the sole holder.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::{fmt::Debug, future::Future, pin::Pin};
 
 use tokio::sync::Semaphore;
 
@@ -36,6 +37,40 @@ use tokio::sync::Semaphore;
 /// count is bounded (`Semaphore::MAX_PERMITS`), and byte-granular permits would
 /// overflow it for budgets past a few GiB.
 const PERMIT_BYTES: usize = 1024 * 1024;
+
+pub type ReservationResult =
+    Result<Box<dyn MemoryReservation>, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Actual allocation admission supplied by an embedding executor. All budget
+/// views of this pool compete for the same bytes; views reserve no idle quota.
+pub trait MemoryPool: Debug + Send + Sync {
+    fn limit(&self) -> usize;
+    fn reserved(&self) -> usize;
+    /// Nonblocking and all-or-nothing, including allocation growth.
+    fn try_reserve(&self, bytes: usize) -> Option<Box<dyn MemoryReservation>>;
+    /// Initial admission only. Cancellation must retain no partial charge.
+    fn reserve(&self, bytes: usize)
+        -> Pin<Box<dyn Future<Output = ReservationResult> + Send + '_>>;
+    /// Register with the executor's existing cache reclamation path. The
+    /// adapter retains its bridge, but must not keep the cache owner alive.
+    fn register_cache(&self, cache: Weak<dyn MemoryCache>);
+}
+
+/// Best-effort reclamation on the executor's existing blocking reclaim path.
+pub trait MemoryCache: Send + Sync {
+    fn reclaim(&self, bytes: usize);
+}
+
+/// A unique charge for actual retained allocations. Shrink follows buffer
+/// release; failed growth preserves the old charge and must never wait.
+pub trait MemoryReservation: Debug + Send + Sync {
+    fn shrink_to(&mut self, bytes: usize);
+    fn try_grow_to(&mut self, bytes: usize) -> bool;
+    /// Transfer already admitted backing without releasing or acquiring bytes.
+    fn split_off(&mut self, bytes: usize) -> Option<Box<dyn MemoryReservation>>;
+    /// Record backing after allocation; unallocated workspace stays distinct.
+    fn set_backed_bytes(&mut self, bytes: usize);
+}
 
 /// Byte budget shared by every merge in a process.
 #[derive(Debug)]
@@ -45,6 +80,8 @@ pub struct MergeMemoryBudget {
     /// Bytes currently reserved, for the gauge. Tracked separately because
     /// `Semaphore::available_permits` rounds to MiB.
     reserved: AtomicUsize,
+    pool: Option<Arc<dyn MemoryPool>>,
+    batch_limit: usize,
 }
 
 /// RAII reservation held by an in-flight merge. Releases on drop.
@@ -54,6 +91,7 @@ pub struct MergeReservation {
     permits: u32,
     bytes: usize,
     lifetime: Arc<ReservationLifetime>,
+    external: Option<Box<dyn MemoryReservation>>,
 }
 
 /// Keeps the final reservation charged while detached encoder children finish.
@@ -66,14 +104,18 @@ pub struct MergeReservationHold {
 #[derive(Debug)]
 struct ReservationLifetime {
     budget: Arc<MergeMemoryBudget>,
-    finished: Mutex<Option<(u32, usize)>>,
+    finished: Mutex<Option<(u32, usize, Option<Box<dyn MemoryReservation>>)>>,
+    parent: Option<MergeReservationHold>,
 }
 
 impl Drop for ReservationLifetime {
     fn drop(&mut self) {
-        if let Some((permits, bytes)) = self.finished.get_mut().unwrap().take() {
-            self.budget.reserved.fetch_sub(bytes, Ordering::AcqRel);
-            self.budget.permits.add_permits(permits as usize);
+        if let Some((permits, bytes, external)) = self.finished.get_mut().unwrap().take() {
+            if self.budget.pool.is_none() {
+                self.budget.reserved.fetch_sub(bytes, Ordering::AcqRel);
+                self.budget.permits.add_permits(permits as usize);
+            }
+            drop(external);
         }
     }
 }
@@ -88,19 +130,62 @@ impl MergeMemoryBudget {
             permits: Semaphore::new(permits as usize),
             limit: permits as usize * PERMIT_BYTES,
             reserved: AtomicUsize::new(0),
+            pool: None,
+            batch_limit: permits as usize * PERMIT_BYTES,
         })
     }
 
-    /// The configured limit, in bytes (rounded up to whole MiB).
+    /// Use executor admission, retaining the previous work-batch target without
+    /// reserving or partitioning that many bytes for this owner.
+    pub fn with_pool(pool: Arc<dyn MemoryPool>, batch_limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            permits: Semaphore::new(0),
+            limit: pool.limit(),
+            reserved: AtomicUsize::new(0),
+            pool: Some(pool),
+            batch_limit,
+        })
+    }
+
+    /// Preserve an external pool when deriving a lookup or frame work target.
+    /// Standalone users retain their existing independent byte budgets.
+    pub fn for_batch_limit(&self, bytes: usize) -> Arc<Self> {
+        match &self.pool {
+            Some(pool) => Self::with_pool(pool.clone(), bytes),
+            None => Self::new(bytes),
+        }
+    }
+
+    /// Work-batch sizing only; this is not an admission quota.
+    pub fn batch_limit(&self) -> usize {
+        self.batch_limit
+    }
+
+    pub fn uses_external_pool(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    pub fn register_cache(&self, cache: Weak<dyn MemoryCache>) {
+        if let Some(pool) = &self.pool {
+            pool.register_cache(cache);
+        }
+    }
+
+    /// Admission capacity in bytes. Standalone limits round up to whole MiB;
+    /// an external pool exposes its actual executor capacity.
     #[must_use]
     pub fn limit(&self) -> usize {
         self.limit
     }
 
-    /// Bytes currently reserved across all in-flight merges.
+    /// Bytes currently charged to admission, including other executor users
+    /// when this budget is backed by an external pool.
     #[must_use]
     pub fn reserved(&self) -> usize {
-        self.reserved.load(Ordering::Acquire)
+        self.pool.as_ref().map_or_else(
+            || self.reserved.load(Ordering::Acquire),
+            |pool| pool.reserved(),
+        )
     }
 
     fn permits_for(bytes: usize) -> u32 {
@@ -111,7 +196,25 @@ impl MergeMemoryBudget {
     /// Reserve `bytes`, waiting until they fit. A request larger than the whole
     /// budget waits for the budget to be idle and then takes all of it: an
     /// oversized merge must still make progress, so it is admitted alone.
+    /// External allocations must fit the executor capacity; callers holding
+    /// allocations use nonblocking admission rather than waiting here.
     pub async fn reserve(self: &Arc<Self>, bytes: usize) -> MergeReservation {
+        if let Some(pool) = &self.pool {
+            assert!(
+                bytes <= self.limit,
+                "allocation exceeds executor memory capacity"
+            );
+            let external = if bytes == 0 {
+                None
+            } else {
+                Some(
+                    pool.reserve(bytes)
+                        .await
+                        .expect("executor memory admission failed"),
+                )
+            };
+            return self.external_reservation(bytes, external);
+        }
         let want = Self::permits_for(bytes);
         let total = self.permits_total();
         let permits = want.min(total);
@@ -130,13 +233,26 @@ impl MergeMemoryBudget {
             lifetime: Arc::new(ReservationLifetime {
                 budget: self.clone(),
                 finished: Mutex::new(None),
+                parent: None,
             }),
+            external: None,
         }
     }
 
     /// Admit speculative work only if capacity is available now. A caller
     /// holding prepared batches must never wait for the next reservation.
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<MergeReservation> {
+        if let Some(pool) = &self.pool {
+            if bytes > self.limit {
+                return None;
+            }
+            let external = if bytes == 0 {
+                None
+            } else {
+                Some(pool.try_reserve(bytes)?)
+            };
+            return Some(self.external_reservation(bytes, external));
+        }
         let permits = Self::permits_for(bytes).min(self.permits_total());
         let permit = self.permits.try_acquire_many(permits).ok()?;
         permit.forget();
@@ -148,8 +264,28 @@ impl MergeMemoryBudget {
             lifetime: Arc::new(ReservationLifetime {
                 budget: self.clone(),
                 finished: Mutex::new(None),
+                parent: None,
             }),
+            external: None,
         })
+    }
+
+    fn external_reservation(
+        self: &Arc<Self>,
+        bytes: usize,
+        external: Option<Box<dyn MemoryReservation>>,
+    ) -> MergeReservation {
+        MergeReservation {
+            budget: self.clone(),
+            permits: 0,
+            bytes,
+            lifetime: Arc::new(ReservationLifetime {
+                budget: self.clone(),
+                finished: Mutex::new(None),
+                parent: None,
+            }),
+            external,
+        }
     }
 
     fn permits_total(&self) -> u32 {
@@ -158,6 +294,33 @@ impl MergeMemoryBudget {
 }
 
 impl MergeReservation {
+    /// Transfer backing to a new owner within the external pool. Standalone
+    /// MiB-permit reservations keep their existing behavior and return None.
+    pub fn split_off(&mut self, bytes: usize) -> Option<Self> {
+        if bytes > self.bytes {
+            return None;
+        }
+        let external = self.external.as_mut()?.split_off(bytes)?;
+        self.bytes -= bytes;
+        Some(self.budget.external_reservation(bytes, Some(external)))
+    }
+
+    /// Identify already allocated backing without changing admission.
+    pub fn set_backed_bytes(&mut self, bytes: usize) {
+        assert!(bytes <= self.bytes, "backing exceeds reservation");
+        if let Some(external) = &mut self.external {
+            external.set_backed_bytes(bytes);
+        }
+    }
+
+    /// Keep a clone of already charged backing alive without charging it twice.
+    /// The returned zero-byte handle may itself be retained by async children.
+    pub fn share(&self) -> Self {
+        let mut shared = self.budget.try_reserve(0).expect("zero-byte reservation");
+        Arc::get_mut(&mut shared.lifetime).unwrap().parent = Some(self.retain());
+        shared
+    }
+
     /// Delay release on owner drop until this hold is also dropped. Growth and
     /// shrinkage still belong solely to the owner; the hold retains its final
     /// accounting, including oversized reservations.
@@ -184,6 +347,13 @@ impl MergeReservation {
         if new_total >= self.bytes {
             return;
         }
+        if self.budget.pool.is_some() {
+            if let Some(external) = &mut self.external {
+                external.shrink_to(new_total);
+            }
+            self.bytes = new_total;
+            return;
+        }
         let keep = MergeMemoryBudget::permits_for(new_total).min(self.budget.permits_total());
         let release = self.permits - keep;
         self.budget
@@ -200,6 +370,23 @@ impl MergeReservation {
     #[must_use]
     pub fn try_grow_to(&mut self, new_total: usize) -> bool {
         if new_total <= self.bytes {
+            return true;
+        }
+        if let Some(pool) = &self.budget.pool {
+            if new_total > self.budget.limit {
+                return false;
+            }
+            if let Some(external) = &mut self.external {
+                if !external.try_grow_to(new_total) {
+                    return false;
+                }
+            } else {
+                let Some(external) = pool.try_reserve(new_total) else {
+                    return false;
+                };
+                self.external = Some(external);
+            }
+            self.bytes = new_total;
             return true;
         }
         let want_total = MergeMemoryBudget::permits_for(new_total).min(self.budget.permits_total());
@@ -221,7 +408,8 @@ impl MergeReservation {
 
 impl Drop for MergeReservation {
     fn drop(&mut self) {
-        *self.lifetime.finished.lock().unwrap() = Some((self.permits, self.bytes));
+        *self.lifetime.finished.lock().unwrap() =
+            Some((self.permits, self.bytes, self.external.take()));
     }
 }
 
