@@ -58,6 +58,9 @@ use crate::error::{wire_error, ErrorCode, QueryError};
 
 use super::indexed::{PartitionIndex, ShuffleConfig};
 
+#[cfg(test)]
+mod cleanup_tests;
+
 /// Encoded bytes buffered before they are handed to the object writer. The
 /// writer collects its own upload parts, so this only needs to keep writes
 /// from being tiny; every output partition of a task holds one such buffer.
@@ -559,14 +562,51 @@ impl ScalesStorage {
         self.remove_prefix(self.query_prefix(query)).await
     }
 
-    async fn remove_prefix(&self, prefix: Path) -> Result<(), QueryError> {
-        match self.store.remove_dir_all(prefix.clone()).await {
-            Ok(()) | Err(lance::Error::NotFound { .. }) => Ok(()),
-            Err(error) => Err(QueryError::new(
+    pub(super) async fn remove_prefix(&self, prefix: Path) -> Result<(), QueryError> {
+        let removal = async {
+            // Preserve the local provider's directory operation, including
+            // rooted stores and file+uring implementations.
+            if self.store.is_local() {
+                return match self.store.remove_dir_all(prefix.clone()).await {
+                    Err(lance::Error::NotFound { .. }) => Ok(()),
+                    result => result,
+                };
+            }
+            let locations = self
+                .store
+                .list(Some(prefix.clone()))
+                .map_ok(|meta| meta.location)
+                .boxed();
+            // Bound requests by the store's configured I/O parallelism and
+            // discard completed keys immediately. A vanished object must not
+            // abandon the remaining keys of a stale listing.
+            self.store
+                .remove_stream(locations)
+                .try_for_each(|_| futures::future::ready(Ok(())))
+                .await?;
+            if self.store.scheme() == "file-object-store" {
+                // This facade also materializes directories. Use the same
+                // local operation as ObjectStore::remove_dir_all, without a
+                // second listing that would collect every deletion receipt.
+                let metrics = self.store.io_tracker().begin_io("delete");
+                let result = lance_io::local::remove_dir_all(&prefix);
+                metrics.record(&result, 0);
+                match result {
+                    Err(lance::Error::NotFound { .. }) => (),
+                    result => result?,
+                }
+            }
+            Ok(())
+        }
+        .await;
+        // Missing individual objects are handled by remove_stream. A listing
+        // error must remain visible so an incomplete sweep can be retried.
+        removal.map_err(|error| {
+            QueryError::new(
                 ErrorCode::IntermediateUnavailable,
                 format!("cannot remove intermediate objects under {prefix}: {error}"),
-            )),
-        }
+            )
+        })
     }
 
     /// Explicit low-level cleanup, including legacy directories. This is not
