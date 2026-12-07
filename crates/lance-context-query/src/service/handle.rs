@@ -384,9 +384,18 @@ impl QueryHandle {
     }
 
     fn record_history(&self, kind: EventKind) {
+        self.record_history_with_observer(kind, || {});
+    }
+
+    fn record_history_with_observer(&self, kind: EventKind, after_update: impl FnOnce()) {
         if let Some(history) = self.history.get() {
+            // Settlement is permanent. Observe it before the recorder reads
+            // the live state, so sealing cannot freeze an earlier running
+            // snapshot when a terminal transition races with this update.
+            let settled = self.settled();
             history.update(|| self.info(), kind);
-            if self.settled() {
+            after_update();
+            if settled {
                 history.seal();
             }
         }
@@ -989,6 +998,110 @@ mod history_tests {
     use crate::service::{Found, QueryRuntime, QueryService, ServiceConfig, SubmitRequest};
     use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
     use datafusion::execution::runtime_env::RuntimeEnv;
+
+    async fn manual_history_handle(
+        directory: &tempfile::TempDir,
+    ) -> (QueryHandle, crate::history::History) {
+        let engine = QueryEngine::new(
+            EngineConfig::default(),
+            Arc::new(StaticDirectory::new().with_kind("generic")),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        );
+        let prepared = engine
+            .prepare(&QueryRequest {
+                sql: "SELECT 1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let history =
+            crate::history::History::open(HistoryConfig::new(directory.path()), "history-seal", 1)
+                .unwrap();
+        let (_tx, rx) = mpsc::channel(1);
+        let open = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let handle = QueryHandle::new(
+            QueryMeta {
+                id: QueryId::new("history-seal", &crate::service::new_instance_id()),
+                kind: prepared.kind(),
+                schema: prepared.schema(),
+                bindings: prepared.bindings().to_vec(),
+                routing: RoutingDecision {
+                    requested: crate::service::ExecutionMode::Single,
+                    mode: crate::service::Backend::Single,
+                    reason: "history ordering test".into(),
+                    estimate: None,
+                    candidates: Vec::new(),
+                    warnings: Vec::new(),
+                    distribution: None,
+                    admission: None,
+                },
+                estimate: prepared.estimate(),
+                format: ResultFormat::Json,
+                submitted_at: SystemTime::now(),
+                timeout: Duration::from_secs(30),
+                planning: Duration::ZERO,
+                memory: Arc::clone(prepared.memory()),
+            },
+            Instant::now(),
+            ResultReader::new(rx),
+            open,
+        );
+        let recorder = history
+            .begin(&handle.info(), prepared.physical_plan())
+            .await
+            .unwrap();
+        handle.attach_history(recorder);
+        assert!(handle.start_running());
+        (handle, history)
+    }
+
+    #[tokio::test]
+    async fn settlement_after_a_progress_snapshot_keeps_the_terminal_outcome_publishable() {
+        for (state, code, event, outcome) in [
+            (
+                QueryState::Cancelled,
+                ErrorCode::Cancelled,
+                EventKind::Cancelled,
+                Outcome::Cancelled,
+            ),
+            (
+                QueryState::Failed,
+                ErrorCode::DeadlineExceeded,
+                EventKind::Failed,
+                Outcome::Failed,
+            ),
+            (
+                QueryState::Expired,
+                ErrorCode::QueryExpired,
+                EventKind::Expired,
+                Outcome::Expired,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (handle, history) = manual_history_handle(&directory).await;
+            // Sequence the exact race: a running snapshot is recorded; another
+            // caller ends the live query, but has not yet recorded its outcome.
+            handle.record_history_with_observer(EventKind::Running, || {
+                QueryHandle::end(
+                    &mut handle.progress(),
+                    state,
+                    QueryError::new(code, "terminal transition between snapshot and seal"),
+                );
+            });
+            assert!(handle.settled());
+            handle.record_history(event.clone());
+            history.flush().await.unwrap();
+            let record = history.read(&handle.meta.id.to_string()).await.unwrap();
+            assert_eq!(record.summary.outcome, outcome);
+            assert_eq!(record.summary.error_code, Some(code));
+            assert_eq!(record.summary.delivery, "discarded");
+            assert!(!record.summary.owner_lost);
+            assert!(record.events.iter().any(|entry| entry.kind == event));
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_during_completion_sync_does_not_publish_success() {
