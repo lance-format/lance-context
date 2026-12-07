@@ -381,13 +381,18 @@ impl AppliedKeyCache {
         Ok(())
     }
 
-    /// Warm insert: disk tier only when present (RAM keeps recent keys).
+    /// Warm insert: disk tier, plus the RAM tier (bounded LRU, never grows
+    /// past `capacity`). Warming only the disk left RAM empty after every
+    /// restart: lookups of history keys all became RocksDB probes
+    /// (prod: ram_hits 931 vs disk_hits 245725 with 1.9M warmed keys and a
+    /// 32Mi-key RAM tier).
     fn insert_warm(&self, keys: &[Key]) -> Result<()> {
         #[cfg(feature = "applied-key-cache")]
         if let Some(db) = &self.disk {
             if keys.is_empty() {
                 return Ok(());
             }
+            self.promote(keys);
             self.metrics.insert_warm.fetch_add(keys.len() as u64, Relaxed);
             let mut batch = rocksdb::WriteBatch::default();
             for key in keys {
