@@ -57,7 +57,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use bytes::Bytes;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::error::DataFusionError;
@@ -75,26 +74,21 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    collect, displayable, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
-    PlanProperties,
+    collect, displayable, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
 };
 use datafusion_distributed::{
-    display_plan_ascii, BroadcastExec, DistributedCodec, DistributedExec, DistributedLeafExec,
-    NetworkBoundary, NetworkBoundaryExt, NetworkBroadcastExec, NetworkCoalesceExec,
-    NetworkShuffleExec, Stage,
+    display_plan_ascii, BroadcastExec, DistributedExec, DistributedLeafExec, NetworkBoundary,
+    NetworkBoundaryExt, NetworkBroadcastExec, NetworkCoalesceExec, NetworkShuffleExec, Stage,
 };
-use datafusion_proto::physical_plan::AsExecutionPlan;
-use datafusion_proto::protobuf::PhysicalPlanNode;
 use futures::future::{BoxFuture, Either};
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use prost::Message;
 use tokio::sync::Semaphore;
 use url::Url;
 use uuid::Uuid;
 
 use super::exec::{
-    producer_tasks_read, specialize_for_task, written_output, ExchangeKind, MaterializeExec,
-    MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
+    producer_tasks_read, written_output, ExchangeKind, MaterializeExec, MaterializedReadExec,
+    ScalesRuntime, TaskOutputSpec,
 };
 use super::faults::FaultInjector;
 use super::quota::{BudgetRegistration, StorageBudget};
@@ -102,6 +96,8 @@ use super::storage::{AttemptId, CommittedTask, ObjectCompression, ScalesStorage,
 use crate::error::{find_error, ErrorCode, QueryError};
 use crate::history::{EventKind, Recorder, TaskProfile};
 use crate::source::LanceScanExec;
+
+mod task_plan;
 
 /// Settings of staged execution.
 #[derive(Clone)]
@@ -354,12 +350,6 @@ struct StagePlan {
     /// output partitions: its plan is [`determinate`], and so is every
     /// stage below.
     reproducible: bool,
-}
-
-#[derive(Clone)]
-struct EncodedTaskPlan {
-    bytes: Bytes,
-    partitions: usize,
 }
 
 fn exchange_kind(node: &Arc<dyn ExecutionPlan>) -> Result<ExchangeKind> {
@@ -663,6 +653,8 @@ fn backoff(attempt: u32) -> Duration {
 struct AttemptFailure {
     worker: Url,
     error: DataFusionError,
+    /// False for local preparation errors, which another worker cannot fix.
+    prepared: bool,
 }
 
 /// What became of a task.
@@ -848,19 +840,12 @@ impl Coordinator {
         let mut repairs = 0;
         loop {
             let plan = self.stage_plan(stage)?;
-            let codec = DistributedCodec::new_combined_with_user(context.session_config());
             let outcomes = futures::future::try_join_all(pending.iter().map(|&task| {
-                let encoded =
-                    specialize_for_task(Arc::clone(&plan), task, stage.tasks).and_then(|plan| {
-                        let partitions = plan.output_partitioning().partition_count();
-                        let node = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
-                        Ok(EncodedTaskPlan {
-                            bytes: Bytes::from(node.encode_to_vec()),
-                            partitions,
-                        })
-                    });
+                // Waiting tasks share the stage plan. Specialization and its
+                // encoded buffers belong to an admitted attempt, not the queue.
+                let plan = Arc::clone(&plan);
                 async move {
-                    let outcome = self.run_task(stage, task, encoded?, context).await?;
+                    let outcome = self.run_task(stage, task, plan, context).await?;
                     Ok::<_, QueryError>((task, outcome))
                 }
             }))
@@ -1048,7 +1033,7 @@ impl Coordinator {
         &self,
         stage: &StagePlan,
         task: usize,
-        plan: EncodedTaskPlan,
+        plan: Arc<dyn ExecutionPlan>,
         context: &Arc<TaskContext>,
     ) -> Result<TaskOutcome, QueryError> {
         let mut failed_on: Vec<Url> = Vec::new();
@@ -1072,8 +1057,9 @@ impl Coordinator {
                     task,
                     "injected fault: a duplicate attempt runs at the same time"
                 );
-                let first = self.attempt(stage, attempt.clone(), worker, plan.clone(), context);
-                let second = self.attempt(stage, twin.clone(), other, plan.clone(), context);
+                let first =
+                    self.attempt(stage, attempt.clone(), worker, Arc::clone(&plan), context);
+                let second = self.attempt(stage, twin.clone(), other, Arc::clone(&plan), context);
                 let result = first_success(first, second).await;
                 // The attempt that did not win may still be writing.
                 if let Ok(output) = &result {
@@ -1086,17 +1072,30 @@ impl Coordinator {
                 }
                 result
             } else {
-                self.attempt(stage, attempt, worker, plan.clone(), context)
+                self.attempt(stage, attempt, worker, Arc::clone(&plan), context)
                     .await
             };
             // A successful duplicate must not conceal another attempt's
             // query-wide quota refusal, nor may an uncertain RPC retry it.
             self.output_budget.budget().ensure_available()?;
-            let AttemptFailure { worker, error } = match result {
+            let AttemptFailure {
+                worker,
+                error,
+                prepared,
+            } = match result {
                 Ok(output) => return Ok(TaskOutcome::Done(output)),
                 Err(failure) => *failure,
             };
             let classified = QueryError::from_datafusion(&error);
+            if !prepared {
+                return Err(QueryError::new(
+                    classified.code,
+                    format!(
+                        "cannot prepare staged task {task} of stage {}: {}",
+                        stage.num, classified.message
+                    ),
+                ));
+            }
             tries += 1;
             let describe = |what: &str| {
                 QueryError::new(
@@ -1143,7 +1142,7 @@ impl Coordinator {
         stage: &StagePlan,
         attempt: AttemptId,
         worker: Url,
-        plan: EncodedTaskPlan,
+        plan: Arc<dyn ExecutionPlan>,
         context: &Arc<TaskContext>,
     ) -> Result<CommittedTask, Box<AttemptFailure>> {
         let spec = TaskOutputSpec {
@@ -1154,16 +1153,20 @@ impl Coordinator {
             compression: self.config.compression,
             output_budget: Some(self.output_budget.reference(self.placement.owner().clone())),
         };
-        let expected_partitions = plan.partitions;
-        let head = MaterializeExec::encoded(plan.bytes, spec, Arc::clone(&self.runtime))
-            .with_metrics_capture(self.progress.recorder().is_some())
-            .with_worker(worker.clone());
+        let mut prepared = false;
         let result = async {
+            let task_plan::AdmittedPlan {
+                bytes,
+                partitions: expected_partitions,
+                _slot,
+            } = task_plan::admit(&self.slots, plan, attempt.task, stage.tasks, context)
+                .await
+                .map_err(QueryError::into_datafusion)?;
+            let head = MaterializeExec::encoded(bytes, spec, Arc::clone(&self.runtime))
+                .with_metrics_capture(self.progress.recorder().is_some())
+                .with_worker(worker.clone());
             let query = one_task_query(head)?;
-            let _slot =
-                self.slots.acquire().await.map_err(|_| {
-                    DataFusionError::Internal("the task slots were closed".to_string())
-                })?;
+            prepared = true;
             self.progress
                 .attempt_started(&worker != self.placement.owner(), &attempt);
             let batches = collect(query, Arc::clone(context)).await?;
@@ -1235,17 +1238,26 @@ impl Coordinator {
                 })
             }
             Err(error) => {
-                if let Some(history) = self.progress.recorder() {
-                    history.event(
-                        EventKind::TaskFailed,
-                        Some(attempt.stage),
-                        Some(attempt.task),
-                        Some(attempt.attempt.to_string()),
-                        Some(QueryError::from_datafusion(&error).code),
-                    );
+                // Local preparation has neither dispatched work nor written
+                // attempt objects. Only started attempts need worker-failure
+                // history and background output removal.
+                if prepared {
+                    if let Some(history) = self.progress.recorder() {
+                        history.event(
+                            EventKind::TaskFailed,
+                            Some(attempt.stage),
+                            Some(attempt.task),
+                            Some(attempt.attempt.to_string()),
+                            Some(QueryError::from_datafusion(&error).code),
+                        );
+                    }
+                    self.remove_attempt(attempt);
                 }
-                self.remove_attempt(attempt);
-                Err(Box::new(AttemptFailure { worker, error }))
+                Err(Box::new(AttemptFailure {
+                    worker,
+                    error,
+                    prepared,
+                }))
             }
         }
     }

@@ -559,6 +559,14 @@ owner drops it. Insufficient capacity fails explicitly before publication,
 including when committing a recovered generation. This does not account for
 the retained manifest metadata or a provider's separate working buffers.
 
+Waiting staged tasks share their stage plan. Each attempt obtains a running slot
+before specializing and encoding that plan, so queued tasks do not retain their
+own encoded plans. The fixed encoding buffer is admitted to the query's operator
+memory pool, and its charge follows any byte-buffer clones. Retries and duplicate
+attempts use the same slot admission; cancellation and preparation failures
+release the slot. Temporary codec structures and provider working buffers remain
+separate from this encoded-buffer accounting.
+
 Readers validate the complete index before returning a batch, then rescan it
 in bounded chunks to fetch only the selected partition. They pin object
 ETags/versions and validate ranges, sequences, digests, schemas and row counts.
