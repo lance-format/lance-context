@@ -83,15 +83,24 @@ async fn unequal_union_inputs_keep_partition_coverage_after_retry_and_recomputat
     // The main fixture has uneven, partly indexed fragments and deletions;
     // dim has one fragment. Their branches therefore request different task
     // counts. Exercise both even and uneven local partition counts as well.
-    for (nodes, target_partitions) in [(2, 2), (3, 3)] {
+    for (nodes, target_partitions, cpu_target) in [(2, 2, 0), (3, 3, 0), (2, 3, 128)] {
         let intermediate = tempfile::tempdir().unwrap();
         let faults = Arc::new(UnionRecoveryFaults::default());
         let mut scales = scales_config(intermediate.path());
         scales.faults = Some(Arc::clone(&faults) as Arc<dyn FaultInjector>);
         let task_attempts = scales.task_attempts;
+        let scan = (cpu_target > 0).then(|| {
+            let mut config = LanceDistributedConfig::default();
+            // These inputs are far below the byte target. Their live-row
+            // target alone requests distribution and work balancing.
+            config.bytes_per_task = usize::MAX;
+            config.cpu_rows_per_task = cpu_target;
+            config
+        });
         let pool = Pool::start(PoolOptions {
             nodes,
             target_partitions,
+            scan,
             scales: Some(scales),
             ..Default::default()
         })

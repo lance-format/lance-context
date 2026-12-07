@@ -284,6 +284,7 @@ without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 | `SQL_WORKER_QUEUE_WAIT_MS` | `30000` | Maximum worker capacity wait, from 1 to 300000 milliseconds. Queue overflow, impossible demand and wait expiry fail explicitly with `resources_exhausted`. |
 | `SQL_STAGE_MAX_TASKS` | `0` | Tasks one stage of a query may use; `0` means one per ready member. |
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
+| `SQL_SCAN_CPU_ROWS_PER_TASK` | `0` | Optional pre-filter live rows per scan task as a CPU-work target, including when projected byte sizes are known. The larger byte/row estimate requests tasks, subject to fragment and stage limits. When both statistics are known, assignment balances each fragment's larger normalized byte/row weight. Zero preserves byte-first sizing. This is a work proxy, not measured CPU time or a memory guarantee; whole fragments remain indivisible. |
 | `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
 | `SQL_SINGLE_MAX_ESTIMATED_SECONDS` | `600` | `auto` runs a query on its owner alone when its estimated time on one reference node is below this. |
 | `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | At or above this, a query is a staged-execution (`scales`) candidate; below it (and at or above the single threshold), a streaming candidate. |

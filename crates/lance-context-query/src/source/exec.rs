@@ -33,7 +33,7 @@ use super::binding::{DatasetOpener, VersionRef};
 use super::runtime_filter::{self, ResidualFilter};
 use super::sample::FilterSample;
 use super::spec::LanceScanSpec;
-use super::split::{split_for_tasks, FragmentWork};
+use super::split::{split_for_tasks_with_work_targets, FragmentWork};
 use crate::error::{find_error, wire_error, QueryError, SourceError};
 
 /// Planning-time work estimates for the fragments a scan reads.
@@ -220,6 +220,18 @@ impl LanceScanExec {
     /// partition count and schema; together the variants read each fragment
     /// exactly once.
     pub fn split_for_tasks(&self, tasks: usize) -> Result<Vec<LanceScanExec>> {
+        self.split_for_tasks_with_work_targets(tasks, 1, 0)
+    }
+
+    /// Split with explicit byte and CPU-row work targets. A zero row target
+    /// keeps ordinary byte/row-fallback balancing. Targets size work; they do
+    /// not change source versions, filters, schema or SQL partitioning.
+    pub fn split_for_tasks_with_work_targets(
+        &self,
+        tasks: usize,
+        bytes_per_task: usize,
+        cpu_rows_per_task: usize,
+    ) -> Result<Vec<LanceScanExec>> {
         let partitions = self.spec.partitions.len();
         let fragments: Vec<FragmentWork> = match &self.work {
             Some(work) => work.fragments.clone(),
@@ -233,7 +245,13 @@ impl LanceScanExec {
                 })
                 .collect(),
         };
-        let assignment = split_for_tasks(&fragments, tasks, partitions);
+        let assignment = split_for_tasks_with_work_targets(
+            &fragments,
+            tasks,
+            partitions,
+            bytes_per_task,
+            cpu_rows_per_task,
+        );
         super::split::verify_disjoint_cover(self.spec.fragment_ids(), assignment.iter().flatten())
             .map_err(|detail| {
                 DataFusionError::Internal(format!(

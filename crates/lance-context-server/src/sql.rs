@@ -391,6 +391,14 @@ pub struct SqlArgs {
         default_value_t = 256 * 1024 * 1024
     )]
     pub sql_scan_bytes_per_task: usize,
+    /// Optional pre-filter rows per distributed scan task as a CPU-work target;
+    /// zero keeps byte-first sizing. Whole fragments remain indivisible.
+    #[arg(
+        long = "sql-scan-cpu-rows-per-task",
+        env = "SQL_SCAN_CPU_ROWS_PER_TASK",
+        default_value_t = 0
+    )]
+    pub sql_scan_cpu_rows_per_task: usize,
     /// Compression of data exchanged between members: lz4, zstd or none.
     #[arg(
         long = "sql-exchange-compression",
@@ -814,6 +822,7 @@ fn pool_setup(
         ..Default::default()
     };
     streaming.scan.bytes_per_task = args.sql_scan_bytes_per_task;
+    streaming.scan.cpu_rows_per_task = args.sql_scan_cpu_rows_per_task;
     let worker = WorkerConfig {
         max_tasks: args.sql_worker_max_tasks,
         max_queued_requests: args.sql_worker_max_queued,
@@ -931,6 +940,26 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let state = Arc::new(AppState::new_for_test(dir.path().to_path_buf()).await);
         (state, dir)
+    }
+
+    #[test]
+    fn scan_work_targets_reach_the_shared_distributed_backend_configuration() {
+        let defaults = args(&[]);
+        assert_eq!(defaults.sql_scan_cpu_rows_per_task, 0);
+        assert!(pool_setup(&defaults, "standalone", None).unwrap().is_none());
+        let configured = args(&[
+            "--sql-pool",
+            "a=http://127.0.0.1:19000,http://127.0.0.1:19001",
+            "--sql-worker-listen",
+            "127.0.0.1:0",
+            "--sql-scan-bytes-per-task",
+            "1048576",
+            "--sql-scan-cpu-rows-per-task",
+            "4096",
+        ]);
+        let setup = pool_setup(&configured, "a", None).unwrap().unwrap();
+        assert_eq!(setup.streaming.scan.bytes_per_task, 1_048_576);
+        assert_eq!(setup.streaming.scan.cpu_rows_per_task, 4_096);
     }
 
     async fn call(
