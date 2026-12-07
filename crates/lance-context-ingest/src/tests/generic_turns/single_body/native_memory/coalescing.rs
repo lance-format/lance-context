@@ -25,13 +25,20 @@ async fn foreground(low_traffic: bool) -> Result<()> {
             &input[i],
         )?)
     };
+    // These variants can run concurrently. Distinct dataset paths alone do
+    // not isolate the default owner-batch spill path: it uses the table,
+    // incarnation and bucket, so give each fixture its own binding.
+    let binding = TableBinding {
+        incarnation: Uuid::new_v4(),
+        ..binding()
+    };
     let root = tempfile::tempdir()?;
     let c = network::Cluster::open_signed(root.path(), annotation_publication::one_shard()).await?;
     let storage = fixture::storage(root.path(), "coalescing.lance").await?;
     crate::bootstrap::provision_body_shard(
         c.client.clone(),
         annotation_publication::one_shard(),
-        binding(),
+        binding.clone(),
         storage.clone(),
         Identity {
             owner: Uuid::new_v4(),
@@ -43,7 +50,14 @@ async fn foreground(low_traffic: bool) -> Result<()> {
         &spec,
     )
     .await?;
-    let (service, runtime) = owner(&c, &storage, &spec).await?;
+    let (service, runtime) = owner_with_binding_and_wait(
+        &c,
+        &storage,
+        &spec,
+        binding.clone(),
+        Duration::from_millis(20),
+    )
+    .await?;
     let (stop, task) = run_owner(runtime);
     let seed_lane = producer(&service, 15).await?;
     let seed = request(&service, &seed_lane, 1, encode(0)?).await?;
@@ -57,7 +71,7 @@ async fn foreground(low_traffic: bool) -> Result<()> {
     let (service, runtime) = Runtime::connect_body_shard(
         c.client.clone(),
         annotation_publication::one_shard(),
-        binding(),
+        binding.clone(),
         storage.clone(),
         Configuration {
             limits: fixture::limits(),
@@ -154,8 +168,13 @@ async fn foreground(low_traffic: bool) -> Result<()> {
         );
     }
     let selected = service.selected_full_body(DEADLINE).await?;
-    let durable =
-        annotation_publication::read(&c, &storage, Some(selected.manifest.version)).await?;
+    let durable = annotation_publication::read_incarnation(
+        &c,
+        &storage,
+        Some(selected.manifest.version),
+        binding.incarnation,
+    )
+    .await?;
     assert_eq!(durable.count_rows(None).await?, input[2].num_rows());
     let original = spec.row_key(&input[0], 0, 4096)?;
     assert_eq!(
