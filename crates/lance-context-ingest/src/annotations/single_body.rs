@@ -329,6 +329,26 @@ impl Service {
                 self.bucket(),
             )
             .await?;
+            // Recheck retention after opening the native dataset without
+            // fetching the publisher's full manifest history and preparation.
+            // The returned record must be the exact identity already verified
+            // against the native transaction, binding and application cut.
+            let query::Value::Manifest(Some(retained)) = crate::materializer::query(
+                &self.ingress,
+                self.ingress.client.catalog_group(),
+                query::Query::Manifest {
+                    table: self.ingress.scope.table,
+                    version: Some(base.version_id()),
+                },
+            )
+            .await?
+            else {
+                bail!("selected full body no longer retained")
+            };
+            ensure!(
+                retained == manifest,
+                "selected full body manifest differs"
+            );
             Ok(SelectedBody {
                 cluster: self.ingress.scope.cluster,
                 layout: self.ingress.scope.layout,
