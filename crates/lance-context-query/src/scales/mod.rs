@@ -20,6 +20,7 @@ mod faults;
 mod indexed;
 mod measurements;
 pub(crate) mod quota;
+mod retention;
 mod storage;
 
 pub use coordinator::{
@@ -34,6 +35,7 @@ pub use exec::{
 pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
 pub use indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
 pub use quota::StorageBudgetRef;
+pub(crate) use retention::RetentionSweep;
 pub use storage::{
     AttemptId, CommittedTask, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
     Sweep, READ_CHUNK_BYTES, WRITE_CHUNK_BYTES,

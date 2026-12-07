@@ -206,6 +206,7 @@ async fn materialize(
     let mut committed = Vec::new();
     for task in 0..tasks {
         let spec = TaskOutputSpec {
+            retention: std::time::Duration::from_secs(7200),
             output_budget: None,
             storage_uri: uri.to_string(),
             attempt: AttemptId {
@@ -248,7 +249,10 @@ async fn materialize(
         generation: 0,
         tasks: committed,
     };
-    let storage = runtime.storage(uri).await.unwrap();
+    let storage = runtime
+        .query_storage(uri, std::time::Duration::from_secs(7200))
+        .await
+        .unwrap();
     assert!(storage.commit_manifest(&manifest).await.unwrap());
     manifest
 }
@@ -360,7 +364,10 @@ async fn shuffled_stage_outputs_reach_their_consumer_partitions() {
     assert_eq!(all, expected);
 
     // Committed objects that disappeared ask for their producer again.
-    let storage = runtime.storage(uri).await.unwrap();
+    let storage = runtime
+        .query_storage(uri, std::time::Duration::from_secs(7200))
+        .await
+        .unwrap();
     storage
         .remove_attempt(&AttemptId {
             query: QUERY.into(),
@@ -553,6 +560,7 @@ async fn codec_round_trips_the_staged_nodes() {
     );
 
     let spec = TaskOutputSpec {
+        retention: std::time::Duration::from_secs(7200),
         output_budget: Some(lance_context_query::scales::StorageBudgetRef {
             owner: url::Url::parse("http://127.0.0.1:1234").unwrap(),
             query: QUERY.into(),
@@ -588,6 +596,10 @@ async fn codec_round_trips_the_staged_nodes() {
     assert_eq!(decoded.spec(), &spec);
     assert_eq!(decoded.plan_bytes(), &plan_bytes);
     assert!(decoded.captures_metrics());
+    // The owner lifetime is mandatory, including for low-level codec users.
+    let mut missing = serde_json::to_value(&spec).unwrap();
+    missing.as_object_mut().unwrap().remove("retention");
+    assert!(serde_json::from_value::<TaskOutputSpec>(missing).is_err());
     let task_plan = decoded.decode_plan(&context).unwrap();
     assert!(task_plan.downcast_ref::<EmptyExec>().is_some());
 

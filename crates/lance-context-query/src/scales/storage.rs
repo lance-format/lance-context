@@ -18,9 +18,10 @@
 //! of committed attempts. When committed outputs are lost and their tasks
 //! run again, the stage commits its next generation, which names the new
 //! attempts. A query's prefix is removed when the query ends. Prefixes
-//! that owners which stopped left behind are removed by
-//! [`ScalesStorage::sweep`]: by the owner's node when it starts again, or by
-//! any member once they are older than the retention.
+//! that owners which stopped left behind are removed by the service's
+//! monotonic retention sweep. Service queries encode their owner's retention
+//! in the query directory; the public query ID and object contents are unchanged.
+//! The explicit low-level [`ScalesStorage::sweep`] retains its timestamp contract.
 //!
 //! Indexed tasks use one encoder and a bounded multipart buffer per object;
 //! part size follows the task byte ceiling and the store's part-count limit.
@@ -211,6 +212,7 @@ pub struct ScalesStorage {
     pub(super) read_chunk_bytes: usize,
     pub(super) shuffle: ShuffleConfig,
     pub(super) fetches: Arc<tokio::sync::Semaphore>,
+    retention: Option<Duration>,
 }
 
 impl fmt::Debug for ScalesStorage {
@@ -253,6 +255,7 @@ impl ScalesStorage {
             fetches: Arc::new(tokio::sync::Semaphore::new(
                 ShuffleConfig::default().max_fetches,
             )),
+            retention: None,
         })
     }
 
@@ -275,9 +278,27 @@ impl ScalesStorage {
         &self.uri
     }
 
+    /// Use the owner's retention in every query directory. The store and
+    /// node-wide fetch semaphore remain shared with the original storage.
+    /// A caller must bound the entire query lifetime below this duration,
+    /// including queueing, retries and result delivery, and never reuse an ID.
+    pub fn with_retention(mut self, retention: Duration) -> Result<Self, QueryError> {
+        if retention.is_zero() {
+            return Err(QueryError::invalid_request(
+                "the retention of intermediate outputs must be positive",
+            ));
+        }
+        self.retention = Some(retention);
+        Ok(self)
+    }
+
     /// Where a query's intermediate outputs live.
     pub fn query_prefix(&self, query: &str) -> Path {
-        self.root.clone().join(query)
+        let directory = match self.retention {
+            Some(retention) => super::retention::directory(query, retention),
+            None => query.to_string(),
+        };
+        self.root.clone().join(directory)
     }
 
     /// Where an attempt writes output `partition`.
@@ -548,6 +569,9 @@ impl ScalesStorage {
         }
     }
 
+    /// Explicit low-level cleanup, including legacy directories. This is not
+    /// the service's automatic sweep: the caller must establish that its rule
+    /// and object timestamps cannot remove any live owner's required outputs.
     /// Remove the prefixes of queries as `rule` says: at once, once their
     /// newest object is older than `retention`, or not at all. Returns the
     /// queries removed.
