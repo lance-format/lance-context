@@ -5,6 +5,7 @@ use tokio::sync::oneshot;
 
 mod bulk_fallback;
 pub(in crate::tests) mod fault_store;
+pub(in crate::tests) mod fencing;
 mod listing;
 mod manifest_cache;
 mod protected_page;
@@ -282,15 +283,7 @@ async fn annotation_collector_delayed_delete_survives_owner_takeover() -> Result
     let old_error = tokio::time::timeout(Duration::from_secs(30), old_task)
         .await??
         .unwrap_err();
-    let reason = format!("{old_error:#}");
-    // Takeover may reach a read barrier or the replicated Prepare first. Both
-    // must stop the stale owner; the latter reports an authority rejection.
-    assert!(
-        reason.contains("fenced")
-            || reason.contains("view is behind source closure")
-            || reason == "materialization result rejected: Publisher(Rejected(Authority))",
-        "{reason}"
-    );
+    assert!(fencing::is_takeover_fence(&old_error), "{old_error:#}");
     assert!(!abandoned[0].exists());
     for file in live.difference(&abandoned.iter().cloned().collect()) {
         assert!(

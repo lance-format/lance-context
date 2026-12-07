@@ -1,6 +1,7 @@
 use super::*;
-use crate::tests::annotation_runtime::automatic_reclamation::deletion_faults::fault_store::{
-    self, Action, Faults,
+use crate::tests::annotation_runtime::automatic_reclamation::deletion_faults::{
+    fault_store::{self, Action, Faults},
+    fencing::is_takeover_fence,
 };
 use tokio::sync::oneshot;
 
@@ -109,18 +110,7 @@ async fn exercise() -> Result<()> {
     let error = tokio::time::timeout(Duration::from_secs(30), old_task)
         .await??
         .unwrap_err();
-    // The old publisher may reach Plan or Prepare before observing the
-    // successor's source fence. Both replicated commands reject stale authority.
-    assert!(
-        error.chain().any(|cause| {
-            let message = cause.to_string();
-            message.contains("fenced")
-                || message.contains("view is behind source closure")
-                || message == "publication selection rejected: Commit(Committed(Publisher(Rejected(Authority))))"
-                || message == "materialization result rejected: Publisher(Rejected(Authority))"
-        }),
-        "{error:#}"
-    );
+    assert!(is_takeover_fence(&error), "{error:#}");
     assert!(!abandoned.exists());
     assert!(live.iter().all(|p| p.exists()));
     check(&a, "A", "s", 1, "reviewed", Some(0.9)).await?;
