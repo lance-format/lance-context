@@ -117,24 +117,43 @@ async fn exercise(case: Case) -> Result<()> {
         }
         proxy.release.notify_one();
     }
+    if matches!(case, Case::PersistentUnknown) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while proxy.dropped.load(Ordering::SeqCst) < 3 {
+                assert!(
+                    !operation.is_finished(),
+                    "original preparation was abandoned"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        proxy.unknown_prepares.store(false, Ordering::SeqCst);
+    }
     let result = tokio::time::timeout(Duration::from_secs(45), operation).await??;
     if matches!(case, Case::Unobservable) {
         proxy.restore_observations();
     }
     assert_eq!(
         result.is_ok(),
-        matches!(case, Case::Committed | Case::Absent),
+        matches!(
+            case,
+            Case::Committed | Case::Absent | Case::PersistentUnknown
+        ),
         "{result:?}"
     );
-    assert_eq!(
-        proxy.prepares.load(Ordering::SeqCst),
-        if matches!(case, Case::Absent | Case::PersistentUnknown) {
-            2
-        } else {
-            1
-        },
-        "unexpected Prepare submissions"
-    );
+    let submissions = proxy.prepares.load(Ordering::SeqCst);
+    if matches!(case, Case::PersistentUnknown) {
+        assert!(
+            submissions >= 4,
+            "repeated uncertainty did not exercise recovery"
+        );
+    } else {
+        assert_eq!(
+            submissions,
+            if matches!(case, Case::Absent) { 2 } else { 1 }
+        );
+    }
     let requests = proxy.prepare_requests.lock().unwrap().clone();
     assert_eq!(requests.len(), proxy.prepares.load(Ordering::SeqCst));
     assert!(
@@ -144,7 +163,7 @@ async fn exercise(case: Case) -> Result<()> {
     assert_eq!(
         proxy.dropped.load(Ordering::SeqCst),
         if matches!(case, Case::PersistentUnknown) {
-            2
+            submissions - 1
         } else {
             1
         }
@@ -168,7 +187,7 @@ async fn exercise(case: Case) -> Result<()> {
         bail!("missing test state");
     };
     assert_eq!(view.manifests.as_ref().unwrap().head, plan.read_version);
-    if matches!(case, Case::AbsentFenced | Case::PersistentUnknown) {
+    if matches!(case, Case::AbsentFenced) {
         assert!(view.progress.prepared.is_none());
     } else {
         let prepared = view.progress.prepared.as_ref().unwrap();
@@ -215,6 +234,7 @@ async fn unrecorded_preparation_is_not_resubmitted_after_owner_fencing() -> Resu
     exercise(Case::AbsentFenced).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn repeatedly_unknown_preparation_stops_after_one_exact_resubmission() -> Result<()> {
+async fn repeatedly_unknown_preparation_retains_original_descriptors_until_confirmed() -> Result<()>
+{
     exercise(Case::PersistentUnknown).await
 }
