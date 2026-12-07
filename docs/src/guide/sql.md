@@ -603,6 +603,17 @@ removals retain their observations for retry. Late writes recreating a cleaned
 prefix carry the same lifetime declaration and can be discovered again. Empty
 multipart uploads still need the bucket lifecycle policy described above.
 
+On remote stores, normal query and attempt cleanup and the expiry cleaner all
+consume listings incrementally. They keep at most the store's configured I/O
+parallelism in pending deletes and discard completed object keys immediately.
+An object that another cleanup already removed does not stop the remaining
+deletes. Listing failures, including `NotFound`, and other provider errors are
+reported so incomplete sweeps can be retried. Cancelling a cleanup drops its
+pending requests. Local stores and the `file-object-store` facade also remove
+empty directories; an already absent local directory counts as removed. Provider listing pages and internal buffers retain their
+own allocation behavior; this is a bound on query-layer cleanup requests and
+retained keys, not a complete provider or process memory bound.
+
 **Upgrading the query pool:** worker protocol revision 12 carries the owner
 retention in materialization plans. Output directories use
 `=v1=<seconds>=<nanoseconds>=<query-id>`; public IDs, Arrow/index objects, manifests

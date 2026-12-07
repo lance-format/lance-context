@@ -6,8 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
-use object_store::path::Path;
+use futures::StreamExt;
 use object_store::ObjectMeta;
 use tokio::time::Instant;
 
@@ -133,53 +132,13 @@ impl RetentionSweep {
             .collect();
         let mut removed = 0;
         for name in expired {
-            Self::remove(&self.storage, self.storage.root.clone().join(name.as_str())).await?;
+            self.storage
+                .remove_prefix(self.storage.root.clone().join(name.as_str()))
+                .await?;
             self.observed.remove(&name);
             removed += 1;
         }
         Ok(removed)
-    }
-
-    async fn remove(storage: &ScalesStorage, prefix: Path) -> Result<(), QueryError> {
-        // Local stores also need empty directories removed. Their directory
-        // operation does not collect the deleted object names in a Vec.
-        if storage.store.is_local() {
-            return match storage.store.remove_dir_all(prefix.clone()).await {
-                Ok(()) | Err(lance::Error::NotFound { .. }) => Ok(()),
-                Err(error) => Err(QueryError::new(
-                    ErrorCode::IntermediateUnavailable,
-                    format!("cannot remove expired intermediate prefix {prefix}: {error}"),
-                )),
-            };
-        }
-        // Do not collect every listed object or delete receipt. Each prefix
-        // can contain arbitrarily many outputs from abandoned attempts.
-        storage
-            .store
-            .list(Some(prefix.clone()))
-            .map_err(|error| {
-                QueryError::new(
-                    ErrorCode::IntermediateUnavailable,
-                    format!("cannot list expired intermediate outputs: {error}"),
-                )
-            })
-            .try_for_each(|meta| async move { storage.remove_object(meta.location.as_ref()).await })
-            .await?;
-        if storage.store.scheme() == "file-object-store" {
-            // This local object-store facade needs its now-empty directory
-            // entries removed too. Preserve its provider-specific behavior.
-            storage
-                .store
-                .remove_dir_all(prefix)
-                .await
-                .map_err(|error| {
-                    QueryError::new(
-                        ErrorCode::IntermediateUnavailable,
-                        format!("cannot remove expired intermediate directories: {error}"),
-                    )
-                })?;
-        }
-        Ok(())
     }
 }
 
@@ -189,7 +148,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::SystemTime;
 
+    use futures::TryStreamExt;
     use lance::io::ObjectStoreRegistry;
+    use object_store::path::Path;
     use object_store::{ObjectStoreExt, PutPayload};
 
     use super::*;
