@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use datafusion::arrow::array::{Array, ArrayRef, StringArray, UInt64Array};
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, StringArray, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -43,6 +43,7 @@ use url::Url;
 
 use super::faults::FaultInjector;
 use super::indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
+use super::measurements::{self, TaskMeasurements};
 use super::storage::{
     output_bytes, AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
 };
@@ -593,12 +594,26 @@ pub fn written_schema() -> SchemaRef {
         Field::new("rows", DataType::UInt64, false),
         Field::new("batches", DataType::UInt64, false),
         Field::new("index", DataType::Utf8, true),
+        Field::new("compute_nanos", DataType::UInt64, true),
+        Field::new("spill_bytes", DataType::UInt64, true),
+        Field::new("metrics_truncated", DataType::Boolean, false),
     ]))
 }
 
 /// The objects a [`MaterializeExec`] reported writing, by partition. Every
 /// partition from 0 must be reported exactly once.
 pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, QueryError> {
+    Ok(written_output(batches)?.partitions)
+}
+
+pub(super) struct WrittenOutput {
+    pub partitions: Vec<PartitionObject>,
+    pub measurements: TaskMeasurements,
+}
+
+/// Measurements describe the entire attempt and must agree across all rows,
+/// including reports that Flight divided into several batches.
+pub(super) fn written_output(batches: &[RecordBatch]) -> Result<WrittenOutput, QueryError> {
     let malformed = |detail: &str| {
         QueryError::new(
             ErrorCode::Internal,
@@ -606,6 +621,7 @@ pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, 
         )
     };
     let mut objects: Vec<(u64, PartitionObject)> = Vec::new();
+    let mut measurements = None;
     for batch in batches {
         if batch.schema() != written_schema()
             || batch
@@ -613,6 +629,7 @@ pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, 
                 .iter()
                 .take(5)
                 .any(|column| column.null_count() != 0)
+            || batch.column(8).null_count() != 0
             || objects.len().saturating_add(batch.num_rows()) > MAX_OUTPUT_PARTITIONS
         {
             return Err(malformed(
@@ -630,7 +647,26 @@ pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, 
         ) else {
             return Err(malformed("unexpected column types"));
         };
+        let (Some(compute), Some(spill), Some(truncated)) = (
+            column(6).as_any().downcast_ref::<UInt64Array>(),
+            column(7).as_any().downcast_ref::<UInt64Array>(),
+            column(8).as_any().downcast_ref::<BooleanArray>(),
+        ) else {
+            return Err(malformed("unexpected measurement types"));
+        };
         for row in 0..batch.num_rows() {
+            let current = TaskMeasurements {
+                compute_nanos: (!compute.is_null(row)).then(|| compute.value(row)),
+                spill_bytes: (!spill.is_null(row)).then(|| spill.value(row)),
+                truncated: truncated.value(row),
+            };
+            if (current.truncated
+                && (current.compute_nanos.is_some() || current.spill_bytes.is_some()))
+                || measurements.is_some_and(|previous| previous != current)
+            {
+                return Err(malformed("inconsistent attempt measurements"));
+            }
+            measurements = Some(current);
             objects.push((
                 partition.value(row),
                 PartitionObject {
@@ -703,7 +739,10 @@ pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, 
             }
         }
     }
-    Ok(objects.into_iter().map(|(_, object)| object).collect())
+    Ok(WrittenOutput {
+        partitions: objects.into_iter().map(|(_, object)| object).collect(),
+        measurements: measurements.unwrap_or_default(),
+    })
 }
 
 /// The head of a staged task: runs the task's plan as task `attempt.task`
@@ -722,6 +761,7 @@ pub struct MaterializeExec {
     spec: TaskOutputSpec,
     /// The member the task is routed to (not sent with the task).
     worker: Option<Url>,
+    capture_metrics: bool,
     runtime: Arc<ScalesRuntime>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -762,6 +802,7 @@ impl MaterializeExec {
             plan,
             spec,
             worker: None,
+            capture_metrics: false,
             runtime,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -772,6 +813,16 @@ impl MaterializeExec {
     pub fn with_worker(mut self, worker: Url) -> Self {
         self.worker = Some(worker);
         self
+    }
+
+    /// Capture optional numeric observations for the owner's bounded history.
+    pub fn with_metrics_capture(mut self, enabled: bool) -> Self {
+        self.capture_metrics = enabled;
+        self
+    }
+
+    pub fn captures_metrics(&self) -> bool {
+        self.capture_metrics
     }
 
     pub fn spec(&self) -> &TaskOutputSpec {
@@ -854,6 +905,7 @@ impl ExecutionPlan for MaterializeExec {
             },
         ));
         let spec = self.spec.clone();
+        let capture_metrics = self.capture_metrics;
         let runtime = Arc::clone(&self.runtime);
         let written_rows = MetricBuilder::new(&self.metrics).output_rows(0);
         let written_bytes = MetricBuilder::new(&self.metrics).counter("bytes_written", 0);
@@ -912,7 +964,12 @@ impl ExecutionPlan for MaterializeExec {
             {
                 return Err(wire_error(error));
             }
-            written_batch(&objects)
+            let measurements = if capture_metrics {
+                measurements::completed(&input, task_context.memory_pool())
+            } else {
+                TaskMeasurements::default()
+            };
+            written_batch(&objects, measurements)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             written_schema(),
@@ -1053,7 +1110,10 @@ impl ExecutionPlan for TaskVariantsExec {
     }
 }
 
-fn written_batch(objects: &[PartitionObject]) -> Result<RecordBatch> {
+fn written_batch(
+    objects: &[PartitionObject],
+    measurements: TaskMeasurements,
+) -> Result<RecordBatch> {
     let indexes = objects
         .iter()
         .map(|object| object.index.as_ref().map(serde_json::to_string).transpose())
@@ -1074,6 +1134,18 @@ fn written_batch(objects: &[PartitionObject]) -> Result<RecordBatch> {
             objects.iter().map(|object| object.batches),
         )),
         Arc::new(StringArray::from(indexes)),
+        Arc::new(UInt64Array::from(vec![
+            measurements.compute_nanos;
+            objects.len()
+        ])),
+        Arc::new(UInt64Array::from(vec![
+            measurements.spill_bytes;
+            objects.len()
+        ])),
+        Arc::new(BooleanArray::from(vec![
+            measurements.truncated;
+            objects.len()
+        ])),
     ];
     Ok(RecordBatch::try_new(written_schema(), columns)?)
 }
@@ -1233,13 +1305,69 @@ mod tests {
                 index: None,
             },
         ];
-        let batch = written_batch(&objects).unwrap();
+        let batch = written_batch(&objects, TaskMeasurements::default()).unwrap();
         assert_eq!(
             written_objects(std::slice::from_ref(&batch)).unwrap(),
             objects
         );
         // A partition reported twice is rejected.
         assert!(written_objects(&[batch.clone(), batch]).is_err());
+    }
+
+    #[test]
+    fn attempt_measurements_survive_partition_and_batch_boundaries_once() {
+        let objects = manifest(1, 3).tasks.remove(0).partitions;
+        for measurements in [
+            TaskMeasurements::default(),
+            TaskMeasurements {
+                compute_nanos: Some(123),
+                spill_bytes: Some(0),
+                truncated: false,
+            },
+            TaskMeasurements {
+                compute_nanos: None,
+                spill_bytes: Some(456),
+                truncated: false,
+            },
+            TaskMeasurements {
+                truncated: true,
+                ..TaskMeasurements::default()
+            },
+        ] {
+            let batch = written_batch(&objects, measurements).unwrap();
+            let split: Vec<_> = (0..batch.num_rows())
+                .map(|row| batch.slice(row, 1))
+                .collect();
+            let reported = written_output(&split).unwrap();
+            assert_eq!(reported.partitions, objects);
+            assert_eq!(reported.measurements, measurements);
+        }
+    }
+
+    #[test]
+    fn inconsistent_measurements_and_old_report_schemas_are_rejected() {
+        let objects = manifest(1, 2).tasks.remove(0).partitions;
+        let absent = written_batch(&objects, TaskMeasurements::default()).unwrap();
+        let reported = written_batch(
+            &objects,
+            TaskMeasurements {
+                compute_nanos: Some(0),
+                ..TaskMeasurements::default()
+            },
+        )
+        .unwrap();
+        assert!(written_output(&[absent.slice(0, 1), reported.slice(1, 1)]).is_err());
+        assert!(written_output(&[absent.project(&[0, 1, 2, 3, 4, 5]).unwrap()]).is_err());
+        let partial = written_batch(
+            &objects,
+            TaskMeasurements {
+                compute_nanos: Some(123),
+                truncated: true,
+                ..TaskMeasurements::default()
+            },
+        )
+        .unwrap();
+        assert!(written_output(&[partial]).is_err());
     }
 
     #[test]
@@ -1272,7 +1400,8 @@ mod tests {
             },
         ];
         assert_eq!(
-            written_objects(&[written_batch(&objects).unwrap()]).unwrap(),
+            written_objects(&[written_batch(&objects, TaskMeasurements::default()).unwrap()])
+                .unwrap(),
             objects
         );
         for damage in 0..7 {
@@ -1289,7 +1418,8 @@ mod tests {
                 _ => damaged[1].index.as_mut().unwrap().sha256 = [2; 32],
             }
             assert!(
-                written_objects(&[written_batch(&damaged).unwrap()]).is_err(),
+                written_objects(&[written_batch(&damaged, TaskMeasurements::default()).unwrap()])
+                    .is_err(),
                 "case {damage}"
             );
         }

@@ -253,8 +253,9 @@ backpressure between encoded chunks. It retains the input batch until its slices
 are consumed; dictionary compaction and IPC/compression workspace remain outside
 the encoded-message admission described above.
 
-Worker protocol revision 9 requires the send/receive/decode-budget backports and
-incremental chunk encoding on every pool member. Earlier revisions are refused
+Worker protocol revision 10 requires the send/receive/decode-budget backports,
+incremental chunk encoding and the staged attempt measurement report on every
+pool member. Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
 listener.
 The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/e6491062e5016775bf8b8ecee67aa919414bc23c/BACKPORT.md)
@@ -864,16 +865,30 @@ history returns `query_not_found`; unavailable owner nodes still return
 Records retain query identity, bound catalog/schema/table versions, chosen
 mode and reasons, planning/queue/execution timing, bounded initial/final
 physical plan graphs, numeric operator metrics, and lifecycle/stage/task
-events. Staged task profiles preserve attempt ids and committed output
-row/byte counts; retries and recomputation are explicit events/counters.
+events. Staged task profiles preserve attempt ids and successfully written output
+row/byte counts; stage commitment, retries and recomputation are explicit
+events/counters. With history enabled, successful staged attempts also report
+their worker operators' `elapsed_compute` sum as `compute_nanos` and
+`spilled_bytes` sum as `spill_bytes`. The numbers travel with the attempt's
+output report and are counted once across its output partitions. They do not
+change which attempt is committed or consumed.
 Streaming task profiles use metrics reported by DFD. The final staged graph
 also retains original stage dependencies when the final coordinator plan has
 replaced them with committed-input reads (`retained_lineage`). Final operator
 nodes describe the captured execution tree; retained dependencies do not
 imply that remote operator metrics were received.
 
-Unknown measurements remain null/absent. In particular, staged worker CPU and
-spill, streaming per-task exchange bytes, and exact REST wire bytes are not
+Unknown measurements remain null/absent, and reported zeroes stay zero. Operator
+elapsed time is not process CPU or task wall duration; operators may overlap.
+Failed staged attempts have failure events but no successful measurement report.
+The optional worker snapshot reserves 2 MiB from its task pool and visits at most
+1,024 plan nodes and 16,384 metric entries. Capacity refusal, a collection bound
+or numeric overflow leaves the measurements unknown and marks history truncated;
+it does not fail successful SQL. DataFusion still takes its own per-operator
+metric-handle snapshots, so these limits do not establish a process RSS bound.
+No extra worker RPC, deadline extension or wait for metrics is introduced.
+
+Process CPU, streaming per-task exchange bytes and exact REST wire bytes are not
 inferred from other counters. `stats.bytes` is produced Arrow memory, not wire
 traffic; staged exchange bytes are stored intermediate bytes. Cancellation
 seals the available observations immediately, so metrics arriving later are

@@ -18,6 +18,7 @@ mod coordinator;
 mod exec;
 mod faults;
 mod indexed;
+mod measurements;
 mod storage;
 
 pub use coordinator::{

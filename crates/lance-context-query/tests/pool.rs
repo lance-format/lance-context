@@ -315,6 +315,11 @@ async fn history_preserves_all_modes_stage_lineage_and_task_retry_attempts() {
                         .iter()
                         .any(|event| event.kind == EventKind::StageCommitted));
                     assert!(history.tasks.iter().all(|task| task.attempt.is_some()));
+                    assert!(history
+                        .tasks
+                        .iter()
+                        .any(|task| task.compute_nanos.is_some_and(|value| value > 0)));
+                    assert!(history.tasks.iter().any(|task| task.spill_bytes.is_some()));
                 }
             }
             // History uses node routing even when a different node serves it.
@@ -360,6 +365,27 @@ async fn history_preserves_all_modes_stage_lineage_and_task_retry_attempts() {
         .iter()
         .filter(|event| event.kind == EventKind::TaskStarted)
         .all(|event| event.stage.is_some() && event.task.is_some() && event.attempt.is_some()));
+    assert!(history
+        .tasks
+        .iter()
+        .any(|task| task.compute_nanos.is_some_and(|value| value > 0)));
+    for profile in &history.tasks {
+        let same_attempt = |event: &&lance_context_query::history::HistoryEvent| {
+            event.stage == Some(profile.stage)
+                && event.task.map(|task| task.to_string()).as_ref() == Some(&profile.task)
+                && event.attempt == profile.attempt
+        };
+        assert!(history
+            .events
+            .iter()
+            .filter(same_attempt)
+            .any(|event| event.kind == EventKind::TaskFinished));
+        assert!(!history
+            .events
+            .iter()
+            .filter(same_attempt)
+            .any(|event| event.kind == EventKind::TaskFailed));
+    }
     let text = serde_json::to_string(&history).unwrap();
     assert!(!text.contains("injected:"));
     assert!(!text.contains(history_dir.path().to_str().unwrap()));

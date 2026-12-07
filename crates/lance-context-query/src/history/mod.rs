@@ -577,11 +577,12 @@ impl Recorder {
         record.summary.revision += 1;
     }
 
-    pub(crate) fn task_profile(&self, profile: TaskProfile) {
+    pub(crate) fn task_profile(&self, profile: TaskProfile, truncated: bool) {
         if self.sealed.load(Ordering::Acquire) {
             return;
         }
         let mut record = self.lock();
+        record.truncated |= truncated;
         if record.tasks.len() < self.history.config.max_task_profiles {
             record.tasks.push(profile);
         } else {
