@@ -1000,10 +1000,19 @@ impl AppliedKeyCache {
         if !self.ram_preloaded.load(Relaxed) {
             let cache = std::sync::Arc::clone(self);
             let started = std::time::Instant::now();
-            // Forward the caller's stop into the blocking scan so owner
-            // shutdown or lease loss ends it within ~100 ms.
+            // Forward the caller's stop into the blocking scan, polled every
+            // 100 ms, so owner shutdown or lease loss ends it.
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let scan_cancel = std::sync::Arc::clone(&cancel);
+            // Dropping this future (e.g. a caller's select! branch winning)
+            // only detaches the blocking task; cancel it on drop as well.
+            struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Relaxed);
+                }
+            }
+            let _cancel_on_drop = CancelOnDrop(std::sync::Arc::clone(&cancel));
             let mut task = tokio::task::spawn_blocking(move || cache.preload_ram(&scan_cancel));
             let loaded = loop {
                 tokio::select! {
