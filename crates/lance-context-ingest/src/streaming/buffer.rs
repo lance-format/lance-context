@@ -18,6 +18,7 @@ use super::metrics::Metrics;
 enum Entry {
     Ram {
         seq: u64,
+        queued_at: std::time::Instant,
         stamp: Option<super::CommitStamp>,
         batch: RecordBatch,
         bytes: usize,
@@ -25,6 +26,7 @@ enum Entry {
     },
     Spilled {
         seq: u64,
+        queued_at: std::time::Instant,
         stamp: Option<super::CommitStamp>,
         path: PathBuf,
         rows: usize,
@@ -48,6 +50,12 @@ impl Entry {
     fn bytes(&self) -> usize {
         match self {
             Entry::Ram { bytes, .. } | Entry::Spilled { bytes, .. } => *bytes,
+        }
+    }
+
+    fn queued_at(&self) -> std::time::Instant {
+        match self {
+            Entry::Ram { queued_at, .. } | Entry::Spilled { queued_at, .. } => *queued_at,
         }
     }
 }
@@ -175,6 +183,7 @@ impl Buffer {
                             .context("unregistered shard")?
                             .push_back(Entry::Ram {
                                 seq,
+                                queued_at: std::time::Instant::now(),
                                 stamp,
                                 batch,
                                 bytes,
@@ -218,6 +227,7 @@ impl Buffer {
                     .context("unregistered shard")?
                     .push_back(Entry::Spilled {
                         seq,
+                        queued_at: std::time::Instant::now(),
                         stamp,
                         path,
                         rows,
@@ -246,16 +256,10 @@ impl Buffer {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<Option<Pulled>> {
-        // Coalesce small records: the first time turns are visible, allow up
-        // to COALESCE_WAIT for the shard to reach COALESCE_FILL of the cap.
-        let mut linger_until: Option<std::time::Instant> = None;
+        // Coalesce small records for at most COALESCE_WAIT from the current
+        // head's admission. Lanes share a queue: another lane can consume a
+        // previously observed head, so a lane-local deadline can become stale.
         loop {
-            if linger_until.is_none() {
-                let state = self.state.lock().unwrap();
-                if state.queues.get(&bucket).is_some_and(|q| !q.is_empty()) {
-                    linger_until = Some(std::time::Instant::now() + COALESCE_WAIT);
-                }
-            }
             let pushed = self.pushed.notified();
             tokio::pin!(pushed);
             pushed.as_mut().enable();
@@ -273,6 +277,7 @@ impl Buffer {
                 let draining = queue.front().is_some_and(|entry| {
                     drain_through.is_some_and(|seq| entry.seq() <= seq)
                 });
+                let linger_until = queue.front().map(|entry| entry.queued_at() + COALESCE_WAIT);
                 let lingering = !draining
                     && linger_until.is_some_and(|until| std::time::Instant::now() < until);
                 let mut linger = None;
@@ -292,7 +297,7 @@ impl Buffer {
                         break;
                     }
                     if rows + next.rows() > max_rows {
-                        let Entry::Ram { seq, stamp, batch, bytes: retained, _charge } =
+                        let Entry::Ram { seq, queued_at, stamp, batch, bytes: retained, _charge } =
                             queue.front_mut().unwrap()
                         else {
                             break;
@@ -309,6 +314,7 @@ impl Buffer {
                         shared_ram_bytes += *retained;
                         taken.push(Entry::Ram {
                             seq: *seq,
+                            queued_at: *queued_at,
                             stamp: stamp.clone(),
                             batch: head,
                             bytes: *retained,
