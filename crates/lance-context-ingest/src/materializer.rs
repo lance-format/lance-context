@@ -68,12 +68,16 @@ pub struct Options {
     pub min_source_bytes: usize,
     /// Flush a smaller tail after this delay, on the next scheduled poll.
     pub max_batch_wait: Duration,
+    /// Annotation owners only: allow `max_batch_wait` to flush a partial batch.
+    /// False leaves partial tails in the WAL until a size limit, apply pressure,
+    /// or retirement requires publication. Other materializers are unchanged.
+    pub annotation_partial_flush_on_timeout: bool,
     /// Streamed annotation owners only: while the write batch holds fewer
     /// surviving rows than this, the source byte/record thresholds do not
     /// trigger publication, so mostly-duplicate replay does not emit one tiny
     /// fragment per source window. Publication still runs on apply
     /// backpressure (including a full source window, i.e. the WAL plan cap),
-    /// retirement demand, a full write batch, or `max_batch_wait`.
+    /// retirement demand, a full write batch, or an enabled `max_batch_wait`.
     /// Zero (default) keeps the source-driven behavior.
     pub min_survivor_rows: u64,
     pub max_records: usize,
@@ -126,6 +130,7 @@ impl Default for Options {
             max_source_bytes: 64 << 20,
             min_source_bytes: 0,
             max_batch_wait: Duration::from_secs(1),
+            annotation_partial_flush_on_timeout: true,
             min_survivor_rows: 0,
             max_records: 128,
             fetch_parallelism: 4,
