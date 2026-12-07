@@ -36,6 +36,8 @@ use std::{
     time::Instant,
 };
 
+mod record_runs;
+
 /// Opt-in owner batch pipeline configuration.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -576,9 +578,17 @@ pub struct OwnerBatchObservation {
     pub write_fetch_wall_us: u64,
     pub write_gather_us: u64,
     pub write_consumer_us: u64,
-    /// Fragments written through the read-once vs windowed refetch path.
+    /// Fragments initially admitted to the all-RAM vs bounded publication path.
     pub write_read_once: u64,
     pub write_windowed: u64,
+    /// Windowed publications whose bodies were loaded once into sorted runs.
+    pub write_record_runs: u64,
+    /// Admission refused the run path before output; used the existing windows.
+    pub write_record_run_fallbacks: u64,
+    /// Run formation/spill and merge wall times (not CPU times).
+    pub write_record_run_spill_us: u64,
+    pub write_record_run_merge_us: u64,
+    pub write_record_run_spill_bytes: u64,
     /// Commit (resolve prepared) total and its `checkpoint::load` base part.
     pub commit_us: u64,
     pub commit_base_us: u64,
@@ -1056,6 +1066,8 @@ enum RunSource {
         cursor: Option<RunCursor>,
     },
     Ram(std::vec::IntoIter<SortKey>),
+    /// Already ordered ordinals retained while attempting the body-run path.
+    Ordered(std::vec::IntoIter<(u64, u32)>),
 }
 
 /// Position in one spilled run batch.
@@ -1116,6 +1128,9 @@ impl KeyMerge {
                 }
             },
             RunSource::Ram(keys) => keys.next(),
+            RunSource::Ordered(rows) => rows.next().map(|(index, row)| SortKey {
+                routing: String::new(), id: String::new(), index, row,
+            }),
         };
         if let Some(key) = next {
             self.heap.push(std::cmp::Reverse((key, at)));
@@ -1161,6 +1176,12 @@ impl Locate {
 
 type FetchedBodies = BTreeMap<u64, (Vec<RecordBatch>, MergeReservation)>;
 
+/// Keep the source bodies or the admitted merge workspace alive through encoding.
+struct WindowCharge {
+    _bodies: FetchedBodies,
+    _merge: Option<Arc<MergeReservation>>,
+}
+
 /// Gathered output batches the window producer may run ahead of the writer.
 const WINDOW_PIPELINE_DEPTH: usize = 2;
 
@@ -1184,9 +1205,13 @@ async fn produce_windows(
     mut merge: KeyMerge,
     schema: SchemaRef,
     refetch_bytes: u64,
-    tx: tokio::sync::mpsc::Sender<Result<(RecordBatch, FetchedBodies)>>,
+    tx: tokio::sync::mpsc::Sender<Result<(RecordBatch, WindowCharge)>>,
 ) {
     let result = async {
+        match record_runs::prepare(&service, &frozen, merge, &schema).await? {
+            record_runs::Prepared::Runs(runs) => return runs.send(&service, &tx).await,
+            record_runs::Prepared::Windows(original) => merge = original,
+        }
         let mut pending: Option<SortKey> = None;
         loop {
             let mut window = Vec::<(u64, u32)>::new();
@@ -1232,7 +1257,7 @@ async fn produce_windows(
                     metrics.observed.clustered_chunks += 1;
                 }
                 start = end;
-                if tx.send(Ok((batch, fetched))).await.is_err() {
+                if tx.send(Ok((batch, WindowCharge { _bodies: fetched, _merge: None }))).await.is_err() {
                     // Consumer dropped the stream.
                     return anyhow::Ok(());
                 }
