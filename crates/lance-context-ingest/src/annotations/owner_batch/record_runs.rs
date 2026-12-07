@@ -35,7 +35,7 @@ pub(super) async fn prepare(
     let Some(bytes) = (frozen.rows() as usize).checked_mul(128) else {
         return Ok(Prepared::Windows(merge));
     };
-    let Some(keys) = admit(service, bytes) else {
+    let Some(keys) = admit(service, bytes, RecordRunRefusalStage::Ordinals) else {
         return Ok(Prepared::Windows(merge));
     };
     let (ordered, mut keys) = tokio::task::spawn_blocking(move || {
@@ -97,7 +97,7 @@ pub(super) async fn prepare(
         let workspace = cursors
             .saturating_add(largest)
             .saturating_add(retained_limit.saturating_mul(WINDOW_PIPELINE_DEPTH + 3));
-        if let Some(charge) = admit(service, workspace) {
+        if let Some(charge) = admit(service, workspace, RecordRunRefusalStage::MergeWorkspace) {
             drop(ordered);
             Arc::get_mut(&mut keys)
                 .expect("run generation finished")
@@ -179,14 +179,43 @@ async fn fallback(
     Ok(Prepared::Windows(original))
 }
 
-fn admit(service: &Service, bytes: usize) -> Option<MergeReservation> {
+fn record_refusal(
+    service: &Service,
+    stage: RecordRunRefusalStage,
+    workspace_bytes: Option<usize>,
+    record_body_bytes: Option<u64>,
+) {
+    let budget = &service.apply_budget;
+    service
+        .shared
+        .batch_metrics
+        .lock()
+        .unwrap()
+        .observed
+        .last_record_run_refusal = Some(RecordRunRefusal {
+        stage,
+        workspace_bytes,
+        record_body_bytes,
+        reserved_bytes: budget.reserved(),
+        limit_bytes: budget.limit(),
+    });
+}
+
+fn admit(
+    service: &Service,
+    bytes: usize,
+    stage: RecordRunRefusalStage,
+) -> Option<MergeReservation> {
     // MergeMemoryBudget admits an oversized sole holder. Scratch cannot use
     // that exception: decoding and the downstream writer still need space.
     let budget = &service.apply_budget;
-    if bytes > budget.limit() || budget.reserved().saturating_add(bytes) > budget.limit() {
-        return None;
+    if budget.reserved().saturating_add(bytes) <= budget.limit() {
+        if let Some(reservation) = budget.try_reserve(bytes) {
+            return Some(reservation);
+        }
     }
-    budget.try_reserve(bytes)
+    record_refusal(service, stage, Some(bytes), None);
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -244,6 +273,12 @@ async fn build(
             fetch_us += elapsed_us(started);
         }
         let Some(body) = body else {
+            record_refusal(
+                service,
+                RecordRunRefusalStage::Refetch,
+                None,
+                Some(meta.body_bytes),
+            );
             return Ok(None);
         };
         {
@@ -313,7 +348,11 @@ async fn flush(
     chunk_rows: usize,
     keys: Arc<MergeReservation>,
 ) -> Result<Option<Run>> {
-    let Some(workspace) = admit(service, bytes.saturating_add(2 * SPILL_IO_BUFFER)) else {
+    let Some(workspace) = admit(
+        service,
+        bytes.saturating_add(2 * SPILL_IO_BUFFER),
+        RecordRunRefusalStage::FlushWorkspace,
+    ) else {
         return Ok(None);
     };
     let schema = schema.clone();

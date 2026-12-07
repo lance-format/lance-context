@@ -519,6 +519,26 @@ async fn push_blocking(
     .map_err(|e| anyhow::anyhow!("key run task failed: {e}"))?
 }
 
+/// Admission point that prevented a sorted body run.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordRunRefusalStage {
+    Ordinals,
+    Refetch,
+    FlushWorkspace,
+    MergeWorkspace,
+}
+
+/// Snapshot of the existing apply budget when the run path falls back.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordRunRefusal {
+    stage: RecordRunRefusalStage,
+    workspace_bytes: Option<usize>,
+    record_body_bytes: Option<u64>,
+    reserved_bytes: usize,
+    limit_bytes: usize,
+}
+
 /// Rolling stage metrics for the owner batch pipeline.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct OwnerBatchObservation {
@@ -585,6 +605,7 @@ pub struct OwnerBatchObservation {
     pub write_record_runs: u64,
     /// Admission refused the run path before output; used the existing windows.
     pub write_record_run_fallbacks: u64,
+    pub last_record_run_refusal: Option<RecordRunRefusal>,
     /// Run formation/spill and merge wall times (not CPU times).
     pub write_record_run_spill_us: u64,
     pub write_record_run_merge_us: u64,
