@@ -345,6 +345,15 @@ impl AppliedKeyCache {
         if self.ram_preloaded.swap(true, Relaxed) {
             return Ok(0);
         }
+        // Allow a later warm() to retry after an error or a stop.
+        let result = self.preload_ram_inner(stop);
+        if result.is_err() || stop.load(Relaxed) {
+            self.ram_preloaded.store(false, Relaxed);
+        }
+        result
+    }
+
+    fn preload_ram_inner(&self, stop: &std::sync::atomic::AtomicBool) -> Result<u64> {
         #[cfg(feature = "applied-key-cache")]
         if let Some(db) = &self.disk {
             let mut loaded = 0u64;
@@ -991,11 +1000,23 @@ impl AppliedKeyCache {
         if !self.ram_preloaded.load(Relaxed) {
             let cache = std::sync::Arc::clone(self);
             let started = std::time::Instant::now();
-            let loaded = tokio::task::spawn_blocking(move || {
-                cache.preload_ram(&std::sync::atomic::AtomicBool::new(false))
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("applied-key RAM preload task: {e}"))??;
+            // Forward the caller's stop into the blocking scan so owner
+            // shutdown or lease loss ends it within ~100 ms.
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let scan_cancel = std::sync::Arc::clone(&cancel);
+            let mut task = tokio::task::spawn_blocking(move || cache.preload_ram(&scan_cancel));
+            let loaded = loop {
+                tokio::select! {
+                    joined = &mut task => break joined
+                        .map_err(|e| anyhow::anyhow!("applied-key RAM preload task: {e}"))??,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                        if stop.load(Relaxed) { cancel.store(true, Relaxed); }
+                    }
+                }
+            };
+            if stop.load(Relaxed) {
+                return Ok(());
+            }
             eprintln!("{}", serde_json::json!({"operation":"applied_key_ram_preloaded","shard":shard,"loaded":loaded,"seconds":started.elapsed().as_secs_f64()}));
         }
         anyhow::ensure!(
