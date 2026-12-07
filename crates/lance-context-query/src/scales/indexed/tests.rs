@@ -176,7 +176,7 @@ async fn manifest_publication_also_requires_query_output_capacity() {
     let budgets = Arc::new(StorageBudgets::default());
     let too_small = budgets.register(&manifest.query, bytes - 1).unwrap();
     let error = storage
-        .commit_manifest_with_budget(&manifest, Some(too_small.budget()))
+        .commit_manifest_with_budget(&manifest, Some(too_small.budget()), None)
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourcesExhausted);
@@ -188,7 +188,7 @@ async fn manifest_publication_also_requires_query_output_capacity() {
     drop(too_small);
     let fits = budgets.register(&manifest.query, bytes).unwrap();
     assert!(storage
-        .commit_manifest_with_budget(&manifest, Some(fits.budget()))
+        .commit_manifest_with_budget(&manifest, Some(fits.budget()), None)
         .await
         .unwrap());
     assert_eq!(fits.budget().charged(), bytes);
