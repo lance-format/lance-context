@@ -66,9 +66,9 @@ struct State {
     next_file: u64,
     failed: Option<Arc<anyhow::Error>>,
     closed: bool,
-    // Fences/cuts currently waiting in `drained_through`; lanes stop
-    // coalescing while any is waiting so a cut never waits on a linger.
-    drain_waiters: usize,
+    // Fences/cuts currently waiting in `drained_through`, counted by their
+    // admission sequence. Only their queued prefixes bypass coalescing.
+    drain_waiters: BTreeMap<u64, usize>,
 }
 
 /// How long a lane waits for more turns of its shard before sending a record
@@ -265,12 +265,16 @@ impl Buffer {
                 if state.closed {
                     return Ok(None);
                 }
-                let lingering = state.drain_waiters == 0
-                    && linger_until.is_some_and(|until| std::time::Instant::now() < until);
+                let drain_through = state.drain_waiters.last_key_value().map(|(&seq, _)| seq);
                 let queue = state
                     .queues
                     .get_mut(&bucket)
                     .context("unregistered shard")?;
+                let draining = queue.front().is_some_and(|entry| {
+                    drain_through.is_some_and(|seq| entry.seq() <= seq)
+                });
+                let lingering = !draining
+                    && linger_until.is_some_and(|until| std::time::Instant::now() < until);
                 let mut linger = None;
                 if lingering && !queue.is_empty() {
                     let (rows, bytes) = queue
@@ -463,8 +467,8 @@ impl Buffer {
                     return Ok(());
                 }
             }
-            // Stop lanes from lingering while this cut waits.
-            let _waiting = DrainWaiter::new(self);
+            // Stop lanes from lingering on this cut's queued prefix.
+            let _waiting = DrainWaiter::new(self, seq);
             freed.await;
         }
     }
@@ -546,20 +550,27 @@ async fn read_spill(path: PathBuf) -> Result<Vec<RecordBatch>> {
 }
 
 /// Counts a cut waiting in `drained_through`, also when its future is dropped.
-struct DrainWaiter<'a>(&'a Buffer);
+struct DrainWaiter<'a> {
+    buffer: &'a Buffer,
+    seq: u64,
+}
 
 impl<'a> DrainWaiter<'a> {
-    fn new(buffer: &'a Buffer) -> Self {
-        buffer.state.lock().unwrap().drain_waiters += 1;
+    fn new(buffer: &'a Buffer, seq: u64) -> Self {
+        *buffer.state.lock().unwrap().drain_waiters.entry(seq).or_default() += 1;
         buffer.pushed.notify_waiters();
-        Self(buffer)
+        Self { buffer, seq }
     }
 }
 
 impl Drop for DrainWaiter<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.0.state.lock() {
-            state.drain_waiters -= 1;
+        if let Ok(mut state) = self.buffer.state.lock() {
+            let count = state.drain_waiters.get_mut(&self.seq).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                state.drain_waiters.remove(&self.seq);
+            }
         }
     }
 }
