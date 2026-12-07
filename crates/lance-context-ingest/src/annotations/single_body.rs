@@ -322,43 +322,13 @@ impl Service {
     pub async fn selected_full_body(&self, deadline: Duration) -> Result<SelectedBody> {
         ensure!(self.is_single_body(), "not a single body service");
         tokio::time::timeout(deadline, async {
-            let (base, snapshot) =
-                checkpoint::open(&self.ingress, &self.shared.narrow, None, self.bucket()).await?;
-            let query::Value::Publisher(Some(view)) = crate::materializer::query(
+            let (base, snapshot, manifest) = checkpoint::open_selected(
                 &self.ingress,
-                self.ingress.client.catalog_group(),
-                query::Query::Publisher {
-                    table: self.ingress.scope.table,
-                },
+                &self.shared.narrow,
+                None,
+                self.bucket(),
             )
-            .await?
-            else {
-                bail!("body catalog unavailable")
-            };
-            ensure!(
-                view.destination == self.ingress.scope.destination
-                    && view.ingest == self.ingress.scope.contract
-                    && view
-                        .manifests
-                        .as_ref()
-                        .is_some_and(|m| m.incarnation == self.ingress.scope.incarnation),
-                "foreign selected body binding"
-            );
-            let manifest = view
-                .manifests
-                .as_ref()
-                .and_then(|m| m.versions.get(&base.version_id()))
-                .context("selected full body no longer retained")?
-                .clone();
-            ensure!(
-                manifest.transaction.to_string()
-                    == base
-                        .read_transaction()
-                        .await?
-                        .context("missing selected transaction")?
-                        .uuid,
-                "selected full body manifest differs"
-            );
+            .await?;
             Ok(SelectedBody {
                 cluster: self.ingress.scope.cluster,
                 layout: self.ingress.scope.layout,

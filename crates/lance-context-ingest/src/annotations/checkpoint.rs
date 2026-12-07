@@ -809,6 +809,18 @@ pub(super) async fn open(
     body: Option<&Storage>,
     bucket: u32,
 ) -> Result<(Arc<Dataset>, Arc<Snapshot>)> {
+    let (base, snapshot, _) = open_selected(ingress, storage, body, bucket).await?;
+    Ok((base, snapshot))
+}
+
+/// Return the catalog manifest validated with the native transaction and cut.
+/// Like `open`, this does not acquire a physical retention lease.
+pub(super) async fn open_selected(
+    ingress: &Ingress,
+    storage: &Storage,
+    body: Option<&Storage>,
+    bucket: u32,
+) -> Result<(Arc<Dataset>, Arc<Snapshot>, Arc<p::ManifestRecord>)> {
     let query::Value::Publisher(Some(view)) = materializer::query(
         ingress,
         ingress.client.catalog_group(),
@@ -856,6 +868,7 @@ pub(super) async fn open(
         return Ok((
             base,
             Arc::new(Snapshot::empty(ingress.client.producer_slots())),
+            record.clone(),
         ));
     };
     let (scope, through): (StagingScope, u64) = serde_json::from_str(cut)?;
@@ -885,6 +898,7 @@ pub(super) async fn open(
         return Ok((
             base,
             Arc::new(Snapshot::empty(ingress.client.producer_slots())),
+            record.clone(),
         ));
     }
     let results = properties
@@ -955,7 +969,7 @@ pub(super) async fn open(
             "annotation application cut is not covered by completed publication"
         );
     }
-    Ok((base, Arc::new(snapshot)))
+    Ok((base, Arc::new(snapshot), record.clone()))
 }
 
 pub(super) async fn validate_compacted(
