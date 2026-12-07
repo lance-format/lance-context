@@ -82,7 +82,6 @@ pub(super) async fn prepare(
             );
 
         let largest = runs.iter().map(|r| r.max_batch_bytes).max().unwrap_or(1);
-        let retained_limit = largest.saturating_mul(2);
         let cursors = runs
             .iter()
             .map(|run| run.max_batch_bytes.saturating_add(SPILL_IO_BUFFER))
@@ -91,6 +90,12 @@ pub(super) async fn prepare(
                 runs.len()
                     .saturating_mul(size_of::<Cursor>() + 2 * size_of::<(usize, usize)>()),
             );
+        // Rank order interleaves rows across every run, so one output chunk
+        // must be able to reference each run's current batch. A limit of two
+        // batches cut chunks to ~2 rows (214k chunks for 550k rows in
+        // production) and made merge and the write consumer per-row bound.
+        let all_current = runs.iter().map(|r| r.max_batch_bytes).sum::<usize>();
+        let retained_limit = largest.saturating_mul(2).max(all_current);
         // Each cursor retains one batch. Allow one in-flight decode, retained
         // gather inputs, and one output per channel slot plus producer and
         // consumer. Cursors do not decode concurrently.
