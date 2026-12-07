@@ -38,6 +38,9 @@ use tokio::sync::Semaphore;
 /// overflow it for budgets past a few GiB.
 const PERMIT_BYTES: usize = 1024 * 1024;
 
+pub type ReservationResult =
+    Result<Box<dyn MemoryReservation>, Box<dyn std::error::Error + Send + Sync>>;
+
 /// Actual allocation admission supplied by an embedding executor. All budget
 /// views of this pool compete for the same bytes; views reserve no idle quota.
 pub trait MemoryPool: Debug + Send + Sync {
@@ -46,10 +49,8 @@ pub trait MemoryPool: Debug + Send + Sync {
     /// Nonblocking and all-or-nothing, including allocation growth.
     fn try_reserve(&self, bytes: usize) -> Option<Box<dyn MemoryReservation>>;
     /// Initial admission only. Cancellation must retain no partial charge.
-    fn reserve(
-        &self,
-        bytes: usize,
-    ) -> Pin<Box<dyn Future<Output = Box<dyn MemoryReservation>> + Send + '_>>;
+    fn reserve(&self, bytes: usize)
+        -> Pin<Box<dyn Future<Output = ReservationResult> + Send + '_>>;
     /// Register with the executor's existing cache reclamation path. The
     /// adapter retains its bridge, but must not keep the cache owner alive.
     fn register_cache(&self, cache: Weak<dyn MemoryCache>);
@@ -66,7 +67,9 @@ pub trait MemoryReservation: Debug + Send + Sync {
     fn shrink_to(&mut self, bytes: usize);
     fn try_grow_to(&mut self, bytes: usize) -> bool;
     /// Transfer already admitted backing without releasing or acquiring bytes.
-    fn split_off(&mut self, bytes: usize) -> Box<dyn MemoryReservation>;
+    fn split_off(&mut self, bytes: usize) -> Option<Box<dyn MemoryReservation>>;
+    /// Record backing after allocation; unallocated workspace stays distinct.
+    fn set_backed_bytes(&mut self, bytes: usize);
 }
 
 /// Byte budget shared by every merge in a process.
@@ -204,7 +207,11 @@ impl MergeMemoryBudget {
             let external = if bytes == 0 {
                 None
             } else {
-                Some(pool.reserve(bytes).await)
+                Some(
+                    pool.reserve(bytes)
+                        .await
+                        .expect("executor memory admission failed"),
+                )
             };
             return self.external_reservation(bytes, external);
         }
@@ -293,9 +300,17 @@ impl MergeReservation {
         if bytes > self.bytes {
             return None;
         }
-        let external = self.external.as_mut()?.split_off(bytes);
+        let external = self.external.as_mut()?.split_off(bytes)?;
         self.bytes -= bytes;
         Some(self.budget.external_reservation(bytes, Some(external)))
+    }
+
+    /// Identify already allocated backing without changing admission.
+    pub fn set_backed_bytes(&mut self, bytes: usize) {
+        assert!(bytes <= self.bytes, "backing exceeds reservation");
+        if let Some(external) = &mut self.external {
+            external.set_backed_bytes(bytes);
+        }
     }
 
     /// Keep a clone of already charged backing alive without charging it twice.

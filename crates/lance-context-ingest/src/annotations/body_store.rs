@@ -347,7 +347,10 @@ impl Service {
             return;
         }
         let size = bodies.iter().map(RecordBatch::get_array_memory_size).sum();
-        let transferred = pending._reservation.split_off(size);
+        let mut transferred = pending._reservation.split_off(size);
+        if let Some(charge) = &mut transferred {
+            charge.set_backed_bytes(size);
+        }
         let source = pending._reservation.retain();
         let (index, meta, batches) = (pending.index, pending.meta.clone(), std::mem::take(bodies));
         let put = tokio::task::spawn_blocking(move || {
