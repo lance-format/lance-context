@@ -2813,6 +2813,62 @@ async fn lost_intermediate_partition_invalidates_completed_volatile_consumers() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_single_slot_task_plan_admission_preserves_retries_and_duplicates() {
+    let sql = "SELECT k, count(*), sum(v) FROM t GROUP BY k";
+    let expected = common::row_multiset(&reference(sql).await);
+    for duplicate in [false, true] {
+        let intermediate = tempfile::tempdir().unwrap();
+        let faults = Arc::new(SeededFaults::new(
+            1,
+            FaultRates {
+                before_task: 1.0,
+                duplicate: if duplicate { 1.0 } else { 0.0 },
+                ..FaultRates::default()
+            },
+            1,
+        ));
+        let mut config = faulty_scales_config(intermediate.path(), &faults);
+        config.max_running_tasks = 1;
+        let pool = Pool::start(PoolOptions {
+            scales: Some(config),
+            ..Default::default()
+        })
+        .await;
+        let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+            .await
+            .unwrap();
+        assert_eq!(common::row_multiset(&rows), expected);
+        let planned: usize = info
+            .execution
+            .distribution
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .map(|stage| stage.tasks)
+            .sum();
+        assert!(planned > 1, "the stage queue must exceed its one slot");
+        assert_eq!(
+            info.stats
+                .stages
+                .iter()
+                .map(|stage| stage.tasks)
+                .sum::<usize>(),
+            planned
+        );
+        let injected = faults.injected();
+        assert!(injected.before_task > 0, "{injected:?}");
+        if duplicate {
+            assert!(injected.duplicates > 0, "{injected:?}");
+        } else {
+            assert!(info.stats.task_retries > 0, "{:?}", info.stats);
+        }
+        pool.wait_until_idle().await;
+        wait_until_removed(intermediate.path()).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn staged_queries_survive_faults_at_every_point() {
     let intermediate = tempfile::tempdir().unwrap();
     // The members share one injector: the same seeded choices everywhere.
