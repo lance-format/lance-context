@@ -722,34 +722,38 @@ impl AppliedKeyCache {
             let missing: Vec<usize> = (0..keys.len()).filter(|&i| !found[i]).collect();
             if !missing.is_empty() {
                 // Probe RocksDB in parallel chunks: one batched MultiGet per chunk
-                // on scoped threads, so a large miss set uses several cores
-                // and PVC queue depth instead of one serial batch. The batched
+                // using the caller's blocking thread for the first chunk and
+                // scoped threads for the rest, so a large miss set uses several
+                // cores and PVC queue depth instead of one serial batch. The batched
                 // API groups block-table reads; false keeps arbitrary input order.
+                let probe_chunk = |chunk: &[usize]| -> Result<Vec<usize>> {
+                    let encoded: Vec<_> = chunk
+                        .iter()
+                        .map(|&i| keys[i].to_be_bytes())
+                        .collect();
+                    let family = db
+                        .cf_handle("default")
+                        .context("applied-key default column family absent")?;
+                    let lookups = db.batched_multi_get_cf(&family, &encoded, false);
+                    let mut hit = Vec::new();
+                    for (&i, value) in chunk.iter().zip(lookups) {
+                        if value?.is_some() {
+                            hit.push(i);
+                        }
+                    }
+                    Ok(hit)
+                };
                 let hits: Vec<Result<Vec<usize>>> = std::thread::scope(|scope| {
-                    missing
-                        .chunks(DISK_PROBE_CHUNK)
+                    let mut chunks = missing.chunks(DISK_PROBE_CHUNK);
+                    let first = chunks.next().expect("nonempty missing keys");
+                    let probes = chunks
                         .map(|chunk| {
-                            scope.spawn(move || -> Result<Vec<usize>> {
-                                let encoded: Vec<_> = chunk
-                                    .iter()
-                                    .map(|&i| keys[i].to_be_bytes())
-                                    .collect();
-                                let family = db
-                                    .cf_handle("default")
-                                    .context("applied-key default column family absent")?;
-                                let lookups = db.batched_multi_get_cf(&family, &encoded, false);
-                                let mut hit = Vec::new();
-                                for (&i, value) in chunk.iter().zip(lookups) {
-                                    if value?.is_some() {
-                                        hit.push(i);
-                                    }
-                                }
-                                Ok(hit)
-                            })
+                            let probe_chunk = &probe_chunk;
+                            scope.spawn(move || probe_chunk(chunk))
                         })
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .map(|h| h.join().map_err(|_| anyhow::anyhow!("applied-key disk probe panicked"))?)
+                        .collect::<Vec<_>>();
+                    std::iter::once(probe_chunk(first))
+                        .chain(probes.into_iter().map(|h| h.join().map_err(|_| anyhow::anyhow!("applied-key disk probe panicked"))?))
                         .collect()
                 });
                 let mut promoted = Vec::new();
