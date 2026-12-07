@@ -552,6 +552,13 @@ Decoded Arrow buffers retain their admission through clones and slices.
 These are component budgets, not a hard cap on process RSS or every provider's
 HTTP/TLS allocation.
 
+Before a stage manifest is published, the owner counts its JSON encoding and
+admits the encoded buffer to the query's operator memory pool. Encoding uses a
+fixed-size buffer, and storage payload clones retain its charge until their last
+owner drops it. Insufficient capacity fails explicitly before publication,
+including when committing a recovered generation. This does not account for
+the retained manifest metadata or a provider's separate working buffers.
+
 Readers validate the complete index before returning a batch, then rescan it
 in bounded chunks to fetch only the selected partition. They pin object
 ETags/versions and validate ranges, sequences, digests, schemas and row counts.

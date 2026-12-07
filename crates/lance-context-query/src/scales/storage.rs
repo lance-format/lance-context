@@ -58,6 +58,8 @@ use crate::error::{wire_error, ErrorCode, QueryError};
 
 use super::indexed::{PartitionIndex, ShuffleConfig};
 
+mod manifest;
+
 #[cfg(test)]
 mod cleanup_tests;
 #[cfg(test)]
@@ -465,21 +467,25 @@ impl ScalesStorage {
     /// generation was already committed (by a previous owner of the query);
     /// the committed one stands.
     pub async fn commit_manifest(&self, manifest: &StageManifest) -> Result<bool, QueryError> {
-        self.commit_manifest_with_budget(manifest, None).await
+        self.commit_manifest_with_budget(manifest, None, None).await
     }
 
     pub(super) async fn commit_manifest_with_budget(
         &self,
         manifest: &StageManifest,
         budget: Option<&super::quota::StorageBudget>,
+        memory: Option<&Arc<dyn MemoryPool>>,
     ) -> Result<bool, QueryError> {
         let path = self.manifest_path(&manifest.query, manifest.stage, manifest.generation);
-        let body = serde_json::to_vec(manifest).map_err(|error| {
-            QueryError::new(
-                ErrorCode::Internal,
-                format!("cannot encode a manifest: {error}"),
-            )
-        })?;
+        let body = match memory {
+            Some(pool) => manifest::encode(manifest, pool)?,
+            None => bytes::Bytes::from(serde_json::to_vec(manifest).map_err(|error| {
+                QueryError::new(
+                    ErrorCode::Internal,
+                    format!("cannot encode a manifest: {error}"),
+                )
+            })?),
+        };
         if let Some(budget) = budget {
             budget.debit(body.len() as u64)?;
         }

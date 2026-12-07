@@ -756,7 +756,7 @@ impl Coordinator {
                 generation: 0,
                 tasks,
             };
-            self.commit(manifest, storage).await
+            self.commit(manifest, storage, context).await
         }
         .boxed()
     }
@@ -767,9 +767,14 @@ impl Coordinator {
         &self,
         manifest: StageManifest,
         storage: &ScalesStorage,
+        context: &Arc<TaskContext>,
     ) -> Result<(), QueryError> {
         let manifest = if storage
-            .commit_manifest_with_budget(&manifest, Some(self.output_budget.budget()))
+            .commit_manifest_with_budget(
+                &manifest,
+                Some(self.output_budget.budget()),
+                Some(context.memory_pool()),
+            )
             .await?
         {
             manifest
@@ -1032,7 +1037,7 @@ impl Coordinator {
                 attempt: replaced.attempt,
             });
         }
-        self.commit(manifest, storage).await?;
+        self.commit(manifest, storage, context).await?;
         Ok(ran)
     }
 
