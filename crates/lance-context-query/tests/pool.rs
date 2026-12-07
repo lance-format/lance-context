@@ -16,6 +16,9 @@ mod common;
 #[path = "pool_storage_quota/mod.rs"]
 mod storage_quota;
 
+#[path = "pool_multipartition/mod.rs"]
+mod multipartition;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -143,6 +146,7 @@ impl Fixture {
         &self,
         opener: Arc<CountingOpener>,
         query_memory_limit: Option<usize>,
+        target_partitions: usize,
     ) -> QueryEngine {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
@@ -150,7 +154,7 @@ impl Fixture {
             .with_table("generic", "dim", path("dim.lance"));
         let config = EngineConfig {
             batch_size: 100,
-            target_partitions: 2,
+            target_partitions,
             query_memory_limit,
             ..Default::default()
         };
@@ -168,6 +172,7 @@ impl Fixture {
 struct PoolOptions {
     registry: Option<Arc<dyn lance_context_query::pool_registration::WorkerRegistry>>,
     nodes: usize,
+    target_partitions: usize,
     /// Estimated seconds below which auto runs a query locally.
     single_max_estimated_seconds: f64,
     /// Estimated seconds from which a query is a scales candidate (ten
@@ -195,6 +200,7 @@ impl Default for PoolOptions {
         Self {
             registry: None,
             nodes: 2,
+            target_partitions: 2,
             single_max_estimated_seconds: 600.0,
             streaming_max_estimated_seconds: None,
             auto_scales: false,
@@ -492,6 +498,7 @@ async fn start_node(
         fixture.engine(
             Arc::clone(&opener),
             options.query_memory_limits.get(index).copied().flatten(),
+            options.target_partitions,
         ),
         runtime,
         service_config(&id, options),
