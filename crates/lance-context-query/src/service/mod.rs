@@ -238,6 +238,7 @@ struct Distribution {
     stop_worker: CancellationToken,
     registration_stopped: CancellationToken,
     _tasks: Vec<AbortOnDrop<()>>,
+    _control_runtime: Arc<QueryRuntime>,
 }
 
 /// Staged execution on a pool member.
@@ -318,8 +319,9 @@ impl QueryService {
         Self::build(engine, runtime, config, None)
     }
 
-    /// Create the service as a member of a query pool. The worker endpoint
-    /// and the probe of the other members run on the query runtime.
+    /// Create the service as a member of a query pool. A separate control
+    /// runtime serves transport, heartbeats, registration and pipeline leases;
+    /// task planning and execution stay on the supplied query runtime.
     pub fn with_pool(
         engine: QueryEngine,
         runtime: QueryRuntime,
@@ -1070,7 +1072,8 @@ fn start_distribution(
         }
     };
     let codec = Arc::new(codec);
-    let worker = NodeWorker::with_codec(engine, Some(pool.channels()), worker, Arc::clone(&codec))?;
+    let worker = NodeWorker::with_codec(engine, Some(pool.channels()), worker, Arc::clone(&codec))?
+        .with_query_runtime(runtime.handle().clone());
     let self_url = worker.pinned_url(pool.self_member().worker_url.clone());
     listener.set_nonblocking(true).map_err(|error| {
         QueryError::new(
@@ -1078,6 +1081,15 @@ fn start_distribution(
             format!("cannot use the worker listener: {error}"),
         )
     })?;
+    let control_runtime = Arc::new(QueryRuntime::dedicated("lance-query-control", 1).map_err(
+        |error| {
+            QueryError::new(
+                ErrorCode::Internal,
+                format!("cannot start query control runtime: {error}"),
+            )
+        },
+    )?);
+    pool.channels().set_control_runtime(&control_runtime)?;
     let stop_worker = CancellationToken::new();
     let serve = {
         let worker = worker.clone();
@@ -1099,9 +1111,9 @@ fn start_distribution(
     let registration = pool.register_forever(worker.instance_id(), stop_worker.clone());
     let finished = registration_stopped.clone();
     let tasks = vec![
-        runtime.spawn_scoped(serve),
-        runtime.spawn_scoped(pool.probe_forever()),
-        runtime.spawn_scoped(async move {
+        control_runtime.spawn_scoped(serve),
+        control_runtime.spawn_scoped(pool.probe_forever()),
+        control_runtime.spawn_scoped(async move {
             let _finished = finished.drop_guard();
             registration.await;
         }),
@@ -1131,6 +1143,7 @@ fn start_distribution(
         stop_worker,
         registration_stopped,
         _tasks: tasks,
+        _control_runtime: control_runtime,
     })
 }
 

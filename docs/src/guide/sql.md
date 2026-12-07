@@ -243,6 +243,16 @@ backing and a conservative working allowance, but do not fully account for codec
 workspace, schema/transport metadata, HTTP/2 allocations or total RSS. Keep the
 memory headroom described above.
 
+Each pool member uses one additional control thread for its worker transport,
+heartbeats, registration and pipeline lease renewal. Task planning and SQL
+operators still run on the bounded `SQL_THREADS` query runtime. A long operator
+poll therefore does not delay a worker heartbeat or renewal. Each peer also has
+separate, reused control and data connections so occupied HTTP/2 data streams
+cannot block heartbeats or leases; both connection caches follow the configured
+membership bound. Cancelling an RPC aborts its task setup, while capacity remains
+held until that work actually stops. The control thread starts only for a
+configured query pool.
+
 Workers target 16 MiB Flight chunks by default (`WorkerConfig.max_message_bytes`)
 and enforce a separate transport cap of twice that value. Splittable batches
 retain every row and their order across chunks, including compressed output.

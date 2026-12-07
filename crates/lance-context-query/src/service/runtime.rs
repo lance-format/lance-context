@@ -118,13 +118,19 @@ impl QueryRuntime {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        AbortOnDrop(self.handle.spawn(future))
+        AbortOnDrop::new(self.handle.spawn(future))
     }
 }
 
 /// A [`JoinHandle`] that aborts its task when dropped.
 #[derive(Debug)]
 pub struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> AbortOnDrop<T> {
+    pub(crate) fn new(task: JoinHandle<T>) -> Self {
+        Self(task)
+    }
+}
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {

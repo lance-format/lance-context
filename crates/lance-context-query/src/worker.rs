@@ -39,6 +39,10 @@ use tonic::server::NamedService;
 use url::Url;
 use uuid::Uuid;
 
+#[cfg(test)]
+#[path = "worker_runtime_tests.rs"]
+mod runtime_tests;
+
 use crate::codec::LanceQueryCodec;
 use crate::distributed::{LanceWorkerSessionBuilder, TASK_REJECTED_HEADER};
 use crate::engine::QueryEngine;
@@ -46,6 +50,7 @@ use crate::error::{ErrorCode, QueryError};
 use crate::pool::{PoolChannels, PROTOCOL_VERSION};
 use crate::pool_registration::RegistrationGate;
 use crate::resources::{QueryMemoryPool, QueryMemoryRegistry};
+use crate::service::AbortOnDrop;
 use crate::telemetry;
 use crate::worker_protocol::{
     instance_header, pin_worker_url, WorkerHeartbeat, INSTANCE_HEADER, MEMBERSHIP_HEADER,
@@ -154,6 +159,7 @@ pub struct NodeWorker {
     /// Set once the node drains; never cleared.
     draining: Arc<AtomicBool>,
     memory: Arc<QueryMemoryRegistry>,
+    query_runtime: Option<tokio::runtime::Handle>,
     config: WorkerConfig,
 }
 
@@ -254,12 +260,20 @@ impl NodeWorker {
             authorization,
             draining,
             memory,
+            query_runtime: None,
             config,
         })
     }
 
     pub fn config(&self) -> &WorkerConfig {
         &self.config
+    }
+
+    /// Dispatch DFD task setup and its spawned operators to the bounded query
+    /// runtime while the listener serves heartbeats and leases independently.
+    pub(crate) fn with_query_runtime(mut self, runtime: tokio::runtime::Handle) -> Self {
+        self.query_runtime = Some(runtime);
+        self
     }
 
     /// This worker's incarnation, distinct from its stable configured address.
@@ -365,6 +379,7 @@ impl NodeWorker {
             instance_id: self.instance_id,
             protocol: self.protocol.clone(),
             registration: self.registration.clone(),
+            query_runtime: self.query_runtime.clone(),
             max_tasks: self.config.max_tasks,
         }
     }
@@ -387,7 +402,29 @@ struct WorkerGuard<S> {
     instance_id: Uuid,
     protocol: http::HeaderValue,
     registration: Option<RegistrationGate>,
+    query_runtime: Option<tokio::runtime::Handle>,
     max_tasks: usize,
+}
+
+fn dispatch_query<F, E>(
+    runtime: Option<tokio::runtime::Handle>,
+    future: F,
+) -> BoxFuture<http::Response<tonic::body::Body>, E>
+where
+    F: Future<Output = Result<http::Response<tonic::body::Body>, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    match runtime {
+        None => Box::pin(future),
+        Some(runtime) => Box::pin(async move {
+            match AbortOnDrop::new(runtime.spawn(future)).await {
+                Ok(response) => response,
+                Err(_) => {
+                    Ok(tonic::Status::unavailable("the query task runtime stopped").into_http())
+                }
+            }
+        }),
+    }
 }
 
 impl<S> WorkerGuard<S> {
@@ -434,6 +471,7 @@ where
         + Send
         + 'static,
     S::Future: Send + 'static,
+    S::Error: Send + 'static,
     B: Send + 'static,
 {
     type Response = http::Response<tonic::body::Body>;
@@ -516,7 +554,8 @@ where
         request.headers_mut().remove(PROTOCOL_HEADER);
         request.headers_mut().remove(INSTANCE_HEADER);
         let reservation = request.headers_mut().remove(RESERVATION_HEADER);
-        if !request.uri().path().ends_with("/CoordinatorChannel") {
+        let coordinator = request.uri().path().ends_with("/CoordinatorChannel");
+        if !coordinator && !request.uri().path().ends_with("/ExecuteTask") {
             return Box::pin(self.inner.call(request));
         }
         // Move the instance whose readiness was polled, not its fresh clone.
@@ -524,6 +563,10 @@ where
         // or has produced the existing explicit refusal marker.
         let replacement = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, replacement);
+        let query_runtime = self.query_runtime.clone();
+        if !coordinator {
+            return dispatch_query(query_runtime, async move { inner.call(request).await });
+        }
         let reservations = Arc::clone(&self.reservations);
         let counters = Arc::clone(&self.counters);
         let draining = Arc::clone(&self.draining);
@@ -566,16 +609,21 @@ where
                     .insert(TASK_REJECTED_HEADER, http::HeaderValue::from_static(reason));
             }
             let permit = permit.map(|permit| RunningTask::new(permit, counters));
-            let response = inner.call(request).await?;
-            Ok(match permit {
-                Some(permit) => response.map(|body| {
-                    tonic::body::Body::new(PermitBody {
-                        body,
-                        _permit: permit,
-                    })
-                }),
-                None => response,
+            dispatch_query(query_runtime, async move {
+                // Keep capacity with the spawned future, including while a
+                // cancelled call finishes a non-yielding operator poll.
+                let response = inner.call(request).await?;
+                Ok(match permit {
+                    Some(permit) => response.map(|body| {
+                        tonic::body::Body::new(PermitBody {
+                            body,
+                            _permit: permit,
+                        })
+                    }),
+                    None => response,
+                })
             })
+            .await
         })
     }
 }

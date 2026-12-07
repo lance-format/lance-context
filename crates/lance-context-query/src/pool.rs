@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -43,7 +43,7 @@ use crate::pool_registration::{
     registry_error, MembershipSnapshot, RegistrationConfig, RegistrationGate, RegistrationStatus,
     WorkerRegistration,
 };
-use crate::service::validate_node_id;
+use crate::service::{validate_node_id, QueryRuntime};
 use crate::telemetry;
 use crate::worker_protocol::{
     instance_header, pin_worker_url, split_worker_url, WorkerHeartbeat, INSTANCE_HEADER,
@@ -965,6 +965,7 @@ pub struct PoolChannels {
 pub(crate) type ReservationTokens = Arc<Mutex<HashMap<Url, http::HeaderValue>>>;
 
 struct ChannelsInner {
+    control_runtime: RwLock<Weak<QueryRuntime>>,
     allowed: RwLock<Arc<HashSet<Url>>>,
     registration: Option<RegistrationGate>,
     authorization: Option<http::HeaderValue>,
@@ -975,6 +976,7 @@ struct ChannelsInner {
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
     channels: Mutex<lru::LruCache<Url, Channel>>,
+    control_channels: Mutex<lru::LruCache<Url, Channel>>,
 }
 
 impl std::fmt::Debug for PoolChannels {
@@ -1001,17 +1003,18 @@ impl PoolChannels {
     ) -> Result<Self, QueryError> {
         let protocol = http::HeaderValue::try_from(version)
             .map_err(|_| QueryError::invalid_request("invalid worker protocol version"))?;
+        let capacity = NonZeroUsize::new(
+            config
+                .registration
+                .as_ref()
+                .map_or(allowed.len(), |config| config.max_members),
+        )
+        .unwrap_or(NonZeroUsize::MIN);
         Ok(Self {
             inner: Arc::new(ChannelsInner {
-                channels: Mutex::new(lru::LruCache::new(
-                    NonZeroUsize::new(
-                        config
-                            .registration
-                            .as_ref()
-                            .map_or(allowed.len(), |config| config.max_members),
-                    )
-                    .unwrap_or(NonZeroUsize::MIN),
-                )),
+                control_runtime: RwLock::new(Weak::new()),
+                channels: Mutex::new(lru::LruCache::new(capacity)),
+                control_channels: Mutex::new(lru::LruCache::new(capacity)),
                 allowed: RwLock::new(Arc::new(allowed)),
                 registration: config
                     .registration
@@ -1034,6 +1037,51 @@ impl PoolChannels {
         self.inner.registration.clone()
     }
 
+    /// Bind this pool's transport and lease maintenance to the node's control
+    /// runtime before starting its worker. SQL operator polls may be long.
+    pub(crate) fn set_control_runtime(
+        &self,
+        runtime: &Arc<QueryRuntime>,
+    ) -> Result<(), QueryError> {
+        let mut current = self
+            .inner
+            .control_runtime
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if current.upgrade().is_some() {
+            return Err(QueryError::invalid_request(
+                "the query pool already belongs to a running service",
+            ));
+        }
+        *current = Arc::downgrade(runtime);
+        // A pool may have been probed before service startup, or reused after
+        // its previous service stopped. New calls need this runtime's driver.
+        for cache in [&self.inner.channels, &self.inner.control_channels] {
+            cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        }
+        Ok(())
+    }
+
+    fn control_runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.inner
+            .control_runtime
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+            .map(|runtime| runtime.handle().clone())
+    }
+
+    pub(crate) fn spawn_control<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        match self.control_runtime() {
+            Some(runtime) => runtime.spawn(future),
+            None => tokio::spawn(future),
+        }
+    }
+
     /// A task retains the addresses authorized at registration. Eviction or
     /// membership churn does not close its existing transports. New retry
     /// placements may additionally use the current membership.
@@ -1053,18 +1101,16 @@ impl PoolChannels {
             .allowed
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let mut channels = self
-            .inner
-            .channels
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let removed: Vec<_> = channels
-            .iter()
-            .filter(|(url, _)| !allowed.contains(*url))
-            .map(|(url, _)| url.clone())
-            .collect();
-        for url in removed {
-            channels.pop(&url);
+        for cache in [&self.inner.channels, &self.inner.control_channels] {
+            let mut channels = cache.lock().unwrap_or_else(|p| p.into_inner());
+            let removed: Vec<_> = channels
+                .iter()
+                .filter(|(url, _)| !allowed.contains(*url))
+                .map(|(url, _)| url.clone())
+                .collect();
+            for url in removed {
+                channels.pop(&url);
+            }
         }
         *current = Arc::new(allowed);
     }
@@ -1087,7 +1133,10 @@ impl PoolChannels {
         url: &Url,
         request: ReservationRequest,
     ) -> Result<ReservationReply, QueryError> {
-        let transport = self.transport(url, None).map_err(QueryError::from)?;
+        let channel = self.control_channel(url).map_err(QueryError::from)?;
+        let transport = self
+            .transport(url, None, channel)
+            .map_err(QueryError::from)?;
         let control_timeout = self.inner.connect_timeout.max(Duration::from_secs(2));
         // Worker-owned queue time is bounded independently. Renew/release
         // must stay short while the long reserve call waits for capacity.
@@ -1120,8 +1169,8 @@ impl PoolChannels {
         &self,
         url: &Url,
         reservation: Option<http::HeaderValue>,
+        channel: Channel,
     ) -> Result<WorkerTransport, DataFusionError> {
-        let channel = self.channel(url)?;
         let (_, instance) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
         let instance = instance.ok_or_else(|| {
             QueryError::invalid_request("task worker URL does not pin a process instance")
@@ -1138,6 +1187,21 @@ impl PoolChannels {
     }
 
     fn channel(&self, url: &Url) -> Result<Channel, DataFusionError> {
+        self.cached_channel(url, &self.inner.channels)
+    }
+
+    fn control_channel(&self, url: &Url) -> Result<Channel, DataFusionError> {
+        // A live Arrow stream can occupy every HTTP/2 stream or exhaust its
+        // connection window. Lease renewal must not wait behind that data.
+        self.cached_channel(url, &self.inner.control_channels)
+    }
+
+    fn cached_channel(
+        &self,
+        url: &Url,
+        cache: &Mutex<lru::LruCache<Url, Channel>>,
+    ) -> Result<Channel, DataFusionError> {
+        let control_runtime = self.control_runtime();
         let (address, _) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
         let url = &address;
         if !self
@@ -1157,9 +1221,7 @@ impl PoolChannels {
             )
             .into_datafusion());
         }
-        let mut channels = self
-            .inner
-            .channels
+        let mut channels = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(channel) = channels.get(url) {
@@ -1179,6 +1241,9 @@ impl PoolChannels {
             .keep_alive_while_idle(true)
             .tcp_nodelay(true);
         // Connects on first use and reconnects after failures.
+        // Channel construction spawns tonic's connection driver. Keep that
+        // driver off the query threads even when a task opens a new channel.
+        let _entered = control_runtime.as_ref().map(tokio::runtime::Handle::enter);
         let channel = endpoint.connect_lazy();
         channels.put(url.clone(), channel.clone());
         Ok(channel)
@@ -1190,7 +1255,7 @@ impl PoolChannels {
     async fn worker_info(&self, url: &Url) -> Result<(String, http::HeaderMap), DataFusionError> {
         let response_headers = Arc::new(Mutex::new(None));
         let mut client = self.worker_client(WorkerTransport {
-            inner: self.channel(url)?,
+            inner: self.control_channel(url)?,
             authorization: self.inner.authorization.clone(),
             protocol: self.inner.protocol.clone(),
             instance: None,
@@ -1242,7 +1307,7 @@ impl ChannelResolver for PoolChannels {
                     })
             })
             .transpose()?;
-        Ok(self.worker_client(self.transport(url, reservation)?))
+        Ok(self.worker_client(self.transport(url, reservation, self.channel(url)?)?))
     }
 }
 
