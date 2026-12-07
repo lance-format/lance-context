@@ -65,6 +65,8 @@ pub trait MemoryCache: Send + Sync {
 pub trait MemoryReservation: Debug + Send + Sync {
     fn shrink_to(&mut self, bytes: usize);
     fn try_grow_to(&mut self, bytes: usize) -> bool;
+    /// Transfer already admitted backing without releasing or acquiring bytes.
+    fn split_off(&mut self, bytes: usize) -> Box<dyn MemoryReservation>;
 }
 
 /// Byte budget shared by every merge in a process.
@@ -285,6 +287,17 @@ impl MergeMemoryBudget {
 }
 
 impl MergeReservation {
+    /// Transfer backing to a new owner within the external pool. Standalone
+    /// MiB-permit reservations keep their existing behavior and return None.
+    pub fn split_off(&mut self, bytes: usize) -> Option<Self> {
+        if bytes > self.bytes {
+            return None;
+        }
+        let external = self.external.as_mut()?.split_off(bytes);
+        self.bytes -= bytes;
+        Some(self.budget.external_reservation(bytes, Some(external)))
+    }
+
     /// Keep a clone of already charged backing alive without charging it twice.
     /// The returned zero-byte handle may itself be retained by async children.
     pub fn share(&self) -> Self {

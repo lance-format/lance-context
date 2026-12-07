@@ -457,7 +457,7 @@ pub(super) async fn prepare(
             } else {
                 if service.owner_batch() {
                     // Fetch once: keep the body in the owner body store.
-                    service.stash_body(&next).await;
+                    service.stash_body(&mut next).await;
                 }
                 next.drop_body();
                 // The retained rows are charged to this window's key

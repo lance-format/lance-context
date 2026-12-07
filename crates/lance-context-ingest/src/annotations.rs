@@ -560,7 +560,7 @@ impl Service {
             && decode_workspace(&contract, limits, contract.max_record_bytes as usize)? <= apply_budget.limit(),
             "annotation apply needs independent reserved workspace so waiting uploads cannot block it");
         if let Some(spec) = spec.filter(|_| !mixed) {
-            let (frames, lookup) = single_body::budget_parts(apply_budget.limit())?;
+            let (frames, lookup) = single_body::budget_parts(apply_budget.batch_limit())?;
             ensure!(decode_workspace(&contract, limits, contract.max_record_bytes as usize)? <= frames,
                 "single body record exceeds frame workspace after reserving historical lookup capacity");
             ensure!(
@@ -1434,7 +1434,7 @@ impl Driver {
                         && meta.kind == RecordKind::Data,
                     "foreign annotation source"
                 );
-                let Some(pending) = prefetch::fetch(service, index, meta).await? else {
+                let Some(mut pending) = prefetch::fetch(service, index, meta).await? else {
                     Self::record_pressure(
                         service,
                         &mut self.pressure_episode,
@@ -1445,7 +1445,7 @@ impl Driver {
                 if owner_batch {
                     // Keep the decoded body locally so publication never
                     // refetches it from the WAL.
-                    service.stash_body(&pending).await;
+                    service.stash_body(&mut pending).await;
                 }
                 self.pending = Some(pending);
                 if owner_batch {

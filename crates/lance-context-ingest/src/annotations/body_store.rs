@@ -119,17 +119,20 @@ impl BodyStore {
         index: u64,
         meta: BatchMeta,
         batches: Vec<RecordBatch>,
+        transferred: Option<MergeReservation>,
+        _source: lance_context_core::merge_budget::MergeReservationHold,
     ) -> Result<u64> {
         if self.contains(index, &meta) {
             return Ok(0);
         }
         let size: usize = batches.iter().map(|b| b.get_array_memory_size()).sum();
         let limit = self.budget.limit();
-        // External admission uses actual shared capacity and can spill cached
-        // bodies on pressure. Standalone owners retain their existing headroom.
-        let fits = self.budget.uses_external_pool()
-            || self.budget.reserved().saturating_add(size) <= limit / 2;
-        let reservation = if fits {
+        // Shared admission moves the decoded backing's existing charge here.
+        // Never acquire another charge for the same Arrow allocation. Without
+        // a transferable charge, keep the source hold through the PVC write.
+        let reservation = if self.budget.uses_external_pool() {
+            transferred
+        } else if self.budget.reserved().saturating_add(size) <= limit / 2 {
             self.budget.try_reserve(size)
         } else {
             None
@@ -333,19 +336,24 @@ impl Service {
 
     /// Collect stage: keep the decoded body of an owner batch record before
     /// its keys-only `drop_body`. Failure only costs a later WAL fetch.
-    pub(super) async fn stash_body(&self, pending: &Pending) {
+    pub(super) async fn stash_body(&self, pending: &mut Pending) {
         let Some(store) = self.body_store() else {
             return;
         };
-        let mixed::Decoded::Creates { bodies, .. } = &pending.decoded else {
+        let mixed::Decoded::Creates { bodies, .. } = &mut pending.decoded else {
             return;
         };
         if pending.keys_only || bodies.is_empty() || store.contains(pending.index, &pending.meta) {
             return;
         }
-        let (index, meta, batches) = (pending.index, pending.meta.clone(), bodies.clone());
-        let put =
-            tokio::task::spawn_blocking(move || store.put_blocking(index, meta, batches)).await;
+        let size = bodies.iter().map(RecordBatch::get_array_memory_size).sum();
+        let transferred = pending._reservation.split_off(size);
+        let source = pending._reservation.retain();
+        let (index, meta, batches) = (pending.index, pending.meta.clone(), std::mem::take(bodies));
+        let put = tokio::task::spawn_blocking(move || {
+            store.put_blocking(index, meta, batches, transferred, source)
+        })
+        .await;
         match put {
             Ok(Ok(spilled)) if spilled > 0 => {
                 let mut metrics = self.shared.batch_metrics.lock().unwrap();
