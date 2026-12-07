@@ -734,12 +734,17 @@ impl AppliedKeyCache {
             let missing: Vec<usize> = (0..keys.len()).filter(|&i| !found[i]).collect();
             if !missing.is_empty() {
                 let disk_started = std::time::Instant::now();
+                // Small miss sets also need independent synchronous disk reads.
+                // Use up to four chunks, with a 64-key minimum chunk target; keep
+                // the existing chunk ceiling and fanout for larger lookups.
+                // Only already-supplied keys participate, without a batch wait.
+                let chunk_keys = missing.len().div_ceil(4).clamp(64, DISK_PROBE_CHUNK);
                 // Probe RocksDB in parallel chunks: one multi_get per chunk
                 // on scoped threads, so a large miss set uses several cores
                 // and PVC queue depth instead of one serial batch.
                 let hits: Vec<Result<Vec<usize>>> = std::thread::scope(|scope| {
                     missing
-                        .chunks(DISK_PROBE_CHUNK)
+                        .chunks(chunk_keys)
                         .map(|chunk| {
                             scope.spawn(move || -> Result<Vec<usize>> {
                                 let lookups = db.multi_get(chunk.iter().map(|&i| keys[i].to_be_bytes()));
