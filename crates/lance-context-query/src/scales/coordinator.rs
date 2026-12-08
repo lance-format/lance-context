@@ -101,6 +101,8 @@ use crate::history::{EventKind, Recorder, TaskProfile};
 use crate::source::LanceScanExec;
 
 mod attempts;
+mod manifests;
+mod recovery_errors;
 mod task_outputs;
 mod task_plan;
 mod task_report;
@@ -110,6 +112,8 @@ mod task_set;
 mod task_queue_tests;
 
 use attempts::AttemptCounters;
+use manifests::ManifestIndex;
+use recovery_errors::RecoveryErrors;
 use task_outputs::{TaskOutput, TaskOutputs};
 use task_set::TaskSet;
 
@@ -551,7 +555,7 @@ fn aggregate_is_determinate(function: &AggregateFunctionExpr) -> bool {
 /// stage it reads.
 fn with_readers(
     plan: &Arc<dyn ExecutionPlan>,
-    manifests: &HashMap<usize, ManifestInput>,
+    manifests: &ManifestIndex,
     storage_uri: &str,
     runtime: &Arc<ScalesRuntime>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -561,7 +565,7 @@ fn with_readers(
                 return Ok(Transformed::no(node));
             };
             let stage = boundary.input_stage().num();
-            let Some(manifest) = manifests.get(&stage) else {
+            let Some(manifest) = manifests.get(stage) else {
                 return internal_err!("stage {stage} has not been committed");
             };
             let reader = MaterializedReadExec::with_input(
@@ -690,7 +694,7 @@ struct Coordinator {
     slots: Semaphore,
     next_worker: AtomicUsize,
     /// The current generation of every committed stage.
-    manifests: Mutex<HashMap<usize, ManifestInput>>,
+    manifests: Mutex<ManifestIndex>,
     /// The next attempt number of every task, so that no two attempts of a
     /// task (retried, duplicated or recomputed) share objects.
     next_attempts: Mutex<AttemptCounters>,
@@ -706,20 +710,36 @@ impl Coordinator {
             .ok_or_else(|| QueryError::new(ErrorCode::Internal, format!("stage {num} is unknown")))
     }
 
-    fn manifests(&self) -> HashMap<usize, ManifestInput> {
+    fn manifest(&self, num: usize) -> Result<ManifestInput, QueryError> {
         self.manifests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .get(num)
+            .cloned()
+            .ok_or_else(|| {
+                QueryError::new(
+                    ErrorCode::Internal,
+                    format!("stage {num} has not been committed"),
+                )
+            })
     }
 
-    fn manifest(&self, num: usize) -> Result<ManifestInput, QueryError> {
-        self.manifests().remove(&num).ok_or_else(|| {
-            QueryError::new(
-                ErrorCode::Internal,
-                format!("stage {num} has not been committed"),
-            )
-        })
+    fn read_plan(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
+        let manifests = self
+            .manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The synchronous rewrite selects one consistent set of generations.
+        // Readers retain only their selected manifests after this guard drops.
+        Ok(with_readers(
+            plan,
+            &manifests,
+            &self.config.storage_uri,
+            &self.runtime,
+        )?)
     }
 
     fn attempt_id(&self, stage: usize, task: usize) -> Result<AttemptId, QueryError> {
@@ -815,19 +835,14 @@ impl Coordinator {
         self.manifests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(manifest.stage, manifest);
+            .insert(manifest)?;
         Ok(())
     }
 
     /// The plan the tasks of `stage` run: its network boundaries read the
     /// current generations of the stages below.
     fn stage_plan(&self, stage: &StagePlan) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
-        let plan = with_readers(
-            &stage.plan,
-            &self.manifests(),
-            &self.config.storage_uri,
-            &self.runtime,
-        )?;
+        let plan = self.read_plan(&stage.plan)?;
         Ok(match stage.kind {
             ExchangeKind::Broadcast => without_broadcast_head(plan),
             ExchangeKind::Shuffle | ExchangeKind::Coalesce => plan,
@@ -855,7 +870,7 @@ impl Coordinator {
         let mut repairs = 0;
         loop {
             let plan = self.stage_plan(stage)?;
-            let mut lost = Vec::new();
+            let mut lost = RecoveryErrors::new(pending.len(), &metadata);
             let mut failed = TaskSet::empty(stage.tasks, context.memory_pool())?;
             {
                 // Build only a bounded window of task futures per stage.
@@ -880,17 +895,17 @@ impl Coordinator {
                         }
                         TaskOutcome::InputsLost(error) => {
                             failed.insert(task)?;
-                            lost.push(error);
+                            lost.push(error)?;
                         }
                     }
                 }
             }
-            if lost.is_empty() {
+            if lost.as_slice().is_empty() {
                 return Ok((done, ran));
             }
             repairs += 1;
             if repairs > self.config.task_attempts {
-                let error = lost.swap_remove(0);
+                let error = &lost.as_slice()[0];
                 return Err(QueryError::new(
                     error.code,
                     format!(
@@ -901,7 +916,14 @@ impl Coordinator {
             }
             self.progress.retried_tasks(failed.len());
             let changed = self
-                .repair(&stage.inputs, stage.tasks, &lost, nested, context, storage)
+                .repair(
+                    &stage.inputs,
+                    stage.tasks,
+                    lost.as_slice(),
+                    nested,
+                    context,
+                    storage,
+                )
                 .await?;
             let mut discarded = 0;
             for task in changed.iter() {
@@ -1579,6 +1601,8 @@ impl ExecutionPlan for ScalesExec {
         }
         let mut stages = BTreeMap::new();
         let head_inputs = collect_stages(&self.head, &mut stages)?;
+        let manifests = ManifestIndex::new(stages.keys().copied(), context.memory_pool())
+            .map_err(QueryError::into_datafusion)?;
         let ready = self.placement.ready_workers().len().max(1);
         let slots = match self.config.max_running_tasks {
             0 => ready,
@@ -1613,7 +1637,7 @@ impl ExecutionPlan for ScalesExec {
             stages,
             slots: Semaphore::new(slots),
             next_worker: AtomicUsize::new(0),
-            manifests: Mutex::new(HashMap::new()),
+            manifests: Mutex::new(manifests),
             next_attempts: Mutex::new(next_attempts),
             repairing: tokio::sync::Mutex::new(()),
             output_budget,
@@ -1656,12 +1680,9 @@ impl ExecutionPlan for ScalesExec {
             // after a failure another attempt may avoid.
             let mut restarts = 0;
             loop {
-                let running = with_readers(
-                    &head,
-                    &coordinator.manifests(),
-                    &coordinator.config.storage_uri,
-                    &coordinator.runtime,
-                )?;
+                let running = coordinator
+                    .read_plan(&head)
+                    .map_err(QueryError::into_datafusion)?;
                 let mut batches = running.execute(0, Arc::clone(&context))?;
                 let error = match batches.next().await {
                     Some(Err(error)) => error,
@@ -1760,7 +1781,8 @@ mod tests {
             .unwrap();
         let charged = pool.reserved();
         assert!(charged > 0);
-        let manifests = HashMap::from([(stage, selected)]);
+        let mut manifests = ManifestIndex::new(std::iter::once(stage), &pool).unwrap();
+        manifests.insert(selected).unwrap();
         let reader = with_readers(&boundary, &manifests, uri, &runtime).unwrap();
         assert_eq!(
             reader
