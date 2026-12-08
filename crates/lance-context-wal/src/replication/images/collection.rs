@@ -27,6 +27,7 @@ pub struct ImageCollection {
     permit: Permit,
     entries: ReadDir,
     protected: BTreeSet<(u64, Uuid)>,
+    protected_segments: BTreeSet<(u64, Uuid)>,
     finished: bool,
 }
 
@@ -60,7 +61,10 @@ impl ImageCollection {
             if !self.permit.0.groups.contains(&key.0) {
                 continue;
             }
-            if self.protected.contains(&key) {
+            if self.protected.contains(&key)
+                || (entry.path().extension() == Some(OsStr::new("pack"))
+                    && self.protected_segments.contains(&key))
+            {
                 progress.retained_files += 1;
                 continue;
             }
@@ -100,7 +104,8 @@ fn image_key(name: &OsStr) -> Option<(u64, Uuid)> {
     let name = name.to_str()?.strip_prefix("context-application-")?;
     let stem = name
         .strip_suffix(".state")
-        .or_else(|| name.strip_suffix(".pack"))?;
+        .or_else(|| name.strip_suffix(".pack"))
+        .or_else(|| name.strip_suffix(".segments"))?;
     let (group, id) = stem.split_once('-')?;
     let number: u64 = group.parse().ok()?;
     let uuid = Uuid::parse_str(id).ok()?;
@@ -126,25 +131,36 @@ impl Node {
             Arc::ptr_eq(&permit.0, &self.images),
             "foreign node image worker"
         );
-        let protected = {
+        let (protected, protected_segments) = {
             let mut registry = self
                 .images
                 .registry
                 .lock()
                 .map_err(|_| anyhow::anyhow!("image registry poisoned"))?;
             registry.live.retain(|_, image| image.strong_count() > 0);
-            registry
+            let mut segments: BTreeSet<_> = registry
+                .installed_segments
+                .values()
+                .flatten()
+                .copied()
+                .collect();
+            for image in registry.live.values().filter_map(Weak::upgrade) {
+                segments.extend(image.protected_files());
+            }
+            let protected = registry
                 .live
                 .keys()
                 .chain(registry.installed.values())
                 .copied()
-                .collect()
+                .collect();
+            (protected, segments)
         };
         let entries = fs::read_dir(&self.images.directory)?;
         Ok(ImageCollection {
             permit,
             entries,
             protected,
+            protected_segments,
             finished: false,
         })
     }

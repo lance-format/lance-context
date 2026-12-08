@@ -33,6 +33,7 @@ struct Registry {
     // A split group owner may be dropped while its siblings keep running.
     // Its durable recovery image remains required even without a live Arc.
     installed: BTreeMap<u64, (u64, Uuid)>,
+    installed_segments: BTreeMap<u64, BTreeSet<(u64, Uuid)>>,
 }
 impl Owner {
     pub(super) fn configure_disk(
@@ -87,6 +88,9 @@ impl Owner {
             .map_err(|_| anyhow::anyhow!("image registry poisoned"))?;
         let key = image.identity();
         registry.installed.insert(key.0, key);
+        registry
+            .installed_segments
+            .insert(key.0, image.protected_files());
         Ok(())
     }
     fn acquire(self: &Arc<Self>) -> Result<Permit> {
@@ -164,15 +168,22 @@ impl CheckpointTask {
             .store
             .disk_budget()
             .map(|budget| {
-                budget.reserve_files(&checkpoint::build_sizes(&layout, &limits, &cut, &state)?)
+                budget.reserve_files(&checkpoint::incremental_sizes(
+                    &layout,
+                    &limits,
+                    &cut,
+                    &state,
+                    previous.as_deref(),
+                )?)
             })
             .transpose()?;
-        let loaded = checkpoint::build(
+        let loaded = checkpoint::build_incremental(
             &permit.0.directory,
             &layout,
             &limits,
             cut,
             state,
+            previous.as_deref(),
             |index, meta| {
                 read_body(
                     &store,
@@ -223,11 +234,30 @@ pub struct SnapshotReceiver {
     receiver: checkpoint::Receiver,
     // Declared after receiver: buffered file writes must finish before the
     // pending charge turns into counted retained growth, including on Drop.
-    _disk: Option<crate::admission::FileReservation>,
+    _disk: Vec<crate::admission::FileReservation>,
     // Release the image/engine owner only after buffered writers and accounting.
     permit: Permit,
 }
 impl SnapshotReceiver {
+    pub(in crate::replication) fn plan_batch(
+        &mut self,
+        records: &[checkpoint::Record],
+    ) -> Result<Vec<bool>> {
+        let missing = self.receiver.missing(records)?;
+        let bytes: u64 = records
+            .iter()
+            .zip(&missing)
+            .filter(|(_, missing)| **missing)
+            .map(|(record, _)| record.bytes)
+            .sum();
+        if bytes > 0 {
+            if let Some(budget) = self.permit.0.store.disk_budget() {
+                self._disk.push(budget.reserve_files(&[bytes])?);
+            }
+        }
+        self.receiver.accept_batch(records, &missing)?;
+        Ok(missing)
+    }
     pub fn write(&mut self, part: Part, offset: u64, bytes: &[u8]) -> Result<()> {
         self.receiver.write(part, offset, bytes)
     }
@@ -485,18 +515,31 @@ impl Node {
         local_id: Uuid,
         permit: Permit,
     ) -> Result<SnapshotReceiver> {
+        self.receive_snapshot_mode(packet, local_id, permit, false)
+    }
+
+    pub(in crate::replication) fn receive_snapshot_mode(
+        &self,
+        packet: Packet,
+        local_id: Uuid,
+        permit: Permit,
+        incremental: bool,
+    ) -> Result<SnapshotReceiver> {
         ensure!(
             Arc::ptr_eq(&permit.0, &self.images),
             "foreign node image worker"
         );
-        let sizes = self.snapshot_sizes(&packet)?;
+        let mut sizes = self.snapshot_sizes(&packet)?;
+        if incremental {
+            sizes[1] = 0;
+        }
         let disk = self
             .images
             .store
             .disk_budget()
             .map(|budget| budget.reserve_files(&sizes))
             .transpose()?;
-        let receiver = checkpoint::Receiver::new(
+        let mut receiver = checkpoint::Receiver::new(
             &self.images.directory,
             packet.message.get_snapshot(),
             self.layout.clone(),
@@ -504,6 +547,19 @@ impl Node {
             packet.group,
             local_id,
         )?;
+        let mut disk: Vec<_> = disk.into_iter().collect();
+        if incremental {
+            if let Some(budget) = self.images.store.disk_budget() {
+                disk.push(budget.reserve_files(&[receiver.incremental_map_bytes()?])?);
+            }
+            receiver.enable_incremental(
+                self.groups
+                    .get(&packet.group)
+                    .context("unhosted snapshot group")?
+                    .image
+                    .clone(),
+            )?;
+        }
         Ok(SnapshotReceiver {
             permit,
             packet,

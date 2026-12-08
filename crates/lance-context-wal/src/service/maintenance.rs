@@ -182,7 +182,7 @@ pub(crate) async fn run(
                     );
                     p.checkpoint_payload_bytes = p
                         .checkpoint_payload_bytes
-                        .saturating_add(image.bytes(crate::replication::checkpoint::Part::Payload));
+                        .saturating_add(image.written_payload_bytes()?);
                 }
                 handle
                     .install_checkpoint_retaining(built, options.checkpoint_trailing_bytes)?

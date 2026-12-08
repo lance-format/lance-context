@@ -33,6 +33,9 @@ fn magic(limits: &Limits) -> &'static [u8; 8] {
 }
 pub const CHUNK_BYTES: usize = 1024 * 1024;
 
+mod segments;
+pub(super) use segments::{incremental_sizes, Record, RECORD_BATCH};
+
 fn codec() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
@@ -212,6 +215,7 @@ pub struct Image {
     #[cfg(not(unix))]
     paths: [PathBuf; 2],
     locations: BTreeMap<u64, Location>,
+    segments: Option<segments::Segments>,
 }
 impl std::fmt::Debug for Image {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -259,6 +263,11 @@ impl Image {
     }
 
     fn read_at(&self, part: Part, offset: u64, bytes: usize) -> Result<Bytes> {
+        if part == Part::Payload {
+            if let Some(segments) = &self.segments {
+                return segments.read(offset, bytes);
+            }
+        }
         let slot = part.slot();
         ensure!(
             self.files[slot].metadata()?.len() == self.bytes(part),
@@ -592,6 +601,18 @@ pub(super) fn build(
     limits: &Limits,
     cut: Cut,
     state: State,
+    read: impl FnMut(u64, &BatchMeta) -> Result<Bytes>,
+) -> Result<Loaded> {
+    build_incremental(directory, layout, limits, cut, state, None, read)
+}
+
+pub(super) fn build_incremental(
+    directory: &Path,
+    layout: &Layout,
+    limits: &Limits,
+    cut: Cut,
+    state: State,
+    previous: Option<&Image>,
     mut read: impl FnMut(u64, &BatchMeta) -> Result<Bytes>,
 ) -> Result<Loaded> {
     let Cut {
@@ -624,23 +645,41 @@ pub(super) fn build(
     write_metadata(&mut metadata, &descriptor, &state, limits)?;
     (descriptor.metadata_bytes, descriptor.metadata_digest) = metadata.finish()?;
     let mut pack = Writer::new(&paths[1], payload_bytes)?;
+    let mut map = segments::MapWriter::new(directory, &descriptor)?;
+    let mut digest = DigestContext::new(&SHA256);
     for (index, meta) in &state.accepted {
         let body = read(*index, meta)?;
         meta.check_body_length(body.len(), limits.max_record_bytes as usize)?;
-        pack.write_all(&body)?;
+        // The logical digest remains the legacy wire checksum. Reused immutable
+        // bytes are read/verified, but never rewritten into the new pack.
+        digest.update(&body);
+        let reference =
+            previous.and_then(|image| image.reusable(*index, meta.body_bytes, meta.digest));
+        let (segment, offset) = if let Some(reference) = reference {
+            reference
+        } else {
+            let offset = pack.bytes;
+            pack.write_all(&body)?;
+            (descriptor.id, offset)
+        };
+        map.push(*index, segment, offset)?;
     }
-    let (bytes, digest) = pack.finish()?;
-    ensure!(bytes == payload_bytes, "image pack length mismatch");
-    descriptor.payload_digest = digest;
+    pack.sync()?;
+    map.finish()?;
+    descriptor
+        .payload_digest
+        .copy_from_slice(digest.finish().as_ref());
     descriptor.validate(layout, limits, group)?;
     File::open(directory)?.sync_all()?;
     let files = [File::open(&paths[0])?, File::open(&paths[1])?];
+    let segments = segments::Segments::open(directory, &descriptor, &locations)?;
     Ok(Loaded {
         image: Arc::new(Image {
             descriptor,
             files,
             owner: std::sync::OnceLock::new(),
             locations,
+            segments,
             #[cfg(not(unix))]
             paths,
         }),
@@ -775,6 +814,25 @@ pub(super) fn load(
         payload_bytes == descriptor.payload_bytes,
         "image record lengths disagree with pack"
     );
+    if let Some(segments) = segments::Segments::open(directory, &descriptor, &locations)? {
+        segments.verify(
+            &locations,
+            descriptor.payload_bytes,
+            descriptor.payload_digest,
+        )?;
+        return Ok(Loaded {
+            image: Arc::new(Image {
+                descriptor,
+                files: [metadata_file, File::open(&paths[1])?],
+                owner: std::sync::OnceLock::new(),
+                locations,
+                segments: Some(segments),
+                #[cfg(not(unix))]
+                paths,
+            }),
+            state,
+        });
+    }
     let mut pack = Reader::new(&paths[1], payload_bytes)?;
     REOPEN_TOTAL_BYTES.fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
     let mut scratch = [0; 64 * 1024];
@@ -800,6 +858,7 @@ pub(super) fn load(
             files: [metadata_file, pack_file],
             owner: std::sync::OnceLock::new(),
             locations,
+            segments: None,
             #[cfg(not(unix))]
             paths,
         }),
@@ -815,6 +874,7 @@ pub(super) struct Receiver {
     layout: Arc<Layout>,
     limits: Limits,
     writers: [Writer; 2],
+    incremental: Option<segments::Incremental>,
 }
 impl Receiver {
     pub fn new(
@@ -842,6 +902,7 @@ impl Receiver {
             layout,
             limits,
             writers,
+            incremental: None,
         })
     }
 
@@ -852,15 +913,33 @@ impl Receiver {
         );
         let writer = &mut self.writers[part.slot()];
         ensure!(offset == writer.bytes, "noncontiguous received image chunk");
+        if part == Part::Payload {
+            if let Some(progress) = &mut self.incremental {
+                ensure!(
+                    bytes.len() as u64 <= progress.pending,
+                    "incremental batch payload overflow"
+                );
+                progress.pending -= bytes.len() as u64;
+            }
+        }
         writer.write_all(bytes)?;
         Ok(())
     }
 
     pub fn finish(self) -> Result<Loaded> {
-        let expected = [
-            self.descriptor.metadata_bytes,
-            self.descriptor.payload_bytes,
-        ];
+        let payload = if let Some(progress) = self.incremental {
+            ensure!(
+                progress.pending == 0
+                    && progress.logical_bytes == self.descriptor.payload_bytes
+                    && progress.records == self.descriptor.records,
+                "incomplete incremental image"
+            );
+            progress.map.finish()?;
+            self.writers[1].bytes
+        } else {
+            self.descriptor.payload_bytes
+        };
+        let expected = [self.descriptor.metadata_bytes, payload];
         for (writer, expected) in self.writers.into_iter().zip(expected) {
             ensure!(
                 writer.sync()?.bytes == expected,

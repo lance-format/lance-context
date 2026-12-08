@@ -8,6 +8,7 @@ use crate::replication::checkpoint::{Image, Part, CHUNK_BYTES};
 use std::{future::Future, thread};
 use tokio::sync::oneshot;
 
+mod incremental;
 mod observation;
 pub use observation::TransferObservation;
 
@@ -369,7 +370,7 @@ async fn send_loop(
                     && fingerprint(stream.get_ref().1.peer_certificates())? == peer.certificate,
                 "foreign snapshot peer or protocol"
             );
-            send_image(&mut stream, &queued.outgoing, &files, &options).await
+            send_image(&mut stream, &queued.outgoing, &files, &options, &statistics).await
         })
         .await;
         statistics.finished(&queued.outgoing, result.is_ok());
@@ -448,14 +449,24 @@ fn encode(packet: &Packet) -> Result<Vec<u8>> {
     header.extend_from_slice(&packet.layout);
     header.extend_from_slice(&packet.policy);
     header.extend_from_slice(&packet.group.to_be_bytes());
-    header.extend_from_slice(&packet.message.write_to_bytes()?);
+    let mut message = packet.message.clone();
+    // Existing receivers allow opaque MsgSnapshot context and answer admission 1.
+    // A new receiver recognizes this exact capability and answers admission 2.
+    if message.context.is_empty() {
+        message.context = incremental::CAPABILITY.to_vec().into();
+    }
+    header.extend_from_slice(&message.write_to_bytes()?);
+    ensure!(
+        header.len() <= MAX_HEADER,
+        "snapshot capability exceeds header bound"
+    );
     Ok(header)
 }
 async fn read_header<R: AsyncRead + Unpin>(
     reader: &mut R,
     handle: &Handle,
     peer: u64,
-) -> Result<Packet> {
+) -> Result<(Packet, bool)> {
     let size = reader.read_u32().await? as usize;
     ensure!(
         (FIXED..=MAX_HEADER).contains(&size),
@@ -475,7 +486,7 @@ async fn read_header<R: AsyncRead + Unpin>(
         handle.voters.get(&group).is_some_and(|v| v.contains(&peer)),
         "foreign snapshot voter"
     );
-    let message = raft_proto::eraftpb::Message::parse_from_bytes(&header[FIXED..])?;
+    let mut message = raft_proto::eraftpb::Message::parse_from_bytes(&header[FIXED..])?;
     ensure!(
         message.from == peer
             && message.to == handle.id
@@ -486,13 +497,20 @@ async fn read_header<R: AsyncRead + Unpin>(
             && message.compute_size() <= 4096,
         "invalid authenticated snapshot route"
     );
-    Ok(Packet {
-        cluster: handle.cluster,
-        layout: handle.layout,
-        policy: handle.policy,
-        group,
-        message,
-    })
+    let incremental = message.context.as_ref() == incremental::CAPABILITY;
+    if incremental {
+        message.context.clear();
+    }
+    Ok((
+        Packet {
+            cluster: handle.cluster,
+            layout: handle.layout,
+            policy: handle.policy,
+            group,
+            message,
+        },
+        incremental,
+    ))
 }
 
 async fn send_image<S: AsyncRead + AsyncWrite + Unpin>(
@@ -500,6 +518,7 @@ async fn send_image<S: AsyncRead + AsyncWrite + Unpin>(
     outgoing: &Outbound,
     files: &Files,
     options: &Options,
+    statistics: &Statistics,
 ) -> Result<()> {
     let image = outgoing
         .snapshot_image()
@@ -519,17 +538,26 @@ async fn send_image<S: AsyncRead + AsyncWrite + Unpin>(
     stream.write_u32(header.len() as u32).await?;
     stream.write_all(&header).await?;
     stream.flush().await?;
+    let mode = stream.read_u8().await?;
     ensure!(
-        stream.read_u8().await? == 1,
+        mode == 1 || (mode == 2 && outgoing.packet().message.context.is_empty()),
         "snapshot receive admission denied"
     );
+    statistics.incremental(outgoing, mode == 2);
     for part in [Part::Metadata, Part::Payload] {
+        if part == Part::Payload && mode == 2 {
+            incremental::send(stream, &image, files, statistics, outgoing).await?;
+            continue;
+        }
         let mut offset = 0;
         while offset < image.bytes(part) {
             let size = (image.bytes(part) - offset).min(CHUNK_BYTES as u64) as usize;
             let input: Arc<Image> = image.clone();
             let chunk = files.run(move || input.chunk(part, offset, size)).await?;
             stream.write_all(&chunk).await?;
+            if part == Part::Payload {
+                statistics.transferred(outgoing, chunk.len() as u64, 0);
+            }
             offset += chunk.len() as u64;
         }
     }
@@ -548,7 +576,7 @@ async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
     options: &Options,
     admission: Option<Arc<dyn Admission>>,
 ) -> Result<()> {
-    let packet = read_header(stream, handle, peer).await?;
+    let (packet, incremental) = read_header(stream, handle, peer).await?;
     let sizes = handle.snapshot_sizes(packet.clone())?.await?;
     let incoming = Incoming {
         group: packet.group,
@@ -575,12 +603,16 @@ async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
         .await?;
     let mut receiver = handle
         .local(packet.group, move |node| {
-            node.receive_snapshot_admitted(packet, uuid::Uuid::new_v4(), permit)
+            node.receive_snapshot_mode(packet, uuid::Uuid::new_v4(), permit, incremental)
         })?
         .await?;
-    stream.write_u8(1).await?;
+    stream.write_u8(if incremental { 2 } else { 1 }).await?;
     stream.flush().await?;
     for (part, length) in [Part::Metadata, Part::Payload].into_iter().zip(sizes) {
+        if part == Part::Payload && incremental {
+            receiver = incremental::receive(stream, receiver, files, &reservation).await?;
+            continue;
+        }
         let mut offset = 0;
         while offset < length {
             let size = (length - offset).min(CHUNK_BYTES as u64) as usize;

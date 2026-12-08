@@ -14,6 +14,11 @@ pub struct TransferObservation {
     pub attempt: u64,
     pub metadata_bytes: u64,
     pub payload_bytes: u64,
+    pub incremental: bool,
+    /// Payload bytes written to the stream; excludes metadata and manifests.
+    pub payload_transferred_bytes: u64,
+    /// Bytes selected from the receiver baseline, verified before durable ACK.
+    pub payload_reused_bytes: u64,
     pub started_ago_ms: u64,
     /// Running elapsed time, or the fixed duration of a completed transfer.
     pub elapsed_ms: u64,
@@ -33,6 +38,26 @@ fn millis(duration: Duration) -> u64 {
 }
 
 impl Statistics {
+    pub(super) fn incremental(&self, outgoing: &Outbound, enabled: bool) {
+        if let Some(slot) = self.outgoing.get(&outgoing.packet().message.to) {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(transfer) = guard.as_mut() {
+                    transfer.observation.incremental = enabled;
+                }
+            }
+        }
+    }
+    pub(super) fn transferred(&self, outgoing: &Outbound, sent: u64, reused: u64) {
+        if let Some(slot) = self.outgoing.get(&outgoing.packet().message.to) {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(transfer) = guard.as_mut() {
+                    transfer.observation.payload_transferred_bytes += sent;
+                    transfer.observation.payload_reused_bytes += reused;
+                }
+            }
+        }
+    }
+
     pub fn outbound_observations(&self) -> Vec<TransferObservation> {
         self.outgoing
             .values()
@@ -76,6 +101,9 @@ impl Statistics {
                 attempt,
                 metadata_bytes: image.bytes(Part::Metadata),
                 payload_bytes: image.bytes(Part::Payload),
+                incremental: false,
+                payload_transferred_bytes: 0,
+                payload_reused_bytes: 0,
                 started_ago_ms: 0,
                 elapsed_ms: 0,
                 delivered: None,
