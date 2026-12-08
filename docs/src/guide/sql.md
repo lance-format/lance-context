@@ -568,6 +568,14 @@ and fetch slot; encoded bytes retain their memory charge through parsing.
 Decoded metadata, parser working memory and provider allocations remain separate
 from this read-buffer accounting. The low-level storage read API is unchanged.
 
+Recovery admits its object-presence lookup buffer before allocation or listing.
+The buffer borrows paths from the selected committed manifest, removes duplicate
+physical keys in place, and ignores abandoned objects without growing. Its full
+allocated capacity remains charged until recovery finishes comparing it with the
+manifest. Listing errors and cancellation release the charge. The admission is
+based on the manifest's logical object entries; retained manifest metadata and
+provider listing buffers remain separate from this lookup-buffer accounting.
+
 Waiting staged tasks share their stage plan. Each attempt obtains a running slot
 before specializing and encoding that plan, so queued tasks do not retain their
 own encoded plans. The fixed encoding buffer is admitted to the query's operator

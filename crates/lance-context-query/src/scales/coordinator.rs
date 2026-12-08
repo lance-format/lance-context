@@ -931,7 +931,7 @@ impl Coordinator {
             for &input in inputs {
                 let manifest = self.manifest(input)?;
                 let present = storage
-                    .committed_stage_objects(&self.query, input, &manifest)
+                    .committed_stage_objects(&self.query, input, &manifest, context.memory_pool())
                     .await?;
                 for task in &manifest.tasks {
                     let damaged = task.partitions.iter().any(|object| {

@@ -29,7 +29,7 @@
 //! than a complete partition, must fit the caller's memory budget. The legacy
 //! per-partition writer uses [`WRITE_CHUNK_BYTES`] as its flush threshold.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -58,6 +58,7 @@ use crate::error::{wire_error, ErrorCode, QueryError};
 
 use super::indexed::{PartitionIndex, ShuffleConfig};
 
+mod inventory;
 mod manifest;
 mod manifest_read;
 
@@ -548,35 +549,6 @@ impl ScalesStorage {
                     format!("cannot list intermediate objects under {prefix}: {error}"),
                 )
             })
-    }
-
-    /// Inventory only physical objects named by this committed generation.
-    /// Abandoned attempts do not add retained keys to recovery's inventory.
-    pub(super) async fn committed_stage_objects<'a>(
-        &self,
-        query: &str,
-        stage: usize,
-        manifest: &'a StageManifest,
-    ) -> Result<HashMap<&'a str, u64>, QueryError> {
-        let required: HashSet<&str> = manifest
-            .objects()
-            .flat_map(PartitionObject::stored_objects)
-            .map(|(path, _)| path)
-            .collect();
-        let prefix = self.stage_prefix(query, stage);
-        let mut objects = self.store.list(Some(prefix.clone()));
-        let mut present = HashMap::new();
-        while let Some(meta) = objects.try_next().await.map_err(|error| {
-            QueryError::new(
-                ErrorCode::IntermediateUnavailable,
-                format!("cannot list intermediate objects under {prefix}: {error}"),
-            )
-        })? {
-            if let Some(&path) = required.get(meta.location.as_ref()) {
-                present.insert(path, meta.size);
-            }
-        }
-        Ok(present)
     }
 
     /// Delete one object (to inject the loss of a committed output).

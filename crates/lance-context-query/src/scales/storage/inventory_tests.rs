@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use datafusion::execution::memory_pool::GreedyMemoryPool;
 use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::{
@@ -11,6 +12,14 @@ use object_store::{
 };
 
 use super::*;
+
+// The fixture has 64 logical partitions sharing two physical objects. The
+// fixed allocation is admitted before it can deduplicate these references.
+const INVENTORY_BYTES: usize = 128 * std::mem::size_of::<(&str, Option<u64>)>();
+
+fn pool(limit: usize) -> Arc<dyn MemoryPool> {
+    Arc::new(GreedyMemoryPool::new(limit))
+}
 
 #[derive(Debug, Default)]
 struct Observations {
@@ -225,8 +234,9 @@ async fn inventory_discards_abandoned_objects_and_deduplicates_shared_files() {
         Tail::End,
     )
     .await;
+    let pool = pool(INVENTORY_BYTES);
     let present = storage
-        .committed_stage_objects(&manifest.query, manifest.stage, &manifest)
+        .committed_stage_objects(&manifest.query, manifest.stage, &manifest, &pool)
         .await
         .unwrap();
     assert_eq!(present.len(), 2);
@@ -239,6 +249,9 @@ async fn inventory_discards_abandoned_objects_and_deduplicates_shared_files() {
         observations.prefix.lock().unwrap().as_ref(),
         Some(&storage.stage_prefix(&manifest.query, manifest.stage))
     );
+    assert_eq!(pool.reserved(), INVENTORY_BYTES);
+    drop(present);
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[tokio::test]
@@ -256,8 +269,9 @@ async fn missing_and_wrong_sized_committed_data_and_indexes_remain_visible() {
             .chain(index.map(|bytes| ("data.index", bytes)))
             .collect();
         let (storage, manifest, observations) = fixture(&available, 7, Tail::End).await;
+        let pool = pool(INVENTORY_BYTES);
         let present = storage
-            .committed_stage_objects(&manifest.query, manifest.stage, &manifest)
+            .committed_stage_objects(&manifest.query, manifest.stage, &manifest, &pool)
             .await
             .unwrap();
         let object = &manifest.tasks[0].partitions[0];
@@ -270,6 +284,8 @@ async fn missing_and_wrong_sized_committed_data_and_indexes_remain_visible() {
         );
         assert_eq!(present.len(), available.len());
         assert_eq!(observations.active.load(Ordering::SeqCst), 0);
+        drop(present);
+        assert_eq!(pool.reserved(), 0);
     }
 }
 
@@ -281,14 +297,16 @@ async fn a_late_listing_error_is_not_a_successful_inventory() {
         if empty {
             manifest.tasks.clear();
         }
+        let pool = pool(INVENTORY_BYTES);
         let error = storage
-            .committed_stage_objects(&manifest.query, manifest.stage, &manifest)
+            .committed_stage_objects(&manifest.query, manifest.stage, &manifest, &pool)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::IntermediateUnavailable);
         assert!(error.message.contains("inventory listing failed"));
         assert_eq!(observations.listed.load(Ordering::SeqCst), 9);
         assert_eq!(observations.active.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.reserved(), 0);
     }
 }
 
@@ -296,14 +314,88 @@ async fn a_late_listing_error_is_not_a_successful_inventory() {
 async fn cancelling_inventory_drops_the_listing_without_background_work() {
     let (storage, manifest, observations) =
         fixture(&[("data.arrow", 6400), ("data.index", 512)], 0, Tail::Wait).await;
+    let pool = pool(INVENTORY_BYTES);
     {
-        let inventory = storage.committed_stage_objects(&manifest.query, manifest.stage, &manifest);
+        let inventory =
+            storage.committed_stage_objects(&manifest.query, manifest.stage, &manifest, &pool);
         tokio::pin!(inventory);
         assert!(futures::poll!(&mut inventory).is_pending());
         assert_eq!(observations.listed.load(Ordering::SeqCst), 2);
         assert_eq!(observations.active.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.reserved(), INVENTORY_BYTES);
     }
     assert_eq!(observations.active.load(Ordering::SeqCst), 0);
+    assert_eq!(pool.reserved(), 0);
     tokio::task::yield_now().await;
     assert_eq!(observations.listed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn inventory_refuses_before_listing_and_empty_manifests_need_no_buffer() {
+    for limit in [0, INVENTORY_BYTES - 1] {
+        let (storage, manifest, observations) =
+            fixture(&[("data.arrow", 6400)], 7, Tail::End).await;
+        let pool = pool(limit);
+        let error = storage
+            .committed_stage_objects(&manifest.query, manifest.stage, &manifest, &pool)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourcesExhausted);
+        assert!(observations.prefix.lock().unwrap().is_none());
+        assert_eq!(observations.listed.load(Ordering::SeqCst), 0);
+        assert_eq!(observations.active.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.reserved(), 0);
+    }
+    let (storage, mut manifest, observations) = fixture(&[], 7, Tail::End).await;
+    manifest.tasks.clear();
+    let pool = pool(0);
+    let present = storage
+        .committed_stage_objects(&manifest.query, manifest.stage, &manifest, &pool)
+        .await
+        .unwrap();
+    assert_eq!(present.len(), 0);
+    assert_eq!(observations.listed.load(Ordering::SeqCst), 7);
+    assert_eq!(observations.active.load(Ordering::SeqCst), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn returned_inventories_share_the_query_budget_until_the_caller_drops_them() {
+    let (storage, manifest, _) =
+        fixture(&[("data.arrow", 6400), ("data.index", 512)], 0, Tail::End).await;
+    let (next_storage, next_manifest, next_observations) =
+        fixture(&[("data.arrow", 6400), ("data.index", 512)], 0, Tail::End).await;
+    let pool = pool(INVENTORY_BYTES);
+    let retained = storage
+        .committed_stage_objects(&manifest.query, manifest.stage, &manifest, &pool)
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 2);
+    let error = next_storage
+        .committed_stage_objects(
+            &next_manifest.query,
+            next_manifest.stage,
+            &next_manifest,
+            &pool,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted);
+    assert!(next_observations.prefix.lock().unwrap().is_none());
+    assert_eq!(pool.reserved(), INVENTORY_BYTES);
+    drop(retained);
+    assert_eq!(pool.reserved(), 0);
+    let retried = next_storage
+        .committed_stage_objects(
+            &next_manifest.query,
+            next_manifest.stage,
+            &next_manifest,
+            &pool,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.len(), 2);
+    assert_eq!(next_observations.active.load(Ordering::SeqCst), 0);
+    drop(retried);
+    assert_eq!(pool.reserved(), 0);
 }
