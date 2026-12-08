@@ -235,6 +235,7 @@ pub struct SnapshotReceiver {
     // Declared after receiver: buffered file writes must finish before the
     // pending charge turns into counted retained growth, including on Drop.
     _disk: Vec<crate::admission::FileReservation>,
+    payload_reservation: Option<crate::admission::FileReservation>,
     // Release the image/engine owner only after buffered writers and accounting.
     permit: Permit,
 }
@@ -252,11 +253,26 @@ impl SnapshotReceiver {
             .sum();
         if bytes > 0 {
             if let Some(budget) = self.permit.0.store.disk_budget() {
-                self._disk.push(budget.reserve_files(&[bytes])?);
+                ensure!(
+                    self.payload_reservation.is_none(),
+                    "previous snapshot batch still charged"
+                );
+                self.payload_reservation = Some(budget.reserve_files(&[bytes])?);
             }
         }
         self.receiver.accept_batch(records, &missing)?;
         Ok(missing)
+    }
+    pub(in crate::replication) fn finish_batch(&mut self) -> Result<()> {
+        // Flush buffered writes before converting the batch's pending charge to
+        // retained growth. Refresh may already have counted these physical bytes;
+        // do not carry every completed batch's reservation into the next admission.
+        self.receiver.finish_batch()?;
+        drop(self.payload_reservation.take());
+        if let Some(budget) = self.permit.0.store.disk_budget() {
+            budget.refresh()?;
+        }
+        Ok(())
     }
     pub fn write(&mut self, part: Part, offset: u64, bytes: &[u8]) -> Result<()> {
         self.receiver.write(part, offset, bytes)
@@ -565,6 +581,7 @@ impl Node {
             packet,
             receiver,
             _disk: disk,
+            payload_reservation: None,
         })
     }
 

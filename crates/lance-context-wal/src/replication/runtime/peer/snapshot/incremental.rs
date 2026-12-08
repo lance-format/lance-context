@@ -22,11 +22,13 @@ pub(super) async fn send<S: AsyncRead + AsyncWrite + Unpin>(
         if records.is_empty() {
             break;
         }
+        let mut manifest = Vec::with_capacity(records.len() * 48);
         for record in &records {
-            stream.write_u64(record.index).await?;
-            stream.write_u64(record.bytes).await?;
-            stream.write_all(&record.digest).await?;
+            manifest.extend_from_slice(&record.index.to_be_bytes());
+            manifest.extend_from_slice(&record.bytes.to_be_bytes());
+            manifest.extend_from_slice(&record.digest);
         }
+        stream.write_all(&manifest).await?;
         stream.flush().await?;
         let mut missing = vec![0; records.len()];
         stream.read_exact(&mut missing).await?;
@@ -118,6 +120,14 @@ pub(super) async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
             physical_offset += size as u64;
             remaining -= size as u64;
         }
+        let keep = reservation.clone();
+        receiver = files
+            .run(move || {
+                let _keep = keep;
+                receiver.finish_batch()?;
+                Ok(receiver)
+            })
+            .await?;
     }
     Ok(receiver)
 }

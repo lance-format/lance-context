@@ -311,6 +311,16 @@ pub(super) struct Incremental {
 }
 
 impl Receiver {
+    pub(in crate::replication) fn finish_batch(&mut self) -> Result<()> {
+        ensure!(
+            self.incremental
+                .as_ref()
+                .is_some_and(|progress| progress.pending == 0),
+            "incomplete incremental batch"
+        );
+        self.writers[1].flush()?;
+        Ok(())
+    }
     pub(in crate::replication) fn incremental_map_bytes(&self) -> Result<u64> {
         map_bytes(self.descriptor.records)
     }
