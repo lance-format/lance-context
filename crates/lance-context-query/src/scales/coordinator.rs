@@ -102,6 +102,7 @@ use crate::source::LanceScanExec;
 mod attempts;
 mod manifests;
 mod recovery_errors;
+mod recovery_future;
 mod repair_inputs;
 mod stage_graph;
 mod stage_schedule;
@@ -118,6 +119,7 @@ mod task_queue_tests;
 use attempts::AttemptCounters;
 use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
+use recovery_future::AdmittedFuture;
 use repair_inputs::RepairInputs;
 use stage_graph::{StageInputs, StagePlans};
 use task_outputs::{TaskOutput, TaskOutputs};
@@ -937,7 +939,7 @@ impl Coordinator {
                     nested,
                     context,
                     storage,
-                )
+                )?
                 .await?;
             let mut discarded = 0;
             for task in changed.iter() {
@@ -973,8 +975,8 @@ impl Coordinator {
         nested: bool,
         context: &'a Arc<TaskContext>,
         storage: &'a ScalesStorage,
-    ) -> BoxFuture<'a, Result<TaskSet, QueryError>> {
-        async move {
+    ) -> Result<AdmittedFuture<'a, Result<TaskSet, QueryError>>, QueryError> {
+        let future = async move {
             let _repairing = match nested {
                 true => None,
                 false => Some(self.repairing.lock().await),
@@ -1043,8 +1045,8 @@ impl Coordinator {
                 }
             }
             Ok(changed)
-        }
-        .boxed()
+        };
+        recovery_future::admit(future, context.memory_pool())
     }
 
     /// Run `tasks` of the committed stage `stage` again and commit the
@@ -1679,6 +1681,7 @@ impl ExecutionPlan for ScalesExec {
             // what it reads is verified (and recomputed if lost) first.
             coordinator
                 .repair(&head_inputs, 1, &[], false, &context, &storage)
+                .map_err(QueryError::into_datafusion)?
                 .await
                 .map_err(QueryError::into_datafusion)?;
             timer.done();
@@ -1721,6 +1724,7 @@ impl ExecutionPlan for ScalesExec {
                 if missing {
                     coordinator
                         .repair(&head_inputs, 1, &[classified], false, &context, &storage)
+                        .map_err(QueryError::into_datafusion)?
                         .await
                         .map_err(QueryError::into_datafusion)?;
                 } else {
