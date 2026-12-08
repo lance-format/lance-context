@@ -51,7 +51,6 @@
 //! first, is swept after a member has observed it for at least both the
 //! owner's encoded retention and its own retention, using a monotonic clock.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -103,6 +102,7 @@ use crate::source::LanceScanExec;
 mod attempts;
 mod manifests;
 mod recovery_errors;
+mod repair_inputs;
 mod task_outputs;
 mod task_plan;
 mod task_report;
@@ -114,6 +114,7 @@ mod task_queue_tests;
 use attempts::AttemptCounters;
 use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
+use repair_inputs::RepairInputs;
 use task_outputs::{TaskOutput, TaskOutputs};
 use task_set::TaskSet;
 
@@ -967,7 +968,8 @@ impl Coordinator {
             };
             // The committed tasks whose objects are gone, changed, or named
             // by a failure (present but damaged).
-            let mut lost: BTreeMap<usize, TaskSet> = BTreeMap::new();
+            let metadata = MetadataBudget::new(context.memory_pool())?;
+            let mut lost = RepairInputs::new(inputs.len(), &metadata);
             for &input in inputs {
                 let manifest = self.manifest(input)?;
                 let present = storage
@@ -981,14 +983,9 @@ impl Coordinator {
                         })
                     });
                     if damaged {
-                        let tasks = match lost.entry(input) {
-                            Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => entry.insert(TaskSet::empty(
-                                self.stage(input)?.tasks,
-                                context.memory_pool(),
-                            )?),
-                        };
-                        tasks.insert(task.task)?;
+                        lost.insert(input, task.task, || {
+                            TaskSet::empty(self.stage(input)?.tasks, context.memory_pool())
+                        })?;
                     }
                 }
             }

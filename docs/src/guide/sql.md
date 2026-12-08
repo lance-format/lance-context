@@ -612,6 +612,14 @@ to identify damaged objects. A budget refusal fails the query explicitly with
 Per-attempt error construction and final response formatting remain separate
 from this retained collection's accounting.
 
+The repair's producer-to-task collection also admits its container to the query
+pool, in addition to the task bit sets' own reservations. It grows only for a
+new damaged input stage, accounts for old/new buffer overlap and preserves
+ascending producer order and complete task membership. Its consuming iterator
+retains the container charge across recomputation waits; cancellation releases
+both the remaining entries and their task sets. A budget refusal fails the
+query explicitly. This does not account for the original stage-plan graph.
+
 Waiting staged tasks share their stage plan. Each attempt obtains a running slot
 before specializing and encoding that plan, so queued tasks do not retain their
 own encoded plans. The fixed encoding buffer is admitted to the query's operator
