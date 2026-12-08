@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +23,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::error::DataFusionError;
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -43,8 +44,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::faults::FaultInjector;
-use super::indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
+use super::indexed::{ShuffleConfig, MAX_OUTPUT_PARTITIONS};
 use super::measurements::{self, TaskMeasurements};
+use super::metadata::{Allocation, MetadataBudget};
 use super::quota::{OutputCharge, StorageBudgetRef, StorageBudgets};
 use super::storage::{
     output_bytes, AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
@@ -605,13 +607,29 @@ pub(super) struct WrittenOutput {
 /// Measurements describe the entire attempt and must agree across all rows,
 /// including reports that Flight divided into several batches.
 pub(super) fn written_output(batches: &[RecordBatch]) -> Result<WrittenOutput, QueryError> {
+    // The existing low-level helper keeps its caller-owned allocation contract.
+    // QueryService supplies its stage budget through written_output_with_memory.
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let budget = MetadataBudget::new(&pool)?;
+    written_output_with_memory(batches, &mut budget.allocation())
+}
+
+pub(super) fn written_output_with_memory(
+    batches: &[RecordBatch],
+    memory: &mut Allocation,
+) -> Result<WrittenOutput, QueryError> {
     let malformed = |detail: &str| {
         QueryError::new(
             ErrorCode::Internal,
             format!("a staged task reported its output malformed: {detail}"),
         )
     };
-    let mut objects: Vec<(u64, PartitionObject)> = Vec::new();
+    let count = batches
+        .iter()
+        .try_fold(0usize, |total, batch| total.checked_add(batch.num_rows()))
+        .filter(|count| *count <= MAX_OUTPUT_PARTITIONS)
+        .ok_or_else(|| malformed("excessive partition count"))?;
+    let mut objects: Vec<(u64, PartitionObject)> = memory.vector(count)?;
     let mut measurements = None;
     for batch in batches {
         if batch.schema() != written_schema()
@@ -661,23 +679,22 @@ pub(super) fn written_output(batches: &[RecordBatch]) -> Result<WrittenOutput, Q
             objects.push((
                 partition.value(row),
                 PartitionObject {
-                    path: path.value(row).to_string(),
+                    path: memory.string(path.value(row))?,
                     bytes: bytes.value(row),
                     rows: rows.value(row),
                     batches: count.value(row),
                     index: if index.is_null(row) {
                         None
                     } else {
-                        Some(
-                            serde_json::from_str::<PartitionIndex>(index.value(row))
-                                .map_err(|_| malformed("invalid partition index metadata"))?,
-                        )
+                        Some(memory.partition_index(index.value(row))?)
                     },
                 },
             ));
         }
     }
-    objects.sort_by_key(|(partition, _)| *partition);
+    // Equal partition IDs are rejected below, so stability adds no semantics.
+    // The in-place sort does not allocate another metadata buffer.
+    objects.sort_unstable_by_key(|(partition, _)| *partition);
     for (index, (partition, _)) in objects.iter().enumerate() {
         if *partition != index as u64 {
             return Err(malformed("partitions missing or repeated"));
@@ -730,8 +747,14 @@ pub(super) fn written_output(batches: &[RecordBatch]) -> Result<WrittenOutput, Q
             }
         }
     }
+    let temporary_bytes = objects.capacity() * size_of::<(u64, PartitionObject)>();
+    let mut partitions = memory.vector(objects.len())?;
+    for (_, object) in objects {
+        partitions.push(object);
+    }
+    memory.shrink(temporary_bytes);
     Ok(WrittenOutput {
-        partitions: objects.into_iter().map(|(_, object)| object).collect(),
+        partitions,
         measurements: measurements.unwrap_or_default(),
     })
 }
@@ -1197,6 +1220,7 @@ fn with_task(context: &TaskContext, task: DistributedTaskContext) -> TaskContext
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scales::indexed::PartitionIndex;
     use crate::scales::storage::CommittedTask;
 
     fn manifest(tasks: usize, partitions: usize) -> StageManifest {

@@ -20,10 +20,17 @@ struct DecodedManifest {
     _memory: MemoryReservation,
 }
 
+#[derive(Debug)]
+struct ConstructedManifest {
+    manifest: StageManifest,
+    _memory: super::metadata::Allocation,
+}
+
 #[derive(Clone, Debug)]
 enum Owner {
     Existing(Arc<StageManifest>),
     Decoded(Arc<DecodedManifest>),
+    Constructed(Arc<ConstructedManifest>),
 }
 
 /// A plan, queued selection and active reader share the same metadata owner.
@@ -44,6 +51,7 @@ impl Deref for ManifestInput {
         match &self.0 {
             Owner::Existing(manifest) => manifest,
             Owner::Decoded(owner) => &owner.manifest,
+            Owner::Constructed(owner) => &owner.manifest,
         }
     }
 }
@@ -53,6 +61,20 @@ fn exhausted(message: impl Into<String>) -> QueryError {
 }
 
 impl ManifestInput {
+    pub(super) fn constructed(
+        manifest: StageManifest,
+        memory: super::metadata::Allocation,
+    ) -> Result<Self, QueryError> {
+        let mut owner = ConstructedManifest {
+            manifest,
+            _memory: memory,
+        };
+        owner
+            ._memory
+            .grow(size_of::<ConstructedManifest>() + 2 * size_of::<usize>())?;
+        Ok(Self(Owner::Constructed(Arc::new(owner))))
+    }
+
     pub(crate) fn decode(text: &str, pool: &Arc<dyn MemoryPool>) -> Result<Self, QueryError> {
         // The slice deserializer reuses one scratch Vec for escaped strings.
         // Decoding cannot expand a string past its JSON input. Geometric

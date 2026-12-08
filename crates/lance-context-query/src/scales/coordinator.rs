@@ -88,18 +88,20 @@ use url::Url;
 use uuid::Uuid;
 
 use super::exec::{
-    producer_tasks_read, written_output, ExchangeKind, MaterializeExec, MaterializedReadExec,
-    ScalesRuntime, TaskOutputSpec,
+    producer_tasks_read, written_output_with_memory, ExchangeKind, MaterializeExec,
+    MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
 };
 use super::faults::FaultInjector;
+use super::metadata::MetadataBudget;
 use super::quota::{BudgetRegistration, StorageBudget};
-use super::storage::{AttemptId, CommittedTask, ObjectCompression, ScalesStorage, StageManifest};
+use super::storage::{AttemptId, ObjectCompression, ScalesStorage, StageManifest};
 use super::ManifestInput;
 use crate::error::{find_error, ErrorCode, QueryError};
 use crate::history::{EventKind, Recorder, TaskProfile};
 use crate::source::LanceScanExec;
 
 mod attempts;
+mod task_outputs;
 mod task_plan;
 mod task_report;
 mod task_set;
@@ -108,6 +110,7 @@ mod task_set;
 mod task_queue_tests;
 
 use attempts::AttemptCounters;
+use task_outputs::{TaskOutput, TaskOutputs};
 use task_set::TaskSet;
 
 /// Settings of staged execution.
@@ -671,7 +674,7 @@ struct AttemptFailure {
 /// What became of a task.
 enum TaskOutcome {
     /// An attempt succeeded: its output, to commit.
-    Done(CommittedTask),
+    Done(TaskOutput),
     /// An attempt found committed outputs it reads lost or damaged.
     InputsLost(QueryError),
 }
@@ -751,12 +754,7 @@ impl Coordinator {
             .await?;
             let all = TaskSet::all(stage.tasks, context.memory_pool())?;
             let (tasks, _) = self.run_tasks(stage, all, false, context, storage).await?;
-            let manifest = StageManifest {
-                query: self.query.clone(),
-                stage: num,
-                generation: 0,
-                tasks,
-            };
+            let manifest = tasks.fresh(&self.query, num)?;
             self.commit(manifest, storage, context).await
         }
         .boxed()
@@ -766,7 +764,7 @@ impl Coordinator {
     /// consumers read.
     async fn commit(
         &self,
-        manifest: StageManifest,
+        manifest: ManifestInput,
         storage: &ScalesStorage,
         context: &Arc<TaskContext>,
     ) -> Result<(), QueryError> {
@@ -778,7 +776,7 @@ impl Coordinator {
             )
             .await?
         {
-            ManifestInput::from(Arc::new(manifest))
+            manifest
         } else {
             // Committed before: the first commit stands.
             let stage = manifest.stage;
@@ -849,8 +847,9 @@ impl Coordinator {
         nested: bool,
         context: &Arc<TaskContext>,
         storage: &ScalesStorage,
-    ) -> Result<(Vec<CommittedTask>, TaskSet), QueryError> {
-        let mut done: BTreeMap<usize, CommittedTask> = BTreeMap::new();
+    ) -> Result<(TaskOutputs, TaskSet), QueryError> {
+        let metadata = MetadataBudget::new(context.memory_pool())?;
+        let mut done = TaskOutputs::new(stage.tasks, &metadata)?;
         let mut ran = tasks.try_clone()?;
         let mut pending = tasks;
         let mut repairs = 0;
@@ -865,8 +864,10 @@ impl Coordinator {
                 let outcomes = futures::stream::iter(pending.iter())
                     .map(|task| {
                         let plan = Arc::clone(&plan);
+                        let metadata = &metadata;
                         async move {
-                            let outcome = self.run_task(stage, task, plan, context).await?;
+                            let outcome =
+                                self.run_task(stage, task, plan, context, metadata).await?;
                             Ok::<_, QueryError>((task, outcome))
                         }
                     })
@@ -875,7 +876,7 @@ impl Coordinator {
                 while let Some((task, outcome)) = outcomes.try_next().await? {
                     match outcome {
                         TaskOutcome::Done(output) => {
-                            done.insert(task, output);
+                            done.insert(task, output)?;
                         }
                         TaskOutcome::InputsLost(error) => {
                             failed.insert(task)?;
@@ -885,7 +886,7 @@ impl Coordinator {
                 }
             }
             if lost.is_empty() {
-                return Ok((done.into_values().collect(), ran));
+                return Ok((done, ran));
             }
             repairs += 1;
             if repairs > self.config.task_attempts {
@@ -904,7 +905,7 @@ impl Coordinator {
                 .await?;
             let mut discarded = 0;
             for task in changed.iter() {
-                if let Some(output) = done.remove(&task) {
+                if let Some(output) = done.remove(task) {
                     discarded += 1;
                     self.remove_attempt(AttemptId {
                         query: self.query.clone(),
@@ -1027,27 +1028,23 @@ impl Coordinator {
     ) -> Result<TaskSet, QueryError> {
         self.progress.recomputed(tasks.len());
         let (outputs, ran) = self.run_tasks(stage, tasks, true, context, storage).await?;
-        let mut manifest = (*self.manifest(stage.num)?).clone();
-        manifest.generation += 1;
-        for output in outputs {
-            let Some(slot) = manifest
+        let previous = self.manifest(stage.num)?;
+        let manifest = outputs.recomputed(&previous)?;
+        for task in ran.iter() {
+            let replaced = previous
                 .tasks
-                .iter_mut()
-                .find(|committed| committed.task == output.task)
-            else {
-                return Err(QueryError::new(
-                    ErrorCode::Internal,
-                    format!(
-                        "stage {} has no task {} to recompute",
-                        stage.num, output.task
-                    ),
-                ));
-            };
-            let replaced = std::mem::replace(slot, output);
+                .iter()
+                .find(|committed| committed.task == task)
+                .ok_or_else(|| {
+                    QueryError::new(
+                        ErrorCode::Internal,
+                        format!("stage {} has no task {task} to recompute", stage.num),
+                    )
+                })?;
             self.remove_attempt(AttemptId {
                 query: self.query.clone(),
                 stage: stage.num,
-                task: replaced.task,
+                task,
                 attempt: replaced.attempt,
             });
         }
@@ -1064,6 +1061,7 @@ impl Coordinator {
         task: usize,
         plan: Arc<dyn ExecutionPlan>,
         context: &Arc<TaskContext>,
+        metadata: &MetadataBudget,
     ) -> Result<TaskOutcome, QueryError> {
         let mut failed_on: Vec<Url> = Vec::new();
         let mut tries = 0;
@@ -1086,9 +1084,22 @@ impl Coordinator {
                     task,
                     "injected fault: a duplicate attempt runs at the same time"
                 );
-                let first =
-                    self.attempt(stage, attempt.clone(), worker, Arc::clone(&plan), context);
-                let second = self.attempt(stage, twin.clone(), other, Arc::clone(&plan), context);
+                let first = self.attempt(
+                    stage,
+                    attempt.clone(),
+                    worker,
+                    Arc::clone(&plan),
+                    context,
+                    metadata,
+                );
+                let second = self.attempt(
+                    stage,
+                    twin.clone(),
+                    other,
+                    Arc::clone(&plan),
+                    context,
+                    metadata,
+                );
                 let result = first_success(first, second).await;
                 // The attempt that did not win may still be writing.
                 if let Ok(output) = &result {
@@ -1101,7 +1112,7 @@ impl Coordinator {
                 }
                 result
             } else {
-                self.attempt(stage, attempt, worker, Arc::clone(&plan), context)
+                self.attempt(stage, attempt, worker, Arc::clone(&plan), context, metadata)
                     .await
             };
             // A successful duplicate must not conceal another attempt's
@@ -1173,7 +1184,8 @@ impl Coordinator {
         worker: Url,
         plan: Arc<dyn ExecutionPlan>,
         context: &Arc<TaskContext>,
-    ) -> Result<CommittedTask, Box<AttemptFailure>> {
+        metadata: &MetadataBudget,
+    ) -> Result<TaskOutput, Box<AttemptFailure>> {
         let spec = TaskOutputSpec {
             storage_uri: self.config.storage_uri.clone(),
             retention: self.config.retention,
@@ -1203,7 +1215,9 @@ impl Coordinator {
             let report = report
                 .collect(execute_stream(query, Arc::clone(context))?)
                 .await?;
-            let output = written_output(report.batches()).map_err(QueryError::into_datafusion)?;
+            let mut memory = metadata.allocation();
+            let output = written_output_with_memory(report.batches(), &mut memory)
+                .map_err(QueryError::into_datafusion)?;
             let partitions = &output.partitions;
             if partitions.len() != expected_partitions {
                 return Err(DataFusionError::Execution(
@@ -1236,12 +1250,19 @@ impl Coordinator {
                     "a staged task reported output outside its indexed attempt".into(),
                 ));
             }
-            Ok(output)
+            TaskOutput::new(
+                attempt.task,
+                attempt.attempt,
+                worker.as_str(),
+                output,
+                memory,
+            )
+            .map_err(QueryError::into_datafusion)
         }
         .await;
         match result {
             Ok(output) => {
-                let partitions = output.partitions;
+                let partitions = &output.partitions;
                 if let Some(history) = self.progress.recorder() {
                     history.task_profile(
                         TaskProfile {
@@ -1249,7 +1270,7 @@ impl Coordinator {
                             task: attempt.task.to_string(),
                             attempt: Some(attempt.attempt.to_string()),
                             output_rows: Some(partitions.iter().map(|part| part.rows).sum()),
-                            exchange_bytes: Some(super::storage::output_bytes(&partitions)),
+                            exchange_bytes: Some(super::storage::output_bytes(partitions)),
                             compute_nanos: output.measurements.compute_nanos,
                             spill_bytes: output.measurements.spill_bytes,
                         },
@@ -1263,12 +1284,7 @@ impl Coordinator {
                         None,
                     );
                 }
-                Ok(CommittedTask {
-                    task: attempt.task,
-                    attempt: attempt.attempt,
-                    worker: worker.to_string(),
-                    partitions,
-                })
+                Ok(output)
             }
             Err(error) => {
                 // Local preparation has neither dispatched work nor written
@@ -1337,10 +1353,10 @@ impl Coordinator {
 
 /// The output of the first of two attempts of a task to succeed, or the
 /// failure of the second to fail. The other attempt is dropped.
-async fn first_success<A, B>(first: A, second: B) -> Result<CommittedTask, Box<AttemptFailure>>
+async fn first_success<A, B>(first: A, second: B) -> Result<TaskOutput, Box<AttemptFailure>>
 where
-    A: std::future::Future<Output = Result<CommittedTask, Box<AttemptFailure>>>,
-    B: std::future::Future<Output = Result<CommittedTask, Box<AttemptFailure>>>,
+    A: std::future::Future<Output = Result<TaskOutput, Box<AttemptFailure>>>,
+    B: std::future::Future<Output = Result<TaskOutput, Box<AttemptFailure>>>,
 {
     let first = std::pin::pin!(first);
     let second = std::pin::pin!(second);
