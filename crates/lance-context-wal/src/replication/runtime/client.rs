@@ -1170,6 +1170,30 @@ impl Client {
         if append {
             self.observe_append_failure(&progress, &result);
         }
+        if result.is_err()
+            && matches!(
+                progress.stage,
+                "tcp_connect"
+                    | "tls_handshake"
+                    | "send"
+                    | "response_prefix"
+                    | "response_metadata"
+                    | "response_body"
+            )
+        {
+            if let Some((_, group, node)) = progress.rpc {
+                let voters = &self.voters[&group];
+                let mut leaders = self.leaders.lock().unwrap();
+                if leaders.get(&group).copied().unwrap_or(voters[0]) == node {
+                    // The outer deadline bypasses exchange error routing. Let
+                    // the next call try another voter without replaying this
+                    // unknown operation or overwriting a newer leader hint.
+                    let next = (voters.iter().position(|id| *id == node).unwrap() + 1)
+                        % voters.len();
+                    leaders.insert(group, voters[next]);
+                }
+            }
+        }
         result
             .with_context(|| format!("routed exchange timed out; {progress}; outcome unknown"))?
     }
