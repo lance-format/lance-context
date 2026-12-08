@@ -15,6 +15,10 @@ pub struct TransferObservation {
     pub metadata_bytes: u64,
     pub payload_bytes: u64,
     pub incremental: bool,
+    /// False until the receiver has selected a transfer mode.
+    pub admitted: bool,
+    pub phase: &'static str,
+    pub phase_elapsed_ms: u64,
     /// Payload bytes written to the stream; excludes metadata and manifests.
     pub payload_transferred_bytes: u64,
     /// Bytes selected from the receiver baseline, verified before durable ACK.
@@ -31,6 +35,49 @@ pub(super) struct Transfer {
     observation: TransferObservation,
     started: Instant,
     finished: Option<Instant>,
+    phase_started: Instant,
+}
+
+/// Active authenticated receives only; bounded by the existing connection limit.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "service", derive(serde::Serialize))]
+pub struct ReceiveObservation {
+    pub group: u64,
+    pub from: u64,
+    pub index: u64,
+    pub phase: &'static str,
+    pub phase_elapsed_ms: u64,
+    pub elapsed_ms: u64,
+}
+
+pub(super) struct Receive {
+    observation: ReceiveObservation,
+    started: Instant,
+    phase_started: Instant,
+}
+
+pub(super) struct ReceiveGuard {
+    statistics: Arc<Statistics>,
+    id: u64,
+}
+
+impl ReceiveGuard {
+    pub(super) fn phase(&self, phase: &'static str) {
+        if let Ok(mut active) = self.statistics.incoming.lock() {
+            if let Some(receive) = active.get_mut(&self.id) {
+                receive.observation.phase = phase;
+                receive.phase_started = Instant::now();
+            }
+        }
+    }
+}
+
+impl Drop for ReceiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.statistics.incoming.lock() {
+            active.remove(&self.id);
+        }
+    }
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -38,11 +85,65 @@ fn millis(duration: Duration) -> u64 {
 }
 
 impl Statistics {
+    pub(super) fn phase(&self, outgoing: &Outbound, phase: &'static str) {
+        if let Some(slot) = self.outgoing.get(&outgoing.packet().message.to) {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(transfer) = guard.as_mut() {
+                    transfer.observation.phase = phase;
+                    transfer.phase_started = Instant::now();
+                }
+            }
+        }
+    }
+
+    pub(super) fn receiving(self: &Arc<Self>, packet: &Packet) -> ReceiveGuard {
+        let id = self.receive_sequence.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        if let Ok(mut active) = self.incoming.lock() {
+            active.insert(
+                id,
+                Receive {
+                    observation: ReceiveObservation {
+                        group: packet.group,
+                        from: packet.message.from,
+                        index: packet.message.get_snapshot().get_metadata().index,
+                        phase: "validate_sizes",
+                        phase_elapsed_ms: 0,
+                        elapsed_ms: 0,
+                    },
+                    started: now,
+                    phase_started: now,
+                },
+            );
+        }
+        ReceiveGuard {
+            statistics: self.clone(),
+            id,
+        }
+    }
+
+    pub fn inbound_observations(&self) -> Vec<ReceiveObservation> {
+        let Ok(active) = self.incoming.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        active
+            .values()
+            .map(|receive| {
+                let mut view = receive.observation.clone();
+                view.elapsed_ms = millis(now.duration_since(receive.started));
+                view.phase_elapsed_ms = millis(now.duration_since(receive.phase_started));
+                view
+            })
+            .collect()
+    }
+
     pub(super) fn incremental(&self, outgoing: &Outbound, enabled: bool) {
         if let Some(slot) = self.outgoing.get(&outgoing.packet().message.to) {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(transfer) = guard.as_mut() {
                     transfer.observation.incremental = enabled;
+                    transfer.observation.admitted = true;
                 }
             }
         }
@@ -73,6 +174,12 @@ impl Statistics {
                         .unwrap_or(now)
                         .duration_since(transfer.started),
                 );
+                view.phase_elapsed_ms = millis(
+                    transfer
+                        .finished
+                        .unwrap_or(now)
+                        .duration_since(transfer.phase_started),
+                );
                 Some(view)
             })
             .collect()
@@ -102,6 +209,9 @@ impl Statistics {
                 metadata_bytes: image.bytes(Part::Metadata),
                 payload_bytes: image.bytes(Part::Payload),
                 incremental: false,
+                admitted: false,
+                phase: "connect",
+                phase_elapsed_ms: 0,
                 payload_transferred_bytes: 0,
                 payload_reused_bytes: 0,
                 started_ago_ms: 0,
@@ -110,6 +220,7 @@ impl Statistics {
             },
             started: Instant::now(),
             finished: None,
+            phase_started: Instant::now(),
         });
     }
 
