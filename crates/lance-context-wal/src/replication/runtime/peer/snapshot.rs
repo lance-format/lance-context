@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 mod incremental;
 mod observation;
-pub use observation::TransferObservation;
+pub use observation::{ReceiveObservation, TransferObservation};
 
 pub const ALPN: &[u8] = b"lance-context-wal-snapshot/1";
 const MAGIC: &[u8; 8] = b"LCWSNAP1";
@@ -92,6 +92,9 @@ pub struct Statistics {
     pub rejected: AtomicU64,
     // Exactly one slot per configured destination. No payload or image is retained.
     outgoing: BTreeMap<u64, std::sync::Mutex<Option<observation::Transfer>>>,
+    // No payloads retained; entries are removed when the receive future exits.
+    incoming: std::sync::Mutex<BTreeMap<u64, observation::Receive>>,
+    receive_sequence: AtomicU64,
 }
 
 struct Queued {
@@ -362,6 +365,7 @@ async fn send_loop(
         let result = bounded(&stop, options.transfer_timeout, async {
             let tcp = TcpStream::connect(&peer.address).await?;
             tcp.set_nodelay(true)?;
+            statistics.phase(&queued.outgoing, "tls");
             let mut stream = connector
                 .connect(ServerName::try_from(peer.server_name.clone())?, tcp)
                 .await?;
@@ -421,7 +425,7 @@ async fn listen(
                         ensure!(stream.get_ref().1.alpn_protocol() == Some(ALPN), "foreign snapshot protocol");
                         let peer = *fingerprints.get(&fingerprint(stream.get_ref().1.peer_certificates())?)
                             .context("unconfigured snapshot certificate")?;
-                        receive_image(&mut stream, &handle, peer, &files, &options, admission).await
+                        receive_image(&mut stream, &handle, peer, &files, &options, admission, &statistics).await
                     }).await;
                     if result.is_ok() { statistics.installed.fetch_add(1, Ordering::Relaxed); }
                     else { statistics.failed.fetch_add(1, Ordering::Relaxed); }
@@ -535,9 +539,11 @@ async fn send_image<S: AsyncRead + AsyncWrite + Unpin>(
         "snapshot exceeds transfer budget"
     );
     let header = encode(outgoing.packet())?;
+    statistics.phase(outgoing, "send_header");
     stream.write_u32(header.len() as u32).await?;
     stream.write_all(&header).await?;
     stream.flush().await?;
+    statistics.phase(outgoing, "receive_admission");
     let mode = stream.read_u8().await?;
     ensure!(
         mode == 1 || (mode == 2 && outgoing.packet().message.context.is_empty()),
@@ -545,6 +551,14 @@ async fn send_image<S: AsyncRead + AsyncWrite + Unpin>(
     );
     statistics.incremental(outgoing, mode == 2);
     for part in [Part::Metadata, Part::Payload] {
+        statistics.phase(
+            outgoing,
+            if part == Part::Metadata {
+                "metadata"
+            } else {
+                "payload"
+            },
+        );
         if part == Part::Payload && mode == 2 {
             incremental::send(stream, &image, files, statistics, outgoing).await?;
             continue;
@@ -562,12 +576,14 @@ async fn send_image<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     stream.flush().await?;
+    statistics.phase(outgoing, "durable_ack");
     let mut ack = [0; 8];
     stream.read_exact(&mut ack).await?;
     ensure!(&ack == ACK, "snapshot durable response missing");
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     handle: &Handle,
@@ -575,8 +591,10 @@ async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
     files: &Files,
     options: &Options,
     admission: Option<Arc<dyn Admission>>,
+    statistics: &Arc<Statistics>,
 ) -> Result<()> {
     let (packet, incremental) = read_header(stream, handle, peer).await?;
+    let observation = statistics.receiving(&packet);
     let sizes = handle.snapshot_sizes(packet.clone())?.await?;
     let incoming = Incoming {
         group: packet.group,
@@ -592,23 +610,32 @@ async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
     // Keep an admitted stream connected while a checkpoint or sibling snapshot
     // owns the physical image slot. The connection limit and whole-transfer
     // deadline bound this wait; no file worker or Raft owner is blocked.
+    observation.phase("image_admission");
     let permit = handle
         .images
         .upgrade()
         .context("node image owner stopped")?
         .acquire_queued()
         .await?;
+    observation.phase("disk_admission");
     let reservation = files
         .run(move || admission.map(|a| a.reserve(&incoming)).transpose())
         .await?;
+    observation.phase("receive_initialize");
     let mut receiver = handle
         .local(packet.group, move |node| {
             node.receive_snapshot_mode(packet, uuid::Uuid::new_v4(), permit, incremental)
         })?
         .await?;
+    observation.phase("send_admission");
     stream.write_u8(if incremental { 2 } else { 1 }).await?;
     stream.flush().await?;
     for (part, length) in [Part::Metadata, Part::Payload].into_iter().zip(sizes) {
+        observation.phase(if part == Part::Metadata {
+            "metadata"
+        } else {
+            "payload"
+        });
         if part == Part::Payload && incremental {
             receiver = incremental::receive(stream, receiver, files, &reservation).await?;
             continue;
@@ -660,6 +687,7 @@ async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let keep = reservation.clone();
     let install = handle.clone();
+    observation.phase("finalize");
     let installed = files
         .run(move || {
             let _keep = keep;
@@ -669,7 +697,9 @@ async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
             install.step_snapshot(receiver.finish()?)
         })
         .await?;
+    observation.phase("durable_install");
     installed.await?;
+    observation.phase("send_ack");
     stream.write_all(ACK).await?;
     stream.flush().await?;
     Ok(())
