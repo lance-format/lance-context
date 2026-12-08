@@ -6460,14 +6460,8 @@ mod tests {
         assert_eq!(normal.state, TaskState::Done, "{normal:?}");
         assert!(normal.snapshot_tag.is_none());
         assert!(normal.snapshot_version.is_none());
-        assert!(Dataset::open(&uri)
-            .await
-            .unwrap()
-            .tags()
-            .list()
-            .await
-            .unwrap()
-            .is_empty());
+        let normally_indexed = Dataset::open(&uri).await.unwrap();
+        assert!(normally_indexed.tags().list().await.unwrap().is_empty());
 
         let body = serde_json::json!({
             "kind":"index_id", "target":"events:table", "snapshot_tag":"resume-one"
@@ -6511,6 +6505,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(done.snapshot_version, Some(retained));
+            assert_eq!(
+                retained,
+                normally_indexed.version().version,
+                "snapshot tasks must reuse the ordinary task's fully covered indexes"
+            );
             assert_eq!(
                 dataset
                     .checkout_version(retained)

@@ -2,16 +2,13 @@
 use std::collections::BTreeSet;
 
 use lance::{index::DatasetIndexExt, Dataset, Error, Result};
-use lance_context_core::StorageBase;
+use lance_context_core::{KeyIndexType, StorageBase};
 
 use crate::{registered_store, state::MasterState};
 
 pub(crate) async fn prepare(state: &MasterState, target: &str, tag: &str) -> Result<u64> {
     if state.registered_target(target).is_none()
-        || !matches!(
-            state.config.key_index_type,
-            lance_context_core::KeyIndexType::Btree
-        )
+        || !matches!(state.config.key_index_type, KeyIndexType::Btree)
     {
         return Err(Error::invalid_input(
             "index snapshots require a registered table with BTree key indexes",
@@ -37,14 +34,16 @@ async fn index_and_tag(store: &mut StorageBase, tag: &str) -> Result<u64> {
         Err(Error::RefNotFound { .. }) => {}
         Err(error) => return Err(error),
     }
+    // Refresh before planning a new snapshot; retries above keep their retained version.
+    store.refresh_latest().await?;
     if store.pending_wal_generations().await? != 0 {
         return Err(Error::invalid_input(
             "index snapshot requires all published WAL to be merged",
         ));
     }
-    store.create_key_btree_index().await?;
-    let dataset = registered_store::indexed_dataset(store).await?;
-    validate_coverage(&dataset).await?;
+    registered_store::maintain_indexes(store, KeyIndexType::Btree).await?;
+    let dataset = store.dataset();
+    validate_coverage(dataset).await?;
     let version = dataset.version().version;
     // Never reload latest here: it may name fragments this build did not index.
     // Index and tag commits are separate; a failed tag write never reports success.
@@ -105,7 +104,8 @@ mod tests {
     use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};
     use lance::dataset::{WriteMode, WriteParams};
-    use lance_context_core::StorageBaseOptions;
+    use lance_context_core::{CompactionConfig, StorageBaseOptions};
+    use lance_index::{optimize::OptimizeOptions, scalar::ScalarIndexParams, IndexType};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -131,6 +131,16 @@ mod tests {
                 .unwrap();
         let version = index_and_tag(&mut store, "resume-test").await.unwrap();
         assert!(version > before);
+        let indexed = Dataset::open(uri).await.unwrap();
+        let indices = indexed.load_indices().await.unwrap();
+        assert_eq!(
+            index_and_tag(&mut store, "resume-unchanged").await.unwrap(),
+            version,
+            "a new snapshot tag must reuse fully covered indexes"
+        );
+        let unchanged = Dataset::open(uri).await.unwrap();
+        assert_eq!(unchanged.version().version, version);
+        assert_eq!(unchanged.load_indices().await.unwrap(), indices);
         let later = Dataset::write(
             rows(2),
             uri,
@@ -150,11 +160,130 @@ mod tests {
         assert_eq!(pinned.count_rows(None).await.unwrap(), 1);
         assert_eq!(later.count_rows(None).await.unwrap(), 2);
         validate_coverage(&pinned).await.unwrap();
-        let rebuilt = index_and_tag(&mut store, "resume-next").await.unwrap();
-        assert!(rebuilt > later.version().version);
+        // A new task opens latest before planning its incremental maintenance.
+        store.refresh_latest().await.unwrap();
+        let extended = index_and_tag(&mut store, "resume-next").await.unwrap();
+        assert!(extended > later.version().version);
+        let snapshot = later.checkout_version(extended).await.unwrap();
+        assert_eq!(snapshot.count_rows(None).await.unwrap(), 2);
+        validate_coverage(&snapshot).await.unwrap();
+        let key = snapshot.load_indices_by_name("id_idx").await.unwrap();
+        assert_eq!(key.len(), 1);
+        assert!(
+            key[0].dataset_version < later.version().version,
+            "extend the existing sorted index instead of rebuilding it"
+        );
         assert_eq!(
             later.tags().get_version("resume-test").await.unwrap(),
             version
         );
+    }
+
+    #[tokio::test]
+    async fn index_snapshot_reuses_secondary_deltas_and_compacted_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("value", DataType::Int32, false),
+        ]));
+        let rows = |value| {
+            RecordBatchIterator::new(
+                vec![Ok(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![value])),
+                        Arc::new(Int32Array::from(vec![value * 10])),
+                    ],
+                )
+                .unwrap())],
+                schema.clone(),
+            )
+        };
+        let mut dataset = Dataset::write(rows(1), uri, None).await.unwrap();
+        dataset
+            .create_index_builder(&["value"], IndexType::BTree, &ScalarIndexParams::default())
+            .await
+            .unwrap();
+        let mut store =
+            StorageBase::from_dataset(dataset, StorageBaseOptions::new(schema.clone(), "key"))
+                .await
+                .unwrap();
+        // Create the missing primary while retaining the existing secondary.
+        let first = index_and_tag(&mut store, "resume-first").await.unwrap();
+        let mut appended = Dataset::write(
+            rows(2),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        appended
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        for name in ["id_idx", "value_idx"] {
+            assert_eq!(appended.load_indices_by_name(name).await.unwrap().len(), 2);
+        }
+        // The store is deliberately stale. Refresh before planning a new tag,
+        // then merge the already covered deltas without rebuilding either index.
+        let merged = index_and_tag(&mut store, "resume-merged").await.unwrap();
+        for name in ["id_idx", "value_idx"] {
+            let indices = store.dataset().load_indices_by_name(name).await.unwrap();
+            assert_eq!(indices.len(), 1);
+            assert!(indices[0].dataset_version < appended.version().version);
+        }
+        let compacted = store
+            .compact(Some(CompactionConfig {
+                target_rows_per_fragment: 1024,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(compacted.fragments_removed > 0);
+        let version = store.version();
+        let indices = store.dataset().load_indices().await.unwrap();
+        assert_eq!(
+            index_and_tag(&mut store, "resume-compacted").await.unwrap(),
+            version,
+            "compaction's fragment remapping must not force a new index build"
+        );
+        assert_eq!(store.dataset().load_indices().await.unwrap(), indices);
+
+        // Subsequent extension must retain the remapping needed by old snapshots.
+        Dataset::write(
+            rows(3),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let extended = index_and_tag(&mut store, "resume-extended").await.unwrap();
+        for (tag, version, count) in [
+            ("resume-first", first, 1),
+            ("resume-merged", merged, 2),
+            ("resume-compacted", version, 2),
+            ("resume-extended", extended, 3),
+        ] {
+            let latest = Dataset::open(uri).await.unwrap();
+            assert_eq!(latest.tags().get_version(tag).await.unwrap(), version);
+            let snapshot = latest.checkout_version(version).await.unwrap();
+            validate_coverage(&snapshot).await.unwrap();
+            for (column, index) in [("key", "id_idx"), ("value", "value_idx")] {
+                let mut scan = snapshot.scan();
+                scan.filter(&format!("{column} >= 0"))
+                    .unwrap()
+                    .fast_search();
+                let plan = scan.explain_plan(false).await.unwrap();
+                assert!(plan.contains(&format!("@{index}(BTree)")), "{plan}");
+                assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), count);
+            }
+        }
     }
 }

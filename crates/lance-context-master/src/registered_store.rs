@@ -9,7 +9,6 @@ use lance::Result;
 use lance_context_core::{
     KeyIndexType, PreparedIndexOptimization, PreparedKeyIndex, StorageBase, StorageBaseOptions,
 };
-use lance_index::optimize::OptimizeOptions;
 
 use crate::{state::MasterState, stats_store::StatRow};
 
@@ -173,27 +172,6 @@ pub(crate) async fn cleanup_index_remapping(store: &StorageBase) -> Result<()> {
     lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset).await
 }
 
-/// Return the exact post-index handle; callers can retain it without opening latest.
-pub(crate) async fn indexed_dataset(store: &StorageBase) -> Result<lance::Dataset> {
-    let mut dataset = store.dataset().clone();
-    let names = dataset
-        .load_indices()
-        .await?
-        .iter()
-        .filter(|index| {
-            index
-                .index_details
-                .as_ref()
-                .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
-        })
-        .map(|index| index.name.clone())
-        .collect();
-    dataset
-        .optimize_indices(&OptimizeOptions::merge(usize::MAX).index_names(names))
-        .await?;
-    Ok(dataset)
-}
-
 /// Observe only metadata; a cold master must not claim any worker's WAL shard.
 pub(crate) async fn observe(
     state: &MasterState,
@@ -241,6 +219,7 @@ mod tests {
     use arrow_schema::{DataType, Field};
     use clap::Parser;
     use lance::dataset::{Dataset, WriteParams};
+    use lance_index::optimize::OptimizeOptions;
 
     async fn maintain_test_indexes(
         store: &mut StorageBase,
