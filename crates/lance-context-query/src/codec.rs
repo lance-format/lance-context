@@ -33,7 +33,7 @@ use prost::Message;
 
 use crate::error::{wire_error, ErrorCode, QueryError};
 use crate::scales::{
-    ExchangeKind, MaterializeExec, MaterializedReadExec, ScalesRuntime, StageManifest,
+    ExchangeKind, ManifestInput, MaterializeExec, MaterializedReadExec, ScalesRuntime,
     TaskOutputSpec, TaskVariantsExec,
 };
 use crate::source::{DatasetOpener, LanceScanExec, LanceScanSpec, ScanOptions, VersionRef};
@@ -100,7 +100,7 @@ pub struct MaterializedReadProto {
     pub kind: String,
     #[prost(string, tag = "2")]
     pub storage_uri: String,
-    /// The committed [`StageManifest`] it reads, as JSON.
+    /// The committed [`crate::scales::StageManifest`] it reads, as JSON.
     #[prost(string, tag = "3")]
     pub input: String,
     #[prost(message, optional, tag = "4")]
@@ -299,7 +299,8 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                     );
                 }
                 let kind: ExchangeKind = from_json(&read.kind, "MaterializedReadExec")?;
-                let input: StageManifest = from_json(&read.input, "MaterializedReadExec")?;
+                let input =
+                    ManifestInput::decode(&read.input, ctx.memory_pool()).map_err(wire_error)?;
                 let schema: Schema = read
                     .schema
                     .as_ref()
@@ -322,10 +323,10 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                         "MaterializedReadExec is missing its partitioning".into(),
                     )
                 })?;
-                Ok(Arc::new(MaterializedReadExec::decoded(
+                Ok(Arc::new(MaterializedReadExec::decoded_input(
                     kind,
                     read.storage_uri,
-                    Arc::new(input),
+                    input,
                     Arc::new(schema),
                     partitioning,
                     self.scales_runtime()?,

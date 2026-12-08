@@ -265,7 +265,7 @@ pub fn objects_for(
 pub struct MaterializedReadExec {
     kind: ExchangeKind,
     storage_uri: String,
-    input: Arc<StageManifest>,
+    input: super::ManifestInput,
     properties: Arc<PlanProperties>,
     runtime: Arc<ScalesRuntime>,
     metrics: ExecutionPlanMetricsSet,
@@ -290,6 +290,16 @@ impl MaterializedReadExec {
         properties: Arc<PlanProperties>,
         runtime: Arc<ScalesRuntime>,
     ) -> Self {
+        Self::with_input(kind, storage_uri, input.into(), properties, runtime)
+    }
+
+    fn with_input(
+        kind: ExchangeKind,
+        storage_uri: String,
+        input: super::ManifestInput,
+        properties: Arc<PlanProperties>,
+        runtime: Arc<ScalesRuntime>,
+    ) -> Self {
         Self {
             kind,
             storage_uri,
@@ -311,13 +321,31 @@ impl MaterializedReadExec {
         partitioning: Partitioning,
         runtime: Arc<ScalesRuntime>,
     ) -> Self {
+        Self::decoded_input(
+            kind,
+            storage_uri,
+            input.into(),
+            schema,
+            partitioning,
+            runtime,
+        )
+    }
+
+    pub(crate) fn decoded_input(
+        kind: ExchangeKind,
+        storage_uri: String,
+        input: super::ManifestInput,
+        schema: SchemaRef,
+        partitioning: Partitioning,
+        runtime: Arc<ScalesRuntime>,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
             partitioning,
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        Self::new(kind, storage_uri, input, properties, runtime)
+        Self::with_input(kind, storage_uri, input, properties, runtime)
     }
 
     pub fn kind(&self) -> ExchangeKind {
@@ -380,7 +408,7 @@ impl ExecutionPlan for MaterializedReadExec {
         let task = DistributedTaskContext::from_ctx(&context);
         let objects = SelectedObjects::new(
             self.kind,
-            Arc::clone(&self.input),
+            self.input.clone(),
             self.properties.partitioning.partition_count(),
             task.task_index,
             task.task_count,

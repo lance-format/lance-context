@@ -18,6 +18,7 @@ mod coordinator;
 mod exec;
 mod faults;
 mod indexed;
+mod manifest_decode;
 mod measurements;
 pub(crate) mod quota;
 mod retention;
@@ -34,6 +35,7 @@ pub use exec::{
 };
 pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
 pub use indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
+pub(crate) use manifest_decode::ManifestInput;
 pub use quota::StorageBudgetRef;
 pub(crate) use retention::RetentionSweep;
 pub use storage::{

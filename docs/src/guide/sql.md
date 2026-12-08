@@ -615,6 +615,13 @@ each consumer partition. Cancelling a reader releases its manifest references;
 other readers retain their own references. The stored manifest and the active
 storage reader's working allocations remain separate memory requirements.
 
+Workers admit manifest strings, vectors and parser scratch to the task's memory
+pool while decoding staged read plans. Insufficient capacity fails explicitly.
+The decoded metadata remains charged until its last plan, queued selection or
+active reader drops; multiple readers share that charge. This does not account
+for the owner's stored manifests, storage-reread decoding, output reports or
+provider working buffers.
+
 Readers validate the complete index before returning a batch, then rescan it
 in bounded chunks to fetch only the selected partition. They pin object
 ETags/versions and validate ranges, sequences, digests, schemas and row counts.
