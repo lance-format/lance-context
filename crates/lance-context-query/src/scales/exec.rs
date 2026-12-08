@@ -293,7 +293,7 @@ impl MaterializedReadExec {
         Self::with_input(kind, storage_uri, input.into(), properties, runtime)
     }
 
-    fn with_input(
+    pub(in crate::scales) fn with_input(
         kind: ExchangeKind,
         storage_uri: String,
         input: super::ManifestInput,

@@ -75,7 +75,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    collect, displayable, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+    displayable, execute_stream, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
 };
 use datafusion_distributed::{
     display_plan_ascii, BroadcastExec, DistributedExec, DistributedLeafExec, NetworkBoundary,
@@ -94,12 +94,14 @@ use super::exec::{
 use super::faults::FaultInjector;
 use super::quota::{BudgetRegistration, StorageBudget};
 use super::storage::{AttemptId, CommittedTask, ObjectCompression, ScalesStorage, StageManifest};
+use super::ManifestInput;
 use crate::error::{find_error, ErrorCode, QueryError};
 use crate::history::{EventKind, Recorder, TaskProfile};
 use crate::source::LanceScanExec;
 
 mod attempts;
 mod task_plan;
+mod task_report;
 mod task_set;
 
 #[cfg(test)]
@@ -546,7 +548,7 @@ fn aggregate_is_determinate(function: &AggregateFunctionExpr) -> bool {
 /// stage it reads.
 fn with_readers(
     plan: &Arc<dyn ExecutionPlan>,
-    manifests: &HashMap<usize, Arc<StageManifest>>,
+    manifests: &HashMap<usize, ManifestInput>,
     storage_uri: &str,
     runtime: &Arc<ScalesRuntime>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -559,10 +561,10 @@ fn with_readers(
             let Some(manifest) = manifests.get(&stage) else {
                 return internal_err!("stage {stage} has not been committed");
             };
-            let reader = MaterializedReadExec::new(
+            let reader = MaterializedReadExec::with_input(
                 exchange_kind(&node)?,
                 storage_uri.to_string(),
-                Arc::clone(manifest),
+                manifest.clone(),
                 Arc::clone(node.properties()),
                 Arc::clone(runtime),
             );
@@ -685,7 +687,7 @@ struct Coordinator {
     slots: Semaphore,
     next_worker: AtomicUsize,
     /// The current generation of every committed stage.
-    manifests: Mutex<HashMap<usize, Arc<StageManifest>>>,
+    manifests: Mutex<HashMap<usize, ManifestInput>>,
     /// The next attempt number of every task, so that no two attempts of a
     /// task (retried, duplicated or recomputed) share objects.
     next_attempts: Mutex<AttemptCounters>,
@@ -701,14 +703,14 @@ impl Coordinator {
             .ok_or_else(|| QueryError::new(ErrorCode::Internal, format!("stage {num} is unknown")))
     }
 
-    fn manifests(&self) -> HashMap<usize, Arc<StageManifest>> {
+    fn manifests(&self) -> HashMap<usize, ManifestInput> {
         self.manifests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
-    fn manifest(&self, num: usize) -> Result<Arc<StageManifest>, QueryError> {
+    fn manifest(&self, num: usize) -> Result<ManifestInput, QueryError> {
         self.manifests().remove(&num).ok_or_else(|| {
             QueryError::new(
                 ErrorCode::Internal,
@@ -776,14 +778,17 @@ impl Coordinator {
             )
             .await?
         {
-            manifest
+            ManifestInput::from(Arc::new(manifest))
         } else {
             // Committed before: the first commit stands.
+            let stage = manifest.stage;
+            let generation = manifest.generation;
+            drop(manifest);
             storage
                 .read_manifest_with_memory(
                     &self.query,
-                    manifest.stage,
-                    manifest.generation,
+                    stage,
+                    generation,
                     context.memory_pool(),
                 )
                 .await?
@@ -791,9 +796,8 @@ impl Coordinator {
                     QueryError::new(
                         ErrorCode::IntermediateUnavailable,
                         format!(
-                            "generation {} of the manifest of stage {} was committed but cannot \
-                             be read",
-                            manifest.generation, manifest.stage
+                            "generation {generation} of the manifest of stage {stage} was committed \
+                             but cannot be read"
                         ),
                     )
                 })?
@@ -813,7 +817,7 @@ impl Coordinator {
         self.manifests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(manifest.stage, Arc::new(manifest));
+            .insert(manifest.stage, manifest);
         Ok(())
     }
 
@@ -1187,6 +1191,8 @@ impl Coordinator {
             } = task_plan::admit(&self.slots, plan, attempt.task, stage.tasks, context)
                 .await
                 .map_err(QueryError::into_datafusion)?;
+            let report =
+                task_report::TaskReport::admit(expected_partitions, context.memory_pool())?;
             let head = MaterializeExec::encoded(bytes, spec, Arc::clone(&self.runtime))
                 .with_metrics_capture(self.progress.recorder().is_some())
                 .with_worker(worker.clone());
@@ -1194,8 +1200,10 @@ impl Coordinator {
             prepared = true;
             self.progress
                 .attempt_started(&worker != self.placement.owner(), &attempt);
-            let batches = collect(query, Arc::clone(context)).await?;
-            let output = written_output(&batches).map_err(QueryError::into_datafusion)?;
+            let report = report
+                .collect(execute_stream(query, Arc::clone(context))?)
+                .await?;
+            let output = written_output(report.batches()).map_err(QueryError::into_datafusion)?;
             let partitions = &output.partitions;
             if partitions.len() != expected_partitions {
                 return Err(DataFusionError::Execution(
@@ -1702,6 +1710,57 @@ impl ExecutionPlan for ScalesExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stored_generation_readers_keep_the_manifest_reservation() {
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::physical_plan::empty::EmptyExec;
+        use lance::io::ObjectStoreRegistry;
+
+        let directory = tempfile::tempdir().unwrap();
+        let uri = directory.path().to_str().unwrap();
+        let stores = Arc::new(ObjectStoreRegistry::default());
+        let storage = ScalesStorage::open(Arc::clone(&stores), uri, None)
+            .await
+            .unwrap();
+        let runtime = Arc::new(ScalesRuntime::new(stores, None));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let boundary: Arc<dyn ExecutionPlan> =
+            Arc::new(NetworkCoalesceExec::try_new(input, 1, 1).unwrap());
+        let stage = boundary.as_network_boundary().unwrap().input_stage().num();
+        let manifest = StageManifest {
+            query: "node-0.abc.q1".into(),
+            stage,
+            generation: 1,
+            tasks: Vec::new(),
+        };
+        assert!(storage.commit_manifest(&manifest).await.unwrap());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024));
+        let selected = storage
+            .read_manifest_with_memory(&manifest.query, stage, manifest.generation, &pool)
+            .await
+            .unwrap()
+            .unwrap();
+        let charged = pool.reserved();
+        assert!(charged > 0);
+        let manifests = HashMap::from([(stage, selected)]);
+        let reader = with_readers(&boundary, &manifests, uri, &runtime).unwrap();
+        assert_eq!(
+            reader
+                .downcast_ref::<MaterializedReadExec>()
+                .unwrap()
+                .input(),
+            &manifest
+        );
+        drop(manifests);
+        assert_eq!(pool.reserved(), charged);
+        let retained = Arc::clone(&reader);
+        drop(reader);
+        assert_eq!(pool.reserved(), charged);
+        drop(retained);
+        assert_eq!(pool.reserved(), 0);
+    }
 
     #[tokio::test]
     async fn head_checks_output_refusal_before_returning_rows_or_empty_success() {

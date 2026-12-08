@@ -7,8 +7,9 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use futures::TryStreamExt;
 use object_store::{GetOptions, GetRange, ObjectStoreExt};
 
-use super::{Path, ScalesStorage, StageManifest};
+use super::{Path, ScalesStorage};
 use crate::error::{ErrorCode, QueryError};
+use crate::scales::ManifestInput;
 
 struct ReadBuffer {
     bytes: Vec<u8>,
@@ -36,26 +37,41 @@ fn exhausted(message: impl Into<String>) -> QueryError {
 
 impl ScalesStorage {
     /// Read the selected committed generation using the query's budget for
-    /// encoded bytes. Decoded metadata and provider working memory have their
-    /// own lifetimes; this charge covers the fixed destination and one bounded
-    /// response chunk, not those separate allocations.
+    /// encoded bytes, parser scratch and retained decoded metadata. The
+    /// returned owner keeps metadata charged through plans and active readers;
+    /// provider working memory has its own separate allocation lifetime.
     pub(in crate::scales) async fn read_manifest_with_memory(
         &self,
         query: &str,
         stage: usize,
         generation: u32,
         pool: &Arc<dyn MemoryPool>,
-    ) -> Result<Option<StageManifest>, QueryError> {
+    ) -> Result<Option<ManifestInput>, QueryError> {
         let path = self.manifest_path(query, stage, generation);
         let Some(bytes) = self.read_manifest_bytes(&path, pool).await? else {
             return Ok(None);
         };
-        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
             QueryError::new(
                 ErrorCode::Internal,
                 format!("the manifest of stage {stage} is unreadable: {error}"),
             )
-        })
+        })?;
+        ManifestInput::decode(text, pool)
+            .map(Some)
+            .map_err(|error| {
+                if error.code == ErrorCode::Internal {
+                    QueryError::new(
+                        error.code,
+                        format!(
+                            "the manifest of stage {stage} is unreadable: {}",
+                            error.message
+                        ),
+                    )
+                } else {
+                    error
+                }
+            })
     }
 
     async fn read_manifest_bytes(

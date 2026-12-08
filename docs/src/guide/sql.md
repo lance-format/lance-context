@@ -565,8 +565,12 @@ buffer and one response chunk before fetching the manifest body. Reads use
 bounded ranges pinned to the observed object ETag/version. Changed, short,
 oversized or failed responses return an error. Cancellation releases the buffer
 and fetch slot; encoded bytes retain their memory charge through parsing.
-Decoded metadata, parser working memory and provider allocations remain separate
-from this read-buffer accounting. The low-level storage read API is unchanged.
+The owner admits parser scratch and decoded strings/vectors to that same query
+pool. The selected generation keeps its decoded metadata charged while the
+coordinator, prepared plans or active readers retain it. Clones share that charge,
+and the last owner releases it. Fresh task-output reports, recomputation copies,
+stage maps and provider allocations have separate lifetimes. The low-level
+storage read API is unchanged.
 
 Recovery admits its object-presence lookup buffer before allocation or listing.
 The buffer borrows paths from the selected committed manifest, removes duplicate
@@ -607,6 +611,14 @@ attempts use the same slot admission; cancellation and preparation failures
 release the slot. Temporary codec structures and provider working buffers remain
 separate from this encoded-buffer accounting.
 
+Before dispatching an attempt, the coordinator also admits a fixed buffer for
+the batch handles in its output report. Reports contain one row per planned
+output partition; excess rows fail as they arrive, and incomplete reports fail
+at the end. Empty frames do not occupy buffer slots and remain cancellable.
+The collection keeps this reservation through report parsing. Arrow payloads
+retain their producer/transport ownership; parsed report strings and vectors,
+fresh manifests and provider allocations remain separate memory requirements.
+
 Each materialized reader validates its producer-to-consumer mapping before
 reading, then keeps a position range over the shared immutable stage manifest.
 It selects one object's metadata as that read starts, including across retries,
@@ -618,9 +630,10 @@ storage reader's working allocations remain separate memory requirements.
 Workers admit manifest strings, vectors and parser scratch to the task's memory
 pool while decoding staged read plans. Insufficient capacity fails explicitly.
 The decoded metadata remains charged until its last plan, queued selection or
-active reader drops; multiple readers share that charge. This does not account
-for the owner's stored manifests, storage-reread decoding, output reports or
-provider working buffers.
+active reader drops; multiple readers share that charge. Stored generation
+rereads use the same decoder and retain the charge through the coordinator and
+its readers. Fresh output reports, newly assembled manifests, recomputation
+copies, stage maps and provider working buffers remain separate requirements.
 
 Readers validate the complete index before returning a batch, then rescan it
 in bounded chunks to fetch only the selected partition. They pin object
