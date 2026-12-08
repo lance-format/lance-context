@@ -627,13 +627,17 @@ async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let keep = reservation.clone();
-    let prepared = files
+    let install = handle.clone();
+    let installed = files
         .run(move || {
             let _keep = keep;
-            receiver.finish()
+            // File work already admitted here outlives the network deadline.
+            // Enqueue the validated original snapshot before returning its
+            // result, so cancellation cannot discard a completed recovery.
+            install.step_snapshot(receiver.finish()?)
         })
         .await?;
-    handle.step_snapshot(prepared)?.await?;
+    installed.await?;
     stream.write_all(ACK).await?;
     stream.flush().await?;
     Ok(())
