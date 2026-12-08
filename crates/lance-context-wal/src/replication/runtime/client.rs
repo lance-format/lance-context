@@ -372,6 +372,11 @@ impl Handle {
     pub fn last_append_disk_refusal(&self) -> Option<crate::admission::DiskBudgetExhausted> {
         self.shared.appends.last_disk_refusal()
     }
+    /// Latest failed proposal observed by an append RPC, retained across success.
+    /// Fixed decision-time diagnostics only; not a current state or ACK receipt.
+    pub fn last_append_proposal_failure(&self) -> Option<crate::replication::ProposalFailure> {
+        self.shared.appends.last_proposal_failure()
+    }
     /// From receipt of the complete body to execution ending, including worker
     /// queue, proposal validation and quorum completion. Not pure disk time;
     /// excludes request transport/admission and sending the reply.
