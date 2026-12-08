@@ -51,7 +51,8 @@
 //! first, is swept after a member has observed it for at least both the
 //! owner's encoded retention and its own retention, using a monotonic clock.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -98,6 +99,9 @@ use crate::history::{EventKind, Recorder, TaskProfile};
 use crate::source::LanceScanExec;
 
 mod task_plan;
+mod task_set;
+
+use task_set::TaskSet;
 
 /// Settings of staged execution.
 #[derive(Clone)]
@@ -740,7 +744,7 @@ impl Coordinator {
                     .map(|input| self.run_stage(*input, context, storage)),
             )
             .await?;
-            let all = (0..stage.tasks).collect();
+            let all = TaskSet::all(stage.tasks, context.memory_pool())?;
             let (tasks, _) = self.run_tasks(stage, all, false, context, storage).await?;
             let manifest = StageManifest {
                 query: self.query.clone(),
@@ -834,18 +838,18 @@ impl Coordinator {
     async fn run_tasks(
         &self,
         stage: &StagePlan,
-        tasks: BTreeSet<usize>,
+        tasks: TaskSet,
         nested: bool,
         context: &Arc<TaskContext>,
         storage: &ScalesStorage,
-    ) -> Result<(Vec<CommittedTask>, BTreeSet<usize>), QueryError> {
+    ) -> Result<(Vec<CommittedTask>, TaskSet), QueryError> {
         let mut done: BTreeMap<usize, CommittedTask> = BTreeMap::new();
-        let mut ran = tasks.clone();
+        let mut ran = tasks.try_clone()?;
         let mut pending = tasks;
         let mut repairs = 0;
         loop {
             let plan = self.stage_plan(stage)?;
-            let outcomes = futures::future::try_join_all(pending.iter().map(|&task| {
+            let outcomes = futures::future::try_join_all(pending.iter().map(|task| {
                 // Waiting tasks share the stage plan. Specialization and its
                 // encoded buffers belong to an admitted attempt, not the queue.
                 let plan = Arc::clone(&plan);
@@ -856,14 +860,14 @@ impl Coordinator {
             }))
             .await?;
             let mut lost = Vec::new();
-            let mut failed = BTreeSet::new();
+            let mut failed = TaskSet::empty(stage.tasks, context.memory_pool())?;
             for (task, outcome) in outcomes {
                 match outcome {
                     TaskOutcome::Done(output) => {
                         done.insert(task, output);
                     }
                     TaskOutcome::InputsLost(error) => {
-                        failed.insert(task);
+                        failed.insert(task)?;
                         lost.push(error);
                     }
                 }
@@ -887,20 +891,21 @@ impl Coordinator {
                 .repair(&stage.inputs, stage.tasks, &lost, nested, context, storage)
                 .await?;
             let mut discarded = 0;
-            for task in &changed {
-                if let Some(output) = done.remove(task) {
+            for task in changed.iter() {
+                if let Some(output) = done.remove(&task) {
                     discarded += 1;
                     self.remove_attempt(AttemptId {
                         query: self.query.clone(),
                         stage: stage.num,
-                        task: *task,
+                        task,
                         attempt: output.attempt,
                     });
                 }
             }
             self.progress.recomputed(discarded);
-            pending = failed.union(&changed).copied().collect();
-            ran.extend(pending.iter().copied());
+            failed.union_with(&changed)?;
+            pending = failed;
+            ran.union_with(&pending)?;
         }
     }
 
@@ -919,7 +924,7 @@ impl Coordinator {
         nested: bool,
         context: &'a Arc<TaskContext>,
         storage: &'a ScalesStorage,
-    ) -> BoxFuture<'a, Result<BTreeSet<usize>, QueryError>> {
+    ) -> BoxFuture<'a, Result<TaskSet, QueryError>> {
         async move {
             let _repairing = match nested {
                 true => None,
@@ -927,7 +932,7 @@ impl Coordinator {
             };
             // The committed tasks whose objects are gone, changed, or named
             // by a failure (present but damaged).
-            let mut lost: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            let mut lost: BTreeMap<usize, TaskSet> = BTreeMap::new();
             for &input in inputs {
                 let manifest = self.manifest(input)?;
                 let present = storage
@@ -941,7 +946,14 @@ impl Coordinator {
                         })
                     });
                     if damaged {
-                        lost.entry(input).or_default().insert(task.task);
+                        let tasks = match lost.entry(input) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => entry.insert(TaskSet::empty(
+                                self.stage(input)?.tasks,
+                                context.memory_pool(),
+                            )?),
+                        };
+                        tasks.insert(task.task)?;
                     }
                 }
             }
@@ -949,7 +961,7 @@ impl Coordinator {
                 // Nothing this query committed is gone: the failure is not one
                 // a recomputation repairs.
                 let Some(error) = errors.first() else {
-                    return Ok(BTreeSet::new());
+                    return TaskSet::empty(consumer_tasks, context.memory_pool());
                 };
                 return Err(QueryError::new(
                     error.code,
@@ -959,7 +971,7 @@ impl Coordinator {
                     ),
                 ));
             }
-            let mut changed = BTreeSet::new();
+            let mut changed = TaskSet::empty(consumer_tasks, context.memory_pool())?;
             for (input, tasks) in lost {
                 let producer = self.stage(input)?;
                 tracing::warn!(
@@ -980,8 +992,8 @@ impl Coordinator {
                         consumer,
                         consumer_tasks,
                     );
-                    if recomputed.iter().any(|task| read.contains(task)) {
-                        changed.insert(consumer);
+                    if recomputed.iter().any(|task| read.contains(&task)) {
+                        changed.insert(consumer)?;
                     }
                 }
             }
@@ -997,10 +1009,10 @@ impl Coordinator {
     async fn recompute(
         &self,
         stage: &StagePlan,
-        tasks: BTreeSet<usize>,
+        tasks: TaskSet,
         context: &Arc<TaskContext>,
         storage: &ScalesStorage,
-    ) -> Result<BTreeSet<usize>, QueryError> {
+    ) -> Result<TaskSet, QueryError> {
         self.progress.recomputed(tasks.len());
         let (outputs, ran) = self.run_tasks(stage, tasks, true, context, storage).await?;
         let mut manifest = (*self.manifest(stage.num)?).clone();
