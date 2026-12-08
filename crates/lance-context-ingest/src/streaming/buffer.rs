@@ -13,7 +13,7 @@ use arrow_array::RecordBatch;
 use lance_context_wal::replication::runtime::client::payload_memory::{Pool, Reservation};
 use tokio::sync::Notify;
 
-use super::metrics::Metrics;
+use super::metrics::{Metrics, PullReason, PullSnapshot};
 
 enum Entry {
     Ram {
@@ -106,6 +106,7 @@ pub(super) struct Pulled {
     /// Lowest admission sequence in this record; pass it to `done`.
     pub min_seq: u64,
     pub stamps: Vec<super::CommitStamp>,
+    pub diagnostic: PullSnapshot,
 }
 
 impl Buffer {
@@ -263,7 +264,7 @@ impl Buffer {
             let pushed = self.pushed.notified();
             tokio::pin!(pushed);
             pushed.as_mut().enable();
-            let (taken, min_seq, linger) = {
+            let (taken, min_seq, linger, diagnostic) = {
                 let mut state = self.state.lock().unwrap();
                 check(&state)?;
                 if state.closed {
@@ -280,11 +281,24 @@ impl Buffer {
                 let linger_until = queue.front().map(|entry| entry.queued_at() + COALESCE_WAIT);
                 let lingering = !draining
                     && linger_until.is_some_and(|until| std::time::Instant::now() < until);
+                let queued_entries_before = queue.len();
+                let head_age_seconds = queue
+                    .front()
+                    .map_or(0.0, |entry| entry.queued_at().elapsed().as_secs_f64());
+                let mut ready = None;
+                let mut reason = if draining {
+                    PullReason::Drain
+                } else if lingering {
+                    PullReason::ReadyHalfFill
+                } else {
+                    PullReason::HeadAge
+                };
                 let mut linger = None;
                 if lingering && !queue.is_empty() {
                     let (rows, bytes) = queue
                         .iter()
                         .fold((0usize, 0usize), |(r, b), e| (r + e.rows(), b + e.bytes()));
+                    ready = Some((rows, bytes));
                     if rows < max_rows / COALESCE_FILL && bytes < max_bytes / COALESCE_FILL {
                         linger = linger_until;
                     }
@@ -293,13 +307,19 @@ impl Buffer {
                 let (mut rows, mut bytes) = (0usize, 0usize);
                 let mut shared_ram_bytes = 0;
                 while let Some(next) = queue.front().filter(|_| linger.is_none()) {
-                    if rows == max_rows || (!taken.is_empty() && bytes + next.bytes() > max_bytes) {
+                    if rows == max_rows {
+                        reason = PullReason::RowCap;
+                        break;
+                    }
+                    if !taken.is_empty() && bytes + next.bytes() > max_bytes {
+                        reason = PullReason::BackingByteCap;
                         break;
                     }
                     if rows + next.rows() > max_rows {
                         let Entry::Ram { seq, queued_at, stamp, batch, bytes: retained, _charge } =
                             queue.front_mut().unwrap()
                         else {
+                            reason = PullReason::SpillRowBoundary;
                             break;
                         };
                         let count = max_rows - rows;
@@ -321,19 +341,39 @@ impl Buffer {
                             _charge: _charge.clone(),
                         });
                         rows += count;
+                        bytes += *retained;
+                        reason = PullReason::RowCap;
                         break;
                     }
                     rows += next.rows();
                     bytes += next.bytes();
                     taken.push(queue.pop_front().unwrap());
                 }
+                if rows == max_rows {
+                    reason = PullReason::RowCap;
+                }
+                let diagnostic = PullSnapshot {
+                    reason,
+                    rows,
+                    backing_bytes: bytes,
+                    max_rows,
+                    max_backing_bytes: max_bytes,
+                    draining,
+                    head_age_seconds,
+                    queued_entries_before,
+                    queued_entries_after: queue.len(),
+                    ready_rows: ready.map(|(rows, _)| rows),
+                    ready_backing_bytes: ready.map(|(_, bytes)| bytes),
+                    remaining_head_rows: queue.front().map(Entry::rows),
+                    remaining_head_backing_bytes: queue.front().map(Entry::bytes),
+                };
                 state.ram_bytes += shared_ram_bytes;
                 let min_seq = taken.first().map_or(0, Entry::seq);
                 if !taken.is_empty() {
                     *state.in_flight.entry(min_seq).or_default() += 1;
                     state.turns -= rows;
                 }
-                (taken, min_seq, linger)
+                (taken, min_seq, linger, diagnostic)
             };
             if let Some(until) = linger {
                 let wait = until.saturating_duration_since(std::time::Instant::now());
@@ -392,11 +432,13 @@ impl Buffer {
                 self.fail(error);
                 return Err(check(&self.state.lock().unwrap()).unwrap_err());
             }
+            self.metrics.pulled(&diagnostic);
             return Ok(Some(Pulled {
                 batches,
                 rows,
                 min_seq,
                 stamps,
+                diagnostic,
             }));
         }
     }

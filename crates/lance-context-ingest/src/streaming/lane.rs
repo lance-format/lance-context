@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
 use lance_context_wal::replication::runtime::client::payload_memory::Reservation;
 
+use super::metrics::{CommittedRecordSnapshot, PullSnapshot};
 use super::{encode, Commit, LaneSlot, Shared, BACKOFF_MAX, BACKOFF_MIN};
 
 impl Shared {
@@ -51,6 +52,7 @@ pub(super) async fn run(
         };
         shared.metrics.lane_idle(idle.elapsed());
         let min_seq = pulled.min_seq;
+        let diagnostic = pulled.diagnostic;
         let prepared = prepare(&shared, &slot, pulled.batches, pulled.rows);
         // Previous commit must be ACKed before this one is staged.
         if let Some(task) = inflight.take() {
@@ -74,7 +76,7 @@ pub(super) async fn run(
         inflight = Some(tokio::spawn(async move {
             let mut result = Ok(());
             for (encoded, rows, keys) in parts {
-                result = commit(&shared2, &slot2, min_seq, encoded, rows, keys).await;
+                result = commit(&shared2, &slot2, min_seq, encoded, rows, keys, diagnostic).await;
                 if result.is_err() {
                     break;
                 }
@@ -258,6 +260,7 @@ async fn commit(
     body: bytes::Bytes,
     rows: usize,
     keys: Vec<super::key_cache::Key>,
+    pull: PullSnapshot,
 ) -> Result<()> {
     let bytes = body.len();
     let started = Instant::now();
@@ -280,6 +283,20 @@ async fn commit(
     .await
     .inspect_err(|_| shared.metrics.commit_failed())?;
     shared.metrics.committed(started.elapsed(), bytes, rows);
+    shared.metrics.committed_record(
+        slot.index,
+        CommittedRecordSnapshot {
+            stream: reply.meta.stream,
+            producer: reply.meta.producer,
+            sequence: reply.meta.sequence,
+            bucket: reply.meta.bucket,
+            wal_index: reply.index,
+            admission_min_seq: seq,
+            rows,
+            encoded_bytes: bytes,
+            pull,
+        },
+    );
     // A durably committed record is skipped on replay (CLAUDE design: insert
     // on WAL commit-ack, remove on Rejected). Its keys are removed again at
     // the fence if the owner Rejects it; a key wrongly skipped can only be one

@@ -17,6 +17,77 @@ pub enum SendStage {
     Pending,
 }
 
+/// Primary boundary of a successful pull; capacity boundaries take precedence
+/// over the coalescing release condition recorded in `PullSnapshot`.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullReason {
+    RowCap,
+    BackingByteCap,
+    SpillRowBoundary,
+    Drain,
+    HeadAge,
+    ReadyHalfFill,
+}
+
+const PULL_REASONS: [PullReason; 6] = [
+    PullReason::RowCap,
+    PullReason::BackingByteCap,
+    PullReason::SpillRowBoundary,
+    PullReason::Drain,
+    PullReason::HeadAge,
+    PullReason::ReadyHalfFill,
+];
+
+#[derive(Default)]
+struct PullCounters {
+    pulls: AtomicU64,
+    rows: AtomicU64,
+    backing_bytes: AtomicU64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PullTotalsSnapshot {
+    pub reason: PullReason,
+    pub pulls: u64,
+    pub rows: u64,
+    /// Sum of retained entry backing sizes, not encoded WAL bytes or unique allocations.
+    pub backing_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct PullSnapshot {
+    pub reason: PullReason,
+    pub rows: usize,
+    pub backing_bytes: usize,
+    pub max_rows: usize,
+    pub max_backing_bytes: usize,
+    pub draining: bool,
+    pub head_age_seconds: f64,
+    pub queued_entries_before: usize,
+    pub queued_entries_after: usize,
+    /// Exact pre-pull totals only when the existing coalescing check computed them.
+    /// None means unknown, not zero; no extra queue traversal is performed.
+    pub ready_rows: Option<usize>,
+    pub ready_backing_bytes: Option<usize>,
+    pub remaining_head_rows: Option<usize>,
+    pub remaining_head_backing_bytes: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CommittedRecordSnapshot {
+    pub stream: uuid::Uuid,
+    pub producer: uuid::Uuid,
+    pub sequence: u64,
+    pub bucket: u32,
+    pub wal_index: u64,
+    pub admission_min_seq: u64,
+    /// This encoded part may be smaller than its pull after prepare splits it.
+    pub rows: usize,
+    pub encoded_bytes: usize,
+    pub pull: PullSnapshot,
+}
+
 pub struct Metrics {
     opened: Instant,
     buffer_ram_bytes: AtomicU64,
@@ -61,8 +132,12 @@ pub struct Metrics {
     capacity_wait_nanos: AtomicU64,
     disk_refusals: AtomicU64,
     commit_failures: AtomicU64,
-    /// lane index -> (bucket, in-flight records, oldest in-flight start).
-    lanes: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, u64, Option<Instant>)>>,
+    pull_counts: [PullCounters; 6],
+    /// lane index -> (bucket, in-flight records, oldest in-flight start, last WAL commit).
+    lanes: std::sync::Mutex<std::collections::BTreeMap<
+        usize,
+        (u32, u64, Option<Instant>, Option<CommittedRecordSnapshot>),
+    >>,
 }
 
 impl Default for Metrics {
@@ -111,6 +186,7 @@ impl Default for Metrics {
             capacity_wait_nanos: AtomicU64::new(0),
             disk_refusals: AtomicU64::new(0),
             commit_failures: AtomicU64::new(0),
+            pull_counts: std::array::from_fn(|_| PullCounters::default()),
             lanes: Default::default(),
         }
     }
@@ -188,6 +264,8 @@ pub struct MetricsSnapshot {
     /// Lanes with a record in flight right now.
     pub lanes_in_flight: u64,
     pub lanes: Vec<LaneSnapshot>,
+    /// Successful pulls, before encoding/commit; these are not committed record counts.
+    pub pulls_by_reason: Vec<PullTotalsSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -197,6 +275,10 @@ pub struct LaneSnapshot {
     pub in_flight: u64,
     /// Age of the in-flight append, if any.
     pub in_flight_seconds: f64,
+    /// Bounded latest WAL commit for this existing lane-index metrics key.
+    /// Multiple buckets may share that index: join using the record's bucket,
+    /// producer and sequence, never the outer LaneSnapshot bucket.
+    pub last_committed_record: Option<CommittedRecordSnapshot>,
 }
 
 pub(super) struct InFlight<'a>(&'a Metrics, usize);
@@ -263,6 +345,18 @@ impl Metrics {
     pub(super) fn lane_idle(&self, d: Duration) {
         self.lane_idle_nanos.fetch_add(nanos(d), Relaxed);
     }
+    pub(super) fn pulled(&self, pull: &PullSnapshot) {
+        let count = &self.pull_counts[pull.reason as usize];
+        count.pulls.fetch_add(1, Relaxed);
+        count.rows.fetch_add(pull.rows as u64, Relaxed);
+        count.backing_bytes.fetch_add(pull.backing_bytes as u64, Relaxed);
+    }
+    pub(super) fn committed_record(&self, lane: usize, record: CommittedRecordSnapshot) {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = lanes.get_mut(&lane) {
+            state.3 = Some(record);
+        }
+    }
     pub(super) fn committed(&self, d: Duration, bytes: usize, rows: usize) {
         self.records.fetch_add(1, Relaxed);
         self.record_bytes.fetch_add(bytes as u64, Relaxed);
@@ -272,7 +366,7 @@ impl Metrics {
     }
     pub(super) fn in_flight(&self, lane: usize, bucket: u32) -> InFlight<'_> {
         let mut lanes = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
-        let l = lanes.entry(lane).or_insert((bucket, 0, None));
+        let l = lanes.entry(lane).or_insert((bucket, 0, None, None));
         l.0 = bucket;
         l.1 += 1;
         l.2.get_or_insert_with(Instant::now);
@@ -414,6 +508,18 @@ impl Metrics {
             commit_failures: self.commit_failures.load(Relaxed),
             lanes_in_flight: 0,
             lanes: Vec::new(),
+            pulls_by_reason: PULL_REASONS
+                .iter()
+                .map(|&reason| {
+                    let count = &self.pull_counts[reason as usize];
+                    PullTotalsSnapshot {
+                        reason,
+                        pulls: count.pulls.load(Relaxed),
+                        rows: count.rows.load(Relaxed),
+                        backing_bytes: count.backing_bytes.load(Relaxed),
+                    }
+                })
+                .collect(),
         }
         .with_lanes(self)
     }
@@ -424,11 +530,12 @@ impl MetricsSnapshot {
         let lanes = m.lanes.lock().unwrap_or_else(|p| p.into_inner());
         self.lanes = lanes
             .iter()
-            .map(|(&lane, &(bucket, in_flight, since))| LaneSnapshot {
+            .map(|(&lane, (bucket, in_flight, since, record))| LaneSnapshot {
                 lane,
-                bucket,
-                in_flight,
+                bucket: *bucket,
+                in_flight: *in_flight,
                 in_flight_seconds: since.map_or(0.0, |t| t.elapsed().as_secs_f64()),
+                last_committed_record: record.clone(),
             })
             .collect();
         self.lanes_in_flight = self.lanes.iter().filter(|l| l.in_flight > 0).count() as u64;
