@@ -1,6 +1,7 @@
 //! Local immutable pack references. The Raft descriptor and network metadata
 //! retain their logical legacy representation; this index is synced before install.
 use super::*;
+use std::collections::BTreeSet;
 
 const MAGIC: &[u8; 8] = b"LCWALSE1";
 
