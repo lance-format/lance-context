@@ -446,7 +446,7 @@ async fn send_loop(
             };
             match connected {
                 Ok(Ok(stream)) => {
-                    connection = Some(stream);
+                    connection = Some(tokio::io::split(stream));
                     ready.store(true, Ordering::Release);
                 }
                 _ => {
@@ -464,22 +464,32 @@ async fn send_loop(
                 }
             }
         }
-        let packet = match deferred.take() {
-            Some(packet) => packet,
-            None => tokio::select! {
-                _ = stop.changed() => return Ok(()),
-                packet = receive.recv() => match packet { Some(p) => p, None => return Ok(()) },
+        let (reader, writer) = connection.as_mut().unwrap();
+        let exchange = async {
+            let packet = match deferred.take() {
+                Some(packet) => packet,
+                None => receive.recv().await?,
+            };
+            batch.push(packet);
+            deferred = fill_batch(&mut batch, &mut receive, &options);
+            // Retain both physical-runtime and per-destination credits through send.
+            Some(timeout(options.io_timeout, send_queued(writer, &batch, &timing)).await)
+        };
+        // Peer frames travel only in this connection's outbound direction.
+        // Poll TLS reads while idle and sending so a FIN/close_notify cannot
+        // leave us writing indefinitely to an old peer in CLOSE_WAIT. TLS
+        // consumes its own control records; application bytes are unexpected.
+        let mut incoming = [0; 1];
+        let outcome = tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(()),
+            _ = reader.read(&mut incoming) => false,
+            result = exchange => match result {
+                Some(result) => matches!(result, Ok(Ok(()))),
+                None => return Ok(()),
             },
         };
-        batch.push(packet);
-        deferred = fill_batch(&mut batch, &mut receive, &options);
-        // Retain both physical-runtime and per-destination credits through send.
-        let exchange = send_queued(connection.as_mut().unwrap(), &batch, &timing);
-        let outcome = tokio::select! {
-            _ = stop.changed() => return Ok(()),
-            result = timeout(options.io_timeout, exchange) => result,
-        };
-        if matches!(outcome, Ok(Ok(()))) {
+        if outcome {
             statistics
                 .sent_frames
                 .fetch_add(batch.len() as u64, Ordering::Relaxed);
