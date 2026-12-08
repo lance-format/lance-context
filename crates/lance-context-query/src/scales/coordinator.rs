@@ -98,12 +98,14 @@ use crate::error::{find_error, ErrorCode, QueryError};
 use crate::history::{EventKind, Recorder, TaskProfile};
 use crate::source::LanceScanExec;
 
+mod attempts;
 mod task_plan;
 mod task_set;
 
 #[cfg(test)]
 mod task_queue_tests;
 
+use attempts::AttemptCounters;
 use task_set::TaskSet;
 
 /// Settings of staged execution.
@@ -686,7 +688,7 @@ struct Coordinator {
     manifests: Mutex<HashMap<usize, Arc<StageManifest>>>,
     /// The next attempt number of every task, so that no two attempts of a
     /// task (retried, duplicated or recomputed) share objects.
-    next_attempts: Mutex<HashMap<(usize, usize), u32>>,
+    next_attempts: Mutex<AttemptCounters>,
     /// Repairs of lost outputs run one at a time.
     repairing: tokio::sync::Mutex<()>,
     output_budget: BudgetRegistration,
@@ -715,20 +717,18 @@ impl Coordinator {
         })
     }
 
-    fn attempt_id(&self, stage: usize, task: usize) -> AttemptId {
-        let mut next = self
+    fn attempt_id(&self, stage: usize, task: usize) -> Result<AttemptId, QueryError> {
+        let attempt = self
             .next_attempts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let attempt = next.entry((stage, task)).or_insert(0);
-        let id = AttemptId {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next(stage, task)?;
+        Ok(AttemptId {
             query: self.query.clone(),
             stage,
             task,
-            attempt: *attempt,
-        };
-        *attempt += 1;
-        id
+            attempt,
+        })
     }
 
     /// Run the stage `num` after the stages it reads, and commit it.
@@ -1065,7 +1065,7 @@ impl Coordinator {
         let mut tries = 0;
         loop {
             self.output_budget.budget().ensure_available()?;
-            let attempt = self.attempt_id(stage.num, task);
+            let attempt = self.attempt_id(stage.num, task)?;
             let worker = self.place(&failed_on)?;
             let duplicate = self
                 .runtime
@@ -1075,7 +1075,7 @@ impl Coordinator {
                 let mut avoid = failed_on.clone();
                 avoid.push(worker.clone());
                 let other = self.place(&avoid)?;
-                let twin = self.attempt_id(stage.num, task);
+                let twin = self.attempt_id(stage.num, task)?;
                 tracing::info!(
                     query = %self.query,
                     stage = stage.num,
@@ -1560,6 +1560,11 @@ impl ExecutionPlan for ScalesExec {
             0 => ready,
             limit => limit,
         };
+        let next_attempts = AttemptCounters::new(
+            stages.iter().map(|(num, stage)| (*num, stage.tasks)),
+            context.memory_pool(),
+        )
+        .map_err(QueryError::into_datafusion)?;
         let output_budget = self
             .runtime
             .output_budgets()
@@ -1585,7 +1590,7 @@ impl ExecutionPlan for ScalesExec {
             slots: Semaphore::new(slots),
             next_worker: AtomicUsize::new(0),
             manifests: Mutex::new(HashMap::new()),
-            next_attempts: Mutex::new(HashMap::new()),
+            next_attempts: Mutex::new(next_attempts),
             repairing: tokio::sync::Mutex::new(()),
             output_budget,
         });
