@@ -66,6 +66,20 @@ pub struct Selection {
     pub range: publication::SourceRange,
 }
 
+impl Selection {
+    /// Same immutable publication selection, with only a larger row ceiling.
+    /// Used when a signed catalog binding migration retained the pending plan.
+    pub fn widens_rows_from(&self, previous: &Self) -> bool {
+        self.table == previous.table
+            && self.transaction == previous.transaction
+            && self.plan_index == previous.plan_index
+            && self.read_version == previous.read_version
+            && self.group == previous.group
+            && self.range == previous.range
+            && self.ingest.widens_rows_from(&previous.ingest)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Permit {
     policy: [u8; 32],
@@ -189,6 +203,20 @@ impl Permit {
         batch.meta.kind = RecordKind::Source;
         Ok(batch)
     }
+
+    pub(super) fn refresh_rows_batch(self, layout: &Layout, limits: &Limits) -> Result<Batch> {
+        self.verify(layout, limits, self.selection.group)?;
+        let (table, transaction, plan_index) = (
+            self.selection.table,
+            self.selection.transaction,
+            self.selection.plan_index,
+        );
+        let bytes = codec(MAX_BYTES).serialize(&Command::RefreshRows(self))?;
+        ensure!(bytes.len() <= MAX_BYTES, "oversized source pin refresh command");
+        let mut batch = Batch::new(table, 0, transaction, plan_index, Bytes::from(bytes));
+        batch.meta.kind = RecordKind::Source;
+        Ok(batch)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,6 +226,8 @@ pub(super) enum Command {
     /// Appended variant: old binaries cannot decode it, so every voter of a
     /// group must run this binary before an owner may submit it.
     Recover(ClosurePermit),
+    /// Appended: only emit after every voter supports explicit row refresh.
+    RefreshRows(Permit),
 }
 pub(super) fn decode(bytes: &[u8]) -> Result<Command> {
     ensure!(bytes.len() <= MAX_BYTES, "oversized source pin command");
@@ -217,7 +247,7 @@ pub(super) fn validate_record(
 ) -> Result<()> {
     let command = decode(body)?;
     let (table, transaction, plan_index) = match command {
-        Command::Pin(permit) => {
+        Command::Pin(permit) | Command::RefreshRows(permit) => {
             permit.verify(layout, limits, group)?;
             let s = permit.selection();
             (s.table, s.transaction, s.plan_index)
@@ -298,6 +328,7 @@ pub(super) fn apply(
     // Metrics only: classify the reply after the deterministic decision.
     let (group, kind) = match &command {
         Command::Pin(p) => (p.selection().group, "pin"),
+        Command::RefreshRows(p) => (p.selection().group, "refresh_rows"),
         Command::Close(p) => (p.closure().group, "close"),
         Command::Recover(p) => (
             p.closure().group,
@@ -310,6 +341,7 @@ pub(super) fn apply(
     };
     let reply = match command {
         Command::Pin(permit) => Ok(pin(state, permit, index, limits)),
+        Command::RefreshRows(permit) => Ok(refresh_rows(state, permit)),
         Command::Close(permit) => closure::apply(state, permit, index, limits),
         Command::Recover(permit) => closure::recover(state, permit, index, limits),
     }?;
@@ -317,7 +349,8 @@ pub(super) fn apply(
     Ok(reply)
 }
 fn outcome_name(kind: &str, reply: &Reply, index: u64) -> &'static str {
-    let duplicate = match reply {
+    // RefreshRows keeps the original pin index even on the first update.
+    let duplicate = kind != "refresh_rows" && match reply {
         Reply::Pinned { index: i } | Reply::Closed { index: i } => *i != index,
         Reply::Rejected(_) => false,
     };
@@ -325,6 +358,7 @@ fn outcome_name(kind: &str, reply: &Reply, index: u64) -> &'static str {
         ($suffix:literal) => {
             match kind {
                 "pin" => concat!("pin.", $suffix),
+                "refresh_rows" => concat!("refresh_rows.", $suffix),
                 "close" => concat!("close.", $suffix),
                 "recover" => concat!("recover.", $suffix),
                 _ => concat!("recover_pinless.", $suffix),
@@ -386,6 +420,38 @@ fn pin(state: &mut State, permit: Permit, index: u64, limits: &Limits) -> Reply 
         .pins
         .insert(selection.table, Arc::new(Pin { index, permit }));
     Reply::Pinned { index }
+}
+
+fn refresh_rows(state: &mut State, permit: Permit) -> Reply {
+    let selection = permit.selection();
+    if state
+        .closed
+        .get(&selection.table)
+        .is_some_and(|closed| selection.plan_index <= closed.permit.closure().plan_index)
+    {
+        return Reply::Rejected(Rejection::Closed);
+    }
+    let Some(old) = state.pins.get(&selection.table) else {
+        return Reply::Rejected(Rejection::Pending);
+    };
+    if old.permit.selection() == selection {
+        return Reply::Pinned { index: old.index };
+    }
+    if !selection.widens_rows_from(old.permit.selection()) {
+        return Reply::Rejected(Rejection::Pending);
+    }
+    // The explicit, signed RefreshRows command is durably replicated.
+    // Keep the original index and records; checkpoint/replay retains the new
+    // permit through the unchanged Pin encoding, without retiring payloads.
+    let pin_index = old.index;
+    state.pins.insert(
+        selection.table,
+        Arc::new(Pin {
+            index: pin_index,
+            permit,
+        }),
+    );
+    Reply::Pinned { index: pin_index }
 }
 pub(super) fn validate_state(
     state: &State,

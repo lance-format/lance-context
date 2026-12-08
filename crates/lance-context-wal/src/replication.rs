@@ -906,6 +906,14 @@ impl Node {
         self.propose(group, request, batch)
     }
 
+    /// Refresh only the row ceiling of the same catalog-signed source pin.
+    /// Every voter must support RefreshRows before this command is submitted.
+    pub fn refresh_source_pin_rows(&mut self, request: u64, permit: source::Permit) -> Result<()> {
+        let group = permit.selection().group;
+        let batch = permit.refresh_rows_batch(&self.layout, &self.limits)?;
+        self.propose(group, request, batch)
+    }
+
     /// Persist a catalog-authorized source closure and reject delayed pin
     /// requests for the closed plan. Retire selected payload metadata while
     /// preserving latest producer receipts; physical collection is separate.

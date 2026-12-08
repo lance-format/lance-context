@@ -127,7 +127,7 @@ impl Options {
 }
 
 /// Typed commands preserve Node's existing validation and durable formats.
-/// This scheduling enum is not a network or persisted wire format.
+/// Scheduling and client control-wire command; append variants to preserve tags.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Append {
@@ -149,12 +149,14 @@ pub enum Command {
     RecoverClose(source::ClosurePermit),
     /// Appended for wire compatibility; never submit to an old voter.
     RaiseMaxRows(p::RaiseMaxRows),
+    /// Explicit source pin refresh; emit only after all voters support it.
+    RefreshRows(source::Permit),
 }
 impl Command {
     fn group(&self, catalog: u64) -> u64 {
         match self {
             Self::Append { group, .. } => *group,
-            Self::Pin(p) => p.selection().group,
+            Self::Pin(p) | Self::RefreshRows(p) => p.selection().group,
             Self::Close(p) | Self::RecoverClose(p) => p.closure().group,
             Self::Producer(p) => p.group,
             _ => catalog,
@@ -176,6 +178,7 @@ impl Command {
             Self::Producer(p) => node.producer_command(token, p),
             Self::RecoverClose(p) => node.recover_source_closure(token, p),
             Self::RaiseMaxRows(p) => node.raise_publisher_max_rows(token, p),
+            Self::RefreshRows(p) => node.refresh_source_pin_rows(token, p),
         }
     }
 }
