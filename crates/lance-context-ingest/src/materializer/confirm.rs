@@ -31,7 +31,10 @@ impl Publisher {
                     true,
                 ),
                 Ok(reply) => bail!("publication confirmation rejected: {reply:?}"),
-                Err(error) => (error, false),
+                Err(error) => {
+                    let uncertain = transport::uncertain(&error);
+                    (error, uncertain)
+                }
             };
             let observed: Result<Option<Arc<p::Published>>> = async {
                 // state() checks the quorum observation, current owner, binding
@@ -54,8 +57,9 @@ impl Publisher {
             match observed {
                 Ok(Some(published)) => return Ok(published),
                 Ok(None) => {
-                    // Only an explicit Unknown plus the identical selected plan
-                    // permits reissuing this idempotent control command. Keep
+                    // An explicit Unknown or transient WAL transport failure,
+                    // plus the identical selected plan, permits reissuing this
+                    // idempotent control command. Keep
                     // the caller's frozen generation/files and memory permits.
                     // Apply/read stay live under their existing bounds, and
                     // cancellation leaves the same durable recovery evidence.
