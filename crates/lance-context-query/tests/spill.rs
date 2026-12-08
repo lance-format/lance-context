@@ -3,6 +3,9 @@
 #[path = "spill/accounting.rs"]
 mod accounting;
 
+#[path = "spill/distributed.rs"]
+mod distributed;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,6 +40,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_groups(GROUPS, None).await
+    }
+
+    async fn with_groups(groups: usize, rows_per_file: Option<usize>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let table = root.path().join("t.lance").to_str().unwrap().to_owned();
         let schema = Arc::new(Schema::new(vec![
@@ -45,7 +52,7 @@ impl Fixture {
             Field::new("v", DataType::Int64, false),
         ]));
         let suffix = "x".repeat(160);
-        let batches = (0..ROWS).step_by(1024).map(|start| {
+        let batches = (0..groups * 2).step_by(1024).map(|start| {
             let range = start..start + 1024;
             RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -54,7 +61,7 @@ impl Fixture {
                         range.clone().map(|id| id as i64),
                     )),
                     Arc::new(StringArray::from_iter_values(range.clone().map(|id| {
-                        format!("{:08}-{suffix}", (id % GROUPS) * 8191 % GROUPS)
+                        format!("{:08}-{suffix}", (id % groups) * 8191 % groups)
                     }))),
                     Arc::new(Int64Array::from_iter_values(
                         range.map(|id| (id % 17) as i64),
@@ -66,7 +73,10 @@ impl Fixture {
         Dataset::write(
             RecordBatchIterator::new(batches.collect::<Vec<_>>(), Arc::clone(&schema)),
             table.as_str(),
-            None,
+            rows_per_file.map(|max_rows_per_file| lance::dataset::WriteParams {
+                max_rows_per_file,
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
