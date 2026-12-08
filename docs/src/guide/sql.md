@@ -557,8 +557,8 @@ Before a stage manifest is published, the owner counts its JSON encoding and
 admits the encoded buffer to the query's operator memory pool. Encoding uses a
 fixed-size buffer, and storage payload clones retain its charge until their last
 owner drops it. Insufficient capacity fails explicitly before publication,
-including when committing a recovered generation. This does not account for
-the retained manifest metadata or a provider's separate working buffers.
+including when committing a recovered generation. Retained metadata has its own
+admission described below; provider working buffers remain separate.
 
 When a generation was already committed, the owner also admits its fixed read
 buffer and one response chunk before fetching the manifest body. Reads use
@@ -568,9 +568,9 @@ and fetch slot; encoded bytes retain their memory charge through parsing.
 The owner admits parser scratch and decoded strings/vectors to that same query
 pool. The selected generation keeps its decoded metadata charged while the
 coordinator, prepared plans or active readers retain it. Clones share that charge,
-and the last owner releases it. Fresh task-output reports, recomputation copies,
-stage maps and provider allocations have separate lifetimes. The low-level
-storage read API is unchanged.
+and the last owner releases it. Constructed generations retain their own
+admission as described below. Stage maps and provider allocations have separate
+lifetimes. The low-level storage read API is unchanged.
 
 Recovery admits its object-presence lookup buffer before allocation or listing.
 The buffer borrows paths from the selected committed manifest, removes duplicate
@@ -616,8 +616,18 @@ the batch handles in its output report. Reports contain one row per planned
 output partition; excess rows fail as they arrive, and incomplete reports fail
 at the end. Empty frames do not occupy buffer slots and remain cancellable.
 The collection keeps this reservation through report parsing. Arrow payloads
-retain their producer/transport ownership; parsed report strings and vectors,
-fresh manifests and provider allocations remain separate memory requirements.
+retain their producer/transport ownership.
+
+Each stage also admits its fixed completed-task slots before execution. Parsing
+reports admits the copied paths, partition descriptors, index metadata and JSON
+scratch to the query memory pool before allocation. Successful tasks transfer
+that charge into the new stage manifest without reserving the same bytes twice.
+Discarded, cancelled and losing attempts release their own copied metadata.
+The committed generation retains its charge through the coordinator, plans and
+readers until the last owner drops it. Recomputation admits independent copies
+of unchanged tasks while reusing the new tasks' existing charges; refusal leaves
+the previous generation intact. Public low-level report helpers keep their
+caller-owned allocation contract.
 
 Each materialized reader validates its producer-to-consumer mapping before
 reading, then keeps a position range over the shared immutable stage manifest.
@@ -632,8 +642,9 @@ pool while decoding staged read plans. Insufficient capacity fails explicitly.
 The decoded metadata remains charged until its last plan, queued selection or
 active reader drops; multiple readers share that charge. Stored generation
 rereads use the same decoder and retain the charge through the coordinator and
-its readers. Fresh output reports, newly assembled manifests, recomputation
-copies, stage maps and provider working buffers remain separate requirements.
+its readers. Constructed manifests and recomputation copies have the same
+ownership lifetime through their separate admission above. Worker report Arrow
+arrays, stage maps and provider working buffers remain separate requirements.
 
 Readers validate the complete index before returning a batch, then rescan it
 in bounded chunks to fetch only the selected partition. They pin object

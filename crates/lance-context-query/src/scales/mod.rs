@@ -20,6 +20,7 @@ mod faults;
 mod indexed;
 mod manifest_decode;
 mod measurements;
+mod metadata;
 pub(crate) mod quota;
 mod retention;
 mod storage;
