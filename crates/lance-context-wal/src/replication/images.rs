@@ -267,10 +267,12 @@ impl SnapshotReceiver {
         // Flush buffered writes before converting the batch's pending charge to
         // retained growth. Refresh may already have counted these physical bytes;
         // do not carry every completed batch's reservation into the next admission.
-        self.receiver.finish_batch()?;
-        drop(self.payload_reservation.take());
-        if let Some(budget) = self.permit.0.store.disk_budget() {
-            budget.refresh()?;
+        if self.payload_reservation.is_some() {
+            self.receiver.finish_batch()?;
+            drop(self.payload_reservation.take());
+            if let Some(budget) = self.permit.0.store.disk_budget() {
+                budget.refresh()?;
+            }
         }
         Ok(())
     }
