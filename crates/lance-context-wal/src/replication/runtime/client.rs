@@ -275,16 +275,124 @@ impl Response {
         self.body_capacity
     }
 }
+/// One shared data-byte budget, independently sampled. Repeated owner/bucket
+/// views with the same scope_id in one process are the same counters and must
+/// not be summed. Pair with the enclosing runtime/container identity on restart.
+#[derive(Debug, Clone, Serialize)]
+pub struct DataBudgetObservation {
+    pub scope_id: u64,
+    pub process_id: u32,
+    pub scope: &'static str,
+    pub atomic_snapshot: bool,
+    pub capacity_bytes: usize,
+    /// Unassigned permits; FIFO waiters may already hold partial grants.
+    pub available_bytes: usize,
+    pub operations: BTreeMap<&'static str, DataAdmissionObservation>,
+}
+
+/// Admission only, not request execution. Waiting bytes are the full requested
+/// sizes, not remaining grants; concurrent elapsed intervals overlap.
+#[derive(Debug, Clone, Serialize)]
+pub struct DataAdmissionObservation {
+    pub waiting_count: u64,
+    pub waiting_requested_bytes: u64,
+    pub requested_bytes_total: u64,
+    pub admitted: u64,
+    pub cancelled_or_failed: u64,
+    pub admission: timing::Observation,
+}
+
+#[derive(Clone, Copy)]
+enum DataOperation { Append, Fetch }
+
+#[derive(Default)]
+struct DataAdmissionCounters {
+    waiting_count: AtomicU64,
+    waiting_requested_bytes: AtomicU64,
+    requested_bytes_total: AtomicU64,
+    admitted: AtomicU64,
+    cancelled_or_failed: AtomicU64,
+    admission: timing::Counter,
+}
+impl DataAdmissionCounters {
+    fn start(&self, bytes: usize) -> DataAdmissionWait<'_> {
+        let bytes = bytes as u64;
+        self.waiting_count.fetch_add(1, Ordering::Relaxed);
+        self.waiting_requested_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.requested_bytes_total.fetch_add(bytes, Ordering::Relaxed);
+        DataAdmissionWait {
+            counters: self, bytes, admitted: false, _timing: self.admission.start(),
+        }
+    }
+    fn snapshot(&self) -> DataAdmissionObservation {
+        DataAdmissionObservation {
+            waiting_count: self.waiting_count.load(Ordering::Relaxed),
+            waiting_requested_bytes: self.waiting_requested_bytes.load(Ordering::Relaxed),
+            requested_bytes_total: self.requested_bytes_total.load(Ordering::Relaxed),
+            admitted: self.admitted.load(Ordering::Relaxed),
+            cancelled_or_failed: self.cancelled_or_failed.load(Ordering::Relaxed),
+            admission: self.admission.snapshot(),
+        }
+    }
+}
+struct DataAdmissionWait<'a> {
+    counters: &'a DataAdmissionCounters,
+    bytes: u64,
+    admitted: bool,
+    _timing: timing::Guard<'a>,
+}
+impl Drop for DataAdmissionWait<'_> {
+    fn drop(&mut self) {
+        self.counters.waiting_count.fetch_sub(1, Ordering::Relaxed);
+        self.counters.waiting_requested_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        let finished = if self.admitted {
+            &self.counters.admitted
+        } else {
+            &self.counters.cancelled_or_failed
+        };
+        finished.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct Budgets {
     data: Arc<Semaphore>,
     control: Arc<Semaphore>,
+    scope_id: u64,
+    data_capacity: usize,
+    data_admission: [DataAdmissionCounters; 2],
 }
 impl Budgets {
     fn new(options: &Options) -> Self {
+        static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
         Self {
             data: Arc::new(Semaphore::new(options.data_bytes)),
             control: Arc::new(Semaphore::new(options.control_bytes)),
+            scope_id: NEXT_SCOPE.fetch_add(1, Ordering::Relaxed),
+            data_capacity: options.data_bytes,
+            data_admission: Default::default(),
         }
+    }
+    fn snapshot(&self, server: bool) -> DataBudgetObservation {
+        let labels = if server { ["append_shaped", "fetch_shaped"] } else { ["append", "fetch"] };
+        DataBudgetObservation {
+            scope_id: self.scope_id,
+            process_id: std::process::id(),
+            scope: if server { "server_all_data_connections" } else { "client_all_nodes_data" },
+            atomic_snapshot: false,
+            capacity_bytes: self.data_capacity,
+            available_bytes: self.data.available_permits(),
+            operations: labels.into_iter().zip(&self.data_admission)
+                .map(|(label, counters)| (label, counters.snapshot())).collect(),
+        }
+    }
+    async fn reserve_observed(
+        &self, data: bool, bytes: usize, operation: Option<DataOperation>,
+    ) -> Result<OwnedSemaphorePermit> {
+        let wait = operation.filter(|_| data)
+            .map(|kind| self.data_admission[kind as usize].start(bytes));
+        let permit = self.reserve(data, bytes).await?;
+        if let Some(mut wait) = wait { wait.admitted = true; }
+        Ok(permit)
     }
     async fn reserve(&self, data: bool, bytes: usize) -> Result<OwnedSemaphorePermit> {
         Ok(if data { &self.data } else { &self.control }
@@ -359,6 +467,12 @@ async fn send<W: AsyncWrite + Unpin>(
 }
 
 impl Handle {
+    /// Shared server data budget. Prefix shape is observed before metadata
+    /// validation, so append_shaped/fetch_shaped include invalid requests.
+    pub fn data_budget_observation(&self) -> Option<DataBudgetObservation> {
+        self.shared.appends.data_budget.lock().unwrap().upgrade()
+            .map(|budget| budget.snapshot(true))
+    }
     /// Node-local append execution counters. See the status endpoint's `appends`
     /// field. These are not commit receipts or proof that an ACK was delivered.
     pub fn append_observation(&self) -> BTreeMap<&'static str, u64> {
@@ -457,6 +571,9 @@ impl Server {
         );
         let (stop, shutdown) = watch::channel(false);
         let budgets = Arc::new(Budgets::new(&options));
+        // Both listeners below share this one budget; diagnostics never retain
+        // it or replace its admission. Register once, not once per listener.
+        *handle.shared.appends.data_budget.lock().unwrap() = Arc::downgrade(&budgets);
         let clients = Arc::new(clients);
         let mut tasks = Vec::new();
         for (listener, lane) in [(data, true), (control, false)] {
@@ -568,7 +685,10 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let admission_started = std::time::Instant::now();
     let mut credit = budgets
-        .reserve(data, 2 * meta_len + body_len + 2 * initial_reply_meta + reply_body)
+        .reserve_observed(
+            data, 2 * meta_len + body_len + 2 * initial_reply_meta + reply_body,
+            data.then_some(if body_len > 0 { DataOperation::Append } else { DataOperation::Fetch }),
+        )
         .await?;
     let admission_elapsed = admission_started.elapsed();
     let metadata = receive(io, meta_len).await?;
@@ -832,6 +952,11 @@ pub struct Client {
     publisher_binding_timings: [timing::Counter; 4],
 }
 impl Client {
+    /// One data budget shared by this client's nodes and bucket views. The
+    /// operation is known locally; deduplicate repeated views by scope_id.
+    pub fn data_budget_observation(&self) -> DataBudgetObservation {
+        self.budgets.snapshot(false)
+    }
     /// Install caller-owned admission for fetched payload allocations before
     /// issuing payload requests. Metadata and local phase ceilings are separate.
     /// The hook is shared by this client's requests and cannot be replaced.
@@ -1209,9 +1334,14 @@ impl Client {
         let admission = timings.map(|c| c[0].start());
         let credit = self
             .budgets
-            .reserve(
+            .reserve_observed(
                 data,
                 2 * size + body.len() + 2 * reply_meta + if fetch { self.max_record } else { 0 },
+                match wire {
+                    WireRequest::Append { .. } => Some(DataOperation::Append),
+                    WireRequest::Fetch { .. } => Some(DataOperation::Fetch),
+                    _ => None,
+                },
             )
             .await?;
         drop(admission);

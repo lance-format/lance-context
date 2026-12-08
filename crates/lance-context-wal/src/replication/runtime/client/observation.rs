@@ -67,6 +67,7 @@ pub(in crate::replication::runtime) struct Counters {
     pub(super) execution: super::timing::Counter,
     pub(super) receive_admission: super::timing::Counter,
     pub(super) receive_body: super::timing::Counter,
+    pub(super) data_budget: Mutex<std::sync::Weak<super::Budgets>>,
 }
 impl Counters {
     fn increment(&self, kind: Kind) {

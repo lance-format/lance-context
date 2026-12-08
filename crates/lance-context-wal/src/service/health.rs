@@ -89,6 +89,7 @@ struct View {
     last_append_disk_refusal: Option<crate::admission::DiskBudgetExhausted>,
     append_execution: runtime::client::timing::Observation,
     append_receive: BTreeMap<&'static str, runtime::client::timing::Observation>,
+    data_budget: Option<runtime::client::DataBudgetObservation>,
     disk: Option<crate::admission::Snapshot>,
     /// Bucketed pack+state file bytes minus those of installed images.
     orphan_image_bytes: Option<u64>,
@@ -171,6 +172,7 @@ impl State {
             last_append_disk_refusal: handle.last_append_disk_refusal(),
             append_execution: handle.append_execution_timing(),
             append_receive: handle.append_receive_timings(),
+            data_budget: handle.data_budget_observation(),
             disk,
             orphan_image_bytes,
             opening: opening(),
