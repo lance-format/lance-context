@@ -1,10 +1,10 @@
 //! Constant-size selection state over an immutable committed manifest.
 
 use std::ops::{Deref, Range};
-use std::sync::Arc;
 
 use super::{task_group, ExchangeKind, PartitionObject, StageManifest};
 use crate::error::{ErrorCode, QueryError};
+use crate::scales::ManifestInput;
 
 #[derive(Clone, Copy, Debug)]
 enum Selection {
@@ -146,7 +146,7 @@ pub(super) fn borrowed(
 
 #[derive(Debug)]
 pub(super) struct SelectedObjects {
-    input: Arc<StageManifest>,
+    input: ManifestInput,
     selection: Selection,
     positions: Range<usize>,
 }
@@ -154,12 +154,13 @@ pub(super) struct SelectedObjects {
 impl SelectedObjects {
     pub(super) fn new(
         kind: ExchangeKind,
-        input: Arc<StageManifest>,
+        input: impl Into<ManifestInput>,
         partitions: usize,
         task: usize,
         tasks: usize,
         partition: usize,
     ) -> Result<Self, QueryError> {
+        let input = input.into();
         let selection = Selection::new(kind, &input, partitions, task, tasks, partition)?;
         Ok(Self {
             input,
@@ -182,7 +183,7 @@ impl Iterator for SelectedObjects {
         let position = self.positions.next()?;
         let (producer, partition) = self.selection.position(&self.input, position);
         Some(SelectedObject {
-            input: Arc::clone(&self.input),
+            input: self.input.clone(),
             producer,
             partition,
         })
@@ -199,7 +200,7 @@ impl std::iter::FusedIterator for SelectedObjects {}
 /// One active read keeps its original metadata alive, including across retries.
 /// Advancing or dropping the stream releases this reference without path copies.
 pub(super) struct SelectedObject {
-    input: Arc<StageManifest>,
+    input: ManifestInput,
     producer: usize,
     partition: usize,
 }
@@ -214,6 +215,10 @@ impl Deref for SelectedObject {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
     use super::*;
     use crate::scales::storage::CommittedTask;
 
@@ -365,5 +370,21 @@ mod tests {
         assert_eq!(reading.rows, 1);
         drop(reading);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn decoded_metadata_charge_survives_queue_drop_until_the_active_reader_ends() {
+        let encoded = serde_json::to_string(&*manifest(1025, 1)).unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let input = ManifestInput::decode(&encoded, &pool).unwrap();
+        let retained = pool.reserved();
+        assert!(retained > encoded.len());
+        let mut queued = SelectedObjects::new(ExchangeKind::Shuffle, input, 1, 0, 1, 0).unwrap();
+        let reading = queued.next().unwrap();
+        drop(queued);
+        assert_eq!(pool.reserved(), retained);
+        assert_eq!(reading.rows, 1);
+        drop(reading);
+        assert_eq!(pool.reserved(), 0);
     }
 }

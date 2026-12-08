@@ -14,6 +14,8 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{exec_err, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
@@ -36,8 +38,8 @@ use lance_context_query::codec::LanceQueryCodec;
 use lance_context_query::error::{ErrorCode, QueryError};
 use lance_context_query::scales::{
     specialize_for_task, written_objects, AttemptId, CommittedTask, ExchangeKind, MaterializeExec,
-    MaterializedReadExec, ObjectCompression, ScalesRuntime, StageManifest, TaskOutputSpec,
-    TaskVariantsExec,
+    MaterializedReadExec, ObjectCompression, PartitionObject, ScalesRuntime, StageManifest,
+    TaskOutputSpec, TaskVariantsExec,
 };
 use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
 
@@ -611,4 +613,94 @@ async fn codec_round_trips_the_staged_nodes() {
         error.to_string().contains("staged (scales) execution"),
         "{error}"
     );
+}
+
+fn encoded_manifest_reader(runtime: &Arc<ScalesRuntime>, codec: &LanceQueryCodec) -> Vec<u8> {
+    let input = StageManifest {
+        query: QUERY.into(),
+        stage: 4,
+        generation: 1,
+        tasks: vec![CommittedTask {
+            task: 0,
+            attempt: 2,
+            worker: "node-1".into(),
+            partitions: vec![PartitionObject {
+                path: "manifest-lifetime/".repeat(512),
+                bytes: 10,
+                rows: 1,
+                batches: 1,
+                index: None,
+            }],
+        }],
+    };
+    let original = MaterializedReadExec::decoded(
+        ExchangeKind::Shuffle,
+        "memory://manifest-lifetime".into(),
+        Arc::new(input),
+        schema(),
+        Partitioning::UnknownPartitioning(1),
+        Arc::clone(runtime),
+    );
+    let mut encoded = Vec::new();
+    codec.try_encode(Arc::new(original), &mut encoded).unwrap();
+    encoded
+}
+
+#[test]
+fn decoded_manifest_refuses_insufficient_query_memory() {
+    let runtime = runtime();
+    let codec = LanceQueryCodec::new(opener()).with_scales(Arc::clone(&runtime));
+    let encoded = encoded_manifest_reader(&runtime, &codec);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+    let environment = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .unwrap();
+    let context = SessionContext::new_with_config_rt(config(&runtime), environment).task_ctx();
+
+    let error = codec
+        .try_decode(&encoded, &[], &context)
+        .expect_err("decoded manifest metadata must enter the worker query budget");
+    assert_eq!(QueryError::from(error).code, ErrorCode::ResourcesExhausted);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "refusal must release all decode charges"
+    );
+}
+
+#[test]
+fn decoded_manifest_charge_survives_plan_drop_until_readers_are_dropped() {
+    let runtime = runtime();
+    let codec = LanceQueryCodec::new(opener()).with_scales(Arc::clone(&runtime));
+    let encoded = encoded_manifest_reader(&runtime, &codec);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let environment = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .unwrap();
+    let context = SessionContext::new_with_config_rt(config(&runtime), environment).task_ctx();
+    let plan = codec.try_decode(&encoded, &[], &context).unwrap();
+    let retained = pool.reserved();
+    assert!(
+        retained >= 8192,
+        "the decoded path must retain its memory charge"
+    );
+
+    let first = plan.execute(0, Arc::clone(&context)).unwrap();
+    let second = plan.execute(0, Arc::clone(&context)).unwrap();
+    assert_eq!(
+        pool.reserved(),
+        retained,
+        "readers share one metadata owner"
+    );
+    drop(plan);
+    drop(first);
+    assert_eq!(
+        pool.reserved(),
+        retained,
+        "the remaining reader owns the charge"
+    );
+    drop(second);
+    assert_eq!(pool.reserved(), 0);
 }
