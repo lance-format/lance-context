@@ -213,6 +213,7 @@ impl WireRequest {
                     Command::Close(_) => "close",
                     Command::Producer(_) => "producer",
                     Command::RecoverClose(_) => "recover_close",
+                    Command::RaiseMaxRows(_) => "raise_max_rows",
                 },
             ),
             Self::Query { group, query } => (

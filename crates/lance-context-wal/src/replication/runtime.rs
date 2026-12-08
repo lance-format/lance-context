@@ -147,6 +147,8 @@ pub enum Command {
     Producer(producer::Command),
     /// Forced catalog-authorized closure; see `source::closure::recover`.
     RecoverClose(source::ClosurePermit),
+    /// Appended for wire compatibility; never submit to an old voter.
+    RaiseMaxRows(p::RaiseMaxRows),
 }
 impl Command {
     fn group(&self, catalog: u64) -> u64 {
@@ -173,6 +175,7 @@ impl Command {
             Self::Close(p) => node.close_source(token, p),
             Self::Producer(p) => node.producer_command(token, p),
             Self::RecoverClose(p) => node.recover_source_closure(token, p),
+            Self::RaiseMaxRows(p) => node.raise_publisher_max_rows(token, p),
         }
     }
 }

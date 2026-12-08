@@ -83,6 +83,38 @@ impl Acquire {
     }
 }
 
+/// A separate log command keeps historical rejected Acquire entries unchanged
+/// on replay. Deploy support to every voter before submitting the first one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaiseMaxRows {
+    pub expected: Authority,
+    pub previous: IngestContract,
+    pub acquire: Acquire,
+}
+impl RaiseMaxRows {
+    fn validate(&self, layout: &Layout) -> Result<()> {
+        self.expected.validate(layout)?;
+        self.validate_transition()
+    }
+
+    fn validate_transition(&self) -> Result<()> {
+        self.previous.validate()?;
+        self.acquire.validate()?;
+        ensure!(
+            self.acquire.table == self.expected.table
+                && self.acquire.expected_epoch == self.expected.epoch
+                && self.acquire.ingest.widens_rows_from(&self.previous),
+            "row-limit upgrade changes identity or does not increase max_rows"
+        );
+        Ok(())
+    }
+
+    pub(super) fn batch(self, layout: &Layout) -> Result<Batch> {
+        self.validate(layout)?;
+        Command::RaiseMaxRows(Box::new(self)).batch(layout)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Command {
     Acquire(Box<Acquire>),
@@ -93,11 +125,14 @@ enum Command {
     ConfirmPublication(Box<ConfirmPublication>),
     AdvancePublication(Box<AdvancePublication>),
     RetireManifestHistory(Box<RetireManifestHistory>),
+    // Append only: existing bincode discriminants and snapshot fields stay fixed.
+    RaiseMaxRows(Box<RaiseMaxRows>),
 }
 impl Command {
     fn identity(&self) -> (Uuid, Uuid, u64) {
         match self {
             Self::Acquire(a) => (a.table, a.owner, a.expected_epoch + 1),
+            Self::RaiseMaxRows(r) => (r.acquire.table, r.acquire.owner, r.acquire.expected_epoch + 1),
             Self::Plan(p) => (p.authority.table, p.authority.owner, p.authority.epoch),
             Self::Prepare(p) => (p.authority.table, p.authority.owner, p.authority.epoch),
             Self::BootstrapManifest(p) => (p.authority.table, p.authority.owner, p.authority.epoch),
@@ -116,6 +151,7 @@ impl Command {
     fn byte_limit(&self) -> usize {
         match self {
             Self::Acquire(_) => MAX_ACQUIRE_BYTES,
+            Self::RaiseMaxRows(_) => 2 * MAX_ACQUIRE_BYTES,
             Self::Plan(_) => plan::MAX_PLAN_BYTES,
             Self::Prepare(_) => prepared::MAX_PREPARE_BYTES,
             Self::BootstrapManifest(_)
@@ -253,6 +289,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Envelope> {
     if let Command::Acquire(a) = &envelope.command {
         a.validate()?;
     }
+    if let Command::RaiseMaxRows(r) = &envelope.command {
+        r.validate_transition()?;
+    }
     ensure!(
         codec(MAX_COMMAND_BYTES).serialize(&envelope)? == bytes,
         "noncanonical publisher command"
@@ -293,6 +332,14 @@ pub(super) fn validate_record(
         Command::RetireManifestHistory(p) => p.validate(layout)?,
         Command::ConfirmPublication(p) => p.validate(layout)?,
         Command::AdvancePublication(p) => p.validate(layout, limits)?,
+        Command::RaiseMaxRows(r) => {
+            r.validate(layout)?;
+            ensure!(
+                u64::from(r.acquire.ingest.max_record_bytes) <= limits.max_record_bytes
+                    && u64::from(r.acquire.ingest.max_record_bytes) <= limits.max_plan_source_bytes,
+                "unserviceable ingestion limit"
+            );
+        }
     }
     Ok(())
 }
@@ -304,6 +351,7 @@ pub(super) struct Catalog {
 impl Catalog {
     pub fn apply(&mut self, e: Envelope, index: u64, limits: &Limits) -> Reply {
         let a = match e.command {
+            Command::RaiseMaxRows(r) => return self.raise_max_rows(*r, index),
             Command::Plan(p) => return self.plan(*p, index, limits),
             Command::Prepare(request) => return self.prepare(*request, index),
             Command::BootstrapManifest(request) => {
@@ -374,6 +422,47 @@ impl Catalog {
         );
         Reply::Acquired(authority)
     }
+
+    fn raise_max_rows(&mut self, r: RaiseMaxRows, index: u64) -> Reply {
+        let a = r.acquire;
+        let Some(old) = self.tables.get_mut(&a.table) else {
+            return Reply::Rejected(Rejection::BindingConflict);
+        };
+        if old.request == a.request {
+            return if old.destination == a.destination
+                && old.ingest == a.ingest
+                && old.authority.owner == a.owner
+                && old.authority.epoch == a.expected_epoch + 1
+            {
+                Reply::Acquired(old.authority.clone())
+            } else {
+                Reply::Rejected(Rejection::RequestReused)
+            };
+        }
+        if old.authority != r.expected {
+            return Reply::Rejected(Rejection::Authority);
+        }
+        if old.destination != a.destination || old.ingest != r.previous {
+            return Reply::Rejected(Rejection::BindingConflict);
+        }
+        // The command was fully validated before proposal and on log decode.
+        // Recheck the state-dependent monotonic condition before mutation.
+        if !a.ingest.widens_rows_from(&old.ingest) || a.expected_epoch != old.authority.epoch {
+            return Reply::Rejected(Rejection::BindingConflict);
+        }
+        let authority = Authority {
+            owner: a.owner,
+            epoch: a.expected_epoch + 1,
+            grant_index: index,
+            ..r.expected
+        };
+        old.ingest = a.ingest;
+        old.request = a.request;
+        old.authority = authority.clone();
+        // Original progress, pending plans and selected manifests stay intact.
+        Reply::Acquired(authority)
+    }
+
     pub fn validate(&self, layout: &Layout, group: u64, cut: u64, limits: &Limits) -> Result<()> {
         ensure!(
             self.manifest_records() as u64 <= limits.max_manifest_records,

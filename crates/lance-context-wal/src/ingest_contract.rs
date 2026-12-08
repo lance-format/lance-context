@@ -67,6 +67,17 @@ impl std::fmt::Display for ValidationError {
 impl std::error::Error for ValidationError {}
 
 impl IngestContract {
+    /// Explicit same-table admission expansion; every identity and byte bound
+    /// stays exact. Ordinary Acquire still rejects all contract changes.
+    pub fn widens_rows_from(&self, previous: &Self) -> bool {
+        if self.policy != WritePolicy::TurnIngestion || self.max_rows <= previous.max_rows {
+            return false;
+        }
+        let mut unchanged = self.clone();
+        unchanged.max_rows = previous.max_rows;
+        unchanged == *previous
+    }
+
     /// Validate after decoding and before persisting or comparing a contract.
     /// Serde decoding itself does not establish validity. Byte limits do not
     /// reserve memory, and a schema fingerprint cannot validate an Arrow body.

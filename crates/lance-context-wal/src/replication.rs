@@ -816,6 +816,13 @@ impl Node {
         self.propose(publication::control_group(&self.layout), request, batch)
     }
 
+    /// Explicit row-only contract expansion. All voters must support the new
+    /// command before submission; old Acquire replay semantics are unchanged.
+    pub fn raise_publisher_max_rows(&mut self, request: u64, upgrade: publication::RaiseMaxRows) -> Result<()> {
+        let batch = upgrade.batch(&self.layout)?;
+        self.propose(publication::control_group(&self.layout), request, batch)
+    }
+
     /// Persist an immutable publication plan through the catalog quorum. The
     /// plan is not a source pin or permission to commit an external manifest.
     pub fn plan_publication(&mut self, request: u64, plan: publication::PlanRequest) -> Result<()> {
