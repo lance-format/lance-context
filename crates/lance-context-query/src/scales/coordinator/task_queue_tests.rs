@@ -75,7 +75,9 @@ async fn fixture(
             .collect(),
         slots: Semaphore::new(window),
         next_worker: AtomicUsize::new(0),
-        manifests: Mutex::default(),
+        manifests: Mutex::new(
+            ManifestIndex::new([1, 2].into_iter(), context.memory_pool()).unwrap(),
+        ),
         next_attempts: Mutex::new(next_attempts),
         repairing: tokio::sync::Mutex::new(()),
         output_budget,

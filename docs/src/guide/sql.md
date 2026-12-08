@@ -603,6 +603,15 @@ including retries and duplicate attempts. Cancellation drops the active
 window. This bounds task-future count per stage; retained output metadata and
 the number of stages have their own memory lifetimes.
 
+Recovery waves admit retained error-message capacity and their collection buffer
+to the query's memory pool. The collection grows only when a task reports lost
+inputs, and admits both the old and new buffers during expansion. It keeps at
+most one report per pending logical task and preserves complete messages needed
+to identify damaged objects. A budget refusal fails the query explicitly with
+`resources_exhausted`; finishing or cancelling the wave releases its charges.
+Per-attempt error construction and final response formatting remain separate
+from this retained collection's accounting.
+
 Waiting staged tasks share their stage plan. Each attempt obtains a running slot
 before specializing and encoding that plan, so queued tasks do not retain their
 own encoded plans. The fixed encoding buffer is admitted to the query's operator
@@ -628,6 +637,14 @@ readers until the last owner drops it. Recomputation admits independent copies
 of unchanged tasks while reusing the new tasks' existing charges; refusal leaves
 the previous generation intact. Public low-level report helpers keep their
 caller-owned allocation contract.
+
+The coordinator also admits a fixed manifest-index entry for every planned
+stage before execution. Sparse stage identifiers retain their identity, and
+publishing or replacing a generation reuses its existing slot. Looking up a
+stage or preparing readers shares only the selected manifests and does not copy
+the entire index. Replacing a generation or dropping the index does not release
+metadata still retained by an active reader. Stage-plan graphs and repair maps
+remain separate from this index allocation.
 
 Each materialized reader validates its producer-to-consumer mapping before
 reading, then keeps a position range over the shared immutable stage manifest.
