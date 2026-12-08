@@ -6,6 +6,7 @@
 //! a query reach its owner through either process, losing a process is
 //! explicit, and SIGTERM drains a process before it stops.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -38,12 +39,35 @@ const QUERIES: &[&str] = &[
      ORDER BY id LIMIT 40",
 ];
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+#[path = "sql_pool_ports/mod.rs"]
+mod port_reservations;
+use port_reservations::ReservedPort;
+
+fn free_port() -> ReservedPort {
+    ReservedPort::new()
+}
+
+#[test]
+fn selected_pool_ports_remain_reserved_before_node_startup() {
+    let http = free_port();
+    let worker = free_port();
+    assert_ne!(http.to_string(), worker.to_string());
+    for port in [&http, &worker] {
+        let rebound = std::net::TcpListener::bind(format!("127.0.0.1:{port}"));
+        assert!(
+            matches!(&rebound, Err(error) if error.kind() == std::io::ErrorKind::AddrInUse),
+            "a selected pool port must remain reserved before its node starts"
+        );
+    }
+}
+
+#[test]
+fn selected_pool_ports_exclude_an_existing_listener() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    assert_ne!(
+        free_port().to_string(),
+        listener.local_addr().unwrap().port().to_string()
+    );
 }
 
 struct Node {
@@ -54,7 +78,13 @@ struct Node {
 }
 
 impl Node {
-    fn spawn(id: &str, data_dir: &Path, http_port: u16, worker_port: u16, pool: &str) -> Self {
+    fn spawn(
+        id: &str,
+        data_dir: &Path,
+        http_port: &ReservedPort,
+        worker_port: &ReservedPort,
+        pool: &str,
+    ) -> Self {
         Self::spawn_with(id, data_dir, http_port, worker_port, pool, &[])
     }
 
@@ -62,14 +92,21 @@ impl Node {
     fn spawn_with(
         id: &str,
         data_dir: &Path,
-        http_port: u16,
-        worker_port: u16,
+        http_port: &ReservedPort,
+        worker_port: &ReservedPort,
         pool: &str,
         env: &[(&str, &str)],
     ) -> Self {
         let root = data_dir.parent().unwrap();
         let log = root.join(format!("{id}.log"));
-        let output = std::fs::File::create(&log).unwrap();
+        let mut output = std::fs::File::create(&log).unwrap();
+        writeln!(
+            output,
+            "fixture {id}: HTTP={http_port}, worker={worker_port}"
+        )
+        .unwrap();
+        http_port.release_for_startup();
+        worker_port.release_for_startup();
         let child = Command::new(env!("CARGO_BIN_EXE_lance-context-server"))
             .args(["--host", "127.0.0.1", "--port", &http_port.to_string()])
             .arg("--data-dir")
@@ -342,21 +379,7 @@ async fn query_history_survives_owner_crash_and_records_graceful_shutdown() {
     let history_dir = dir.path().join("history");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(dir.path().join("intermediate")).unwrap();
-    // Reserve all four ports together, avoiding duplicates inside this pool.
-    let sockets: Vec<_> = (0..4)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let ports: Vec<_> = sockets
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            (
-                pair[0].local_addr().unwrap().port(),
-                pair[1].local_addr().unwrap().port(),
-            )
-        })
-        .collect();
+    let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
     let pool = ports
         .iter()
         .enumerate()
@@ -369,19 +392,11 @@ async fn query_history_survives_owner_crash_and_records_graceful_shutdown() {
         ("SQL_HISTORY_DIR", history_dir.to_str().unwrap()),
         ("SQL_DRAIN_TIMEOUT_MS", "250"),
     ];
-    drop(sockets);
     let mut nodes: Vec<_> = ports
         .iter()
         .enumerate()
         .map(|(i, (http, worker))| {
-            Node::spawn_with(
-                &format!("node-{i}"),
-                &data,
-                *http,
-                *worker,
-                &pool,
-                &settings,
-            )
+            Node::spawn_with(&format!("node-{i}"), &data, http, worker, &pool, &settings)
         })
         .collect();
     let client = reqwest::Client::builder()
@@ -475,7 +490,7 @@ async fn query_history_survives_owner_crash_and_records_graceful_shutdown() {
         send(client.get(nodes[1].url(&format!("/api/v1/queries/{running_id}/history")))).await;
     assert_eq!(status, 502);
     assert_eq!(error["error"]["code"], "owner_unreachable");
-    nodes[0] = Node::spawn_with("node-0", &data, ports[0].0, ports[0].1, &pool, &settings);
+    nodes[0] = Node::spawn_with("node-0", &data, &ports[0].0, &ports[0].1, &pool, &settings);
     nodes[0].wait_healthy(&client).await;
     wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
     for submitted in &finished {
@@ -584,7 +599,7 @@ async fn two_processes_share_distributed_queries() {
     std::fs::create_dir_all(&data_dir).unwrap();
     let intermediate = dir.path().join("intermediate");
     std::fs::create_dir_all(&intermediate).unwrap();
-    let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
     let pool = ports
         .iter()
         .enumerate()
@@ -598,7 +613,7 @@ async fn two_processes_share_distributed_queries() {
         .iter()
         .enumerate()
         .map(|(i, (http, worker))| {
-            Node::spawn(&format!("node-{i}"), &data_dir, *http, *worker, &pool)
+            Node::spawn(&format!("node-{i}"), &data_dir, http, worker, &pool)
         })
         .collect();
     for node in &mut nodes {
@@ -790,7 +805,7 @@ async fn two_processes_share_distributed_queries() {
 
     // Reusing both ports does not reuse the dead worker's incarnation or its
     // owner handles. New work recovers after the fresh process is discovered.
-    nodes[1] = Node::spawn("node-1", &data_dir, ports[1].0, ports[1].1, &pool);
+    nodes[1] = Node::spawn("node-1", &data_dir, &ports[1].0, &ports[1].1, &pool);
     nodes[1].wait_healthy(&client).await;
     wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
     let after_restart = pool_status(&client, &nodes[0]).await;
@@ -847,7 +862,7 @@ async fn worker_memory_limits_are_enforced_across_processes() {
         let intermediate = dir.path().join("intermediate");
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::create_dir_all(&intermediate).unwrap();
-        let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
+        let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
         let pool = ports
             .iter()
             .enumerate()
@@ -869,7 +884,7 @@ async fn worker_memory_limits_are_enforced_across_processes() {
                 } else {
                     vec![]
                 };
-                Node::spawn_with(&format!("node-{i}"), &data_dir, *http, *worker, &pool, &env)
+                Node::spawn_with(&format!("node-{i}"), &data_dir, http, worker, &pool, &env)
             })
             .collect();
         for node in &mut nodes {
@@ -1000,7 +1015,7 @@ async fn streaming_pipeline_capacity_is_reserved_across_processes() {
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(dir.path().join("intermediate")).unwrap();
-    let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
     let pool = ports
         .iter()
         .enumerate()
@@ -1020,8 +1035,8 @@ async fn streaming_pipeline_capacity_is_reserved_across_processes() {
             Node::spawn_with(
                 &format!("node-{i}"),
                 &data_dir,
-                *http,
-                *worker,
+                http,
+                worker,
                 &pool,
                 &[("SQL_WORKER_MAX_TASKS", "1")],
             )
@@ -1082,7 +1097,7 @@ async fn sigterm_drains_a_member_before_it_stops() {
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(dir.path().join("intermediate")).unwrap();
-    let ports: Vec<(u16, u16)> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
     let pool = ports
         .iter()
         .enumerate()
@@ -1094,12 +1109,12 @@ async fn sigterm_drains_a_member_before_it_stops() {
     let client = reqwest::Client::new();
     let drain_ms = DRAIN.as_millis().to_string();
     let mut nodes = vec![
-        Node::spawn("node-0", &data_dir, ports[0].0, ports[0].1, &pool),
+        Node::spawn("node-0", &data_dir, &ports[0].0, &ports[0].1, &pool),
         Node::spawn_with(
             "node-1",
             &data_dir,
-            ports[1].0,
-            ports[1].1,
+            &ports[1].0,
+            &ports[1].1,
             &pool,
             &[("SQL_DRAIN_TIMEOUT_MS", drain_ms.as_str())],
         ),
@@ -1221,8 +1236,8 @@ async fn committed_shuffle_indexes_are_recomputed_across_processes() {
             Node::spawn_with(
                 &format!("node-{i}"),
                 &data_dir,
-                *http,
-                *worker,
+                http,
+                worker,
                 &pool,
                 &[
                     ("SQL_SCALES_FAULTS", "seed=17,lose_index=1"),
@@ -1306,8 +1321,8 @@ async fn worker_capacity_waits_cancel_and_expire_across_processes() {
             Node::spawn_with(
                 &format!("node-{index}"),
                 &data_dir,
-                *http,
-                *worker,
+                http,
+                worker,
                 &pool,
                 &[
                     ("SQL_WORKER_MAX_TASKS", "2"),
@@ -1473,7 +1488,7 @@ async fn staged_queries_survive_faults_and_a_killed_process() {
     std::fs::create_dir_all(&data_dir).unwrap();
     let intermediate = dir.path().join("intermediate");
     std::fs::create_dir_all(&intermediate).unwrap();
-    let ports: Vec<(u16, u16)> = (0..3).map(|_| (free_port(), free_port())).collect();
+    let ports: Vec<_> = (0..3).map(|_| (free_port(), free_port())).collect();
     let pool = ports
         .iter()
         .enumerate()
@@ -1485,7 +1500,7 @@ async fn staged_queries_survive_faults_and_a_killed_process() {
     let client = reqwest::Client::new();
     let mut nodes: Vec<Node> = (0..2)
         .map(|i| {
-            let (http, worker) = ports[i];
+            let (http, worker) = &ports[i];
             Node::spawn_with(
                 &format!("node-{i}"),
                 &data_dir,
@@ -1520,7 +1535,7 @@ async fn staged_queries_survive_faults_and_a_killed_process() {
 
     // A third member whose first attempts wait a minute is killed while it
     // runs one; the query's tasks run again on the others.
-    let (http, worker) = ports[2];
+    let (http, worker) = &ports[2];
     let mut slow = Node::spawn_with(
         "node-2",
         &data_dir,

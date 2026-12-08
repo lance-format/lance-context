@@ -87,8 +87,8 @@ async fn registered_processes_join_fence_restart_and_drain() {
     let mut first = Node::spawn_with(
         "node-0",
         &data_dir,
-        ports[0].0,
-        ports[0].1,
+        &ports[0].0,
+        &ports[0].1,
         &member("node-0", 0),
         &env,
     );
@@ -103,8 +103,8 @@ async fn registered_processes_join_fence_restart_and_drain() {
     let mut second = Node::spawn_with(
         "node-1",
         &data_dir,
-        ports[1].0,
-        ports[1].1,
+        &ports[1].0,
+        &ports[1].1,
         &member("node-1", 1),
         &env,
     );
@@ -132,8 +132,8 @@ async fn registered_processes_join_fence_restart_and_drain() {
     let mut duplicate = Node::spawn_with(
         "duplicate",
         &data_dir,
-        ports[2].0,
-        ports[2].1,
+        &ports[2].0,
+        &ports[2].1,
         &member("node-1", 2),
         &duplicate_env,
     );
@@ -201,8 +201,8 @@ async fn registered_processes_join_fence_restart_and_drain() {
     second = Node::spawn_with(
         "node-1",
         &data_dir,
-        ports[1].0,
-        ports[1].1,
+        &ports[1].0,
+        &ports[1].1,
         &member("node-1", 1),
         &env,
     );
