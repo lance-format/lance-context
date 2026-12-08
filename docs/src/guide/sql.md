@@ -607,6 +607,14 @@ attempts use the same slot admission; cancellation and preparation failures
 release the slot. Temporary codec structures and provider working buffers remain
 separate from this encoded-buffer accounting.
 
+Each materialized reader validates its producer-to-consumer mapping before
+reading, then keeps a position range over the shared immutable stage manifest.
+It selects one object's metadata as that read starts, including across retries,
+instead of copying every selected path and index into a separate vector for
+each consumer partition. Cancelling a reader releases its manifest references;
+other readers retain their own references. The stored manifest and the active
+storage reader's working allocations remain separate memory requirements.
+
 Readers validate the complete index before returning a batch, then rescan it
 in bounded chunks to fetch only the selected partition. They pin object
 ETags/versions and validate ranges, sequences, digests, schemas and row counts.

@@ -51,6 +51,10 @@ use super::storage::{
 };
 use crate::error::{wire_error, ErrorCode, QueryError};
 
+mod object_selection;
+
+use object_selection::{SelectedObject, SelectedObjects};
+
 /// What a node needs to run staged plans: its own storage options for the
 /// intermediate storage, and the stores it has opened. Plans name the
 /// storage by URI only.
@@ -248,76 +252,11 @@ pub fn objects_for(
     tasks: usize,
     partition: usize,
 ) -> Result<Vec<PartitionObject>, QueryError> {
-    let damaged = |detail: String| {
-        QueryError::new(
-            ErrorCode::Internal,
-            format!(
-                "stage {} cannot feed partition {partition} of task {task} of {tasks}: {detail}",
-                input.stage
-            ),
-        )
-    };
-    if task >= tasks || partition >= partitions {
-        return Err(damaged(format!("{partitions} partitions per task")));
-    }
-    let producers = &input.tasks;
-    match kind {
-        ExchangeKind::Shuffle => {
-            let index = partitions * task + partition;
-            producers
-                .iter()
-                .map(|producer| {
-                    producer.partitions.get(index).cloned().ok_or_else(|| {
-                        damaged(format!(
-                            "task {} wrote {} partitions",
-                            producer.task,
-                            producer.partitions.len()
-                        ))
-                    })
-                })
-                .collect()
-        }
-        ExchangeKind::Broadcast => producers
-            .iter()
-            .map(|producer| {
-                let written = producer.partitions.len();
-                if written == 0 {
-                    return Err(damaged(format!(
-                        "task {} wrote no partitions",
-                        producer.task
-                    )));
-                }
-                Ok(producer.partitions[(partitions * task + partition) % written].clone())
-            })
+    Ok(
+        object_selection::borrowed(kind, input, partitions, task, tasks, partition)?
+            .cloned()
             .collect(),
-        ExchangeKind::Coalesce => {
-            let input_tasks = producers.len();
-            let per_task = partitions / input_tasks.div_ceil(tasks).max(1);
-            if per_task == 0 {
-                return Err(damaged(format!("{input_tasks} producer tasks")));
-            }
-            let group = task_group(input_tasks, task, tasks);
-            let offset = partition / per_task;
-            if offset >= group.len {
-                // Groups are sized for the largest one; the others pad with
-                // empty partitions.
-                return Ok(Vec::new());
-            }
-            let producer = &producers[group.start + offset];
-            producer
-                .partitions
-                .get(partition % per_task)
-                .cloned()
-                .map(|object| vec![object])
-                .ok_or_else(|| {
-                    damaged(format!(
-                        "task {} wrote {} partitions",
-                        producer.task,
-                        producer.partitions.len()
-                    ))
-                })
-        }
-    }
+    )
 }
 
 /// Reads the committed outputs of a producer stage, in place of the network
@@ -439,9 +378,9 @@ impl ExecutionPlan for MaterializedReadExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let task = DistributedTaskContext::from_ctx(&context);
-        let objects = objects_for(
+        let objects = SelectedObjects::new(
             self.kind,
-            &self.input,
+            Arc::clone(&self.input),
             self.properties.partitioning.partition_count(),
             task.task_index,
             task.task_count,
@@ -453,7 +392,7 @@ impl ExecutionPlan for MaterializedReadExec {
             .add(objects.len());
         MetricBuilder::new(&self.metrics)
             .counter("bytes_read", partition)
-            .add(objects.iter().map(|object| object.bytes as usize).sum());
+            .add(objects.borrowed().map(|object| object.bytes as usize).sum());
         let runtime = Arc::clone(&self.runtime);
         let uri = self.storage_uri.clone();
         let schema = self.schema();
@@ -498,14 +437,14 @@ pub const OBJECT_READ_ATTEMPTS: u32 = 3;
 /// producer must run again.
 fn read_object(
     storage: ScalesStorage,
-    object: PartitionObject,
+    object: SelectedObject,
     schema: SchemaRef,
     faults: Option<Arc<dyn FaultInjector>>,
     memory: Arc<dyn MemoryPool>,
 ) -> futures::stream::BoxStream<'static, Result<RecordBatch>> {
     struct Read {
         storage: ScalesStorage,
-        object: PartitionObject,
+        object: SelectedObject,
         schema: SchemaRef,
         faults: Option<Arc<dyn FaultInjector>>,
         memory: Arc<dyn MemoryPool>,
