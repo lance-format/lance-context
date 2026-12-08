@@ -196,7 +196,11 @@ async fn queued_checkpoint_captures_fresh_state_and_skips_an_already_covered_cut
     let first = commit(&c.handles[&1], 10, batch(1)).await?;
     let handle = c.handles[&1].clone();
     let held = handle.prepare_checkpoint(10, Uuid::new_v4())?.await?;
-    let waiting = handle.prepare_checkpoint_wait(10, Uuid::new_v4());
+    let waiting = handle.prepare_checkpoint_wait(
+        10,
+        Uuid::new_v4(),
+        handle.observation(10)?.checkpoint_index,
+    );
     tokio::pin!(waiting);
     assert!(timeout(Duration::from_millis(50), &mut waiting)
         .await
@@ -210,7 +214,11 @@ async fn queued_checkpoint_captures_fresh_state_and_skips_an_already_covered_cut
         .unwrap();
     let built = tokio::task::spawn_blocking(move || capture.run()).await??;
     assert_eq!(built.image().snapshot()?.get_metadata().index, next);
-    let covered = handle.prepare_checkpoint_wait(10, Uuid::new_v4());
+    let covered = handle.prepare_checkpoint_wait(
+        10,
+        Uuid::new_v4(),
+        handle.observation(10)?.checkpoint_index,
+    );
     tokio::pin!(covered);
     assert!(timeout(Duration::from_millis(50), &mut covered)
         .await

@@ -300,6 +300,7 @@ impl Handle {
         &self,
         group: u64,
         id: uuid::Uuid,
+        observed_checkpoint: u64,
     ) -> Result<Pending<Option<CheckpointTask>>> {
         self.route(group)?;
         let permit = self
@@ -309,6 +310,12 @@ impl Handle {
             .acquire_queued()
             .await?;
         self.local(group, move |node| {
+            // Receiving a snapshot while image admission waited invalidates
+            // the maintenance decision. Release the slot and recompute age,
+            // entry count and pressure against the new cut on the next tick.
+            if node.checkpoint_index(group)? != observed_checkpoint {
+                return Ok(None);
+            }
             node.prepare_checkpoint_admitted(group, id, permit)
         })
     }

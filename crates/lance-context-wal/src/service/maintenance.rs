@@ -80,7 +80,8 @@ pub(crate) async fn run(
     progress: Shared,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut checkpoints: BTreeMap<_, _> = groups.iter().map(|&g| (g, Instant::now())).collect();
+    let mut checkpoints: BTreeMap<_, _> =
+        groups.iter().map(|&g| (g, (0, Instant::now()))).collect();
     let mut tick = tokio::time::interval(Duration::from_millis(options.interval_ms));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut background = Background {
@@ -123,6 +124,14 @@ pub(crate) async fn run(
                 !observed.stopped && observed.failure.is_none(),
                 "replica worker failed during maintenance"
             );
+            // A received snapshot also checkpoints this group. Discard the
+            // old age and native hint before deciding whether its small new
+            // suffix needs another complete image build.
+            let checkpoint = checkpoints.get_mut(&group).unwrap();
+            if checkpoint.0 != observed.checkpoint_index {
+                *checkpoint = (observed.checkpoint_index, Instant::now());
+                background.suggested.remove(&group);
+            }
             let new = observed
                 .status
                 .applied
@@ -156,14 +165,18 @@ pub(crate) async fn run(
                     && !background.rewrite_blocked
                     && !data_pressure
                     && new < options.checkpoint_entries
-                    && checkpoints[&group].elapsed()
+                    && checkpoints[&group].1.elapsed()
                         < Duration::from_millis(options.checkpoint_interval_ms))
             {
                 continue;
             }
             let start = Instant::now();
             let Some(prepared) = background
-                .admit(handle.prepare_checkpoint_wait(group, uuid::Uuid::new_v4()))
+                .admit(handle.prepare_checkpoint_wait(
+                    group,
+                    uuid::Uuid::new_v4(),
+                    observed.checkpoint_index,
+                ))
                 .await
             else {
                 return Ok(());
@@ -195,7 +208,7 @@ pub(crate) async fn run(
                     // A received snapshot may already have covered this cut.
                     // A failed attempt leaves this cut overdue. Retry on the
                     // next scheduler tick instead of extending log retention.
-                    checkpoints.insert(group, Instant::now());
+                    checkpoints.get_mut(&group).unwrap().1 = Instant::now();
                     background.suggested.remove(&group);
                     if built {
                         {
