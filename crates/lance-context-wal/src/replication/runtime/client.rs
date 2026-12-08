@@ -805,6 +805,16 @@ fn unreachable(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Returned append transport failures, counted once per public request.
+/// Explicit deadlines are included; caller cancellation and negative replies are not.
+#[derive(Clone, Debug, Serialize)]
+pub struct AppendFailureObservation {
+    pub node: Option<u64>,
+    pub stage: &'static str,
+    pub error_kind: &'static str,
+    pub count: u64,
+}
+
 pub struct Client {
     nodes: BTreeMap<u64, NodePools>,
     connector: TlsConnector,
@@ -823,6 +833,7 @@ pub struct Client {
     catalog: u64,
     leaders: Mutex<BTreeMap<u64, u64>>,
     append_timings: [timing::Counter; 4],
+    append_failures: Mutex<BTreeMap<(Option<u64>, &'static str, &'static str), u64>>,
     publisher_binding_timings: [timing::Counter; 4],
 }
 impl Client {
@@ -852,6 +863,61 @@ impl Client {
             .zip(&self.append_timings)
             .map(|(name, counter)| (name, counter.snapshot()))
             .collect()
+    }
+
+    /// Fixed stage/type labels only; no error strings, addresses or payloads.
+    pub fn append_failures(&self) -> Vec<AppendFailureObservation> {
+        self.append_failures
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&(node, stage, error_kind), &count)| AppendFailureObservation {
+                node,
+                stage,
+                error_kind,
+                count,
+            })
+            .collect()
+    }
+
+    fn observe_append_failure(
+        &self,
+        progress: &ExchangeProgress,
+        result: &std::result::Result<Result<Response>, tokio::time::error::Elapsed>,
+    ) {
+        use std::io::ErrorKind;
+        let error_kind = match result {
+            Ok(Ok(_)) => return,
+            Err(_) => "deadline",
+            Ok(Err(error)) => match error.chain().find_map(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .map(|error| error.kind())
+            }) {
+                Some(ErrorKind::UnexpectedEof) => "unexpected_eof",
+                Some(ErrorKind::ConnectionReset) => "connection_reset",
+                Some(ErrorKind::ConnectionAborted) => "connection_aborted",
+                Some(ErrorKind::ConnectionRefused) => "connection_refused",
+                Some(ErrorKind::BrokenPipe) => "broken_pipe",
+                Some(ErrorKind::TimedOut) => "io_timeout",
+                Some(ErrorKind::NotConnected) => "not_connected",
+                Some(ErrorKind::InvalidData) => "invalid_data",
+                Some(_) => "other_io",
+                None => "unclassified",
+            },
+        };
+        let node = progress.rpc.map(|(_, _, node)| node);
+        let stage = if progress.stage.is_empty() {
+            "before_exchange"
+        } else {
+            progress.stage
+        };
+        *self
+            .append_failures
+            .lock()
+            .unwrap()
+            .entry((node, stage, error_kind))
+            .or_default() += 1;
     }
     /// PublisherBinding query phases, using the same boundaries as append.
     /// Admission is per exchange; connection/send/response include any existing
@@ -942,6 +1008,7 @@ impl Client {
             catalog: super::p::control_group(layout),
             leaders: Mutex::new(BTreeMap::new()),
             append_timings: Default::default(),
+            append_failures: Default::default(),
             publisher_binding_timings: Default::default(),
         })
     }
@@ -950,13 +1017,18 @@ impl Client {
     /// retried. A read on a disconnected pooled stream may reconnect once within
     /// the original deadline; a cached leader hint is never treated as an ACK.
     pub async fn request(&self, node: u64, request: Request) -> Result<Response> {
+        let append = matches!(&request, Request::Append { .. });
         let mut progress = ExchangeProgress::default();
-        timeout(
+        let result = timeout(
             self.options.timeout,
             self.exchange(node, request, &mut progress),
         )
-        .await
-        .with_context(|| format!("client exchange timed out; {progress}; outcome unknown"))?
+        .await;
+        if append {
+            self.observe_append_failure(&progress, &result);
+        }
+        result
+            .with_context(|| format!("client exchange timed out; {progress}; outcome unknown"))?
     }
     /// Follow configured-voter hints only when the remote confirms it did not
     /// submit the request. Unknown mutation outcomes require explicit exact retry.
@@ -968,8 +1040,9 @@ impl Client {
     /// method's single overall deadline. Queries, source reads and payload fetches
     /// can move to another configured voter after a disconnect or refused connection.
     pub async fn request_routed(&self, request: Request) -> Result<Response> {
+        let append = matches!(&request, Request::Append { .. });
         let mut progress = ExchangeProgress::default();
-        timeout(self.options.timeout, async {
+        let result = timeout(self.options.timeout, async {
             let group = match &request {
                 Request::Append { group, .. }
                 | Request::Query { group, .. }
@@ -1093,8 +1166,12 @@ impl Client {
                 }
             }
         })
-        .await
-        .with_context(|| format!("routed exchange timed out; {progress}; outcome unknown"))?
+        .await;
+        if append {
+            self.observe_append_failure(&progress, &result);
+        }
+        result
+            .with_context(|| format!("routed exchange timed out; {progress}; outcome unknown"))?
     }
 
     async fn check_fetch_miss(
