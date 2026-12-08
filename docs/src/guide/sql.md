@@ -583,6 +583,13 @@ across recovery. Unions do not allocate; out-of-range task IDs fail explicitly.
 Dropping a set or cancelling the query releases its charge. Stage maps and
 decoded output metadata remain separate allocations.
 
+Attempt counters use fixed buffers sized from the planned stages and task counts.
+The owner admits both the stage lookup and counters to the query's operator
+memory pool before execution and retains their charge through retries and
+recovery until the coordinator is dropped. Invalid stage/task IDs fail explicitly.
+Exhausting a task's attempt counter returns `resources_exhausted` before it can
+wrap or reuse an earlier attempt's identity.
+
 Each stage prepares at most the resolved `SQL_SCALES_MAX_RUNNING_TASKS`
 logical task futures at a time. Completing a task opens a place for the next;
 waiting task IDs stay in the bit set. Outcomes are consumed as they finish
