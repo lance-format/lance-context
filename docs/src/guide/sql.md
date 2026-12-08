@@ -580,8 +580,17 @@ The owner's pending, attempted, failed and recomputed task sets use fixed bit
 buffers sized by each stage's task count. Each buffer is admitted to the query's
 operator memory pool before allocation, including independent copies retained
 across recovery. Unions do not allocate; out-of-range task IDs fail explicitly.
-Dropping a set or cancelling the query releases its charge. Stage maps, task
-futures and decoded output metadata remain separate allocations.
+Dropping a set or cancelling the query releases its charge. Stage maps and
+decoded output metadata remain separate allocations.
+
+Each stage prepares at most the resolved `SQL_SCALES_MAX_RUNNING_TASKS`
+logical task futures at a time. Completing a task opens a place for the next;
+waiting task IDs stay in the bit set. Outcomes are consumed as they finish
+instead of accumulating in a second complete-stage result vector. The shared
+attempt slots still enforce the query's execution limit across all stages,
+including retries and duplicate attempts. Cancellation drops the active
+window. This bounds task-future count per stage; retained output metadata and
+the number of stages have their own memory lifetimes.
 
 Waiting staged tasks share their stage plan. Each attempt obtains a running slot
 before specializing and encoding that plan, so queued tasks do not retain their
