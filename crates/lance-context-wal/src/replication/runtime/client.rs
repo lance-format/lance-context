@@ -107,7 +107,7 @@ impl Options {
     pub(crate) fn validate(&self, max_record: usize) -> Result<()> {
         ensure!(
             (1..=32).contains(&self.connections)
-                && (1..=256).contains(&self.server_connections)
+                && (1..=512).contains(&self.server_connections)
                 && (2 * max_record + 4 * MAX_META..=256 << 20).contains(&self.data_bytes)
                 && (4 * MAX_META..=256 << 20).contains(&self.control_bytes)
                 && (Duration::from_millis(100)..=Duration::from_secs(120)).contains(&self.timeout),
