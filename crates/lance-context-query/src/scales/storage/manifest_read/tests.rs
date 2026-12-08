@@ -16,7 +16,7 @@ use object_store::{
 use tokio::sync::Notify;
 
 use super::*;
-use crate::scales::{CommittedTask, PartitionObject};
+use crate::scales::{CommittedTask, PartitionObject, StageManifest};
 
 #[derive(Clone, Copy, Debug)]
 enum Response {
@@ -393,6 +393,48 @@ async fn cancelling_a_manifest_body_releases_memory_and_the_fetch_permit() {
 }
 
 #[tokio::test]
+async fn stored_manifest_decode_refuses_a_budget_that_only_fits_encoded_bytes() {
+    let original = manifest();
+    let expected = serde_json::to_vec(&original).unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(expected.len() + 17));
+    let (storage, _, observations) = fixture(&expected, Response::Good, &pool).await;
+    let error = storage
+        .read_manifest_with_memory(&original.query, original.stage, original.generation, &pool)
+        .await
+        .expect_err("stored manifest metadata must enter the query memory budget");
+    assert_eq!(error.code, ErrorCode::ResourcesExhausted);
+    assert!(observations.body_requests.load(Ordering::SeqCst) > 0);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(storage.fetches.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn stored_manifest_metadata_stays_charged_until_the_last_owner_drops() {
+    let original = manifest();
+    let expected = serde_json::to_vec(&original).unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024));
+    let (storage, _, _) = fixture(&expected, Response::Good, &pool).await;
+    let selected = storage
+        .read_manifest_with_memory(&original.query, original.stage, original.generation, &pool)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.tasks, original.tasks);
+    let charged = pool.reserved();
+    assert!(
+        charged >= selected.tasks[0].partitions[0].path.len(),
+        "stored manifest paths must retain their memory charge"
+    );
+    let other = selected.clone();
+    assert_eq!(pool.reserved(), charged);
+    drop(selected);
+    assert_eq!(pool.reserved(), charged);
+    assert_eq!(storage.fetches.available_permits(), 1);
+    drop(other);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
 async fn admitted_rereads_keep_the_first_commit_and_each_selected_generation() {
     let directory = tempfile::tempdir().unwrap();
     let storage = ScalesStorage::open(
@@ -413,25 +455,20 @@ async fn admitted_rereads_keep_the_first_commit_and_each_selected_generation() {
     next.generation += 1;
     assert!(storage.commit_manifest(&next).await.unwrap());
     for selected in [original, next] {
-        assert_eq!(
-            storage
-                .read_manifest_with_memory(
-                    &selected.query,
-                    selected.stage,
-                    selected.generation,
-                    &pool,
-                )
-                .await
-                .unwrap(),
-            Some(selected)
-        );
+        let retained = storage
+            .read_manifest_with_memory(&selected.query, selected.stage, selected.generation, &pool)
+            .await
+            .unwrap();
+        assert_eq!(retained.as_deref(), Some(&selected));
+        assert!(pool.reserved() > 0);
+        drop(retained);
         assert_eq!(pool.reserved(), 0);
     }
 }
 
 #[tokio::test]
 async fn complete_but_invalid_json_fails_and_releases_the_encoding() {
-    for bytes in [b"".as_slice(), b"{", b"{} trailing bytes"] {
+    for bytes in [b"".as_slice(), b"{", b"{} trailing bytes", b"\xff"] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
         let (storage, _, _) = fixture(bytes, Response::Good, &pool).await;
         let original = manifest();
