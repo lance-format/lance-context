@@ -24,11 +24,18 @@ fn format(limits: &Limits) -> u32 {
         10
     }
 }
-fn magic(limits: &Limits) -> &'static [u8; 8] {
-    if limits.producer_slots == 0 {
-        b"LCWALCP9"
-    } else {
-        b"LCWALCPA"
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PayloadChecksum {
+    Bytes,
+    Records,
+}
+
+fn magic(limits: &Limits, checksum: PayloadChecksum) -> &'static [u8; 8] {
+    match (limits.producer_slots == 0, checksum) {
+        (true, PayloadChecksum::Bytes) => b"LCWALCP9",
+        (false, PayloadChecksum::Bytes) => b"LCWALCPA",
+        (true, PayloadChecksum::Records) => b"LCWALCPB",
+        (false, PayloadChecksum::Records) => b"LCWALCPC",
     }
 }
 pub const CHUNK_BYTES: usize = 1024 * 1024;
@@ -116,10 +123,17 @@ fn metadata_limit(limits: &Limits) -> u64 {
 }
 
 impl Descriptor {
+    fn checksum(&self) -> PayloadChecksum {
+        match self.format {
+            11 | 12 => PayloadChecksum::Records,
+            _ => PayloadChecksum::Bytes,
+        }
+    }
+
     fn validate(&self, layout: &Layout, limits: &Limits, group: u64) -> Result<()> {
         self.binding.validate(layout, limits, group)?;
         ensure!(
-            self.format == format(limits)
+            (self.format == format(limits) || self.format == format(limits) + 2)
                 && !self.id.is_nil()
                 && self.records <= super::APPLY_MAX_RECORDS
                 && self.producers <= limits.max_producers
@@ -407,16 +421,18 @@ impl Reader {
             bytes: 0,
         })
     }
-    fn finish(mut self, bytes: u64, digest: [u8; 32]) -> Result<File> {
+    fn finish(mut self, bytes: u64, digest: Option<[u8; 32]>) -> Result<File> {
         let mut extra = [0];
         ensure!(
             self.read(&mut extra)? == 0 && self.bytes == bytes,
             "trailing image bytes"
         );
-        ensure!(
-            self.digest.finish().as_ref() == digest,
-            "image file checksum mismatch"
-        );
+        if let Some(digest) = digest {
+            ensure!(
+                self.digest.finish().as_ref() == digest,
+                "image file checksum mismatch"
+            );
+        }
         Ok(self.file.into_inner())
     }
 }
@@ -495,13 +511,29 @@ fn locations(state: &State) -> Result<(BTreeMap<u64, Location>, u64)> {
     Ok((locations, offset))
 }
 
+// Format 11/12 binds the ordered record identities instead of concatenated
+// bodies. Metadata has its own checksum; full load still verifies every body.
+fn record_digest(locations: &BTreeMap<u64, Location>) -> [u8; 32] {
+    let mut digest = DigestContext::new(&SHA256);
+    digest.update(b"lance-context-wal/checkpoint-records/v1\0");
+    digest.update(&(locations.len() as u64).to_le_bytes());
+    for (index, location) in locations {
+        digest.update(&index.to_le_bytes());
+        digest.update(&(location.bytes as u64).to_le_bytes());
+        digest.update(&location.digest);
+    }
+    let mut result = [0; 32];
+    result.copy_from_slice(digest.finish().as_ref());
+    result
+}
+
 fn write_metadata(
     metadata: &mut impl Write,
     descriptor: &Descriptor,
     state: &State,
     limits: &Limits,
 ) -> Result<()> {
-    metadata.write_all(magic(limits))?;
+    metadata.write_all(magic(limits, descriptor.checksum()))?;
     write_frame(metadata, &codec().serialize(&descriptor.binding)?)?;
     write_u64(metadata, descriptor.records)?;
     write_u64(metadata, descriptor.producers)?;
@@ -603,9 +635,19 @@ pub(super) fn build(
     state: State,
     read: impl FnMut(u64, &BatchMeta) -> Result<Bytes>,
 ) -> Result<Loaded> {
-    build_incremental(directory, layout, limits, cut, state, None, read)
+    build_incremental(
+        directory,
+        layout,
+        limits,
+        cut,
+        state,
+        None,
+        PayloadChecksum::Bytes,
+        read,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_incremental(
     directory: &Path,
     layout: &Layout,
@@ -613,6 +655,7 @@ pub(super) fn build_incremental(
     cut: Cut,
     state: State,
     previous: Option<&Image>,
+    checksum: PayloadChecksum,
     mut read: impl FnMut(u64, &BatchMeta) -> Result<Bytes>,
 ) -> Result<Loaded> {
     let Cut {
@@ -626,7 +669,12 @@ pub(super) fn build_incremental(
     ensure!(!id.is_nil(), "nil application image id");
     let (locations, payload_bytes) = locations(&state)?;
     let mut descriptor = Descriptor {
-        format: format(limits),
+        format: format(limits)
+            + if checksum == PayloadChecksum::Records {
+                2
+            } else {
+                0
+            },
         binding,
         id,
         records: state.accepted.len() as u64,
@@ -648,27 +696,42 @@ pub(super) fn build_incremental(
     let mut map = segments::MapWriter::new(directory, &descriptor)?;
     let mut digest = DigestContext::new(&SHA256);
     for (index, meta) in &state.accepted {
-        let body = read(*index, meta)?;
-        meta.check_body_length(body.len(), limits.max_record_bytes as usize)?;
-        // The logical digest remains the legacy wire checksum. Reused immutable
-        // bytes are read/verified, but never rewritten into the new pack.
-        digest.update(&body);
         let reference =
             previous.and_then(|image| image.reusable(*index, meta.body_bytes, meta.digest));
-        let (segment, offset) = if let Some(reference) = reference {
-            reference
-        } else {
-            let offset = pack.bytes;
-            pack.write_all(&body)?;
-            (descriptor.id, offset)
-        };
+        let (segment, offset) =
+            if let (PayloadChecksum::Records, Some(reference)) = (checksum, reference) {
+                // The held immutable Image already authenticated this exact record.
+                // The ordered record root does not require rereading its body.
+                reference
+            } else {
+                let body = read(*index, meta)?;
+                if checksum == PayloadChecksum::Records {
+                    meta.validate_payload(&body, limits.max_record_bytes as usize)?;
+                } else {
+                    meta.check_body_length(body.len(), limits.max_record_bytes as usize)?;
+                    // The logical digest remains the legacy wire checksum. Reused
+                    // bytes are read/verified, but never rewritten into the new pack.
+                    digest.update(&body);
+                }
+                if let Some(reference) = reference {
+                    reference
+                } else {
+                    let offset = pack.bytes;
+                    pack.write_all(&body)?;
+                    (descriptor.id, offset)
+                }
+            };
         map.push(*index, segment, offset)?;
     }
     pack.sync()?;
     map.finish()?;
-    descriptor
-        .payload_digest
-        .copy_from_slice(digest.finish().as_ref());
+    if checksum == PayloadChecksum::Records {
+        descriptor.payload_digest = record_digest(&locations);
+    } else {
+        descriptor
+            .payload_digest
+            .copy_from_slice(digest.finish().as_ref());
+    }
     descriptor.validate(layout, limits, group)?;
     File::open(directory)?.sync_all()?;
     let files = [File::open(&paths[0])?, File::open(&paths[1])?];
@@ -709,7 +772,7 @@ fn load_metadata(
     let mut actual_magic = [0; 8];
     metadata.read_exact(&mut actual_magic)?;
     ensure!(
-        &actual_magic == magic(limits),
+        &actual_magic == magic(limits, descriptor.checksum()),
         "unsupported application image format"
     );
     let (binding, n) = read_frame::<512>(&mut metadata)?;
@@ -811,7 +874,8 @@ fn load_metadata(
                 .push(producer::decode_cell(&bytes[..n])?);
         }
     }
-    let metadata_file = metadata.finish(descriptor.metadata_bytes, descriptor.metadata_digest)?;
+    let metadata_file =
+        metadata.finish(descriptor.metadata_bytes, Some(descriptor.metadata_digest))?;
     state.validate_checkpoint(
         layout,
         descriptor.binding.group,
@@ -823,6 +887,12 @@ fn load_metadata(
         payload_bytes == descriptor.payload_bytes,
         "image record lengths disagree with pack"
     );
+    if descriptor.checksum() == PayloadChecksum::Records {
+        ensure!(
+            record_digest(&locations) == descriptor.payload_digest,
+            "image record-root checksum mismatch"
+        );
+    }
     Ok(ValidatedMetadata {
         state,
         locations,
@@ -845,12 +915,10 @@ pub(super) fn load(
     } = load_metadata(directory, &descriptor, layout, limits)?;
     let paths = descriptor.paths(directory);
     let payload_bytes = descriptor.payload_bytes;
+    let whole_digest =
+        (descriptor.checksum() == PayloadChecksum::Bytes).then_some(descriptor.payload_digest);
     if let Some(segments) = segments::Segments::open(directory, &descriptor, &locations)? {
-        segments.verify(
-            &locations,
-            descriptor.payload_bytes,
-            descriptor.payload_digest,
-        )?;
+        segments.verify(&locations, descriptor.payload_bytes, whole_digest)?;
         return Ok(Loaded {
             image: Arc::new(Image {
                 descriptor,
@@ -882,7 +950,7 @@ pub(super) fn load(
             "image record checksum mismatch"
         );
     }
-    let pack_file = pack.finish(descriptor.payload_bytes, descriptor.payload_digest)?;
+    let pack_file = pack.finish(descriptor.payload_bytes, whole_digest)?;
     Ok(Loaded {
         image: Arc::new(Image {
             descriptor,
@@ -1007,7 +1075,8 @@ impl Receiver {
             // Every manifest identity matched the checksum-validated metadata;
             // every new body was hashed, and reused bodies came from a validated
             // immutable Image. Do not reread all packs to recompute the redundant
-            // concatenated payload hash here. Startup/full-wire load still does.
+            // concatenated payload hash here. Startup/full-wire always rereads
+            // and verifies each body, plus the whole hash for legacy formats.
             let loaded = Loaded {
                 image: Arc::new(Image {
                     descriptor: self.descriptor,

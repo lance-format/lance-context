@@ -16,6 +16,9 @@ pub struct Options {
     /// follower catch-up. Zero preserves immediate prefix compaction. This is
     /// part of the existing node disk budget, not additional disk capacity.
     pub checkpoint_trailing_bytes: u64,
+    /// Opt in only after every voter can read WAL descriptor formats 11/12.
+    /// This changes local image checksums, not the replicated Limits policy.
+    pub checkpoint_record_digests: bool,
     pub log_interval_ms: u64,
     pub scan_entries: usize,
 }
@@ -26,6 +29,7 @@ impl Default for Options {
             checkpoint_entries: 8192,
             checkpoint_interval_ms: 60_000,
             checkpoint_trailing_bytes: 0,
+            checkpoint_record_digests: false,
             log_interval_ms: 30_000,
             scan_entries: 512,
         }
@@ -185,6 +189,7 @@ pub(crate) async fn run(
                 let Some(capture) = prepared?.await? else {
                     return Ok(false);
                 };
+                let capture = capture.with_record_digests(options.checkpoint_record_digests);
                 let built = tokio::task::spawn_blocking(move || capture.run()).await??;
                 {
                     let image = built.image();

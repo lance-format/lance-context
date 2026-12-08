@@ -186,7 +186,7 @@ impl Segments {
         &self,
         locations: &BTreeMap<u64, Location>,
         bytes: u64,
-        expected: [u8; 32],
+        expected: Option<[u8; 32]>,
     ) -> Result<()> {
         REOPEN_TOTAL_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         let mut whole = DigestContext::new(&SHA256);
@@ -197,7 +197,9 @@ impl Segments {
                 let n = (location.bytes - offset).min(CHUNK_BYTES);
                 let chunk = self.read(location.offset + offset as u64, n)?;
                 record.update(&chunk);
-                whole.update(&chunk);
+                if expected.is_some() {
+                    whole.update(&chunk);
+                }
                 REOPEN_READ_BYTES.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 offset += n;
             }
@@ -206,10 +208,12 @@ impl Segments {
                 "image record checksum mismatch"
             );
         }
-        ensure!(
-            whole.finish().as_ref() == expected,
-            "image file checksum mismatch"
-        );
+        if let Some(expected) = expected {
+            ensure!(
+                whole.finish().as_ref() == expected,
+                "image file checksum mismatch"
+            );
+        }
         Ok(())
     }
 }

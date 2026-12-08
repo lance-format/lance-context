@@ -230,6 +230,7 @@ impl Fixture {
                     checkpoint_entries: 4,
                     checkpoint_interval_ms: 100,
                     checkpoint_trailing_bytes: 0,
+                    checkpoint_record_digests: false,
                     log_interval_ms: 100,
                     scan_entries: 8,
                 },

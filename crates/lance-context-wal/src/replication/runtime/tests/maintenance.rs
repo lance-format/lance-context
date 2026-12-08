@@ -27,6 +27,7 @@ fn options() -> maintenance::Options {
         checkpoint_entries: u64::MAX,
         checkpoint_interval_ms: 4000,
         checkpoint_trailing_bytes: 0,
+        checkpoint_record_digests: false,
         log_interval_ms: 60_000,
         scan_entries: 8,
     }

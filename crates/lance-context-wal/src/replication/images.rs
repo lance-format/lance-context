@@ -150,8 +150,19 @@ pub struct CheckpointTask {
     limits: Limits,
     cut: Cut,
     state: State,
+    checksum: checkpoint::PayloadChecksum,
 }
 impl CheckpointTask {
+    #[cfg(feature = "service")]
+    pub(crate) fn with_record_digests(mut self, enabled: bool) -> Self {
+        self.checksum = if enabled {
+            checkpoint::PayloadChecksum::Records
+        } else {
+            checkpoint::PayloadChecksum::Bytes
+        };
+        self
+    }
+
     pub fn run(self) -> Result<PreparedCheckpoint> {
         let Self {
             permit,
@@ -161,6 +172,7 @@ impl CheckpointTask {
             limits,
             cut,
             state,
+            checksum,
         } = self;
         let group = cut.group;
         let _disk = permit
@@ -184,6 +196,7 @@ impl CheckpointTask {
             cut,
             state,
             previous.as_deref(),
+            checksum,
             |index, meta| {
                 read_body(
                     &store,
@@ -370,6 +383,7 @@ impl Node {
             limits: self.limits.clone(),
             cut,
             state: g.state.clone(),
+            checksum: checkpoint::PayloadChecksum::Bytes,
         }))
     }
 
