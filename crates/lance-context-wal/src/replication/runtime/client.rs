@@ -42,10 +42,10 @@ const MAX_META: usize = 2 << 20;
 // dataset <= 4096 bytes, tenant/table <= 1024 bytes each. Leave room for the
 // scope, cut and enum framing; plans and manifest history are not returned.
 const MAX_BINDING_META: usize = 16 << 10;
-// Append replies contain only fixed scope fields, enum tags and at most one
-// u64 (accepted index, expected sequence or leader). They never contain a plan,
-// manifest, producer table or response body. Bound the existing wire encoding
-// without charging every append for a generic multi-megabyte control reply.
+// Data replies contain only fixed scope fields, enum tags and either an
+// append outcome or optional BatchMeta. Fetch Record(Some) metadata encodes to
+// 205 bytes; payload bytes travel separately. Plans and manifest history never
+// appear here. Avoid charging data RPCs for a multi-megabyte control reply.
 const MAX_APPEND_META: usize = 256;
 const PREFIX: usize = 24;
 
@@ -180,7 +180,7 @@ impl WireRequest {
 
     fn reply_metadata_limit(&self) -> usize {
         match self {
-            Self::Append { .. } => MAX_APPEND_META,
+            Self::Append { .. } | Self::Fetch { .. } => MAX_APPEND_META,
             Self::Query {
                 query: query::Query::PublisherBinding { .. },
                 ..
@@ -553,9 +553,10 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<()> {
     // Reserve reply capacity too, before reading any variable-length allocation.
     // Only Fetch can return a body, and it must have an empty request body.
-    // Nonempty bodies are accepted only for Append by the validation below;
-    // malformed Fetch requests cannot execute under an append-sized reservation.
-    let initial_reply_meta = if data && body_len > 0 {
+    // Both valid data requests have fixed-size reply metadata. Nonempty bodies
+    // are accepted only for Append by the validation below; Fetch requests
+    // with nonempty bodies are rejected before execution.
+    let initial_reply_meta = if data {
         MAX_APPEND_META
     } else {
         MAX_META
@@ -581,8 +582,8 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         ensure!(body_len == 0, "unexpected request payload");
     }
-    // The validated request must fit the ceiling selected above: nonempty data
-    // bodies can only be Append. Only shrink after validation; never wait for
+    // The validated request must fit the ceiling selected above: data requests
+    // can only be Append or Fetch. Only shrink after validation; never wait for
     // an upgrade while holding request credit. Keep this credit through send.
     let reply_meta = request.reply_metadata_limit();
     if reply_meta < initial_reply_meta {
