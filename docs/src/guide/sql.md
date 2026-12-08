@@ -690,6 +690,14 @@ selective-repair behavior is unchanged. This bounds initial stage futures;
 physical plans, recovery recursion, provider allocations and total RSS still
 have their own resource contracts.
 
+Each recovery future also admits its boxed frame and ownership wrapper to the
+query memory pool before allocation or polling. Suspended parent repairs keep
+their charges while nested repairs request their own capacity. Refusal fails
+explicitly before the new repair polls storage or runs tasks; cancellation and
+completion drop captured state before releasing the frame reservation. The
+charge includes inline await state. Physical plans, separately owned buffers,
+executor stacks and provider allocations retain their own resource contracts.
+
 Readers validate the complete index before returning a batch, then rescan it
 in bounded chunks to fetch only the selected partition. They pin object
 ETags/versions and validate ranges, sequences, digests, schemas and row counts.
