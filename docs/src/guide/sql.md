@@ -576,6 +576,13 @@ manifest. Listing errors and cancellation release the charge. The admission is
 based on the manifest's logical object entries; retained manifest metadata and
 provider listing buffers remain separate from this lookup-buffer accounting.
 
+The owner's pending, attempted, failed and recomputed task sets use fixed bit
+buffers sized by each stage's task count. Each buffer is admitted to the query's
+operator memory pool before allocation, including independent copies retained
+across recovery. Unions do not allocate; out-of-range task IDs fail explicitly.
+Dropping a set or cancelling the query releases its charge. Stage maps, task
+futures and decoded output metadata remain separate allocations.
+
 Waiting staged tasks share their stage plan. Each attempt obtains a running slot
 before specializing and encoding that plan, so queued tasks do not retain their
 own encoded plans. The fixed encoding buffer is admitted to the query's operator
