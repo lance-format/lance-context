@@ -555,6 +555,11 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     // Only Fetch can return a body, and it must have an empty request body.
     // Nonempty bodies are accepted only for Append by the validation below;
     // malformed Fetch requests cannot execute under an append-sized reservation.
+    let initial_reply_meta = if data && body_len > 0 {
+        MAX_APPEND_META
+    } else {
+        MAX_META
+    };
     let reply_body = if data && body_len == 0 {
         handle.max_record
     } else {
@@ -562,7 +567,7 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let admission_started = std::time::Instant::now();
     let mut credit = budgets
-        .reserve(data, 2 * meta_len + body_len + 2 * MAX_META + reply_body)
+        .reserve(data, 2 * meta_len + body_len + 2 * initial_reply_meta + reply_body)
         .await?;
     let admission_elapsed = admission_started.elapsed();
     let metadata = receive(io, meta_len).await?;
@@ -576,14 +581,14 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         ensure!(body_len == 0, "unexpected request payload");
     }
-    // The untrusted prefix cannot select a smaller reservation. Only shrink
-    // after decoding and validating the request; never wait for an upgrade
-    // while holding request credit. Keep the remaining credit through send.
+    // The validated request must fit the ceiling selected above: nonempty data
+    // bodies can only be Append. Only shrink after validation; never wait for
+    // an upgrade while holding request credit. Keep this credit through send.
     let reply_meta = request.reply_metadata_limit();
-    if reply_meta < MAX_META {
+    if reply_meta < initial_reply_meta {
         drop(
             credit
-                .split(2 * (MAX_META - reply_meta))
+                .split(2 * (initial_reply_meta - reply_meta))
                 .context("client reply reservation underflow")?,
         );
     }
