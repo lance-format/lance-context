@@ -51,7 +51,7 @@
 //! first, is swept after a member has observed it for at least both the
 //! owner's encoded retention and its own retention, using a monotonic clock.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -103,6 +103,10 @@ mod attempts;
 mod manifests;
 mod recovery_errors;
 mod repair_inputs;
+mod stage_graph;
+mod stage_schedule;
+#[cfg(test)]
+mod stage_wave_tests;
 mod task_outputs;
 mod task_plan;
 mod task_report;
@@ -115,6 +119,7 @@ use attempts::AttemptCounters;
 use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
 use repair_inputs::RepairInputs;
+use stage_graph::{StageInputs, StagePlans};
 use task_outputs::{TaskOutput, TaskOutputs};
 use task_set::TaskSet;
 
@@ -364,7 +369,7 @@ struct StagePlan {
     /// How the stage's consumer reads it.
     kind: ExchangeKind,
     /// Stages its plan reads.
-    inputs: Vec<usize>,
+    inputs: StageInputs,
     /// Whether a task that runs again writes the same rows to the same
     /// output partitions: its plan is [`determinate`], and so is every
     /// stage below.
@@ -388,11 +393,8 @@ fn exchange_kind(node: &Arc<dyn ExecutionPlan>) -> Result<ExchangeKind> {
 
 /// Collect the stages under `plan` into `stages`; returns the numbers of
 /// those `plan` reads directly.
-fn collect_stages(
-    plan: &Arc<dyn ExecutionPlan>,
-    stages: &mut BTreeMap<usize, StagePlan>,
-) -> Result<Vec<usize>> {
-    let mut inputs = Vec::new();
+fn collect_stages(plan: &Arc<dyn ExecutionPlan>, stages: &mut StagePlans) -> Result<StageInputs> {
+    let mut inputs = stages.inputs();
     let mut failure = None;
     plan.apply(|node| {
         let Some(boundary) = node.as_network_boundary() else {
@@ -410,18 +412,19 @@ fn collect_stages(
             && nested
                 .iter()
                 .all(|input| stages.get(input).is_some_and(|input| input.reproducible));
-        stages.insert(
-            stage.num,
-            StagePlan {
+        stages
+            .insert(StagePlan {
                 num: stage.num,
                 tasks: stage.tasks,
                 plan: Arc::clone(&stage.plan),
                 kind,
                 inputs: nested,
                 reproducible,
-            },
-        );
-        inputs.push(stage.num);
+            })
+            .map_err(QueryError::into_datafusion)?;
+        stages
+            .record_input(&mut inputs, stage.num)
+            .map_err(QueryError::into_datafusion)?;
         // The stage's own plan was walked above.
         Ok(TreeNodeRecursion::Jump)
     })?;
@@ -691,7 +694,7 @@ struct Coordinator {
     runtime: Arc<ScalesRuntime>,
     placement: Arc<dyn TaskPlacement>,
     progress: Arc<ScalesProgress>,
-    stages: BTreeMap<usize, StagePlan>,
+    stages: StagePlans,
     slots: Semaphore,
     next_worker: AtomicUsize,
     /// The current generation of every committed stage.
@@ -757,7 +760,24 @@ impl Coordinator {
         })
     }
 
-    /// Run the stage `num` after the stages it reads, and commit it.
+    /// Run the head's required stages in bounded dependency-ready waves.
+    async fn run_stages(
+        &self,
+        inputs: &[usize],
+        context: &Arc<TaskContext>,
+        storage: &ScalesStorage,
+    ) -> Result<(), QueryError> {
+        stage_schedule::run(
+            &self.stages,
+            inputs,
+            self.config.max_running_tasks,
+            context.memory_pool(),
+            |num| self.run_stage(num, context, storage),
+        )
+        .await
+    }
+
+    /// Run and commit one stage whose producers have already committed.
     fn run_stage<'a>(
         &'a self,
         num: usize,
@@ -766,13 +786,6 @@ impl Coordinator {
     ) -> BoxFuture<'a, Result<(), QueryError>> {
         async move {
             let stage = self.stage(num)?;
-            futures::future::try_join_all(
-                stage
-                    .inputs
-                    .iter()
-                    .map(|input| self.run_stage(*input, context, storage)),
-            )
-            .await?;
             let all = TaskSet::all(stage.tasks, context.memory_pool())?;
             let (tasks, _) = self.run_tasks(stage, all, false, context, storage).await?;
             let manifest = tasks.fresh(&self.query, num)?;
@@ -1596,8 +1609,8 @@ impl ExecutionPlan for ScalesExec {
         if partition != 0 {
             return internal_err!("ScalesExec has one partition, not {partition}");
         }
-        let mut stages = BTreeMap::new();
-        let head_inputs = collect_stages(&self.head, &mut stages)?;
+        let (stages, head_inputs) = stage_graph::collect(&self.head, context.memory_pool())
+            .map_err(QueryError::into_datafusion)?;
         let manifests = ManifestIndex::new(stages.keys().copied(), context.memory_pool())
             .map_err(QueryError::into_datafusion)?;
         let ready = self.placement.ready_workers().len().max(1);
@@ -1658,13 +1671,10 @@ impl ExecutionPlan for ScalesExec {
                 )
                 .await
                 .map_err(QueryError::into_datafusion)?;
-            futures::future::try_join_all(
-                head_inputs
-                    .iter()
-                    .map(|input| coordinator.run_stage(*input, &context, &storage)),
-            )
-            .await
-            .map_err(QueryError::into_datafusion)?;
+            coordinator
+                .run_stages(&head_inputs, &context, &storage)
+                .await
+                .map_err(QueryError::into_datafusion)?;
             // The head stage cannot start again once it returned a batch, so
             // what it reads is verified (and recomputed if lost) first.
             coordinator

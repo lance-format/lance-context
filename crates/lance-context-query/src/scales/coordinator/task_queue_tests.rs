@@ -51,28 +51,26 @@ async fn fixture(
     let context = SessionContext::new_with_config_rt(SessionConfig::new(), task_runtime).task_ctx();
     let next_attempts =
         AttemptCounters::new([(1, tasks), (2, tasks)].into_iter(), context.memory_pool()).unwrap();
+    let mut stages = StagePlans::new(context.memory_pool()).unwrap();
+    for num in [1, 2] {
+        stages
+            .insert(StagePlan {
+                num,
+                tasks,
+                plan: Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
+                kind: ExchangeKind::Coalesce,
+                inputs: stages.inputs(),
+                reproducible: true,
+            })
+            .unwrap();
+    }
     let coordinator = Coordinator {
         query: "queued-tasks".into(),
         config,
         runtime,
         placement: Arc::new(Local(Url::parse("http://127.0.0.1:1234").unwrap())),
         progress: Arc::default(),
-        stages: [1, 2]
-            .into_iter()
-            .map(|num| {
-                (
-                    num,
-                    StagePlan {
-                        num,
-                        tasks,
-                        plan: Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
-                        kind: ExchangeKind::Coalesce,
-                        inputs: Vec::new(),
-                        reproducible: true,
-                    },
-                )
-            })
-            .collect(),
+        stages,
         slots: Semaphore::new(window),
         next_worker: AtomicUsize::new(0),
         manifests: Mutex::new(

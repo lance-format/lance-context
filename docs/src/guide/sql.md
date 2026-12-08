@@ -618,7 +618,16 @@ new damaged input stage, accounts for old/new buffer overlap and preserves
 ascending producer order and complete task membership. Its consuming iterator
 retains the container charge across recomputation waits; cancellation releases
 both the remaining entries and their task sets. A budget refusal fails the
-query explicitly. This does not account for the original stage-plan graph.
+query explicitly.
+
+The retained stage index and each dependency vector also enter the query memory
+pool before their buffers are allocated. Growth admits the old and new buffers
+together; partially collected graphs release their charges on failure. Stage
+lookup/replacement, dependency order, repeated references and reproducibility
+decisions are unchanged. Head dependencies keep their own reservation until
+their final use, including when they outlive the stage index. Refusal fails before
+storage registration or task execution. This accounts for the retained graph
+containers, not the underlying physical plan objects or planner traversal scratch.
 
 Waiting staged tasks share their stage plan. Each attempt obtains a running slot
 before specializing and encoding that plan, so queued tasks do not retain their
@@ -670,6 +679,16 @@ rereads use the same decoder and retain the charge through the coordinator and
 its readers. Constructed manifests and recomputation copies have the same
 ownership lifetime through their separate admission above. Worker report Arrow
 arrays, stage maps and provider working buffers remain separate requirements.
+
+Initial stages advance in dependency-ready waves, with at most the resolved
+running-task capacity active at once. A shared producer runs once before its
+consumers; duplicate input references keep their original meaning. Node states,
+reverse dependency edges and the ready queue enter the query memory budget
+before allocation. Invalid or cyclic required dependencies fail before stage
+execution, and cancellation releases the scheduling buffers. Task retry and
+selective-repair behavior is unchanged. This bounds initial stage futures;
+physical plans, recovery recursion, provider allocations and total RSS still
+have their own resource contracts.
 
 Readers validate the complete index before returning a batch, then rescan it
 in bounded chunks to fetch only the selected partition. They pin object
