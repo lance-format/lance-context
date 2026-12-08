@@ -388,10 +388,11 @@ async fn dispatch(
         tokio::select! {
             _ = stop.changed() => return Ok(()),
             packet = outbox.recv() => {
-                let Some(packet) = packet else { return Ok(()); };
+                let Some(mut packet) = packet else { return Ok(()); };
                 let sent = if packet.snapshot_image().is_some() {
                     snapshots.get().is_some_and(|route| route.enqueue(packet))
                 } else {
+                    packet.begin_send();
                     routes.get(&packet.packet().message.to)
                         .is_some_and(|route| route.enqueue(packet, &statistics))
                 };
@@ -490,6 +491,9 @@ async fn send_loop(
             },
         };
         if outcome {
+            for queued in &mut batch {
+                queued.packet.finish_send();
+            }
             statistics
                 .sent_frames
                 .fetch_add(batch.len() as u64, Ordering::Relaxed);

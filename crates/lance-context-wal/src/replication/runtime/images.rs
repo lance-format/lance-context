@@ -39,7 +39,65 @@ mod completion_test;
 // Every queued result retains its original outgoing credit. The lane has as
 // many slots as the entire physical node's outgoing allowance, so it cannot
 // fill while another valid owner is trying to return its slot. Control-lane
-// saturation must never suppress snapshot failure feedback.
+// saturation must never suppress outbound failure feedback.
+pub(super) enum SendResult {
+    Snapshot(SnapshotResult),
+    Unreachable {
+        to: u64,
+        term: u64,
+        credit: Credit,
+    },
+}
+impl SendResult {
+    pub(super) fn into_credit(self) -> Credit {
+        match self {
+            Self::Snapshot(result) => result.credit,
+            Self::Unreachable { credit, .. } => credit,
+        }
+    }
+}
+
+pub(super) struct SendFeedback {
+    to: u64,
+    term: u64,
+    send: mpsc::SyncSender<SendResult>,
+    wake: Thread,
+    shared: Arc<Shared>,
+    armed: bool,
+}
+impl SendFeedback {
+    pub(super) fn new(
+        packet: &Packet,
+        send: mpsc::SyncSender<SendResult>,
+        wake: Thread,
+        shared: Arc<Shared>,
+    ) -> Self {
+        Self {
+            to: packet.message.to,
+            term: packet.message.term,
+            send,
+            wake,
+            shared,
+            armed: false,
+        }
+    }
+    fn failed(self, credit: Credit) {
+        if self
+            .send
+            .try_send(SendResult::Unreachable {
+                to: self.to,
+                term: self.term,
+                credit,
+            })
+            .is_err()
+        {
+            // As with snapshots, do not silently lose a reserved result.
+            self.shared.stopped.store(true, Ordering::Release);
+        }
+        self.wake.unpark();
+    }
+}
+
 pub(super) struct SnapshotResult {
     to: u64,
     term: u64,
@@ -54,20 +112,20 @@ pub(super) struct SnapshotFeedback {
     term: u64,
     index: u64,
     attempt: u64,
-    send: mpsc::SyncSender<SnapshotResult>,
+    send: mpsc::SyncSender<SendResult>,
     wake: Thread,
     shared: Arc<Shared>,
 }
 impl SnapshotFeedback {
     fn send(self, credit: Credit, delivered: bool) -> Result<()> {
-        let result = self.send.try_send(SnapshotResult {
+        let result = self.send.try_send(SendResult::Snapshot(SnapshotResult {
             to: self.to,
             term: self.term,
             index: self.index,
             attempt: self.attempt,
             delivered,
             credit,
-        });
+        }));
         if result.is_err() {
             // Disconnection during shutdown is expected. Otherwise fence the
             // node instead of silently abandoning Raft's pending snapshot.
@@ -79,6 +137,17 @@ impl SnapshotFeedback {
 }
 
 impl Outbound {
+    // Built-in transport takes responsibility for ordinary send failures here.
+    // Custom Runtime::spawn consumers keep their existing forwarding contract.
+    pub(super) fn begin_send(&mut self) {
+        if let Some(feedback) = &mut self.send_feedback {
+            feedback.armed = true;
+        }
+    }
+    // Local transmission completion is not a remote/durable Raft ACK.
+    pub(super) fn finish_send(&mut self) {
+        self.send_feedback = None;
+    }
     /// Local attempt identity for transport observation, outside the wire protocol.
     pub(super) fn snapshot_attempt(&self) -> Option<u64> {
         self.snapshot_feedback
@@ -104,10 +173,27 @@ impl Drop for Outbound {
         if let Some(feedback) = self.snapshot_feedback.take() {
             let _ = feedback.send(self._credit.take().expect("outbound credit"), false);
         }
+        if let Some(feedback) = self.send_feedback.take() {
+            if feedback.armed {
+                feedback.failed(self._credit.take().expect("outbound credit"));
+            }
+        }
     }
 }
 
 impl Worker {
+    pub(super) fn send_result(&mut self, result: &SendResult) -> Result<()> {
+        match result {
+            SendResult::Snapshot(result) => self.snapshot_result(result),
+            SendResult::Unreachable { to, term, .. } => {
+                // A delayed failure must not reset a later term's progress.
+                if self.node.groups[&self.group].raw.raft.term == *term {
+                    self.report_unreachable(*to);
+                }
+                Ok(())
+            }
+        }
+    }
     pub(super) fn checkpoint_draining(&self) -> bool {
         self.checkpoint.as_ref().is_some_and(|work| !work.started)
     }

@@ -449,6 +449,7 @@ pub struct Outbound {
     _credit: Option<Credit>,
     image: Option<Arc<super::checkpoint::Image>>,
     snapshot_feedback: Option<images::SnapshotFeedback>,
+    send_feedback: Option<images::SendFeedback>,
 }
 impl Outbound {
     pub fn packet(&self) -> &Packet {
@@ -902,8 +903,8 @@ struct Worker {
     data: mpsc::Receiver<Work>,
     control: mpsc::Receiver<Work>,
     peers: mpsc::Receiver<PeerWork>,
-    snapshot_feedback: mpsc::SyncSender<images::SnapshotResult>,
-    snapshot_results: mpsc::Receiver<images::SnapshotResult>,
+    snapshot_feedback: mpsc::SyncSender<images::SendResult>,
+    snapshot_results: mpsc::Receiver<images::SendResult>,
     snapshot_attempt: u64,
     snapshot_attempts: BTreeMap<u64, u64>,
     shared: Arc<Shared>,
@@ -919,6 +920,16 @@ struct PendingWrite {
     append: Option<AppendTiming>,
 }
 impl Worker {
+    fn report_unreachable(&mut self, to: u64) {
+        // Only this group's owner thread mutates its Raft progress. Local
+        // admission failure means the last send did not reach this peer.
+        self.node
+            .groups
+            .get_mut(&self.group)
+            .expect("worker group")
+            .raw
+            .report_unreachable(to);
+    }
     fn track_write(&mut self, token: u64, pending: PendingWrite, result: Result<()>) {
         match result {
             Ok(()) => {
@@ -1044,8 +1055,8 @@ impl Worker {
             for round in 0..self.options.batch_requests {
                 let mut any = false;
                 if let Ok(result) = self.snapshot_results.try_recv() {
-                    self.snapshot_result(&result)?;
-                    peer_credits.push(result.credit);
+                    self.send_result(&result)?;
+                    peer_credits.push(result.into_credit());
                     any = true;
                 }
                 if round == 0 {
@@ -1105,21 +1116,32 @@ impl Worker {
             if activity {
                 self.observation.lock().unwrap().polling = true;
                 let poll_started = Instant::now();
+                let mut early_unreachable = Vec::new();
                 let events = if self.options.pipeline_replication {
                     let shared = &self.shared;
                     let outbox = &self.outbox;
+                    let feedback = &self.snapshot_feedback;
+                    let wake = thread::current();
                     self.node.poll_with_early_messages(|packet| {
                         // Move the packet, including shared payload buffers,
                         // through the same node-wide outbound credits. A full
                         // transport never blocks the durable owner thread.
+                        let destination = packet.message.to;
                         let bytes = packet.message.compute_size() as usize;
                         if let Ok(credit) = shared.outgoing.reserve(bytes) {
+                            let send_feedback = Some(images::SendFeedback::new(
+                                &packet,
+                                feedback.clone(),
+                                wake.clone(),
+                                shared.clone(),
+                            ));
                             if outbox
                                 .try_send(Outbound {
                                     packet,
                                     _credit: Some(credit),
                                     image: None,
                                     snapshot_feedback: None,
+                                    send_feedback,
                                 })
                                 .is_ok()
                             {
@@ -1127,6 +1149,7 @@ impl Worker {
                             }
                         }
                         shared.dropped_outgoing.fetch_add(1, Ordering::Relaxed);
+                        early_unreachable.push(destination);
                     })
                 } else {
                     self.node.poll()
@@ -1138,6 +1161,11 @@ impl Worker {
                     .durable_poll
                     .record(elapsed, events.is_ok());
                 let events = events?;
+                // The early callback borrows Node through poll. Report failed
+                // ordinary sends after that borrow ends, on the same thread.
+                for destination in early_unreachable {
+                    self.report_unreachable(destination);
+                }
                 for done in events.completions {
                     let pending = self
                         .writes
@@ -1176,6 +1204,8 @@ impl Worker {
                         Err(_) => {
                             if snapshot {
                                 self.node.report_snapshot(self.group, destination, false)?;
+                            } else {
+                                self.report_unreachable(destination);
                             }
                             self.shared.dropped_outgoing.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -1186,6 +1216,14 @@ impl Worker {
                     } else {
                         None
                     };
+                    let send_feedback = (!snapshot).then(|| {
+                        images::SendFeedback::new(
+                            &packet,
+                            self.snapshot_feedback.clone(),
+                            thread::current(),
+                            self.shared.clone(),
+                        )
+                    });
                     // A rejected snapshot owner reports failure via its reserved
                     // feedback lane. Do not also report it inline.
                     if self
@@ -1195,9 +1233,13 @@ impl Worker {
                             _credit: Some(credit),
                             image,
                             snapshot_feedback,
+                            send_feedback,
                         })
                         .is_err()
                     {
+                        if !snapshot {
+                            self.report_unreachable(destination);
+                        }
                         self.shared.dropped_outgoing.fetch_add(1, Ordering::Relaxed);
                     }
                 }
