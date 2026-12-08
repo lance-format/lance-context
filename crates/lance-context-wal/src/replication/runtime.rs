@@ -474,6 +474,7 @@ pub struct Handle {
     id: u64,
     voters: Arc<BTreeMap<u64, Vec<u64>>>,
     max_record: usize,
+    max_publisher_reply: usize,
 }
 impl Handle {
     fn route(&self, group: u64) -> Result<&Route> {
@@ -548,7 +549,7 @@ impl Handle {
     pub fn query(&self, group: u64, query: query::Query) -> Result<Pending<query::Outcome>> {
         let route = self.route(group)?;
         let response_bytes = match &query {
-            query::Query::Publisher { .. } => p::MAX_TABLE_BYTES + 4096,
+            query::Query::Publisher { .. } => self.max_publisher_reply,
             query::Query::Pin { .. } | query::Query::SourcePin { .. } => {
                 source::MAX_PIN_BYTES + 4096
             }
@@ -755,6 +756,12 @@ impl Runtime {
                     .collect(),
             ),
             max_record: node.limits.max_record_bytes as usize,
+            // Prepared descriptors are validated against this node's immutable
+            // policy during admission and checkpoint recovery. Reserve that
+            // bound, not the larger global descriptor-format ceiling.
+            max_publisher_reply: p::MAX_TABLE_BYTES - p::MAX_DESCRIPTOR_BYTES
+                + node.limits.max_descriptor_bytes as usize
+                + 4096,
         };
         // Validate every initial view before starting any thread. A failure
         // must not leave an earlier group detached and still owning its log.
