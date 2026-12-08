@@ -335,8 +335,8 @@ impl Writer {
     }
     fn receiving(path: &Path, limit: u64) -> Result<Self> {
         let mut writer = Self::new(path, limit)?;
-        // load() validates the persisted file and every record before install.
-        // Hashing the incoming stream as well repeats a full pass over it.
+        // Full reception validates persisted bytes in load(); delta reception
+        // validates each new record while receiving against verified metadata.
         writer.digest = None;
         Ok(writer)
     }
@@ -692,14 +692,18 @@ pub(super) fn build_incremental(
 pub static REOPEN_READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static REOPEN_TOTAL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub(super) fn load(
+struct ValidatedMetadata {
+    state: State,
+    locations: BTreeMap<u64, Location>,
+    file: File,
+}
+
+fn load_metadata(
     directory: &Path,
-    snapshot: &Snapshot,
+    descriptor: &Descriptor,
     layout: &Layout,
     limits: &Limits,
-    group: u64,
-) -> Result<Loaded> {
-    let descriptor = Descriptor::decode(snapshot, layout, limits, group)?;
+) -> Result<ValidatedMetadata> {
     let paths = descriptor.paths(directory);
     let mut metadata = Reader::new(&paths[0], descriptor.metadata_bytes)?;
     let mut actual_magic = [0; 8];
@@ -808,12 +812,39 @@ pub(super) fn load(
         }
     }
     let metadata_file = metadata.finish(descriptor.metadata_bytes, descriptor.metadata_digest)?;
-    state.validate_checkpoint(layout, group, limits, descriptor.binding.index)?;
+    state.validate_checkpoint(
+        layout,
+        descriptor.binding.group,
+        limits,
+        descriptor.binding.index,
+    )?;
     let (locations, payload_bytes) = locations(&state)?;
     ensure!(
         payload_bytes == descriptor.payload_bytes,
         "image record lengths disagree with pack"
     );
+    Ok(ValidatedMetadata {
+        state,
+        locations,
+        file: metadata_file,
+    })
+}
+
+pub(super) fn load(
+    directory: &Path,
+    snapshot: &Snapshot,
+    layout: &Layout,
+    limits: &Limits,
+    group: u64,
+) -> Result<Loaded> {
+    let descriptor = Descriptor::decode(snapshot, layout, limits, group)?;
+    let ValidatedMetadata {
+        state,
+        locations,
+        file: metadata_file,
+    } = load_metadata(directory, &descriptor, layout, limits)?;
+    let paths = descriptor.paths(directory);
+    let payload_bytes = descriptor.payload_bytes;
     if let Some(segments) = segments::Segments::open(directory, &descriptor, &locations)? {
         segments.verify(
             &locations,
@@ -911,23 +942,38 @@ impl Receiver {
             !bytes.is_empty() && bytes.len() <= CHUNK_BYTES,
             "invalid received image chunk size"
         );
+        ensure!(
+            part != Part::Metadata
+                || self
+                    .incremental
+                    .as_ref()
+                    .is_none_or(|progress| progress.metadata.is_none()),
+            "metadata already validated"
+        );
         let writer = &mut self.writers[part.slot()];
         ensure!(offset == writer.bytes, "noncontiguous received image chunk");
         if part == Part::Payload {
             if let Some(progress) = &mut self.incremental {
-                ensure!(
-                    bytes.len() as u64 <= progress.pending,
-                    "incremental batch payload overflow"
-                );
-                progress.pending -= bytes.len() as u64;
+                if let Err(error) = progress.verify_payload(bytes) {
+                    writer.failed = true;
+                    return Err(error);
+                }
             }
         }
         writer.write_all(bytes)?;
         Ok(())
     }
 
-    pub fn finish(self) -> Result<Loaded> {
+    pub fn finish(mut self) -> Result<Loaded> {
+        if self.incremental.is_some() {
+            self.prepare_metadata()?;
+        }
+        // Keep the baseline image alive through map open; its immutable packs
+        // remain owned until the receiver's outer image permit tracks this image.
+        let mut baseline = None;
+        let mut metadata = None;
         let payload = if let Some(progress) = self.incremental {
+            ensure!(progress.bodies.is_empty(), "unverified incremental bodies");
             ensure!(
                 progress.pending == 0
                     && progress.logical_bytes == self.descriptor.payload_bytes
@@ -935,6 +981,8 @@ impl Receiver {
                 "incomplete incremental image"
             );
             progress.map.finish()?;
+            baseline = progress.previous;
+            metadata = progress.metadata;
             self.writers[1].bytes
         } else {
             self.descriptor.payload_bytes
@@ -947,6 +995,34 @@ impl Receiver {
             );
         }
         File::open(&self.directory)?.sync_all()?;
+        if let Some(ValidatedMetadata {
+            state,
+            locations,
+            file,
+        }) = metadata
+        {
+            let paths = self.descriptor.paths(&self.directory);
+            let segments = segments::Segments::open(&self.directory, &self.descriptor, &locations)?
+                .context("received incremental segment map missing")?;
+            // Every manifest identity matched the checksum-validated metadata;
+            // every new body was hashed, and reused bodies came from a validated
+            // immutable Image. Do not reread all packs to recompute the redundant
+            // concatenated payload hash here. Startup/full-wire load still does.
+            let loaded = Loaded {
+                image: Arc::new(Image {
+                    descriptor: self.descriptor,
+                    files: [file, File::open(&paths[1])?],
+                    owner: std::sync::OnceLock::new(),
+                    locations,
+                    segments: Some(segments),
+                    #[cfg(not(unix))]
+                    paths,
+                }),
+                state,
+            };
+            drop(baseline);
+            return Ok(loaded);
+        }
         load(
             &self.directory,
             &self.descriptor.snapshot()?,

@@ -1,7 +1,7 @@
 //! Local immutable pack references. The Raft descriptor and network metadata
 //! retain their logical legacy representation; this index is synced before install.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 const MAGIC: &[u8; 8] = b"LCWALSE1";
 
@@ -303,7 +303,9 @@ impl Image {
 }
 
 pub(super) struct Incremental {
-    previous: Option<Arc<Image>>,
+    pub(super) previous: Option<Arc<Image>>,
+    pub(super) metadata: Option<ValidatedMetadata>,
+    pub(super) bodies: VecDeque<PendingBody>,
     pub(super) map: MapWriter,
     pub(super) logical_bytes: u64,
     pub(super) records: u64,
@@ -311,7 +313,65 @@ pub(super) struct Incremental {
     pub(super) pending: u64,
 }
 
+pub(super) struct PendingBody {
+    remaining: u64,
+    expected: [u8; 32],
+    hash: DigestContext,
+}
+
+impl Incremental {
+    pub(super) fn verify_payload(&mut self, mut bytes: &[u8]) -> Result<()> {
+        ensure!(
+            bytes.len() as u64 <= self.pending,
+            "incremental batch payload overflow"
+        );
+        while !bytes.is_empty() {
+            let body = self
+                .bodies
+                .front_mut()
+                .context("unexpected incremental body")?;
+            let n = body.remaining.min(bytes.len() as u64) as usize;
+            body.hash.update(&bytes[..n]);
+            body.remaining -= n as u64;
+            self.pending -= n as u64;
+            bytes = &bytes[n..];
+            if body.remaining == 0 {
+                let body = self
+                    .bodies
+                    .pop_front()
+                    .context("missing incremental body")?;
+                ensure!(
+                    body.hash.finish().as_ref() == body.expected,
+                    "incremental record checksum mismatch"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Receiver {
+    pub(super) fn prepare_metadata(&mut self) -> Result<()> {
+        let progress = self
+            .incremental
+            .as_mut()
+            .context("incremental receive not enabled")?;
+        if progress.metadata.is_none() {
+            ensure!(
+                self.writers[0].bytes == self.descriptor.metadata_bytes,
+                "incomplete incremental metadata"
+            );
+            self.writers[0].flush()?;
+            progress.metadata = Some(load_metadata(
+                &self.directory,
+                &self.descriptor,
+                &self.layout,
+                &self.limits,
+            )?);
+        }
+        Ok(())
+    }
+
     pub(in crate::replication) fn finish_batch(&mut self) -> Result<()> {
         ensure!(
             self.incremental
@@ -336,6 +396,8 @@ impl Receiver {
         );
         self.incremental = Some(Incremental {
             previous,
+            metadata: None,
+            bodies: VecDeque::new(),
             map: MapWriter::new(&self.directory, &self.descriptor)?,
             logical_bytes: 0,
             records: 0,
@@ -345,22 +407,40 @@ impl Receiver {
         Ok(())
     }
 
-    pub(in crate::replication) fn missing(&self, records: &[Record]) -> Result<Vec<bool>> {
+    pub(in crate::replication) fn missing(&mut self, records: &[Record]) -> Result<Vec<bool>> {
+        self.prepare_metadata()?;
         let progress = self
             .incremental
             .as_ref()
             .context("incremental receive not enabled")?;
         ensure!(
-            !records.is_empty() && records.len() <= RECORD_BATCH && progress.pending == 0,
+            !records.is_empty()
+                && records.len() <= RECORD_BATCH
+                && progress.pending == 0
+                && progress.bodies.is_empty(),
             "invalid incremental record batch"
         );
         ensure!(
             progress.records + records.len() as u64 <= self.descriptor.records,
             "too many incremental records"
         );
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut expected = progress
+            .metadata
+            .as_ref()
+            .context("unverified incremental metadata")?
+            .locations
+            .range((Excluded(progress.last_index), Unbounded));
         let mut last = progress.last_index;
         let mut bytes = progress.logical_bytes;
         for record in records {
+            let (index, location) = expected.next().context("unexpected incremental record")?;
+            ensure!(
+                record.index == *index
+                    && record.bytes == location.bytes as u64
+                    && record.digest == location.digest,
+                "incremental record disagrees with metadata"
+            );
             ensure!(
                 record.index > last
                     && record.index <= self.descriptor.binding.index
@@ -405,6 +485,19 @@ impl Receiver {
             let (id, offset) = if *missing {
                 let offset = self.writers[1].bytes + progress.pending;
                 progress.pending += record.bytes;
+                let hash = DigestContext::new(&SHA256);
+                if record.bytes == 0 {
+                    ensure!(
+                        hash.finish().as_ref() == record.digest,
+                        "empty incremental record checksum mismatch"
+                    );
+                } else {
+                    progress.bodies.push_back(PendingBody {
+                        remaining: record.bytes,
+                        expected: record.digest,
+                        hash,
+                    });
+                }
                 (self.descriptor.id, offset)
             } else {
                 progress
