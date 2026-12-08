@@ -170,7 +170,7 @@ impl GroupLog {
         retained_bytes: u64,
     ) -> Result<GroupState> {
         ensure!(
-            retained_bytes <= 2 << 30,
+            retained_bytes <= 32 << 30,
             "checkpoint log tail exceeds maximum allowance"
         );
         self.node.check()?;

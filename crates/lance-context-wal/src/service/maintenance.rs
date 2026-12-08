@@ -36,7 +36,7 @@ impl Options {
         ensure!(
             (10..=60_000).contains(&self.interval_ms)
                 && self.checkpoint_entries > 0
-                && self.checkpoint_trailing_bytes <= 2 << 30
+                && self.checkpoint_trailing_bytes <= 32 << 30
                 && (self.interval_ms..=3_600_000).contains(&self.checkpoint_interval_ms)
                 && (self.interval_ms..=3_600_000).contains(&self.log_interval_ms)
                 && (1..=4096).contains(&self.scan_entries),
