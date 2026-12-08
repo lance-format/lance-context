@@ -101,6 +101,9 @@ use crate::source::LanceScanExec;
 mod task_plan;
 mod task_set;
 
+#[cfg(test)]
+mod task_queue_tests;
+
 use task_set::TaskSet;
 
 /// Settings of staged execution.
@@ -849,26 +852,31 @@ impl Coordinator {
         let mut repairs = 0;
         loop {
             let plan = self.stage_plan(stage)?;
-            let outcomes = futures::future::try_join_all(pending.iter().map(|task| {
-                // Waiting tasks share the stage plan. Specialization and its
-                // encoded buffers belong to an admitted attempt, not the queue.
-                let plan = Arc::clone(&plan);
-                async move {
-                    let outcome = self.run_task(stage, task, plan, context).await?;
-                    Ok::<_, QueryError>((task, outcome))
-                }
-            }))
-            .await?;
             let mut lost = Vec::new();
             let mut failed = TaskSet::empty(stage.tasks, context.memory_pool())?;
-            for (task, outcome) in outcomes {
-                match outcome {
-                    TaskOutcome::Done(output) => {
-                        done.insert(task, output);
-                    }
-                    TaskOutcome::InputsLost(error) => {
-                        failed.insert(task)?;
-                        lost.push(error);
+            {
+                // Build only a bounded window of task futures per stage.
+                // The shared semaphore still limits attempts across stages;
+                // waiting task IDs remain in the admitted bit set.
+                let outcomes = futures::stream::iter(pending.iter())
+                    .map(|task| {
+                        let plan = Arc::clone(&plan);
+                        async move {
+                            let outcome = self.run_task(stage, task, plan, context).await?;
+                            Ok::<_, QueryError>((task, outcome))
+                        }
+                    })
+                    .buffer_unordered(self.config.max_running_tasks.max(1));
+                futures::pin_mut!(outcomes);
+                while let Some((task, outcome)) = outcomes.try_next().await? {
+                    match outcome {
+                        TaskOutcome::Done(output) => {
+                            done.insert(task, output);
+                        }
+                        TaskOutcome::InputsLost(error) => {
+                            failed.insert(task)?;
+                            lost.push(error);
+                        }
                     }
                 }
             }
@@ -1564,7 +1572,12 @@ impl ExecutionPlan for ScalesExec {
             .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(output_budget.budget()));
         let coordinator = Arc::new(Coordinator {
             query: self.query.clone(),
-            config: self.config.clone(),
+            // Resolve automatic capacity once for both the attempt semaphore
+            // and the per-stage window of pending logical task futures.
+            config: ScalesConfig {
+                max_running_tasks: slots,
+                ..self.config.clone()
+            },
             runtime: Arc::clone(&self.runtime),
             placement: Arc::clone(&self.placement),
             progress: Arc::clone(&self.progress),
