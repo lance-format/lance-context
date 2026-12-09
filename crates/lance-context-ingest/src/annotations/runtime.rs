@@ -844,8 +844,9 @@ impl Publisher {
                 sources: BTreeMap::from([(group, frozen.sources().clone())]),
                 next_group: group,
             };
-            self.catalog.record_plan(plan).await?;
-            view = self.catalog.state().await?;
+            // The committed reply binds the original plan to its durable index.
+            // Pin below still validates the selected prefix before preparation.
+            view.progress.pending = Some(self.catalog.record_plan(plan).await?);
             frozen
         };
         self.batch_started = None;
