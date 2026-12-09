@@ -308,6 +308,7 @@ impl Image {
 
 pub(super) struct Incremental {
     pub(super) previous: Option<Arc<Image>>,
+    reuse_warning_emitted: bool,
     pub(super) metadata: Option<ValidatedMetadata>,
     pub(super) bodies: VecDeque<PendingBody>,
     pub(super) map: MapWriter,
@@ -400,6 +401,7 @@ impl Receiver {
         );
         self.incremental = Some(Incremental {
             previous,
+            reuse_warning_emitted: false,
             metadata: None,
             bodies: VecDeque::new(),
             map: MapWriter::new(&self.directory, &self.descriptor)?,
@@ -413,9 +415,10 @@ impl Receiver {
 
     pub(in crate::replication) fn missing(&mut self, records: &[Record]) -> Result<Vec<bool>> {
         self.prepare_metadata()?;
+        let group = self.descriptor.binding.group;
         let progress = self
             .incremental
-            .as_ref()
+            .as_mut()
             .context("incremental receive not enabled")?;
         ensure!(
             !records.is_empty()
@@ -463,11 +466,31 @@ impl Receiver {
         Ok(records
             .iter()
             .map(|record| {
-                progress
-                    .previous
-                    .as_ref()
-                    .and_then(|image| image.reusable(record.index, record.bytes, record.digest))
-                    .is_none()
+                let Some(image) = progress.previous.as_ref().filter(|image| {
+                    image
+                        .reusable(record.index, record.bytes, record.digest)
+                        .is_some()
+                }) else {
+                    return true;
+                };
+                // The baseline is optional. Before promising reuse in the missing
+                // mask, turn corrupt/short local bodies into ordinary sender reads.
+                if let Err(error) = image.verify_reused_record(record.index) {
+                    if !progress.reuse_warning_emitted {
+                        candidate_warning(
+                            group,
+                            "verify_record",
+                            &error.context(format!(
+                                "reusable record {} failed validation",
+                                record.index
+                            )),
+                        );
+                        progress.reuse_warning_emitted = true;
+                    }
+                    true
+                } else {
+                    false
+                }
             })
             .collect())
     }
@@ -511,9 +534,8 @@ impl Receiver {
                 let reference = previous
                     .reusable(record.index, record.bytes, record.digest)
                     .context("incremental baseline changed")?;
-                // plan_batch runs on the existing file worker and returns its
-                // missing mask only after these reused ranges are authenticated.
-                previous.verify_reused_record(record.index)?;
+                // missing() authenticated this range on the same file worker
+                // before reserving missing bytes and publishing the mask.
                 reference
             };
             progress.map.push(record.index, id, offset)?;

@@ -147,10 +147,19 @@ impl Node {
             for image in registry.live.values().filter_map(Weak::upgrade) {
                 segments.extend(image.protected_files());
             }
+            for candidate in registry.candidates.values() {
+                segments.extend(candidate.segments.iter().copied());
+            }
             let protected = registry
                 .live
                 .keys()
                 .chain(registry.installed.values())
+                .chain(
+                    registry
+                        .candidates
+                        .values()
+                        .map(|candidate| &candidate.identity),
+                )
                 .copied()
                 .collect();
             (protected, segments)

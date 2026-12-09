@@ -34,6 +34,14 @@ struct Registry {
     // Its durable recovery image remains required even without a live Arc.
     installed: BTreeMap<u64, (u64, Uuid)>,
     installed_segments: BTreeMap<u64, BTreeSet<(u64, Uuid)>>,
+    // The durable receive pointer also protects files if completion delivery is
+    // cancelled before Group receives its Arc. No Owner -> Image strong cycle.
+    candidates: BTreeMap<u64, Candidate>,
+}
+struct Candidate {
+    index: u64,
+    identity: (u64, Uuid),
+    segments: BTreeSet<(u64, Uuid)>,
 }
 impl Owner {
     pub(super) fn configure_disk(
@@ -82,6 +90,7 @@ impl Owner {
 
     pub fn installed(self: &Arc<Self>, image: &Arc<Image>) -> Result<()> {
         self.track(image)?;
+        let index = image.snapshot()?.get_metadata().index;
         let mut registry = self
             .registry
             .lock()
@@ -91,7 +100,63 @@ impl Owner {
         registry
             .installed_segments
             .insert(key.0, image.protected_files());
+        drop(registry);
+        if let Err(error) = self.release_candidate_through(key.0, index) {
+            checkpoint::candidate_warning(key.0, "cleanup", &error);
+        }
         Ok(())
+    }
+
+    fn release_candidate_through(&self, group: u64, index: u64) -> Result<()> {
+        let mut registry = self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("image registry poisoned"))?;
+        if registry
+            .candidates
+            .get(&group)
+            .is_some_and(|candidate| candidate.index <= index)
+        {
+            checkpoint::remove_candidate(&self.directory, group)?;
+            registry.candidates.remove(&group);
+        }
+        Ok(())
+    }
+
+    pub(super) fn track_candidate(self: &Arc<Self>, image: &Arc<Image>) -> Result<()> {
+        self.track(image)?;
+        let identity = image.identity();
+        let index = image.snapshot()?.get_metadata().index;
+        self.registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("image registry poisoned"))?
+            .candidates
+            .insert(
+                identity.0,
+                Candidate {
+                    index,
+                    identity,
+                    segments: image.protected_files(),
+                },
+            );
+        Ok(())
+    }
+
+    fn retain_candidate(self: &Arc<Self>, image: &Arc<Image>) -> Result<()> {
+        let group = image.identity().0;
+        let index = image.snapshot()?.get_metadata().index;
+        if self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("image registry poisoned"))?
+            .candidates
+            .get(&group)
+            .is_some_and(|candidate| candidate.index >= index)
+        {
+            return Ok(());
+        }
+        checkpoint::publish_candidate(&self.directory, image, self.store.disk_budget())?;
+        self.track_candidate(image)
     }
     fn acquire(self: &Arc<Self>) -> Result<Permit> {
         #[cfg(feature = "runtime")]
@@ -219,7 +284,8 @@ impl CheckpointTask {
 
 /// Complete, validated and synced files. This value cannot be constructed from
 /// unverified descriptors. Holding it reserves the node's image worker slot;
-/// dropping it abandons the candidate and retains its files as orphans.
+/// dropping a local build leaves orphan files. A completed received image also
+/// attempts to publish one durable reuse pointer, independent of Raft acceptance.
 pub struct PreparedCheckpoint {
     permit: Permit,
     group: u64,
@@ -295,6 +361,12 @@ impl SnapshotReceiver {
     pub fn finish(self) -> Result<PreparedCheckpoint> {
         let loaded = self.receiver.finish()?;
         self.permit.0.track(&loaded.image)?;
+        // Publish only after complete validation/fsync, on the same admitted
+        // file worker and before delivery to the Raft owner can be cancelled.
+        if let Err(error) = self.permit.0.retain_candidate(&loaded.image) {
+            // Cache persistence cannot veto a fully verified Raft installation.
+            checkpoint::candidate_warning(self.packet.group, "publish", &error);
+        }
         Ok(PreparedCheckpoint {
             permit: self.permit,
             group: self.packet.group,
@@ -435,6 +507,7 @@ impl Node {
             return Err(error);
         }
         g.image = Some(prepared.loaded.image);
+        g.release_candidate_through(prepared.loaded.state.applied);
         #[cfg(feature = "runtime")]
         g.resume_persistence()?;
         Ok(())
@@ -480,7 +553,10 @@ impl Node {
     #[cfg(feature = "runtime")]
     pub(super) fn finish_async_checkpoint(&mut self, prepared: &PreparedCheckpoint) -> Result<()> {
         self.healthy()?;
-        let g = self.groups.get(&prepared.group).context("unhosted group")?;
+        let g = self
+            .groups
+            .get_mut(&prepared.group)
+            .context("unhosted group")?;
         ensure!(
             g.raw.store().checkpoint_index()? == prepared.loaded.state.applied,
             "checkpoint has no original durable receipt"
@@ -495,6 +571,7 @@ impl Node {
             self.failed = true;
             return Err(error);
         }
+        g.release_candidate_through(prepared.loaded.state.applied);
         Ok(())
     }
 
@@ -584,13 +661,11 @@ impl Node {
             if let Some(budget) = self.images.store.disk_budget() {
                 disk.push(budget.reserve_files(&[receiver.incremental_map_bytes()?])?);
             }
-            receiver.enable_incremental(
-                self.groups
-                    .get(&packet.group)
-                    .context("unhosted snapshot group")?
-                    .image
-                    .clone(),
-            )?;
+            let group = self
+                .groups
+                .get(&packet.group)
+                .context("unhosted snapshot group")?;
+            receiver.enable_incremental(group.reuse_image()?)?;
         }
         Ok(SnapshotReceiver {
             permit,
@@ -605,7 +680,14 @@ impl Node {
     /// otherwise poll persists the received snapshot, HardState and new suffix
     /// atomically before releasing the follower response. Keep polling during
     /// download; no Ready is retained across a network or file wait.
-    pub fn step_snapshot(&mut self, mut prepared: PreparedCheckpoint) -> Result<()> {
+    pub fn step_snapshot(&mut self, prepared: PreparedCheckpoint) -> Result<()> {
+        self.step_snapshot_accepted(prepared).map(|_| ())
+    }
+
+    pub(super) fn step_snapshot_accepted(
+        &mut self,
+        mut prepared: PreparedCheckpoint,
+    ) -> Result<bool> {
         self.healthy()?;
         ensure!(
             Arc::ptr_eq(&prepared.permit.0, &self.images),
@@ -635,10 +717,25 @@ impl Node {
         #[cfg(feature = "runtime")]
         g.resume_persistence()?;
         stepped?;
+        let candidate_index = prepared.loaded.state.applied;
+        let installed = g.raw.store().checkpoint_index()?;
+        if candidate_index > installed
+            && g.candidate.as_ref().map(|(index, _)| *index).unwrap_or(0) < candidate_index
+        {
+            g.candidate = Some((candidate_index, prepared.loaded.image.clone()));
+        }
         if g.raw.raft.raft_log.unstable.snapshot.as_ref() == Some(&snapshot) {
             g.incoming = Some(prepared);
+            return Ok(true);
         }
-        Ok(())
+        if let Err(error) = self
+            .images
+            .release_candidate_through(prepared.group, installed)
+        {
+            checkpoint::candidate_warning(prepared.group, "cleanup", &error);
+        }
+        g.release_candidate_through(installed);
+        Ok(false)
     }
 
     pub fn report_snapshot(&mut self, group: u64, to: u64, delivered: bool) -> Result<()> {
@@ -691,6 +788,7 @@ pub(super) fn install_received(
     prepared.permit.0.installed(&prepared.loaded.image)?;
     g.state = prepared.loaded.state;
     g.image = Some(prepared.loaded.image);
+    g.release_candidate_through(g.state.applied);
     for (_, (request, _, _reservation)) in std::mem::take(&mut g.pending) {
         events.completions.push(Completion {
             group: id,
