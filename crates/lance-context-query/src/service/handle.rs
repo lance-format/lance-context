@@ -21,7 +21,8 @@ use tokio::sync::{mpsc, OwnedMutexGuard, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use super::id::QueryId;
-use super::routing::RoutingDecision;
+use super::race::RaceInfo;
+use super::routing::{Backend, RoutingDecision};
 use super::spool::{ReplayInfo, Spool, SpoolReader};
 use crate::catalog::TableBinding;
 use crate::engine::WorkEstimate;
@@ -92,7 +93,9 @@ pub enum DeliveryState {
 /// Timings and counters of one query. Durations are milliseconds.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct QueryStats {
-    /// Parsing, binding and planning.
+    /// Parsing, binding and planning. A racing query's alternative is
+    /// planned while its primary runs, which this does not include; the
+    /// race's event of its start says how long that took.
     pub planning_ms: f64,
     /// Waiting for owner admission and complete streaming pipeline capacity.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,7 +152,8 @@ pub struct QueryStats {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cached_stages: Vec<CachedStageStats>,
     /// The most memory the query's operators held at once in this node's
-    /// pool (for a distributed query, its part on the owner).
+    /// pool (for a distributed query, its part on the owner). For a racing
+    /// query it counts both attempts and their race buffers, whichever won.
     pub peak_memory_bytes: u64,
 }
 
@@ -359,6 +363,10 @@ pub struct QueryInfo {
     /// A replayable query's spooled result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayInfo>,
+    /// The attempts of a query submitted to race two modes (`SQL_RACE`),
+    /// whether or not its alternative started (`alternative_started_ms`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub race: Option<RaceInfo>,
 }
 
 /// Immutable facts about a submitted query.
@@ -400,6 +408,7 @@ struct Progress {
     /// The node's open-query slot, released as soon as the query no longer
     /// holds results.
     open_slot: Option<OwnedSemaphorePermit>,
+    race: Option<RaceInfo>,
 }
 
 impl Progress {
@@ -499,6 +508,7 @@ impl QueryHandle {
                 rows_delivered: 0,
                 counters,
                 open_slot: Some(open_slot),
+                race: None,
             }),
             results: Arc::new(tokio::sync::Mutex::new(Some(reader))),
             spool,
@@ -619,7 +629,30 @@ impl QueryHandle {
             stats,
             error: progress.error.as_ref().map(ErrorInfo::from),
             replay: self.spool.as_ref().map(|spool| spool.info()),
+            race: progress.race.clone(),
         }
+    }
+
+    /// Report a race between the query's attempts.
+    pub(crate) fn begin_race(&self, race: RaceInfo) {
+        self.progress().race = Some(race);
+    }
+
+    /// Update the report of the query's race, if it races.
+    pub(crate) fn update_race(&self, update: impl FnOnce(&mut RaceInfo)) {
+        if let Some(race) = self.progress().race.as_mut() {
+            update(race);
+        }
+    }
+
+    /// The attempt whose rows a racing query published.
+    pub(crate) fn race_winner(&self) -> Option<Backend> {
+        self.progress().race.as_ref().and_then(|race| race.winner)
+    }
+
+    /// The query's race as its status reports it now, if it races.
+    pub(crate) fn race(&self) -> Option<RaceInfo> {
+        self.progress().race.clone()
     }
 
     /// Whether the handle can be dropped from the live set.
@@ -771,6 +804,12 @@ impl QueryHandle {
     fn end(progress: &mut Progress, state: QueryState, error: QueryError) {
         progress.state = state;
         progress.error = Some(error);
+        // Before the race sees the end: the status a settled query is
+        // retired with, its history and its result's final record report the
+        // race ended from now on.
+        if let Some(race) = progress.race.as_mut() {
+            race.end();
+        }
         if progress.delivery != DeliveryState::Delivered || progress.finalizing {
             progress.delivery = DeliveryState::Discarded;
         }
@@ -1265,6 +1304,11 @@ impl ResultStream {
 
     pub(crate) fn memory_pool(&self) -> Arc<dyn MemoryPool> {
         self.handle().meta.memory.clone()
+    }
+
+    /// The query's race as its status reports it now, if it races.
+    pub(crate) fn race(&self) -> Option<RaceInfo> {
+        self.handle().race()
     }
 
     pub(crate) fn cancellation_token(&self) -> CancellationToken {

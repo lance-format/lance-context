@@ -885,11 +885,18 @@ enum Record<'a> {
         query_id: &'a str,
         row_count: u64,
         stats: &'a crate::service::QueryStats,
+        /// A racing query's race, as its status reports it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        race: Option<&'a crate::service::RaceInfo>,
     },
     Error {
         query_id: &'a str,
         row_count: u64,
         error: ErrorInfo,
+        /// A racing query's race, as its status reported it when the record
+        /// was written.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        race: Option<crate::service::RaceInfo>,
     },
 }
 
@@ -939,6 +946,7 @@ async fn write_ndjson(stream: ResultStream, tx: mpsc::Sender<Bytes>, rows_per_re
             "the client disconnected from the result stream",
         )),
         Err((stream, Stop::Cancelled, row_count)) => {
+            let race = stream.race();
             let error = stream.fail(QueryError::new(
                 ErrorCode::Cancelled,
                 "the query stopped before its results were delivered",
@@ -947,12 +955,14 @@ async fn write_ndjson(stream: ResultStream, tx: mpsc::Sender<Bytes>, rows_per_re
                 query_id: &query_id,
                 row_count,
                 error: ErrorInfo::from(&error),
+                race,
             });
             send_final(&tx, line).await;
         }
         Err((stream, Stop::Deadline, row_count)) => {
             // The query fails as it would at its deadline anywhere else, and
             // the final record reports what the status reports.
+            let race = stream.race();
             let error = stream.fail(QueryError::new(
                 ErrorCode::DeadlineExceeded,
                 "the query's deadline passed before its results were delivered",
@@ -961,6 +971,7 @@ async fn write_ndjson(stream: ResultStream, tx: mpsc::Sender<Bytes>, rows_per_re
                 query_id: &query_id,
                 row_count,
                 error: ErrorInfo::from(&error),
+                race,
             });
             send_final(&tx, line).await;
         }
@@ -1037,11 +1048,13 @@ async fn write_records(
                                 }
                             }
                             Err(error) => {
+                                let race = stream.race();
                                 let error = stream.fail(error);
                                 let line = record(&Record::Error {
                                     query_id,
                                     row_count,
                                     error: ErrorInfo::from(&error),
+                                    race,
                                 });
                                 send_final(tx, line).await;
                                 return Ok(());
@@ -1060,6 +1073,7 @@ async fn write_records(
                     query_id,
                     row_count,
                     stats: &info.stats,
+                    race: info.race.as_ref(),
                 });
                 send_final(tx, line).await;
                 return Ok(());
@@ -1069,6 +1083,7 @@ async fn write_records(
                     query_id,
                     row_count,
                     error: ErrorInfo::from(&error),
+                    race: stream.race(),
                 });
                 send_final(tx, line).await;
                 return Ok(());

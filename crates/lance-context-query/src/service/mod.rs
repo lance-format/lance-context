@@ -33,6 +33,7 @@ mod explain;
 pub mod handle;
 pub mod id;
 mod pipeline;
+mod race;
 pub mod routing;
 pub mod runtime;
 mod scales;
@@ -47,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use arrow_array::RecordBatch;
 use datafusion::execution::memory_pool::MemoryLimit;
+use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
@@ -57,6 +59,7 @@ pub use handle::{
     ResultStream, ReusedStageStats, StageStats, StreamEvent,
 };
 pub use id::{new_instance_id, validate_node_id, QueryId};
+pub use race::{RaceConfig, RaceInfo, RaceMode, RaceState};
 pub use routing::{
     route, Backend, Candidate, Capacity, DistributionInfo, ExecutionBackend, ExecutionMode,
     PlannedExecution, ReferenceBudget, RoutingDecision, RoutingEstimate, RoutingPolicy,
@@ -137,6 +140,9 @@ pub struct ServiceConfig {
     /// Where replayable results are kept, and their bounds. Off by default:
     /// requests for replayable results are refused.
     pub result_spool: Option<ResultSpoolConfig>,
+    /// Whether `auto` races a query in a second mode (see [`race`]). Off by
+    /// default.
+    pub race: RaceConfig,
 }
 
 impl ServiceConfig {
@@ -165,6 +171,7 @@ impl ServiceConfig {
             memory_admission: true,
             history: None,
             result_spool: None,
+            race: RaceConfig::default(),
         }
     }
 
@@ -185,6 +192,7 @@ impl ServiceConfig {
         if let Some(spool) = &self.result_spool {
             spool.validate()?;
         }
+        self.race.validate()?;
         let positive = [
             ("max_running_queries", self.max_running_queries),
             ("max_open_queries", self.max_open_queries),
@@ -309,6 +317,8 @@ struct Inner {
     admission: Arc<Semaphore>,
     queue: Arc<Admission>,
     planning: Arc<Semaphore>,
+    /// See [`QueryService::observe_races`].
+    race_observer: Mutex<Option<race::Observer>>,
     /// [`NodeState`] as `READY`, `DRAINING` or `STOPPED`; it only advances.
     state: AtomicU8,
     // Last, so queries are dropped before their runtime shuts down.
@@ -413,6 +423,7 @@ impl QueryService {
             )),
             queue,
             planning: Arc::new(Semaphore::new(config.max_concurrent_planning)),
+            race_observer: Mutex::new(None),
             state: AtomicU8::new(READY),
             config,
             runtime,
@@ -460,6 +471,26 @@ impl QueryService {
     /// The query pool, when this node is a member of one.
     pub fn pool(&self) -> Option<&Arc<NodePool>> {
         self.inner.distribution.as_ref().map(|d| &d.pool)
+    }
+
+    /// Call `observer` with the plans each attempt of a racing query holds,
+    /// the primary's first, when its alternative is about to start: the plan
+    /// the attempt executes, and its prepared query's physical plan, which
+    /// that one runs or distributes. A hook for tests, which check that the
+    /// attempts share no operator.
+    #[doc(hidden)]
+    pub fn observe_races(
+        &self,
+        observer: impl Fn(&[&Arc<dyn ExecutionPlan>], &[&Arc<dyn ExecutionPlan>])
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        *self
+            .inner
+            .race_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(observer));
     }
 
     /// Every pool member's last probe; empty without a pool.
@@ -644,20 +675,15 @@ impl QueryService {
             &config.routing,
             Some(remaining),
         )?;
-        let backend = match routing.mode {
-            Backend::Single => Arc::clone(&inner.single),
-            Backend::Streaming => inner
-                .distribution
-                .as_ref()
-                .map(|d| Arc::clone(&d.streaming))
-                .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no streaming backend"))?,
-            Backend::Scales => inner
-                .distribution
-                .as_ref()
-                .and_then(|d| d.scales.as_ref())
-                .map(|staged| Arc::clone(&staged.backend))
-                .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no scales backend"))?,
-        };
+        let backend = inner.backend(routing.mode)?;
+        // `auto` may race the query in the other of single and streaming.
+        let race_with = race::alternative(
+            &config.race,
+            prepared.kind(),
+            prepared.explained().is_some(),
+            &routing,
+            &config.routing,
+        );
         // The selected mode's estimate decides the query's class and the
         // memory it holds in the node's budget. EXPLAIN reports the
         // explained statement's, and itself runs as a small query.
@@ -700,6 +726,64 @@ impl QueryService {
                     planned.append_rows(&explain::routing_rows(&routing, None))?
                 } else {
                     planned
+                }
+            }
+        };
+        let mut race = match race_with {
+            None => None,
+            // A streaming primary that runs on this node alone would race a
+            // single attempt doing the same work.
+            Some(mode) if race::runs_alone(&planned) => {
+                routing.reason.push_str(&race::runs_alone_reason(mode));
+                None
+            }
+            Some(mode) => {
+                // Both attempts would share the query's memory limit.
+                let conflict = race::memory_conflict(&routing, mode, prepared.memory().limit());
+                let backend = match conflict {
+                    Some(conflict) => Err(conflict),
+                    None => inner
+                        .backend(mode)
+                        .map_err(|error| format!("; it does not race {mode}: {}", error.message)),
+                };
+                match backend {
+                    Err(reason) => {
+                        routing.reason.push_str(&reason);
+                        None
+                    }
+                    Ok(backend) => {
+                        let mut alternative = routing.clone();
+                        alternative.mode = mode;
+                        let demand = admission_demand(&alternative, &inner.queue, &config.routing);
+                        routing.reason.push_str(&format!(
+                            "; it races {mode} if {} has not finished after {} ms and {mode} \
+                             can start then",
+                            routing.mode,
+                            config.race.delay.as_millis()
+                        ));
+                        let observer = inner
+                            .race_observer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        Some(RaceSetup {
+                            alternative: race::Alternative {
+                                backend,
+                                demand,
+                                // The alternative runs a copy of the query
+                                // planned again, so that the attempts share
+                                // no operator. The copy is planned while the
+                                // primary runs (see [`race`]).
+                                replan: Box::pin(prepared.replanned()),
+                                query_id: id.to_string(),
+                                planning: Arc::clone(&inner.planning),
+                                runtime: inner.runtime.handle().clone(),
+                                history: None,
+                                observer,
+                            },
+                            config: config.race.clone(),
+                        })
+                    }
                 }
             }
         };
@@ -751,12 +835,22 @@ impl QueryService {
             spool,
             open,
         ));
+        if let Some(race) = &race {
+            handle.begin_race(RaceInfo::new(
+                handle.meta.routing.mode,
+                race.alternative.backend.backend(),
+                &race.config,
+            ));
+        }
         if let Some(history) = &inner.history {
             let recorder =
                 tokio::time::timeout_at(deadline, history.begin(&handle.info(), planned.plan()))
                     .await
                     .map_err(|_| deadline_error())??;
             handle.attach_history(Arc::clone(&recorder));
+            if let Some(race) = race.as_mut() {
+                race.alternative.history = Some(Arc::clone(&recorder));
+            }
             planned.attach_history(recorder);
         }
         {
@@ -776,6 +870,7 @@ impl QueryService {
             handle,
             prepared,
             planned,
+            race,
             sink,
             Arc::clone(&inner.queue),
             demand,
@@ -1446,6 +1541,24 @@ fn finished_results_error(info: &QueryInfo) -> QueryError {
 }
 
 impl Inner {
+    /// The backend that runs queries in `mode`.
+    fn backend(&self, mode: Backend) -> Result<Arc<dyn ExecutionBackend>, QueryError> {
+        match mode {
+            Backend::Single => Ok(Arc::clone(&self.single)),
+            Backend::Streaming => self
+                .distribution
+                .as_ref()
+                .map(|d| Arc::clone(&d.streaming))
+                .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no streaming backend")),
+            Backend::Scales => self
+                .distribution
+                .as_ref()
+                .and_then(|d| d.scales.as_ref())
+                .map(|staged| Arc::clone(&staged.backend))
+                .ok_or_else(|| QueryError::new(ErrorCode::Internal, "no scales backend")),
+        }
+    }
+
     fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1558,17 +1671,54 @@ enum ResultSink {
     Spool(SpoolWriter),
 }
 
+/// A racing query's second way to run (see [`race`]).
+struct RaceSetup {
+    /// Planned once the primary runs.
+    alternative: race::Alternative,
+    config: RaceConfig,
+}
+
 /// Execute a query and feed its batches to the result channel or spool.
+#[allow(clippy::too_many_arguments)]
 async fn produce(
     handle: Arc<QueryHandle>,
     prepared: PreparedQuery,
     planned: PlannedExecution,
+    race: Option<RaceSetup>,
     mut sink: ResultSink,
     queue: Arc<Admission>,
     demand: Demand,
     admitted: OwnedSemaphorePermit,
 ) {
-    let result = execute(&handle, &planned, &mut sink, queue, demand).await;
+    let (result, planned, prepared) = match race {
+        None => (
+            execute(&handle, &planned, &mut sink, queue, demand).await,
+            planned,
+            prepared,
+        ),
+        Some(race) => {
+            let primary = race::Contender {
+                plan: race::Plan {
+                    backend: handle.meta.routing.mode,
+                    planned,
+                    prepared,
+                },
+                demand,
+            };
+            // The loser is gone; the plan that produced the published rows
+            // (the primary's when no attempt won) reports the tasks.
+            let (result, reported) = race::run(
+                &handle,
+                primary,
+                race.alternative,
+                &race.config,
+                &mut sink,
+                queue,
+            )
+            .await;
+            (result, reported.planned, reported.prepared)
+        }
+    };
     // The plan's stream is gone, which makes the workers report the tasks'
     // metrics. The statistics are final before the outcome is published.
     let counters = if result.is_ok() {
@@ -1603,7 +1753,7 @@ async fn produce(
         }
     };
     telemetry::query_finished(
-        handle.meta.routing.mode,
+        handle.race_winner().unwrap_or(handle.meta.routing.mode),
         handle.state(),
         handle.submitted.elapsed(),
         &counters_for_metrics,
@@ -1690,27 +1840,32 @@ async fn execute(
         if batch.num_rows() == 0 {
             continue;
         }
-        handle.record_batch(&batch);
-        match sink {
-            ResultSink::Channel(tx) => tokio::select! {
-                biased;
-                _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
-                _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
-                sent = tx.send(batch) => {
-                    if sent.is_err() {
-                        return Err(QueryError::new(
-                            ErrorCode::Cancelled,
-                            "the query's results were discarded",
-                        ));
-                    }
-                }
-            },
-            ResultSink::Spool(writer) => tokio::select! {
-                biased;
-                _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
-                _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
-                appended = writer.append(&batch) => appended?,
-            },
-        }
+        deliver(handle, sink, batch, deadline).await?;
+    }
+}
+
+/// Publish one batch: count it, and send it to the reader or the spool.
+async fn deliver(
+    handle: &QueryHandle,
+    sink: &mut ResultSink,
+    batch: RecordBatch,
+    deadline: tokio::time::Instant,
+) -> Result<(), QueryError> {
+    handle.record_batch(&batch);
+    match sink {
+        ResultSink::Channel(tx) => tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => Err(handle.terminal_error()),
+            _ = tokio::time::sleep_until(deadline) => Err(handle.deadline_error()),
+            sent = tx.send(batch) => sent.map_err(|_| {
+                QueryError::new(ErrorCode::Cancelled, "the query's results were discarded")
+            }),
+        },
+        ResultSink::Spool(writer) => tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => Err(handle.terminal_error()),
+            _ = tokio::time::sleep_until(deadline) => Err(handle.deadline_error()),
+            appended = writer.append(&batch) => appended,
+        },
     }
 }

@@ -36,8 +36,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::Result;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::grpc::{create_worker_client, BoxCloneSyncChannel};
 use datafusion_distributed::GetWorkerInfoRequest;
 use lance::dataset::NewColumnTransform;
@@ -56,7 +58,8 @@ use lance_context_query::scales::{
 };
 use lance_context_query::service::{
     new_instance_id, Backend, ExecutionMode, NodeState, PoolSetup, QueryId, QueryInfo,
-    QueryRuntime, QueryService, QueryState, ServiceConfig, StreamingConfig, SubmitRequest,
+    QueryRuntime, QueryService, QueryState, RaceConfig, RaceMode, RaceState, ServiceConfig,
+    StreamingConfig, SubmitRequest,
 };
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
@@ -240,6 +243,8 @@ struct PoolOptions {
     /// Node `i`'s session time zone; the engine's (UTC) for nodes past the
     /// end.
     time_zones: Vec<&'static str>,
+    /// Which `auto` queries race two modes (none by default).
+    race: RaceConfig,
 }
 
 impl Default for PoolOptions {
@@ -268,6 +273,7 @@ impl Default for PoolOptions {
             broadcast_joins: true,
             shuffle_batch_size: 0,
             time_zones: Vec::new(),
+            race: RaceConfig::default(),
         }
     }
 }
@@ -309,6 +315,7 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     config.routing.reference.scan_bytes_per_second = 1.0;
     config.routing.reference.operator_rows_per_second = 1.0;
     config.history.clone_from(&options.history);
+    config.race = options.race.clone();
     config
 }
 
@@ -635,6 +642,11 @@ impl Pool {
     /// Waits until no node runs a task: a task's slot is returned when its
     /// coordinator stream closes, which follows the query's end closely.
     async fn wait_until_idle(&self) {
+        self.wait_until_idle_within(Duration::from_secs(10)).await;
+    }
+
+    /// [`Pool::wait_until_idle`], waiting up to `bound` for each node.
+    async fn wait_until_idle_within(&self, bound: Duration) {
         for node in &self.nodes {
             let start = Instant::now();
             while node.service.running_tasks() > 0
@@ -644,7 +656,7 @@ impl Pool {
                     .is_some_and(|stats| stats.reservations > 0 || stats.queued_requests > 0)
             {
                 assert!(
-                    start.elapsed() < Duration::from_secs(10),
+                    start.elapsed() < bound,
                     "node {} kept {} tasks",
                     node.id,
                     node.service.running_tasks()
@@ -979,6 +991,551 @@ async fn planner_options_keep_distributed_results_exact() {
     pool.wait_until_idle().await;
 }
 
+/// What a query whose streaming plan runs on its owner alone says about not
+/// racing `mode`.
+fn runs_alone_reason(mode: Backend) -> String {
+    format!("it does not race {mode}: its streaming plan is not distributed")
+}
+
+/// The race event of a query in `single` first whose streaming alternative,
+/// planned while the primary ran, turned out not to be distributed.
+const ALTERNATIVE_NOT_DISTRIBUTED: &str =
+    "the alternative did not start: its streaming plan is not distributed";
+
+/// Check what an `auto` query of a pool that races every query reports
+/// about racing, and return whether it raced. A streaming primary races
+/// exactly when its plan is distributed, which is known when it is
+/// submitted, as its reason then says; a single primary races unless its
+/// streaming alternative's plan, planned while it runs, is not distributed,
+/// which its race's events then say. A query that raced names a winner among
+/// its two modes.
+fn checked_race(info: &QueryInfo, sql: &str) -> bool {
+    let primary = info.execution.mode;
+    let other = match primary {
+        Backend::Single => Backend::Streaming,
+        Backend::Streaming => Backend::Single,
+        Backend::Scales => panic!("{sql} runs staged"),
+    };
+    let distributed = info
+        .execution
+        .distribution
+        .as_ref()
+        .map(|distribution| distribution.distributed);
+    let Some(race) = &info.race else {
+        assert_ne!(distributed, Some(true), "{sql}: {:?}", info.execution);
+        assert!(
+            info.execution.reason.contains(&runs_alone_reason(other)),
+            "{sql}: {}",
+            info.execution.reason
+        );
+        return false;
+    };
+    assert_ne!(distributed, Some(false), "{sql}: {race:?}");
+    assert_eq!((race.primary, race.alternative), (primary, other), "{sql}");
+    assert_eq!(race.state, RaceState::Decided, "{sql}: {race:?}");
+    let winner = race.winner.expect("a winner");
+    assert!(winner == primary || winner == other, "{sql}: {race:?}");
+    assert!(
+        info.execution.reason.contains(&format!("it races {other}")),
+        "{sql}: {}",
+        info.execution.reason
+    );
+    if race
+        .events
+        .iter()
+        .any(|event| event.starts_with(ALTERNATIVE_NOT_DISTRIBUTED))
+    {
+        assert_eq!(primary, Backend::Single, "{sql}: {race:?}");
+        assert_eq!(race.alternative_started_ms, None, "{sql}: {race:?}");
+        assert_eq!(winner, primary, "{sql}: {race:?}");
+        return false;
+    }
+    true
+}
+
+/// Racing every `auto` query at once, with no delay: each query returns
+/// exactly one attempt's rows, its status names the winner, and the loser
+/// leaves no task or reservation behind. A query whose streaming plan is not
+/// distributed does not race.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_auto_queries_publish_one_attempt() {
+    let pool = Pool::start(PoolOptions {
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            ..RaceConfig::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let mut raced = 0;
+    for sql in common::UNORDERED.iter().chain(common::JOINS) {
+        let expected = common::row_multiset(&reference(sql).await);
+        let (info, rows) = run(receiver, sql, ExecutionMode::Auto)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(common::row_multiset(&rows), expected, "{sql}");
+        raced += usize::from(checked_race(&info, sql));
+    }
+    for sql in common::ORDERED {
+        let expected = common::rendered_rows(&reference(sql).await);
+        let (info, rows) = run(receiver, sql, ExecutionMode::Auto).await.unwrap();
+        assert_eq!(common::rendered_rows(&rows), expected, "{sql}");
+        raced += usize::from(checked_race(&info, sql));
+    }
+    // As many as `forced_streaming_matches_single_and_the_reference`
+    // distributes at least.
+    assert!(raced >= 20, "only {raced} queries raced");
+    // An NDJSON result's final record carries the race as the query's
+    // status reports it.
+    let sql = "SELECT k, count(*), sum(v), min(s), max(d) FROM t GROUP BY k";
+    let expected: usize = reference(sql)
+        .await
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum();
+    let info = receiver
+        .service
+        .submit(request(sql, ExecutionMode::Auto))
+        .await
+        .unwrap();
+    let records = pool.ndjson(&receiver.id, &info.query_id).await;
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], json!("complete"), "{last}");
+    assert_eq!(last["row_count"], json!(expected), "{last}");
+    let (_, _, status) = pool
+        .get(&receiver.id, &format!("/api/v1/queries/{}", info.query_id))
+        .await;
+    let status: Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["race"]["state"], json!("decided"), "{status}");
+    assert_eq!(last["race"], status["race"], "{last}");
+    let winner = last["race"]["winner"].as_str();
+    assert!(
+        winner == Some("single") || winner == Some("streaming"),
+        "{last}"
+    );
+    pool.wait_until_idle().await;
+    // Requested modes, EXPLAIN and metadata statements never race.
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    for mode in [ExecutionMode::Single, ExecutionMode::Streaming] {
+        let (info, _) = run(receiver, sql, mode).await.unwrap();
+        assert_eq!(info.race, None, "{mode:?}");
+    }
+    // Nor does the final record of a query that did not race carry one.
+    let info = receiver
+        .service
+        .submit(request(sql, ExecutionMode::Streaming))
+        .await
+        .unwrap();
+    let records = pool.ndjson(&receiver.id, &info.query_id).await;
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], json!("complete"), "{last}");
+    assert!(last.get("race").is_none(), "{last}");
+    let explain = format!("EXPLAIN {sql}");
+    let (info, _) = run(receiver, &explain, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(info.race, None);
+    let (info, _) = run(receiver, "SHOW TABLES", ExecutionMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(info.race, None);
+}
+
+/// A race ends when an attempt's result outgrows the race buffer, or when
+/// the node cannot admit the second attempt at once; either way the query
+/// returns one attempt's exact rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn races_end_early_at_the_buffer_bound_or_without_admission() {
+    let sql = "SELECT id, k, v FROM t ORDER BY id";
+    let expected = common::rendered_rows(&reference(sql).await);
+    // One byte of buffer: the first batch decides the race.
+    let pool = Pool::start(PoolOptions {
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            buffer_bytes: 1,
+        },
+        ..Default::default()
+    })
+    .await;
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(common::rendered_rows(&rows), expected);
+    let race = info.race.expect("raced");
+    assert_eq!(race.state, RaceState::Decided);
+    assert!(
+        race.events
+            .iter()
+            .any(|event| event.contains("filled the 1-byte race buffer first")),
+        "{race:?}"
+    );
+    pool.wait_until_idle().await;
+    drop(pool);
+    // One running query per node: the second attempt cannot be admitted
+    // next to the first, so the first runs alone.
+    let pool = Pool::start(PoolOptions {
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            ..RaceConfig::default()
+        },
+        max_running_queries: 1,
+        ..Default::default()
+    })
+    .await;
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(common::rendered_rows(&rows), expected);
+    let race = info.race.expect("raced");
+    assert_eq!(race.state, RaceState::Decided);
+    assert_eq!(race.winner, Some(race.primary));
+    assert_eq!(race.alternative_started_ms, None);
+    assert!(
+        race.events
+            .iter()
+            .any(|event| event.contains("could not admit it at once")),
+        "{race:?}"
+    );
+    pool.wait_until_idle().await;
+}
+
+/// Cancelling a query while both attempts run stops both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_race_stops_both_attempts() {
+    let pool = Pool::start(PoolOptions {
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            ..RaceConfig::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let node = &pool.nodes[0];
+    // Far too many rows to finish: both attempts run until cancelled.
+    let sql = "SELECT count(*) FROM t a, t b, t c, t d WHERE a.id + b.id + c.id + d.id < 0";
+    let info = node
+        .service
+        .submit(request(sql, ExecutionMode::Auto))
+        .await
+        .unwrap();
+    // A reader of the NDJSON result, waiting for its rows.
+    let response = pool
+        .client
+        .get(pool.url(
+            &node.id,
+            &format!("/api/v1/queries/{}/results?format=ndjson", info.query_id),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = tokio::spawn(response.text());
+    let start = Instant::now();
+    loop {
+        let status = node.service.status(&info.query_id).unwrap();
+        let race = status.race.expect("raced");
+        if race.state == RaceState::Racing {
+            break;
+        }
+        assert_eq!(race.state, RaceState::Waiting, "{race:?}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{race:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Let both attempts' joins multiply rows for a while first: the race
+    // sees the cancellation only if their tasks yield.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    node.service.cancel(&info.query_id).unwrap();
+    // The race ends with the query, before its attempts see the
+    // cancellation; the status shows the query ended at once.
+    let start = Instant::now();
+    let status = loop {
+        let status = node.service.status(&info.query_id).unwrap();
+        let racing = status
+            .race
+            .as_ref()
+            .is_some_and(|race| race.state == RaceState::Racing);
+        if status.state.is_terminal() && !racing {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status.state, QueryState::Cancelled);
+    let race = status.race.expect("raced");
+    assert_eq!(race.state, RaceState::Ended);
+    assert_eq!(race.winner, None);
+    // The reader's final record reports the cancellation, and the race
+    // ended, with no winner.
+    let body = tokio::time::timeout(Duration::from_secs(20), body)
+        .await
+        .expect("the result ended")
+        .unwrap()
+        .unwrap();
+    let last: Value = serde_json::from_str(body.lines().last().unwrap()).unwrap();
+    assert_eq!(last["type"], json!("error"), "{last}");
+    assert_eq!(last["error"]["code"], json!("cancelled"), "{last}");
+    assert_eq!(last["race"]["primary"], json!(race.primary), "{last}");
+    assert_eq!(
+        last["race"]["alternative"],
+        json!(race.alternative),
+        "{last}"
+    );
+    assert_eq!(last["race"]["state"], json!("ended"), "{last}");
+    assert!(last["race"].get("winner").is_none(), "{last}");
+    pool.wait_until_idle().await;
+}
+
+/// A query whose streaming plan is not distributed runs on its owner alone
+/// in either mode, so it does not race, whichever mode `auto` runs first:
+/// in `streaming` first, its routing reason says why; in `single` first,
+/// its race's events do once its alternative is planned, while it runs,
+/// unless it finished first. Either way its alternative never starts. At
+/// the default task size every scan of the fixture fits in one task, so
+/// most streaming plans are not distributed, and none of a query that runs
+/// in `single` first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_skips_queries_whose_streaming_plan_is_not_distributed() {
+    let pool = Pool::start(PoolOptions {
+        scan: Some(LanceDistributedConfig::default()),
+        // dim's queries estimate below the single threshold, t's above.
+        single_max_estimated_seconds: 5_000.0,
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            ..RaceConfig::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let dim = [
+        "SELECT label, count(*), min(k), max(k) FROM dim GROUP BY label",
+        "SELECT a.label, count(*) FROM dim a JOIN dim b ON a.k = b.k + 7 GROUP BY a.label",
+    ];
+    let queries: Vec<&str> = common::UNORDERED
+        .iter()
+        .chain(common::JOINS)
+        .chain(&dim)
+        .copied()
+        .collect();
+    // Every query's rows first, then what it says about racing.
+    let mut infos = Vec::new();
+    for sql in &queries {
+        let expected = common::row_multiset(&reference(sql).await);
+        let (info, rows) = run(receiver, sql, ExecutionMode::Auto)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(common::row_multiset(&rows), expected, "{sql}");
+        infos.push(info);
+    }
+    // The modes `auto` ran the queries that did not race in.
+    let mut alone = Vec::new();
+    for (sql, info) in queries.iter().zip(&infos) {
+        let raced = checked_race(info, sql);
+        if info.execution.mode == Backend::Single {
+            // Its alternative was not distributed, or not yet planned when
+            // the primary finished.
+            let race = info.race.as_ref().expect("a single primary races");
+            assert_eq!(race.alternative_started_ms, None, "{sql}: {race:?}");
+            assert!(
+                !raced || race.events == ["single finished first"],
+                "{sql}: {race:?}"
+            );
+        } else if raced {
+            continue;
+        }
+        assert_ran_locally(info);
+        alone.push(info.execution.mode);
+    }
+    assert!(alone.len() >= 30, "{alone:?}");
+    assert!(alone.contains(&Backend::Single), "{alone:?}");
+    assert!(alone.contains(&Backend::Streaming), "{alone:?}");
+    pool.wait_until_idle().await;
+}
+
+/// Racing every `auto` query in `single` first against a distributed
+/// `streaming` alternative started at once: each query returns exactly one
+/// attempt's rows, its status names the winner, its statistics are the
+/// winner's, and neither attempt leaves a slot, task or reservation behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_a_single_primary_publishes_one_attempt() {
+    let pool = Pool::start(PoolOptions {
+        // Every query estimates below the single threshold.
+        single_max_estimated_seconds: 1e12,
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            ..RaceConfig::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    // Long enough in single mode for the alternative to start.
+    let slow = "SELECT count(*) FROM t a JOIN t b ON a.k = b.k JOIN t c ON b.k = c.k";
+    let queries = common::UNORDERED
+        .iter()
+        .chain(common::JOINS)
+        .chain(common::ORDERED)
+        .chain([&slow]);
+    let (mut raced, mut started) = (0, 0);
+    for sql in queries {
+        let expected = reference(sql).await;
+        let (info, rows) = run(receiver, sql, ExecutionMode::Auto)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        if common::ORDERED.contains(sql) {
+            assert_eq!(
+                common::rendered_rows(&rows),
+                common::rendered_rows(&expected),
+                "{sql}"
+            );
+        } else {
+            assert_eq!(
+                common::row_multiset(&rows),
+                common::row_multiset(&expected),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            info.execution.mode,
+            Backend::Single,
+            "{sql}: {}",
+            info.execution.reason
+        );
+        if !checked_race(&info, sql) {
+            assert_ran_locally(&info);
+            continue;
+        }
+        raced += 1;
+        let race = info.race.as_ref().unwrap();
+        if race.alternative_started_ms.is_some() {
+            started += 1;
+        }
+        // The statistics are the winner's.
+        match race.winner {
+            Some(Backend::Single) => assert_ran_locally(&info),
+            Some(Backend::Streaming) => {
+                assert!(race.alternative_started_ms.is_some(), "{sql}: {race:?}");
+                assert!(info.stats.execution_tasks > 0, "{sql}: {:?}", info.stats);
+            }
+            winner => panic!("{sql}: {winner:?} won: {race:?}"),
+        }
+    }
+    // As many as `forced_streaming_matches_single_and_the_reference`
+    // distributes at least.
+    assert!(raced >= 20, "only {raced} queries raced");
+    assert!(started > 0, "no alternative started");
+    // An alternative that lost while its call for a worker's reservation was
+    // in flight leaves what the worker granted until the lease expires (15 s
+    // by default).
+    pool.wait_until_idle_within(Duration::from_secs(30)).await;
+    for node in &pool.nodes {
+        assert_eq!(node.service.running_queries(), 0, "{}", node.id);
+    }
+}
+
+/// Operators by address and name.
+type Operators = Vec<(usize, String)>;
+
+/// Each operator of `plans` and of their children.
+fn operators(plans: &[&Arc<dyn ExecutionPlan>]) -> Operators {
+    let mut operators = Vec::new();
+    for plan in plans {
+        plan.apply(|node| {
+            let address = Arc::as_ptr(node) as *const () as usize;
+            operators.push((address, node.name().to_string()));
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    }
+    operators
+}
+
+/// The two attempts of a racing query hold plans that share no operator,
+/// whichever mode runs first: an operator keeps the state of its execution.
+/// The service shows a test each attempt's plans when the alternative is
+/// about to start: the one it executes, and its prepared query's, which
+/// that one runs (`single`) or distributes (`streaming`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_attempts_share_no_operator() {
+    // Far too many rows to finish: the alternative starts.
+    let sql = "SELECT count(*) FROM t a, t b, t c, t d WHERE a.id + b.id + c.id + d.id < 0";
+    let mut primaries = Vec::new();
+    // The query estimates above the default single threshold, and below the
+    // second, which no estimate of the fixture reaches.
+    for single_max_estimated_seconds in [PoolOptions::default().single_max_estimated_seconds, 1e300]
+    {
+        let pool = Pool::start(PoolOptions {
+            single_max_estimated_seconds,
+            race: RaceConfig {
+                mode: RaceMode::Always,
+                delay: Duration::ZERO,
+                ..RaceConfig::default()
+            },
+            ..Default::default()
+        })
+        .await;
+        let node = &pool.nodes[0];
+        let observed: Arc<Mutex<Vec<(Operators, Operators)>>> = Arc::default();
+        let observer = Arc::clone(&observed);
+        node.service.observe_races(move |primary, alternative| {
+            let plans = (operators(primary), operators(alternative));
+            observer.lock().unwrap().push(plans);
+        });
+        let info = node
+            .service
+            .submit(request(sql, ExecutionMode::Auto))
+            .await
+            .unwrap();
+        let start = Instant::now();
+        while observed.lock().unwrap().is_empty() {
+            let status = node.service.status(&info.query_id).unwrap();
+            let race = status.race.expect("raced");
+            // Racing once the alternative started, after the hook saw it.
+            let state = race.state;
+            assert!(
+                state == RaceState::Waiting || state == RaceState::Racing,
+                "{race:?}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(20), "{race:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        node.service.cancel(&info.query_id).unwrap();
+        let start = Instant::now();
+        loop {
+            let status = node.service.status(&info.query_id).unwrap();
+            let racing = status
+                .race
+                .as_ref()
+                .is_some_and(|race| race.state == RaceState::Racing);
+            if status.state.is_terminal() && !racing {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{status:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mode = info.execution.mode;
+        let (primary, alternative) = observed.lock().unwrap().pop().expect("observed");
+        assert!(!primary.is_empty() && !alternative.is_empty(), "{mode:?}");
+        let shared: Vec<_> = alternative
+            .iter()
+            .filter(|(address, _)| primary.iter().any(|(other, _)| other == address))
+            .collect();
+        assert!(
+            shared.is_empty(),
+            "in {mode:?} first, the attempts share {shared:?}: {primary:?}, {alternative:?}"
+        );
+        primaries.push((mode, info.execution.reason.clone()));
+        pool.wait_until_idle_within(Duration::from_secs(30)).await;
+    }
+    let modes: Vec<Backend> = primaries.iter().map(|(mode, _)| *mode).collect();
+    assert_eq!(
+        modes,
+        [Backend::Streaming, Backend::Single],
+        "{primaries:?}"
+    );
+}
+
 impl Pool {
     fn url(&self, node: &str, path: &str) -> String {
         format!("{}{path}", self.node(node).base)
@@ -993,6 +1550,18 @@ impl Pool {
         let status = response.status();
         let headers = response.headers().clone();
         (status, headers, response.text().await.unwrap())
+    }
+
+    /// The records of query `id`'s NDJSON result, read through `node`.
+    async fn ndjson(&self, node: &str, id: &str) -> Vec<Value> {
+        let (status, headers, body) = self
+            .get(node, &format!("/api/v1/queries/{id}/results?format=ndjson"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers["content-type"], "application/x-ndjson");
+        body.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 }
 
