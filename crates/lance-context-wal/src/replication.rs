@@ -563,7 +563,7 @@ impl Node {
             let checkpoint_index = store.checkpoint_index()?;
             let (mut state, image) = if checkpoint_index > 0 {
                 let snapshot = store.snapshot(checkpoint_index, id)?;
-                let loaded = checkpoint::load(directory, &snapshot, &layout, &limits, *group)?;
+                let loaded = checkpoint::open(directory, &snapshot, &layout, &limits, *group)?;
                 images.installed(&loaded.image)?;
                 (loaded.state, Some(loaded.image))
             } else {

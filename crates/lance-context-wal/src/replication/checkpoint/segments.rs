@@ -504,11 +504,17 @@ impl Receiver {
                 }
                 (self.descriptor.id, offset)
             } else {
-                progress
+                let previous = progress
                     .previous
                     .as_ref()
-                    .and_then(|image| image.reusable(record.index, record.bytes, record.digest))
-                    .context("incremental baseline changed")?
+                    .context("incremental baseline changed")?;
+                let reference = previous
+                    .reusable(record.index, record.bytes, record.digest)
+                    .context("incremental baseline changed")?;
+                // plan_batch runs on the existing file worker and returns its
+                // missing mask only after these reused ranges are authenticated.
+                previous.verify_reused_record(record.index)?;
+                reference
             };
             progress.map.push(record.index, id, offset)?;
             progress.logical_bytes += record.bytes;
