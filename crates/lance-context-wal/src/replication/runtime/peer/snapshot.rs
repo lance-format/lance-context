@@ -182,7 +182,7 @@ impl Transport {
             (1..=16).contains(&options.outbound_transfers)
                 && options.outbound_transfers < handle.shared.outgoing.capacity_slots
                 && (1..=64).contains(&options.connections)
-                && (4096..=1 << 40).contains(&options.max_image_bytes)
+                && options.max_image_bytes >= 4096
                 && (Duration::from_millis(100)..=Duration::from_secs(3600))
                     .contains(&options.transfer_timeout),
             "invalid snapshot transfer bounds"

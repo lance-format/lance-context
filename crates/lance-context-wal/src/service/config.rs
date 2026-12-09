@@ -185,7 +185,7 @@ impl Config {
             (1..=16).contains(&self.snapshot.outbound_transfers)
                 && self.snapshot.outbound_transfers < self.runtime.peer_requests
                 && (1..=64).contains(&self.snapshot.connections)
-                && (4096..=1 << 40).contains(&self.snapshot.max_image_bytes)
+                && self.snapshot.max_image_bytes >= 4096
                 && (Duration::from_millis(100)..=Duration::from_secs(3600))
                     .contains(&self.snapshot.transfer_timeout),
             "invalid snapshot options"
