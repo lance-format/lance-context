@@ -9,6 +9,8 @@ use super::storage::Disk;
 use super::*;
 use crate::service::{new_instance_id, Backend, QueryId};
 
+mod progress;
+
 const NODE: &str = "history-node";
 
 fn config(directory: &TempDir) -> HistoryConfig {
@@ -326,6 +328,7 @@ async fn pending_admission(
     let recorder = Arc::new(Recorder {
         history: history.clone(),
         record: Mutex::new(row),
+        pending_progress: Arc::new(Mutex::new(PendingProgress::default())),
         final_slot: Mutex::new(Some(history.tx.clone().try_reserve_owned().unwrap())),
         admitted: AtomicBool::new(false),
         sealed: AtomicBool::new(false),

@@ -1133,8 +1133,12 @@ The default per-record bounds are 256 events, 512 plan nodes, and 512 task
 profiles. Limits are configurable through `HistoryConfig` when embedding.
 The writer has 16 extra progress slots; each admitted query reserves its own
 final-write slot and its maximum record size before submission is
-acknowledged. Progress snapshots can coalesce; `dropped_progress_writes`,
-`dropped_events`, and plan/record `truncated` flags describe omitted detail.
+acknowledged. Each query keeps only its newest waiting progress snapshot;
+replacing that snapshot does not take another progress slot. A snapshot
+already being written still finishes in order. Finalization discards waiting
+progress because the reserved final snapshot supersedes it.
+`dropped_progress_writes` counts replaced or refused progress writes;
+`dropped_events` and plan/record `truncated` flags describe omitted detail.
 When a record reaches its byte bound, detail is shed while preserving the
 terminal outcome. Active queries cannot be evicted to admit another query;
 exhausted history capacity returns `overloaded`.
