@@ -67,6 +67,7 @@ use std::time::Duration;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
@@ -83,6 +84,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     displayable, execute_stream, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
 };
+use datafusion::prelude::SessionConfig;
 use datafusion_distributed::{
     display_plan_ascii, BroadcastExec, DistributedExec, DistributedLeafExec, NetworkBoundary,
     NetworkBoundaryExt, NetworkBroadcastExec, NetworkCoalesceExec, NetworkShuffleExec, Stage,
@@ -112,6 +114,7 @@ mod manifests;
 mod recovery_errors;
 mod recovery_future;
 mod repair_inputs;
+mod reuse;
 mod stage_graph;
 mod stage_schedule;
 #[cfg(test)]
@@ -133,6 +136,7 @@ use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
 use recovery_future::AdmittedFuture;
 use repair_inputs::RepairInputs;
+pub use reuse::ReusedStage;
 use stage_graph::{StageInputs, StagePlans};
 use task_outputs::{TaskOutput, TaskOutputs};
 use task_set::TaskSet;
@@ -163,6 +167,10 @@ pub struct ScalesConfig {
     pub retention: Duration,
     /// Decisions from the statistics of committed stages.
     pub adaptive: AdaptiveConfig,
+    /// Run a stage that computes the same rows as another stage of its
+    /// query once, for the consumers of both (see
+    /// [`ScalesExec::with_exchange_reuse`]).
+    pub reuse_exchanges: bool,
     /// Faults to inject into staged execution on this node (tests and fault
     /// drills; see [`FaultInjector`]).
     pub faults: Option<Arc<dyn FaultInjector>>,
@@ -180,6 +188,7 @@ impl fmt::Debug for ScalesConfig {
             .field("max_running_tasks", &self.max_running_tasks)
             .field("retention", &self.retention)
             .field("adaptive", &self.adaptive)
+            .field("reuse_exchanges", &self.reuse_exchanges)
             .field("faults", &self.faults)
             .finish()
     }
@@ -197,6 +206,7 @@ impl ScalesConfig {
             max_running_tasks: 0,
             retention: Duration::from_secs(24 * 60 * 60),
             adaptive: AdaptiveConfig::default(),
+            reuse_exchanges: false,
             faults: None,
         }
     }
@@ -277,6 +287,10 @@ pub struct ProgressSnapshot {
     /// How each partitioned hash join was selected, by stage and join (when
     /// adaptive join selection is enabled).
     pub joins: Vec<JoinDecision>,
+    /// The planned stages that run no tasks because they compute the same
+    /// rows as another stage, by stage number (when exchange reuse is
+    /// enabled).
+    pub reused: Vec<ReusedStage>,
 }
 
 /// Progress of one staged query, shared with its handle.
@@ -354,6 +368,10 @@ impl ScalesProgress {
 
     fn head_restarted(&self) {
         self.lock().head_restarts += 1;
+    }
+
+    fn reused(&self, reused: &[ReusedStage]) {
+        self.lock().reused = reused.to_vec();
     }
 
     fn decided(&self, decision: AdaptiveDecision) {
@@ -854,6 +872,28 @@ impl Coordinator {
             })
     }
 
+    /// The committed generation of each of `inputs`, in order.
+    fn generations(&self, inputs: &[usize]) -> Result<Vec<u32>, QueryError> {
+        let manifests = self
+            .manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inputs
+            .iter()
+            .map(|input| {
+                manifests
+                    .get(*input)
+                    .map(|manifest| manifest.generation)
+                    .ok_or_else(|| {
+                        QueryError::new(
+                            ErrorCode::Internal,
+                            format!("stage {input} has not been committed"),
+                        )
+                    })
+            })
+            .collect()
+    }
+
     fn read_plan(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
@@ -1190,6 +1230,10 @@ impl Coordinator {
         let mut pending = tasks;
         let mut repairs = 0;
         loop {
+            // The generations its tasks read, taken before they read them:
+            // another consumer of a reused input may commit the input's next
+            // generation while they run (see `repair`).
+            let read = self.generations(&stage.inputs)?;
             let plan = self.stage_plan(stage)?;
             let mut lost = RecoveryErrors::new(pending.len(), &metadata);
             let mut failed = TaskSet::empty(stage.tasks(), context.memory_pool())?;
@@ -1239,6 +1283,7 @@ impl Coordinator {
             let changed = self
                 .repair(
                     &stage.inputs,
+                    Some(&read),
                     stage.tasks(),
                     lost.as_slice(),
                     nested,
@@ -1270,11 +1315,17 @@ impl Coordinator {
     /// has `consumer_tasks` tasks) report; with no errors, only verify that
     /// they are all there. Returns the consumer tasks that must run again
     /// because what they read changed: those that read outputs recomputed
-    /// by a stage that is not reproducible. `nested` when this runs within
-    /// another repair (which holds the repair lock).
+    /// by a stage that is not reproducible. `read` are the generations of
+    /// `inputs` the failed tasks read, when other consumers may recompute
+    /// them meanwhile: a failure that finds every committed object intact
+    /// after an input's generation changed only runs the failed tasks again.
+    /// `nested` when this runs within another repair (which holds the
+    /// repair lock).
+    #[allow(clippy::too_many_arguments)]
     fn repair<'a>(
         &'a self,
         inputs: &'a [usize],
+        read: Option<&'a [u32]>,
         consumer_tasks: usize,
         errors: &'a [QueryError],
         nested: bool,
@@ -1315,6 +1366,14 @@ impl Coordinator {
                 let Some(error) = errors.first() else {
                     return TaskSet::empty(consumer_tasks, context.memory_pool());
                 };
+                // Unless the repair of another consumer of a reused input
+                // recomputed what the failed tasks read after they read it:
+                // they run again on its next generation.
+                if let Some(read) = read {
+                    if self.generations(inputs)? != read {
+                        return TaskSet::empty(consumer_tasks, context.memory_pool());
+                    }
+                }
                 return Err(QueryError::new(
                     error.code,
                     format!(
@@ -1766,6 +1825,8 @@ pub struct ScalesExec {
     head: Arc<dyn ExecutionPlan>,
     /// The head stage as it runs, reading the committed stage outputs.
     executed: Arc<OnceLock<Arc<dyn ExecutionPlan>>>,
+    /// The planned stages whose consumers read another stage's outputs.
+    reused: Vec<ReusedStage>,
     query: String,
     config: ScalesConfig,
     runtime: Arc<ScalesRuntime>,
@@ -1806,6 +1867,7 @@ impl ScalesExec {
         Ok(Self {
             head: Arc::clone(head),
             executed: Arc::default(),
+            reused: Vec::new(),
             query: query.into(),
             config,
             runtime,
@@ -1817,6 +1879,30 @@ impl ScalesExec {
 
     pub fn progress(&self) -> &Arc<ScalesProgress> {
         &self.progress
+    }
+
+    /// This staged plan with every stage that computes the same rows as a
+    /// stage met before it, bottom-up, replaced by that stage: its consumers
+    /// read that stage's committed outputs, and it runs no tasks. Only
+    /// reproducible stages are replaced, with equal exchanges, planned
+    /// tasks and plans as the codecs of `config` encode them (see the
+    /// `reuse` module). Encoding a stage's plan holds its size in `pool`.
+    pub fn with_exchange_reuse(
+        mut self,
+        config: &SessionConfig,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Self> {
+        let (head, reused) = reuse::reuse_exchanges(&self.head, config, &self.runtime, pool)?;
+        self.head = head;
+        self.progress.reused(&reused);
+        self.reused = reused;
+        Ok(self)
+    }
+
+    /// The planned stages whose consumers read another stage's committed
+    /// outputs instead, by stage number.
+    pub fn reused_stages(&self) -> &[ReusedStage] {
+        &self.reused
     }
 
     /// The staged plan as text: this node, then the stages it runs, drawn
@@ -1839,6 +1925,13 @@ impl DisplayAs for ScalesExec {
             self.config.storage_uri, self.config.compression, self.config.task_attempts,
             self.config.max_query_output_bytes,
         )?;
+        for reused in &self.reused {
+            write!(
+                f,
+                ", reused stage {}=[stage {}]",
+                reused.stage, reused.reuses
+            )?;
+        }
         // After execution (EXPLAIN ANALYZE), what the stages did.
         let progress = self.progress.snapshot();
         if progress.attempts > 0 {
@@ -1945,6 +2038,7 @@ impl ExecutionPlan for ScalesExec {
         Ok(Arc::new(Self {
             head: children.remove(0),
             executed: Arc::default(),
+            reused: self.reused.clone(),
             query: self.query.clone(),
             config: self.config.clone(),
             runtime: Arc::clone(&self.runtime),
@@ -2035,7 +2129,7 @@ impl ExecutionPlan for ScalesExec {
             // The head stage cannot start again once it returned a batch, so
             // what it reads is verified (and recomputed if lost) first.
             coordinator
-                .repair(&head_inputs, 1, &[], false, &context, &storage)
+                .repair(&head_inputs, None, 1, &[], false, &context, &storage)
                 .map_err(QueryError::into_datafusion)?
                 .await
                 .map_err(QueryError::into_datafusion)?;
@@ -2078,7 +2172,15 @@ impl ExecutionPlan for ScalesExec {
                 coordinator.progress.head_restarted();
                 if missing {
                     coordinator
-                        .repair(&head_inputs, 1, &[classified], false, &context, &storage)
+                        .repair(
+                            &head_inputs,
+                            None,
+                            1,
+                            &[classified],
+                            false,
+                            &context,
+                            &storage,
+                        )
                         .map_err(QueryError::into_datafusion)?
                         .await
                         .map_err(QueryError::into_datafusion)?;

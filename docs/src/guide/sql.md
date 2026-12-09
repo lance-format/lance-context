@@ -331,6 +331,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_SKIP_EMPTY_STAGES` | `false` | Empty-stage elimination (see [Empty stages](#empty-stages)): a staged stage whose committed inputs prove it produces no rows runs no tasks. |
 | `SQL_SCALES_SKEW_THRESHOLD_BYTES` | `0` | Skew splits (see [Skew splits](#skew-splits)): a planned task of a staged join stage that reads more than this many committed (encoded) bytes from a splittable join input, and more than `SQL_SCALES_SKEW_FACTOR` times that input's median task, runs as several tasks, each reading a range of the input's producers. `0` never splits. |
 | `SQL_SCALES_SKEW_FACTOR` | `5` | How many times its input's median task a skewed task reads, at least (see `SQL_SCALES_SKEW_THRESHOLD_BYTES`); 1 or more. |
+| `SQL_SCALES_REUSE_EXCHANGES` | `false` | Exchange reuse (see [Exchange reuse](#exchange-reuse)): a stage of a staged query that computes the same rows as another of its stages runs once, for the consumers of both. |
 | `SQL_SCALES_RETENTION_SECONDS` | `86400` | Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed `SQL_MAX_TIMEOUT_MS`. |
 | `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted), `duplicate` (a second attempt races the first) and `adapt` (an adaptive stage decision fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
@@ -913,6 +914,40 @@ when known. The `ScalesExec` line of `EXPLAIN ANALYZE` lists them as
 input a task holds in memory; the plan format and worker protocol are those
 of adaptive coalescing.
 
+#### Exchange reuse
+
+The distributed planner plans a stage for every exchange, so a subquery or
+common table expression that a query reads twice (the `revenue` view of TPC-H
+Q15, or the same join in a query and its `HAVING` subquery) runs as two
+stages that compute the same rows. With `SQL_SCALES_REUSE_EXCHANGES=true`, a
+staged query runs such stages once: when it is planned, its stages are
+compared bottom-up, and a stage whose exchange, planned tasks and plan equal
+those of a stage compared before it is replaced by that stage. Its consumers
+read that stage's committed outputs, and it runs no tasks; so does every
+stage below it that only it read. Two plans are equal when they encode to the
+same task plan, which names each table with the version the query bound, the
+projections, filters and expressions, the stages below (after they were
+compared the same way) and the partitioning of the stage's output. A
+partial match counts too: when only a lower stage of two subqueries is
+equal, both read one run of it.
+
+Only reproducible stages are reused (see the recovery contract above): a
+stage with volatile functions, limits, windows or order-dependent aggregates
+in it or below it may write other rows each time it runs, so both copies run.
+When the outputs of a reused stage are lost, the first consumer to find out
+recomputes them; a task of another consumer that read the lost generation
+runs again on the next one, and tasks that already finished keep what they
+read, because the recomputed tasks write the same rows.
+
+Every replaced stage is reported: the query's `stats.reused_stages` lists
+each planned stage that ran no tasks with the stage it `reuses`, and the
+`ScalesExec` line of `EXPLAIN` and `EXPLAIN ANALYZE` shows it as
+`reused stage <stage>=[stage <reused>]`. `EXPLAIN`'s distributed plan
+draws the reused stage under each of its consumers, and the `routing` row
+lists only the stages that run. Streaming (`streaming`) queries do not
+reuse exchanges: their stages hand rows to their consumers as they go,
+without committing them.
+
 Recovery consumes stage listings incrementally and retains presence and size
 information only for physical objects named by the selected committed
 manifest. Shared data/index files are tracked once, and abandoned attempts do
@@ -1122,6 +1157,7 @@ the query ran:
 | `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks` (and `planned_tasks` when adaptive coalescing ran it as fewer), the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew) and its `shuffle_bytes`. |
 | `adaptive` | For a staged query with adaptive coalescing or empty-stage elimination enabled, per stage planned as several tasks and per stage run as no tasks: `stage`, `decision`, `planned_tasks`, `tasks` and, for stages that qualified, `input_bytes` and `max_task_input_bytes` (see [Adaptive coalescing](#adaptive-coalescing)). Absent otherwise. |
 | `adaptive_joins` | For a staged query with adaptive join selection enabled, per partitioned hash join: `stage`, `join`, `join_type`, `decision` and, when known, `build_bytes` and `probe_bytes` (see [Adaptive join selection](#adaptive-join-selection)). Absent otherwise. |
+| `reused_stages` | For a staged query with exchange reuse enabled, each planned stage that ran no tasks because it computes the same rows as another stage: `stage` and the stage it `reuses`. Absent when none. |
 
 A streaming stage of one task runs on the owner. A larger stage places its
 tasks round-robin over the ready members, starting one member further for each

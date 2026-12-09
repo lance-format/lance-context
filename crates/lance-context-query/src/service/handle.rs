@@ -132,6 +132,11 @@ pub struct QueryStats {
     /// when join selection is enabled.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub adaptive_joins: Vec<AdaptiveJoinStats>,
+    /// The planned stages of a staged query that ran no tasks because they
+    /// compute the same rows as another of its stages, whose outputs their
+    /// consumers read, when exchange reuse is enabled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reused_stages: Vec<ReusedStageStats>,
     /// The most memory the query's operators held at once in this node's
     /// pool (for a distributed query, its part on the owner).
     pub peak_memory_bytes: u64,
@@ -224,6 +229,15 @@ pub struct AdaptiveJoinStats {
     pub probe_bytes: Option<u64>,
 }
 
+/// A planned stage of a staged query that ran no tasks: its consumers read
+/// the committed outputs of an equal stage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReusedStageStats {
+    pub stage: usize,
+    /// The stage whose outputs its consumers read.
+    pub reuses: usize,
+}
+
 /// Where a query's tasks ran and what they exchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionCounters {
@@ -236,6 +250,7 @@ pub struct ExecutionCounters {
     pub stages: Vec<StageStats>,
     pub adaptive: Vec<AdaptiveStats>,
     pub adaptive_joins: Vec<AdaptiveJoinStats>,
+    pub reused_stages: Vec<ReusedStageStats>,
 }
 
 impl ExecutionCounters {
@@ -537,6 +552,7 @@ impl QueryHandle {
             stages: progress.counters.stages.clone(),
             adaptive: progress.counters.adaptive.clone(),
             adaptive_joins: progress.counters.adaptive_joins.clone(),
+            reused_stages: progress.counters.reused_stages.clone(),
             peak_memory_bytes: self.meta.memory.peak() as u64,
         };
         QueryInfo {

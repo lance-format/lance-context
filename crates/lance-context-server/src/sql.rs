@@ -538,6 +538,16 @@ pub struct SqlArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub sql_scales_skew_factor: u64,
+    /// Run a stage of a staged query that computes the same rows as another
+    /// of its stages (a subquery or common table expression read twice, for
+    /// example) once, and let the consumers of both read its outputs.
+    #[arg(
+        long = "sql-scales-reuse-exchanges",
+        env = "SQL_SCALES_REUSE_EXCHANGES",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_scales_reuse_exchanges: bool,
     /// Intermediate outputs a staged query left behind (its owner stopped
     /// before removing them) are removed once this old. Must exceed
     /// SQL_MAX_TIMEOUT_MS.
@@ -912,6 +922,7 @@ fn pool_setup(
             scales.adaptive.skip_empty_stages = args.sql_scales_skip_empty_stages;
             scales.adaptive.skew_threshold_bytes = args.sql_scales_skew_threshold_bytes;
             scales.adaptive.skew_factor = args.sql_scales_skew_factor;
+            scales.reuse_exchanges = args.sql_scales_reuse_exchanges;
             scales.shuffle.max_task_output_bytes = args.sql_scales_task_output_limit_bytes;
             scales.max_query_output_bytes = args.sql_scales_query_output_limit_bytes;
             scales.shuffle.max_fetches = args.sql_scales_max_fetches;
