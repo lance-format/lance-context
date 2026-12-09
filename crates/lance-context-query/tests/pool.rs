@@ -3234,8 +3234,9 @@ async fn failed_adaptive_decisions_run_stages_as_planned() {
 
 /// Staged queries with every adaptive rule survive faults at every point,
 /// failed adaptive decisions included: results stay those of the reference,
-/// some stages adapt (coalesced, then split) while others' decisions fail,
-/// every stage commits as the tasks its decision says, and lost outputs are
+/// some stages adapt (coalesced, swapped, then split) while others' decisions
+/// fail, every stage commits as the tasks its decision says, a join is
+/// swapped unless its stage's decision failed, and lost outputs are
 /// recomputed with the stage's adaptation, whether it applied or failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adaptive_staged_queries_survive_faults_at_every_point() {
@@ -3265,12 +3266,17 @@ async fn adaptive_staged_queries_survive_faults_at_every_point() {
         })
         .await;
         let queries: Vec<(common::Compare, &str)> = if coalesce_target_bytes > 0 {
+            // Each swapped join runs three times: its stage's decision fails
+            // in some runs only (at the adapt rate, all nine in about one run
+            // in 50,000).
             common::CROSS_STAGE
                 .iter()
                 .copied()
                 .chain(
                     SWAPPED_JOINS
                         .iter()
+                        .cycle()
+                        .take(3 * SWAPPED_JOINS.len())
                         .map(|sql| (common::Compare::Multiset, *sql)),
                 )
                 .collect()
@@ -3294,8 +3300,23 @@ async fn adaptive_staged_queries_survive_faults_at_every_point() {
                 .await
                 .unwrap_or_else(|error| panic!("{context}: {error:?}"));
             common::assert_same_rows(compare, &rows, &expected, &context);
-            decisions.extend(checked_decisions(&context, &info));
-            swapped += checked_join_selections(&context, &info);
+            let query_decisions = checked_decisions(&context, &info);
+            let query_swaps = checked_join_selections(&context, &info);
+            if SWAPPED_JOINS.contains(&sql) {
+                // A stage whose decision failed selects no join; otherwise
+                // the join builds from its smaller committed input.
+                if info.stats.adaptive_joins.is_empty() {
+                    assert!(
+                        query_decisions.contains(&"decision_failed"),
+                        "{context}: no join selected: {:?}",
+                        info.stats
+                    );
+                } else {
+                    assert!(query_swaps > 0, "{context}: {:?}", info.stats);
+                }
+            }
+            decisions.extend(query_decisions);
+            swapped += query_swaps;
             if info.stats.task_retries + info.stats.recomputed_tasks > 0 {
                 recovered += 1;
             }
