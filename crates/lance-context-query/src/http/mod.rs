@@ -99,27 +99,50 @@ struct Api {
 }
 
 /// Forwards requests to the pool member that owns a query.
+///
+/// A result body stays open for as long as its reader takes. hyper's HTTP/1
+/// client can mark a connection ready while a response is still streaming on
+/// it (hyperium/hyper#4207), and the connection pool then hands it to the next
+/// request, which waits until that response ends. So control requests
+/// (status, cancel, history) never share a pool with result requests, and
+/// result requests do not pool at all: each has a connection of its own,
+/// closed when its body ends.
 #[derive(Clone)]
 struct Forwarder {
-    client: reqwest::Client,
+    /// Control requests: short bodies on pooled connections.
+    control: reqwest::Client,
+    /// Result requests: one new connection each.
+    results: reqwest::Client,
     node_id: String,
 }
 
 impl Forwarder {
     fn new(node_id: &str) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .tcp_keepalive(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
+        // The clients differ only in pooling.
+        let builder = || {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .tcp_keepalive(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+        };
         Self {
-            client,
+            control: builder().build().unwrap_or_default(),
+            results: builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .unwrap_or_default(),
             node_id: node_id.to_string(),
         }
     }
 
     /// Send the request to `owner` and stream its response back.
+    ///
+    /// A `bounded` request is a control request, limited to
+    /// [`FORWARD_TIMEOUT`]. A result request has no bound but the connect
+    /// timeout: a header or read timeout would cut off healthy results, since
+    /// a JSON result's head is sent only once the owner holds the whole
+    /// result, and an NDJSON stream may be idle between rows, both for up to
+    /// the query's deadline, which the owner enforces.
     async fn forward(
         &self,
         node: &str,
@@ -133,8 +156,12 @@ impl Forwarder {
             http_url.as_str().trim_end_matches('/'),
             path_and_query
         );
-        let mut request = self
-            .client
+        let client = if bounded {
+            &self.control
+        } else {
+            &self.results
+        };
+        let mut request = client
             .request(method, &url)
             .header(FORWARDED_BY, &self.node_id);
         if bounded {
@@ -1091,5 +1118,7 @@ fn encode_record(
     Ok((line, rows))
 }
 
+#[cfg(test)]
+mod forward_tests;
 #[cfg(test)]
 mod result_buffers_tests;
