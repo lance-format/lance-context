@@ -247,11 +247,7 @@ async fn external_operators_preserve_distributed_rows_and_release_spill() {
             assert!(done.stats.remote_execution_tasks > 0);
             assert!(done.stats.peak_memory_bytes <= QUERY_MEMORY as u64);
             if sql == SORT {
-                let mut expected: Vec<_> = (0..POOL_ROWS as i64).collect();
-                expected.sort_unstable_by_key(|id| {
-                    ((*id as usize % POOL_GROUPS) * 8191 % POOL_GROUPS, *id)
-                });
-                assert_eq!(column(&batches, 0), expected);
+                assert_eq!(column(&batches, 0), sorted_ids());
             } else {
                 assert_eq!(
                     column(&batches, 0),
@@ -277,6 +273,72 @@ async fn external_operators_preserve_distributed_rows_and_release_spill() {
             );
             pool.idle().await;
         }
+    }
+}
+
+/// `SORT`'s ids in the order of its keys.
+fn sorted_ids() -> Vec<i64> {
+    let mut expected: Vec<_> = (0..POOL_ROWS as i64).collect();
+    expected.sort_unstable_by_key(|id| ((*id as usize % POOL_GROUPS) * 8191 % POOL_GROUPS, *id));
+    expected
+}
+
+/// Two sorters spill at once in each worker's budget, which the test above
+/// avoids: with four fragments, each task of the sort stage sorts one fragment
+/// in each of its two partitions. Before each spill a sorter frees memory and
+/// merges its runs in a reservation that cannot spill, and the other sorter
+/// can take what that merge needs, so the query can fail with
+/// `resources_exhausted` instead of spilling (see the sort notes under
+/// "Memory" in docs/src/guide/sql.md). Which outcome a run gets depends on
+/// timing, so success is not asserted; each outcome must keep its contract.
+/// A success returns every row in order after spilling; a failure is a memory
+/// refusal for a sorter. Either way the query's spill files and memory are
+/// released and the next query succeeds. Staged tasks run one at a time, so a
+/// retried Scales attempt never shares a node with the other task, whose
+/// shuffle buffers could then be the reservation refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_sorters_either_spill_or_fail_cleanly_and_release_spill() {
+    let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 4)).await;
+    let pool = SpillPool::start_with(&fixture, SPILL_QUOTA, QUERY_MEMORY, 1).await;
+    for mode in [ExecutionMode::Streaming, ExecutionMode::Scales] {
+        let info = pool.submit(SORT, mode).await;
+        match pool.collect(&info).await {
+            Ok((done, batches)) => {
+                assert_eq!(done.state, QueryState::Succeeded);
+                assert_eq!(done.execution, info.execution);
+                assert!(done.stats.remote_execution_tasks > 0);
+                assert!(done.stats.peak_memory_bytes <= QUERY_MEMORY as u64);
+                assert_eq!(column(&batches, 0), sorted_ids(), "{mode:?}");
+                let history = pool.owner().query_history(&done.query_id).await.unwrap();
+                assert!(!history.truncated);
+                let spill: Vec<_> = history.tasks.iter().map(|task| task.spill_bytes).collect();
+                assert!(
+                    spill.iter().flatten().any(|bytes| *bytes > 0),
+                    "{mode:?}: no task reported actual spill"
+                );
+                eprintln!("{mode:?}: the sorters spilled; task_spill_bytes={spill:?}");
+            }
+            Err(error) => {
+                assert_eq!(
+                    error.code,
+                    ErrorCode::ResourcesExhausted,
+                    "{mode:?}: {error}"
+                );
+                // Match the refused consumer, which follows "for": a node
+                // pool's refusal also lists its largest consumers.
+                assert!(
+                    error.message.contains("for ExternalSorter"),
+                    "{mode:?}: {error}"
+                );
+                let done = pool.owner().status(&info.query_id).unwrap();
+                assert_eq!(done.state, QueryState::Failed);
+                assert!(done.stats.remote_execution_tasks > 0);
+                assert!(done.stats.peak_memory_bytes <= QUERY_MEMORY as u64);
+                eprintln!("{mode:?}: a sorter's reservation was refused: {error}");
+            }
+        }
+        pool.idle().await;
+        pool.healthy_control(mode).await;
     }
 }
 
@@ -351,8 +413,14 @@ async fn insufficient_query_memory_fails_explicitly_and_releases_distributed_wor
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancellation_reclaims_live_distributed_spill() {
-    let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 4)).await;
-    let pool = SpillPool::start(&fixture, SPILL_QUOTA).await;
+    // The query must still be running when its spill appears, so each node
+    // runs one sorter, as in the disk refusal test: with two fragments each
+    // task of the sort stage sorts one fragment in one partition, and staged
+    // tasks run one at a time. Two sorters spilling at once on a node can
+    // fail the query before it is cancelled; the concurrent sorters test
+    // above covers that case.
+    let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 2)).await;
+    let pool = SpillPool::start_with(&fixture, SPILL_QUOTA, QUERY_MEMORY, 1).await;
     for mode in [ExecutionMode::Streaming, ExecutionMode::Scales] {
         let info = pool.submit(SORT, mode).await;
         tokio::time::timeout(Duration::from_secs(30), async {
