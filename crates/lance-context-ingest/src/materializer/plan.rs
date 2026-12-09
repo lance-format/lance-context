@@ -22,7 +22,11 @@ impl Publisher {
                     true,
                 ),
                 Ok(reply) => bail!("publication selection rejected: {reply:?}"),
-                Err(error) => (error, false),
+                Err(error) => {
+                    // A deadline does not establish whether the original plan committed.
+                    let uncertain = error.is::<tokio::time::error::Elapsed>();
+                    (error, uncertain)
+                }
             };
             let observed: Result<bool> = async {
                 // This quorum observation also checks owner, table binding and
