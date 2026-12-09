@@ -26,6 +26,12 @@ use lance_context_core::create_local_dir_if_needed;
 use crate::config::ServerConfig;
 use crate::state::AppState;
 
+/// glibc's malloc keeps much of the memory that finished queries freed resident;
+/// jemalloc returns it (see "Allocator" in docs/src/guide/sql.md).
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[tokio::main]
 async fn main() {
     logging::init();

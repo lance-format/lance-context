@@ -13,6 +13,11 @@ name = "lance-context-server"
 path = "src/main.rs"
 
 [features]
+default = ["jemalloc"]
+# jemalloc as the global allocator (not on MSVC targets): glibc's malloc keeps
+# memory that finished queries freed resident. See "Allocator" in
+# docs/src/guide/sql.md. Build with --no-default-features for the system allocator.
+jemalloc = ["dep:tikv-jemallocator"]
 lance-io-metrics = ["lance-context-core/lance-io-metrics"]
 # SQL_SCALES_FAULTS: inject faults into staged SQL execution, for fault
 # drills and tests. Never enable it in production builds.
@@ -41,6 +46,9 @@ tower-http = { version = "0.6", features = ["trace", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util", "io-util"] }
