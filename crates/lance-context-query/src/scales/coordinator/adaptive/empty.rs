@@ -29,6 +29,7 @@ use crate::error::QueryError;
 const ROW_PRESERVING: &[&str] = &[
     "CoalesceBatchesExec",
     "CoalescePartitionsExec",
+    "CooperativeExec",
     "RepartitionExec",
     "SortExec",
     "SortPreservingMergeExec",

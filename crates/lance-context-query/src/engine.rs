@@ -1,6 +1,8 @@
 //! The query engine: per-query sessions over the catalog, read-only
 //! validation, parameter binding, planning and execution.
 
+mod cooperative;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -26,6 +28,8 @@ use crate::source::{
     ScanConfig,
 };
 use crate::sql::{parse_read_only, QueryParams, StatementKind, ValidatedStatement};
+
+use self::cooperative::CooperativeJoins;
 
 const INFORMATION_SCHEMA: &str = "information_schema";
 
@@ -492,7 +496,9 @@ impl QueryEngine {
             .with_physical_optimizer_rule(Arc::new(RuntimeFilterCarry))
             // Tasks decode the plan: keep joins that project no columns
             // encodable.
-            .with_physical_optimizer_rule(Arc::new(EmptyJoinProjections));
+            .with_physical_optimizer_rule(Arc::new(EmptyJoinProjections))
+            // Last, so that the rules before it see each join's own parent.
+            .with_physical_optimizer_rule(Arc::new(CooperativeJoins));
         if self.config.cost_based_joins {
             builder = builder.with_statistics_registry(crate::cost::statistics_registry());
         }
