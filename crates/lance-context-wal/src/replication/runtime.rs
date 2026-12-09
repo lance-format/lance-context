@@ -24,7 +24,7 @@ use anyhow::{ensure, Context, Result};
 use protobuf::Message as _;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
     sync::{
@@ -338,6 +338,50 @@ enum Work {
     Local(LocalWork),
     Checkpoint(Box<images::CheckpointWork>),
 }
+// One bounded data queue; paused writes stay in place while admitted Fetches run.
+struct DataQueue {
+    capacity: usize,
+    work: Mutex<Option<VecDeque<Work>>>,
+}
+impl DataQueue {
+    fn try_send(&self, work: Work) -> std::result::Result<(), SubmissionFailure> {
+        let mut queued = self.work.lock().unwrap();
+        let queue = queued.as_mut().ok_or(SubmissionFailure::QueueUnavailable)?;
+        if queue.len() >= self.capacity {
+            return Err(SubmissionFailure::QueueUnavailable);
+        }
+        queue.push_back(work);
+        Ok(())
+    }
+}
+struct DataReceiver(Arc<DataQueue>);
+impl DataReceiver {
+    fn try_recv(&self, fetch_only: bool) -> Option<Work> {
+        let mut queued = self.0.work.lock().unwrap();
+        let queue = queued.as_mut()?;
+        if fetch_only {
+            let index = queue.iter().position(|work| match work {
+                #[cfg(feature = "peer-transport")]
+                Work::Fetch { .. } => true,
+                _ => false,
+            })?;
+            queue.remove(index)
+        } else {
+            queue.pop_front()
+        }
+    }
+}
+impl Drop for DataReceiver {
+    fn drop(&mut self) {
+        // Close before releasing queued completions, including on worker panic
+        // or spawn failure. Completion wakeups must run outside the queue lock.
+        let queued = {
+            let mut queue = self.0.work.lock().unwrap_or_else(|error| error.into_inner());
+            queue.take()
+        };
+        drop(queued);
+    }
+}
 type AfterPoll = Box<dyn FnOnce() + Send>;
 type LocalWork = Box<dyn FnOnce(&mut Node) -> AfterPoll + Send>;
 struct PeerWork {
@@ -345,7 +389,7 @@ struct PeerWork {
     credit: Credit,
 }
 struct Route {
-    data: mpsc::SyncSender<Work>,
+    data: Arc<DataQueue>,
     control: mpsc::SyncSender<Work>,
     peers: mpsc::SyncSender<PeerWork>,
     wake: Thread,
@@ -511,10 +555,14 @@ impl Handle {
         }
     }
     fn enqueue(&self, route: &Route, work: Work, data: bool) -> Result<()> {
-        let queue = if data { &route.data } else { &route.control };
-        queue
-            .try_send(work)
-            .map_err(|_| SubmissionFailure::QueueUnavailable)?;
+        if data {
+            route.data.try_send(work)?;
+        } else {
+            route
+                .control
+                .try_send(work)
+                .map_err(|_| SubmissionFailure::QueueUnavailable)?;
+        }
         route.wake.unpark();
         Ok(())
     }
@@ -812,14 +860,17 @@ impl Runtime {
                 stopped: false,
                 failure: None,
             }));
-            let (data, dr) = mpsc::sync_channel(options.data_requests);
+            let data = Arc::new(DataQueue {
+                capacity: options.data_requests,
+                work: Mutex::new(Some(VecDeque::new())),
+            });
             let (control, cr) = mpsc::sync_channel(options.control_requests);
             let (peers, pr) = mpsc::sync_channel(options.peer_requests);
             let (snapshot_feedback, snapshot_results) = mpsc::sync_channel(options.peer_requests);
             let worker = Worker {
                 node,
                 group,
-                data: dr,
+                data: DataReceiver(data.clone()),
                 control: cr,
                 peers: pr,
                 snapshot_feedback,
@@ -904,7 +955,7 @@ impl Drop for Runtime {
 struct Worker {
     node: Node,
     group: u64,
-    data: mpsc::Receiver<Work>,
+    data: DataReceiver,
     control: mpsc::Receiver<Work>,
     peers: mpsc::Receiver<PeerWork>,
     snapshot_feedback: mpsc::SyncSender<images::SendResult>,
@@ -1207,13 +1258,14 @@ impl Worker {
                 // persistence window drains. Dequeuing them here would turn
                 // our own checkpoint pause into PendingCapacity refusals.
                 // Peer/control work and ticks must keep making progress.
-                // Cap deferral retains one head with its existing credit. Fetch
-                // shares this FIFO and waits too; only Raft uncommitted capacity
-                // is deferred, since it drains through peers/poll, not Fetch.
+                // Cap deferral retains one head with its existing credit. While
+                // writes are paused, take only the earliest admitted Fetch from
+                // the same queue, preserving the order of every queued Append.
                 if self.resume_deferred_append() {
                     any = true;
-                } else if self.deferred_append.is_none() && !self.checkpoint_draining() {
-                    if let Ok(work) = self.data.try_recv() {
+                } else {
+                    let fetch_only = self.deferred_append.is_some() || self.checkpoint_draining();
+                    if let Some(work) = self.data.try_recv(fetch_only) {
                         self.work(work, &mut after_poll);
                         any = true;
                     }
