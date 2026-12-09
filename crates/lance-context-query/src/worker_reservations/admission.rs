@@ -12,6 +12,8 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tonic::Status;
 
+use crate::telemetry::{self, QueueExit};
+
 pub(super) struct TaskQueue {
     tasks: Arc<Semaphore>,
     max_tasks: usize,
@@ -105,6 +107,7 @@ impl TaskQueue {
         max_queued: usize,
         max_wait: Duration,
     ) -> Arc<Self> {
+        telemetry::worker_queue_started();
         Arc::new(Self {
             tasks,
             max_tasks,
@@ -135,6 +138,7 @@ impl TaskQueue {
         let deadline = queued + self.max_wait;
         if state.waiting.is_empty() {
             if let Ok(permit) = Arc::clone(&self.tasks).try_acquire_many_owned(slots) {
+                telemetry::worker_request_granted_at_once();
                 return Ok(Waiting {
                     queue: Arc::clone(self),
                     id: None,
@@ -163,6 +167,7 @@ impl TaskQueue {
             queued,
             sender,
         });
+        telemetry::worker_request_queued(slots);
         Ok(Waiting {
             queue: Arc::clone(self),
             id: Some(id),
@@ -199,7 +204,9 @@ impl TaskQueue {
         state.closed = true;
         let waiting = std::mem::take(&mut state.waiting);
         for waiter in &waiting {
-            state.waited = state.waited.saturating_add(waiter.queued.elapsed());
+            let waited = waiter.queued.elapsed();
+            state.waited = state.waited.saturating_add(waited);
+            telemetry::worker_request_left_queue(waiter.slots, waited, QueueExit::Closed);
         }
         drop(state);
         drop(waiting);
@@ -209,7 +216,9 @@ impl TaskQueue {
         let mut state = self.lock();
         if let Some(index) = state.waiting.iter().position(|waiter| waiter.id == id) {
             let waiter = state.waiting.remove(index).unwrap();
-            state.waited = state.waited.saturating_add(waiter.queued.elapsed());
+            let waited = waiter.queued.elapsed();
+            state.waited = state.waited.saturating_add(waited);
+            telemetry::worker_request_left_queue(waiter.slots, waited, QueueExit::Cancelled);
             self.dispatch_locked(&mut state);
             drop(state);
             drop(waiter);
@@ -239,7 +248,14 @@ impl TaskQueue {
             };
             if waiter.sender.is_closed() || waiter.queued.elapsed() >= self.max_wait {
                 let waiter = state.waiting.pop_front().unwrap();
-                state.waited = state.waited.saturating_add(waiter.queued.elapsed());
+                let waited = waiter.queued.elapsed();
+                state.waited = state.waited.saturating_add(waited);
+                let exit = if waiter.sender.is_closed() {
+                    QueueExit::Cancelled
+                } else {
+                    QueueExit::Expired
+                };
+                telemetry::worker_request_left_queue(waiter.slots, waited, exit);
                 let _ = waiter.sender.send(Err(timed_out()));
                 continue;
             }
@@ -247,17 +263,23 @@ impl TaskQueue {
                 break;
             };
             let waiter = state.waiting.pop_front().unwrap();
-            state.waited = state.waited.saturating_add(waiter.queued.elapsed());
+            let waited = waiter.queued.elapsed();
+            state.waited = state.waited.saturating_add(waited);
+            let slots = waiter.slots;
             let permit = CapacityPermit {
                 permit: Some(permit),
                 queue: Arc::clone(self),
             };
-            if let Err(Ok(mut permit)) = waiter.sender.send(Ok(permit)) {
+            let exit = if let Err(Ok(mut permit)) = waiter.sender.send(Ok(permit)) {
                 // Return the raw semaphore permit without recursively
                 // dispatching. The loop can use this capacity immediately,
                 // even during a large cancellation storm.
                 drop(permit.permit.take());
-            }
+                QueueExit::Cancelled
+            } else {
+                QueueExit::Granted
+            };
+            telemetry::worker_request_left_queue(slots, waited, exit);
         }
     }
 }
@@ -419,5 +441,93 @@ mod tests {
         assert_eq!(queue.available(), 1);
         drop(waiting);
         assert_eq!(queue.available(), 1);
+    }
+
+    /// The queue's metrics as seen so far.
+    #[cfg(feature = "metrics")]
+    #[derive(Default)]
+    struct Observed {
+        /// Granted requests' waits in milliseconds, in the order recorded.
+        waits: Vec<u64>,
+        /// Requests that left without task slots, by reason.
+        unserved: std::collections::BTreeMap<String, u64>,
+    }
+
+    #[cfg(feature = "metrics")]
+    impl Observed {
+        /// The queue gauges now. Waits recorded since the last call (a
+        /// snapshot drains histograms) are added to `waits`.
+        fn gauges(&mut self, snapshotter: &metrics_util::debugging::Snapshotter) -> (f64, f64) {
+            use metrics_util::debugging::DebugValue;
+            let (mut requests, mut slots) = (None, None);
+            for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+                match (key.key().name(), value) {
+                    (telemetry::WORKER_QUEUED_REQUESTS, DebugValue::Gauge(value)) => {
+                        requests = Some(value.0)
+                    }
+                    (telemetry::WORKER_QUEUED_TASK_SLOTS, DebugValue::Gauge(value)) => {
+                        slots = Some(value.0)
+                    }
+                    (telemetry::WORKER_QUEUE_WAIT, DebugValue::Histogram(samples)) => {
+                        assert_eq!(key.key().labels().count(), 0);
+                        self.waits.extend(
+                            samples
+                                .iter()
+                                .map(|seconds| (seconds.0 * 1000.0).round() as u64),
+                        );
+                    }
+                    (telemetry::WORKER_UNSERVED_REQUESTS, DebugValue::Counter(count)) => {
+                        let reason = key.key().labels().find(|label| label.key() == "reason");
+                        self.unserved
+                            .insert(reason.unwrap().value().to_string(), count);
+                    }
+                    _ => {}
+                }
+            }
+            (requests.unwrap(), slots.unwrap())
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test(start_paused = true)]
+    async fn queue_metrics_follow_every_request() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let mut seen = Observed::default();
+        let queue = queue(1, 4);
+        assert_eq!(seen.gauges(&snapshotter), (0.0, 0.0));
+
+        let occupied = queue.acquire(1).unwrap().wait().await.unwrap();
+        let cancelled = queue.acquire(1).unwrap();
+        let expired = queue.acquire(1).unwrap();
+        assert_eq!(seen.gauges(&snapshotter), (2.0, 2.0));
+        tokio::time::advance(Duration::from_millis(400)).await;
+        drop(cancelled);
+        assert_eq!(seen.gauges(&snapshotter), (1.0, 1.0));
+        tokio::time::advance(Duration::from_millis(700)).await;
+        queue.expire();
+        assert_eq!(seen.gauges(&snapshotter), (0.0, 0.0));
+        drop(expired);
+
+        let granted = queue.acquire(1).unwrap();
+        assert_eq!(seen.gauges(&snapshotter), (1.0, 1.0));
+        tokio::time::advance(Duration::from_millis(200)).await;
+        drop(occupied);
+        let closed = queue.acquire(1).unwrap();
+        assert_eq!(seen.gauges(&snapshotter), (1.0, 1.0));
+        queue.close();
+        assert_eq!(seen.gauges(&snapshotter), (0.0, 0.0));
+        drop((granted, closed));
+
+        // The first request got its slot at once and the granted one after
+        // 200 ms; the others left without slots.
+        assert_eq!(seen.waits, vec![0, 200]);
+        let unserved: std::collections::BTreeMap<String, u64> =
+            [("cancelled", 1), ("closed", 1), ("expired", 1)]
+                .into_iter()
+                .map(|(reason, count)| (reason.to_string(), count))
+                .collect();
+        assert_eq!(seen.unserved, unserved);
     }
 }
