@@ -31,8 +31,8 @@ pub use coordinator::{
 };
 pub use exec::{
     objects_for, producer_tasks_read, specialize_for_task, written_objects, written_schema,
-    ExchangeKind, MaterializeExec, MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
-    TaskVariantsExec, OBJECT_READ_ATTEMPTS,
+    CommittedInputStatistics, ExchangeKind, MaterializeExec, MaterializedReadExec, ScalesRuntime,
+    TaskOutputSpec, TaskVariantsExec, OBJECT_READ_ATTEMPTS,
 };
 pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
 pub use indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};

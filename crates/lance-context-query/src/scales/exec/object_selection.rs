@@ -2,7 +2,10 @@
 
 use std::ops::{Deref, Range};
 
-use super::{task_group, ExchangeKind, PartitionObject, StageManifest};
+use super::{
+    input_statistics, task_group, CommittedInputStatistics, ExchangeKind, PartitionObject,
+    StageManifest,
+};
 use crate::error::{ErrorCode, QueryError};
 use crate::scales::ManifestInput;
 
@@ -173,6 +176,10 @@ impl SelectedObjects {
         self.positions
             .clone()
             .map(move |position| self.selection.object(&self.input, position))
+    }
+
+    pub(super) fn statistics(&self) -> Result<CommittedInputStatistics, QueryError> {
+        input_statistics::summarize(self.input.stage, self.input.generation, self.borrowed())
     }
 }
 

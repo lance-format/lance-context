@@ -53,9 +53,11 @@ use super::storage::{
 };
 use crate::error::{wire_error, ErrorCode, QueryError};
 
+mod input_statistics;
 mod object_selection;
 mod worker_report;
 
+pub use input_statistics::CommittedInputStatistics;
 use object_selection::{SelectedObject, SelectedObjects};
 use worker_report::written_batch;
 
@@ -363,6 +365,29 @@ impl MaterializedReadExec {
     pub fn input(&self) -> &StageManifest {
         &self.input
     }
+
+    /// Counts declared by this committed generation for one consumer partition.
+    ///
+    /// The task identity is explicit because it is supplied by the execution
+    /// context, not stored in this plan. The same selection as `execute` is
+    /// used without reading or cloning any partition objects. Encoded data
+    /// bytes exclude shared indexes and do not estimate decoded memory.
+    pub fn committed_input_statistics(
+        &self,
+        task: usize,
+        tasks: usize,
+        partition: usize,
+    ) -> Result<CommittedInputStatistics, QueryError> {
+        SelectedObjects::new(
+            self.kind,
+            self.input.clone(),
+            self.properties.partitioning.partition_count(),
+            task,
+            tasks,
+            partition,
+        )?
+        .statistics()
+    }
 }
 
 impl DisplayAs for MaterializedReadExec {
@@ -419,12 +444,22 @@ impl ExecutionPlan for MaterializedReadExec {
             partition,
         )
         .map_err(wire_error)?;
+        let statistics = objects.statistics().map_err(wire_error)?;
         MetricBuilder::new(&self.metrics)
             .counter("objects_read", partition)
-            .add(objects.len());
-        MetricBuilder::new(&self.metrics)
-            .counter("bytes_read", partition)
-            .add(objects.borrowed().map(|object| object.bytes as usize).sum());
+            .add(statistics.partition_objects);
+        // These describe the committed selection before I/O, not successfully
+        // consumed rows/bytes. Omit an unrepresentable metric rather than wrap.
+        for (name, value) in [
+            ("bytes_read", statistics.encoded_data_bytes),
+            ("committed_input_rows", statistics.rows),
+        ] {
+            if let Ok(value) = usize::try_from(value) {
+                MetricBuilder::new(&self.metrics)
+                    .counter(name, partition)
+                    .add(value);
+            }
+        }
         let runtime = Arc::clone(&self.runtime);
         let uri = self.storage_uri.clone();
         let schema = self.schema();
