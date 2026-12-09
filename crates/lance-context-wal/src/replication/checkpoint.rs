@@ -324,8 +324,8 @@ impl Image {
         )?))
     }
 
-    // Only actual reference adoption calls this, on the existing image file
-    // worker. Size estimates and manifest planning remain metadata-only.
+    // Reference selection calls this on the existing image file worker before
+    // promising reuse in the missing mask. Size estimates remain metadata-only.
     fn verify_reused_record(&self, index: u64) -> Result<()> {
         if self.payload_verified {
             return Ok(());
