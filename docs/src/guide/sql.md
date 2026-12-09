@@ -1161,29 +1161,40 @@ on, an `auto` query that could run in both `single` and `streaming` (and,
 with `uncertain`, whose plausible range spans `SQL_SINGLE_MAX_ESTIMATED_SECONDS`)
 starts in the mode `auto` chose, the primary. If the primary has not
 finished after `SQL_RACE_DELAY_MS`, the other mode, the alternative, starts
-too, but only if the node can admit it at once: it never waits for a
-running slot or memory, never runs ahead of a query waiting in its
-admission class, and waits for its workers' reservations no longer than the
-delay or a second, whichever is longer. Otherwise the primary runs alone.
-Requested modes, `EXPLAIN`, `EXPLAIN ANALYZE`, metadata statements and
-`scales` never race. Nor does a query whose streaming plan is not
-distributed (no stage of it runs as tasks): it would run on the owner alone
-in both modes. Whether a query races does not depend on the size of its
+too, but only if the node can plan and admit it at once. The alternative is
+planned while the primary runs, so planning it never delays the primary or
+fails the query: it takes a planning slot only if one is free, and its plan
+must be ready within the delay or a second, whichever is longer. It never
+waits for a running slot or memory, never runs ahead of a query waiting in
+its admission class, and waits for its workers' reservations no longer than
+the delay or a second. Otherwise the primary runs alone. Requested modes,
+`EXPLAIN`, `EXPLAIN ANALYZE`, metadata statements and `scales` never race.
+Nor does a query whose streaming plan is not distributed (no stage of it
+runs as tasks): it would run on the owner alone in both modes. A query in
+`streaming` first is known not to be distributed when it is submitted, and
+does not race; a query in `single` first learns it once its alternative is
+planned, which then does not start. Nor does a query whose two modes'
+estimates of the state that cannot spill (per member) need more together
+than its own memory limit (`SQL_QUERY_MEMORY_LIMIT_BYTES`), which both
+attempts share. Whether a query races does not depend on the size of its
 result; the race buffer bounds what an attempt holds.
 
 Both attempts read the same table versions with the same parameters,
 session settings (the query's clock included) and deadline, and share the
 query's memory limit, but each runs a plan of its own: the alternative's
-is planned again from the query when the query is submitted, since
-operators keep the state of an execution. Neither attempt publishes a row
-while the other may still win: each holds its batches in a buffer charged
-to the query's memory, up to `SQL_RACE_BUFFER_BYTES`. The first attempt to
-finish wins; its rows are published, and the other attempt is cancelled
-and dropped at that moment, which stops its scans, tasks and exchanges and
-returns its memory, worker reservations and slot. An attempt whose buffer
-reaches `SQL_RACE_BUFFER_BYTES`, or whose rows the query's memory cannot
-hold any more of, wins at that moment and publishes the rest of its rows as
-they come, so a large result never waits for the race, and a reader never
+is planned again from the query, since operators keep the state of an
+execution. An alternative that cannot be planned (no planning slot is free,
+or planning fails or takes too long), whose streaming plan is not
+distributed, or whose result schema is not the query's does not start.
+Neither attempt publishes a row while the other may still win: each holds
+its batches in a buffer charged to the query's memory, up to
+`SQL_RACE_BUFFER_BYTES`. The first attempt to finish wins; its rows are
+published, and the other attempt is cancelled and dropped at that moment,
+which stops its scans, tasks and exchanges (or its planning) and returns
+its memory, worker reservations and slot. An attempt whose buffer reaches
+`SQL_RACE_BUFFER_BYTES`, or whose rows the memory pool refuses (the query's
+limit or the node's), wins at that moment and publishes the rest of its rows
+as they come, so a large result never waits for the race, and a reader never
 sees rows from two attempts. Until the race is decided, an attempt that
 fails leaves the other to run alone, which then wins; once it is decided,
 the winner's failure fails the query. A primary that fails before the
@@ -1198,33 +1209,40 @@ of its [NDJSON results](#results):
 | --- | --- |
 | `primary`, `alternative` | The modes, in the order they start. The query's `execution` (mode, distribution, admission) describes the primary, whichever attempt wins. |
 | `delay_ms` | The delay before the alternative starts. |
-| `state` | `waiting` (the primary runs alone), `racing`, `decided` (one attempt's rows are published), or `ended` (the query ended before an attempt won). |
+| `state` | `waiting` (the primary runs alone while the alternative is planned, or until the delay passes), `racing`, `decided` (one attempt's rows are published), or `ended` (the query ended before an attempt won). |
 | `alternative_started_ms` | When the alternative started, after the primary. |
-| `winner` | The attempt whose rows the query returns. `stats`, the history's final profile and the query metrics describe that attempt. |
-| `events` | What happened, in order: the alternative starting or why it did not, an attempt that failed, and how the race was decided (an attempt finished first, filled the race buffer first, or had more rows than the query's memory could hold). |
+| `winner` | The attempt whose rows the query returns. `stats`, the history's final profile and the query metrics describe that attempt, except two statistics of the whole query: `stats.peak_memory_bytes`, the most both attempts and their race buffers held at once, and `stats.planning_ms`, the planning before the primary started, which does not include the alternative's. |
+| `events` | What happened, in order: the alternative starting, or why it did not (it could not be planned or admitted at once, or its streaming plan is not distributed), an attempt that failed, and how the race was decided (an attempt finished first, filled the race buffer first, or was refused memory for its buffered rows, with the error that names the limit). |
 
-The routing reason says when a query races, and why an eligible query does
-not. Racing is off by default: it spends a second attempt's CPU, memory and
-workers for a shorter tail. Its other costs and limits:
+The routing reason says when a query may race, and why an eligible query
+does not. Racing is off by default: it spends a second attempt's CPU,
+memory and workers for a shorter tail. Its other costs and limits:
 
-- A racing query plans its alternative when it is submitted, whether or
-  not the alternative starts later: it is planned twice (a scan's sampled
-  filter selectivity included). So is a query in `single` first whose
-  streaming plan then turns out not to be distributed, which does not
-  race.
+- A racing query plans its alternative while its primary runs, whether or
+  not the alternative starts later; only a primary that finishes first stops
+  that planning. So the query is planned twice (a scan's sampled filter
+  selectivity included), the second time next to its primary's work, and a
+  query in `single` first holds its rows until its streaming plan turns out
+  to be distributed or not.
+- Both attempts share the query's memory limit: together they can pass it
+  where either alone would not, and the attempt that then fails leaves the
+  query to the other. Only the queries whose estimates already say so are
+  kept from racing; estimates can fall short.
 - While both attempts run, the query holds two admission slots: the node's
   running queries and its admission gauges count it twice.
 - Both attempts are polled by the query's one task, so the work an attempt
   does there (the operators of a `single` plan that do not run on tasks of
   their own, the coordinating stage of a `streaming` plan) delays the
-  other's.
+  other's. The primary's batches are taken before the alternative is
+  admitted, so a primary batch that is ready when the delay passes is held,
+  and can decide the race, first.
 - An alternative still waiting for a worker's answer to its reservation
   when the race is decided abandons the call; slots that worker grants
   anyway stay reserved until their lease expires (15 seconds).
 - The query's `execution` and its history's mode and initial plan describe
-  the primary even when the alternative won; `stats`, the history's final
-  profile and the query metrics describe the winner, which `race.winner`
-  names.
+  the primary even when the alternative won; `stats` (but for
+  `peak_memory_bytes` and `planning_ms`), the history's final profile and
+  the query metrics describe the winner, which `race.winner` names.
 
 ## Tables
 

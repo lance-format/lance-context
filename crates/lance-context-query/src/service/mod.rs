@@ -48,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use arrow_array::RecordBatch;
 use datafusion::execution::memory_pool::MemoryLimit;
+use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
@@ -316,6 +317,8 @@ struct Inner {
     admission: Arc<Semaphore>,
     queue: Arc<Admission>,
     planning: Arc<Semaphore>,
+    /// See [`QueryService::observe_races`].
+    race_observer: Mutex<Option<race::Observer>>,
     /// [`NodeState`] as `READY`, `DRAINING` or `STOPPED`; it only advances.
     state: AtomicU8,
     // Last, so queries are dropped before their runtime shuts down.
@@ -420,6 +423,7 @@ impl QueryService {
             )),
             queue,
             planning: Arc::new(Semaphore::new(config.max_concurrent_planning)),
+            race_observer: Mutex::new(None),
             state: AtomicU8::new(READY),
             config,
             runtime,
@@ -467,6 +471,21 @@ impl QueryService {
     /// The query pool, when this node is a member of one.
     pub fn pool(&self) -> Option<&Arc<NodePool>> {
         self.inner.distribution.as_ref().map(|d| &d.pool)
+    }
+
+    /// Call `observer` with the plans a racing query's two attempts execute,
+    /// the primary's first, when its alternative is about to start: a hook
+    /// for tests, which check that the attempts share no operator.
+    #[doc(hidden)]
+    pub fn observe_races(
+        &self,
+        observer: impl Fn(&Arc<dyn ExecutionPlan>, &Arc<dyn ExecutionPlan>) + Send + Sync + 'static,
+    ) {
+        *self
+            .inner
+            .race_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(observer));
     }
 
     /// Every pool member's last probe; empty without a pool.
@@ -714,65 +733,51 @@ impl QueryService {
                 None
             }
             Some(mode) => {
-                // The alternative runs a copy of the query planned again, so
-                // that the attempts share no operator. Like the query, the
-                // copy is planned on the query runtime with a planning slot.
-                let planning =
-                    tokio::time::timeout_at(deadline, Arc::clone(&inner.planning).acquire_owned())
-                        .await
-                        .map_err(|_| deadline_error())?
-                        .map_err(|_| shutting_down())?;
-                let copy = tokio::time::timeout_at(
-                    deadline,
-                    inner.runtime.spawn_scoped(prepared.replanned()),
-                )
-                .await
-                .map_err(|_| deadline_error())?
-                .unwrap_or_else(|error| {
-                    Err(QueryError::new(
-                        ErrorCode::Internal,
-                        format!("planning failed: {error}"),
-                    ))
-                });
-                drop(planning);
-                let alternative = match copy {
-                    Ok(copy) => tokio::time::timeout_at(
-                        deadline,
-                        inner.backend(mode)?.plan(&copy, &id.to_string()),
-                    )
-                    .await
-                    .map_err(|_| deadline_error())?
-                    .map(|planned| (copy, planned)),
-                    Err(error) => Err(error),
+                // Both attempts would share the query's memory limit.
+                let conflict = race::memory_conflict(&routing, mode, prepared.memory().limit());
+                let backend = match conflict {
+                    Some(conflict) => Err(conflict),
+                    None => inner
+                        .backend(mode)
+                        .map_err(|error| format!("; it does not race {mode}: {}", error.message)),
                 };
-                match alternative {
-                    Ok((_, planned)) if race::runs_alone(&planned) => {
-                        routing.reason.push_str(&race::runs_alone_reason(mode));
+                match backend {
+                    Err(reason) => {
+                        routing.reason.push_str(&reason);
                         None
                     }
-                    Ok((copy, planned)) => {
+                    Ok(backend) => {
                         let mut alternative = routing.clone();
                         alternative.mode = mode;
                         let demand = admission_demand(&alternative, &inner.queue, &config.routing);
                         routing.reason.push_str(&format!(
-                            "; it races {mode} if {} has not finished after {} ms",
+                            "; it races {mode} if {} has not finished after {} ms and {mode} \
+                             can start then",
                             routing.mode,
                             config.race.delay.as_millis()
                         ));
+                        let observer = inner
+                            .race_observer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         Some(RaceSetup {
-                            backend: mode,
-                            planned,
-                            prepared: copy,
-                            demand,
+                            alternative: race::Alternative {
+                                backend,
+                                demand,
+                                // The alternative runs a copy of the query
+                                // planned again, so that the attempts share
+                                // no operator. The copy is planned while the
+                                // primary runs (see [`race`]).
+                                replan: Box::pin(prepared.replanned()),
+                                query_id: id.to_string(),
+                                planning: Arc::clone(&inner.planning),
+                                runtime: inner.runtime.handle().clone(),
+                                history: None,
+                                observer,
+                            },
                             config: config.race.clone(),
                         })
-                    }
-                    Err(error) => {
-                        routing.reason.push_str(&format!(
-                            "; it does not race {mode}, which could not plan it: {}",
-                            error.message
-                        ));
-                        None
                     }
                 }
             }
@@ -828,7 +833,7 @@ impl QueryService {
         if let Some(race) = &race {
             handle.begin_race(RaceInfo::new(
                 handle.meta.routing.mode,
-                race.backend,
+                race.alternative.backend.backend(),
                 &race.config,
             ));
         }
@@ -839,7 +844,7 @@ impl QueryService {
                     .map_err(|_| deadline_error())??;
             handle.attach_history(Arc::clone(&recorder));
             if let Some(race) = race.as_mut() {
-                race.planned.attach_history(Arc::clone(&recorder));
+                race.alternative.history = Some(Arc::clone(&recorder));
             }
             planned.attach_history(recorder);
         }
@@ -1663,12 +1668,8 @@ enum ResultSink {
 
 /// A racing query's second way to run (see [`race`]).
 struct RaceSetup {
-    backend: Backend,
-    planned: PlannedExecution,
-    /// The copy of the query that `planned` runs or distributes (see
-    /// [`PreparedQuery::replanned`]).
-    prepared: PreparedQuery,
-    demand: Demand,
+    /// Planned once the primary runs.
+    alternative: race::Alternative,
     config: RaceConfig,
 }
 
@@ -1699,20 +1700,12 @@ async fn produce(
                 },
                 demand,
             };
-            let alternative = race::Contender {
-                plan: race::Plan {
-                    backend: race.backend,
-                    planned: race.planned,
-                    prepared: race.prepared,
-                },
-                demand: race.demand,
-            };
             // The loser is gone; the plan that produced the published rows
             // (the primary's when no attempt won) reports the tasks.
             let (result, reported) = race::run(
                 &handle,
                 primary,
-                alternative,
+                race.alternative,
                 &race.config,
                 &mut sink,
                 queue,

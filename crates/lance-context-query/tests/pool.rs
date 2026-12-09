@@ -33,8 +33,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::Result;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::grpc::{create_worker_client, BoxCloneSyncChannel};
 use datafusion_distributed::GetWorkerInfoRequest;
 use lance::dataset::NewColumnTransform;
@@ -992,11 +994,18 @@ fn runs_alone_reason(mode: Backend) -> String {
     format!("it does not race {mode}: its streaming plan is not distributed")
 }
 
+/// The race event of a query in `single` first whose streaming alternative,
+/// planned while the primary ran, turned out not to be distributed.
+const ALTERNATIVE_NOT_DISTRIBUTED: &str =
+    "the alternative did not start: its streaming plan is not distributed";
+
 /// Check what an `auto` query of a pool that races every query reports
 /// about racing, and return whether it raced. A streaming primary races
-/// exactly when its plan is distributed; a single primary races unless its
-/// streaming alternative's plan is not distributed, which its reason then
-/// says. A query that raced names a winner among its two modes.
+/// exactly when its plan is distributed, which is known when it is
+/// submitted, as its reason then says; a single primary races unless its
+/// streaming alternative's plan, planned while it runs, is not distributed,
+/// which its race's events then say. A query that raced names a winner among
+/// its two modes.
 fn checked_race(info: &QueryInfo, sql: &str) -> bool {
     let primary = info.execution.mode;
     let other = match primary {
@@ -1028,6 +1037,16 @@ fn checked_race(info: &QueryInfo, sql: &str) -> bool {
         "{sql}: {}",
         info.execution.reason
     );
+    if race
+        .events
+        .iter()
+        .any(|event| event.starts_with(ALTERNATIVE_NOT_DISTRIBUTED))
+    {
+        assert_eq!(primary, Backend::Single, "{sql}: {race:?}");
+        assert_eq!(race.alternative_started_ms, None, "{sql}: {race:?}");
+        assert_eq!(winner, primary, "{sql}: {race:?}");
+        return false;
+    }
     true
 }
 
@@ -1264,10 +1283,13 @@ async fn cancelling_a_race_stops_both_attempts() {
 }
 
 /// A query whose streaming plan is not distributed runs on its owner alone
-/// in either mode, so it does not race, whichever mode `auto` runs first,
-/// and its routing reason says why. At the default task size every scan of
-/// the fixture fits in one task, so most streaming plans are not
-/// distributed, and none of a query that runs in `single` first.
+/// in either mode, so it does not race, whichever mode `auto` runs first:
+/// in `streaming` first, its routing reason says why; in `single` first,
+/// its race's events do once its alternative is planned, while it runs,
+/// unless it finished first. Either way its alternative never starts. At
+/// the default task size every scan of the fixture fits in one task, so
+/// most streaming plans are not distributed, and none of a query that runs
+/// in `single` first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_skips_queries_whose_streaming_plan_is_not_distributed() {
     let pool = Pool::start(PoolOptions {
@@ -1307,15 +1329,20 @@ async fn racing_skips_queries_whose_streaming_plan_is_not_distributed() {
     let mut alone = Vec::new();
     for (sql, info) in queries.iter().zip(&infos) {
         let raced = checked_race(info, sql);
-        assert!(
-            !raced || info.execution.mode == Backend::Streaming,
-            "{sql}: {:?}",
-            info.race
-        );
-        if !raced {
-            assert_ran_locally(info);
-            alone.push(info.execution.mode);
+        if info.execution.mode == Backend::Single {
+            // Its alternative was not distributed, or not yet planned when
+            // the primary finished.
+            let race = info.race.as_ref().expect("a single primary races");
+            assert_eq!(race.alternative_started_ms, None, "{sql}: {race:?}");
+            assert!(
+                !raced || race.events == ["single finished first"],
+                "{sql}: {race:?}"
+            );
+        } else if raced {
+            continue;
         }
+        assert_ran_locally(info);
+        alone.push(info.execution.mode);
     }
     assert!(alone.len() >= 30, "{alone:?}");
     assert!(alone.contains(&Backend::Single), "{alone:?}");
@@ -1403,6 +1430,105 @@ async fn racing_a_single_primary_publishes_one_attempt() {
     for node in &pool.nodes {
         assert_eq!(node.service.running_queries(), 0, "{}", node.id);
     }
+}
+
+/// Operators by address and name.
+type Operators = Vec<(usize, String)>;
+
+/// Each operator of `plan` and of its children.
+fn operators(plan: &Arc<dyn ExecutionPlan>) -> Operators {
+    let mut operators = Vec::new();
+    plan.apply(|node| {
+        let address = Arc::as_ptr(node) as *const () as usize;
+        operators.push((address, node.name().to_string()));
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    operators
+}
+
+/// The two attempts of a racing query execute plans that share no operator,
+/// whichever mode runs first: an operator keeps the state of its execution.
+/// The service shows a test both plans when the alternative is about to
+/// start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_attempts_share_no_operator() {
+    // Far too many rows to finish: the alternative starts.
+    let sql = "SELECT count(*) FROM t a, t b, t c, t d WHERE a.id + b.id + c.id + d.id < 0";
+    let mut primaries = Vec::new();
+    // The query estimates above the default single threshold, and below the
+    // second, which no estimate of the fixture reaches.
+    for single_max_estimated_seconds in [PoolOptions::default().single_max_estimated_seconds, 1e300]
+    {
+        let pool = Pool::start(PoolOptions {
+            single_max_estimated_seconds,
+            race: RaceConfig {
+                mode: RaceMode::Always,
+                delay: Duration::ZERO,
+                ..RaceConfig::default()
+            },
+            ..Default::default()
+        })
+        .await;
+        let node = &pool.nodes[0];
+        let observed: Arc<Mutex<Vec<(Operators, Operators)>>> = Arc::default();
+        let observer = Arc::clone(&observed);
+        node.service.observe_races(move |primary, alternative| {
+            let plans = (operators(primary), operators(alternative));
+            observer.lock().unwrap().push(plans);
+        });
+        let info = node
+            .service
+            .submit(request(sql, ExecutionMode::Auto))
+            .await
+            .unwrap();
+        let start = Instant::now();
+        while observed.lock().unwrap().is_empty() {
+            let status = node.service.status(&info.query_id).unwrap();
+            let race = status.race.expect("raced");
+            // Racing once the alternative started, after the hook saw it.
+            let state = race.state;
+            assert!(
+                state == RaceState::Waiting || state == RaceState::Racing,
+                "{race:?}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(20), "{race:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        node.service.cancel(&info.query_id).unwrap();
+        let start = Instant::now();
+        loop {
+            let status = node.service.status(&info.query_id).unwrap();
+            let racing = status
+                .race
+                .as_ref()
+                .is_some_and(|race| race.state == RaceState::Racing);
+            if status.state.is_terminal() && !racing {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{status:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mode = info.execution.mode;
+        let (primary, alternative) = observed.lock().unwrap().pop().expect("observed");
+        assert!(!primary.is_empty() && !alternative.is_empty(), "{mode:?}");
+        let shared: Vec<_> = alternative
+            .iter()
+            .filter(|(address, _)| primary.iter().any(|(other, _)| other == address))
+            .collect();
+        assert!(
+            shared.is_empty(),
+            "in {mode:?} first, the attempts share {shared:?}: {primary:?}, {alternative:?}"
+        );
+        primaries.push((mode, info.execution.reason.clone()));
+        pool.wait_until_idle_within(Duration::from_secs(30)).await;
+    }
+    let modes: Vec<Backend> = primaries.iter().map(|(mode, _)| *mode).collect();
+    assert_eq!(
+        modes,
+        [Backend::Streaming, Backend::Single],
+        "{primaries:?}"
+    );
 }
 
 impl Pool {

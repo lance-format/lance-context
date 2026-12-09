@@ -4,18 +4,31 @@
 //! the slower one. With racing on (`SQL_RACE`), such a query starts in the
 //! chosen mode, the primary, and if that has not finished after a delay, in
 //! the other of `single` and `streaming` too, the alternative, provided the
-//! node can admit it at once. Whether a query races does not depend on the
-//! size of its result: the race buffer bounds what a large result holds.
+//! node can plan and admit it at once. Whether a query races does not
+//! depend on the size of its result: the race buffer bounds what a large
+//! result holds.
 //!
 //! Both attempts read the same table versions with the same parameters,
 //! session settings (the query's clock included) and deadline, and share
 //! the query's memory limit, but each runs a physical plan of its own: the
-//! alternative's is planned again from the query's logical plan when the
-//! query is submitted ([`PreparedQuery::replanned`]). DataFusion operators
-//! keep the state of their execution (a repartition's channels, a hash
-//! join's collected build side), which two executions of one operator would
-//! share. A query whose streaming plan is not distributed does not race:
-//! both modes would run it on this node alone.
+//! alternative's is planned again from the query's logical plan
+//! ([`PreparedQuery::replanned`]). DataFusion operators keep the state of
+//! their execution (a repartition's channels, a hash join's collected build
+//! side), which two executions of one operator would share.
+//!
+//! The alternative is planned while the primary runs, so planning it never
+//! delays the primary or fails the query. Its planning starts once the
+//! primary runs, on a task of its own, with one of the node's planning
+//! slots, taken only if one is free at once, and must end within the delay,
+//! or a second when the delay is shorter. An alternative that cannot be planned
+//! (no slot is free, planning fails, panics or takes longer), whose
+//! streaming plan is not distributed (both modes would run the query on
+//! this node alone) or whose result schema is not the query's does not
+//! start: the primary runs alone, and the race's events say why. A query
+//! whose primary is a streaming plan that is not distributed does not race
+//! at all ([`runs_alone`]), nor does one whose two attempts are estimated
+//! to need more memory than the query may hold ([`memory_conflict`]); its
+//! routing reason says so.
 //!
 //! No row is published while both attempts may still win: each attempt
 //! holds its batches in a buffer charged to the query's memory pool. The
@@ -23,27 +36,36 @@
 //! attempt, the loser, is cancelled and dropped at that moment: its stream
 //! (which stops its scans, tasks and exchanges), its buffer, its plan with
 //! the operators' state and memory, and last its admission slot. An
-//! alternative still being admitted, or not yet started, is dropped the
-//! same way. The race also ends when an attempt's buffer reaches
-//! `SQL_RACE_BUFFER_BYTES` or the query's memory cannot hold more of its
-//! rows: that attempt wins at that moment, and the rest of its rows are
-//! published as they come. So the result is one attempt's rows, never a mix
-//! of both. Before the race is decided, an attempt that fails leaves the
-//! other to run alone, which wins; after it, the winner's failure fails the
-//! query. A primary that fails before the alternative starts fails the
-//! query, as without racing.
+//! alternative still being planned or admitted, or not yet started, is
+//! dropped the same way, which stops its planning. The race also ends when
+//! an attempt's buffer reaches `SQL_RACE_BUFFER_BYTES` or the memory pool
+//! refuses more of its rows (the query's limit, or the node's): that attempt
+//! wins at that moment, and the rest of its rows are published as they
+//! come. So the result is one attempt's rows, never a mix of both. Before
+//! the race is decided, an attempt that fails leaves the other to run alone,
+//! which wins; after it, the winner's failure fails the query. A primary
+//! that fails before the alternative starts fails the query, as without
+//! racing.
 //!
 //! The limits of this design:
-//! - The alternative is planned when the query is submitted, whether or not
-//!   it starts later: every racing query plans twice (a scan's sampled
-//!   filter selectivity included), and so does a query in `single` first
-//!   whose streaming plan then turns out not to be distributed.
+//! - The alternative is planned while the primary runs alone, whether or
+//!   not it starts later; only a primary that finishes first stops its
+//!   planning. So a racing query plans twice (a scan's sampled filter
+//!   selectivity included), the second time next to its primary's work,
+//!   and a query in `single` first holds its rows until its streaming plan
+//!   turns out to be distributed or not.
+//! - Both attempts share the query's memory limit: together they can pass
+//!   it where either alone would not, and the attempt that then fails
+//!   leaves the query to the other alone. [`memory_conflict`] keeps from
+//!   racing only the queries whose estimates already say so.
 //! - While both attempts run, the query holds two admission slots: the
 //!   node's running queries and its admission gauges count it twice.
 //! - Both attempts are polled by the query's one task, so the work an
 //!   attempt does inline there (all of a `single` plan's operators that do
 //!   not run on tasks of their own, a `streaming` plan's coordinating stage)
-//!   delays the other's.
+//!   delays the other's. The primary's batches are taken before the
+//!   alternative is admitted, so a primary batch that is ready when the
+//!   delay passes is held, and can decide the race, first.
 //! - An alternative whose call for a worker's reservation is in flight when
 //!   the race is decided abandons the call; a reservation the worker grants
 //!   in the meantime holds its slots until its lease expires (15 s by
@@ -51,24 +73,37 @@
 //! - The query's `execution` (mode, distribution and admission) and its
 //!   history's mode and initial plan describe the primary even when the
 //!   alternative won; its `stats`, the history's final profile and the
-//!   telemetry describe the winner, which `race.winner` names.
+//!   telemetry describe the winner, which `race.winner` names, except two
+//!   statistics of the whole query: `peak_memory_bytes`, the most its
+//!   attempts and their race buffers held at once, and `planning_ms`, its
+//!   planning before the primary started, which the alternative's planning
+//!   is not part of.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::ExecutionPlan;
 use futures::future::{BoxFuture, OptionFuture};
 use futures::{FutureExt as _, StreamExt as _};
+use tokio::sync::Semaphore;
 
 use super::admission::{Admission, Demand, Grant};
 use super::handle::QueryHandle;
 use super::pipeline::ActivePipeline;
-use super::routing::{Backend, ExecutionMode, PlannedExecution, RoutingDecision, RoutingPolicy};
+use super::routing::{
+    format_bytes, Backend, ExecutionBackend, ExecutionMode, PlannedExecution, RoutingDecision,
+    RoutingPolicy,
+};
+use super::runtime::AbortOnDrop;
 use super::{deliver, shutting_down, ResultSink};
 use crate::engine::PreparedQuery;
 use crate::error::QueryError;
+use crate::history::Recorder;
 use crate::sql::StatementKind;
 use crate::telemetry;
 
@@ -138,7 +173,8 @@ impl RaceConfig {
 /// modes cannot run it here; with [`RaceMode::Uncertain`], also when its
 /// plausible range does not span the single threshold. A query that may race
 /// still does not when its streaming plan is not distributed
-/// ([`runs_alone`]).
+/// ([`runs_alone`]) or its attempts would not fit in its memory together
+/// ([`memory_conflict`]).
 pub(crate) fn alternative(
     config: &RaceConfig,
     kind: StatementKind,
@@ -188,20 +224,53 @@ pub(crate) fn runs_alone(planned: &PlannedExecution) -> bool {
         .is_some_and(|distribution| !distribution.distributed)
 }
 
+/// Why a query whose streaming plan runs on this node alone does not race.
+const NOT_DISTRIBUTED: &str =
+    "its streaming plan is not distributed, so both modes would run it on this node alone";
+
 /// What the routing reason adds when a query does not race `mode` because
 /// its streaming plan runs on this node alone.
 pub(crate) fn runs_alone_reason(mode: Backend) -> String {
-    format!(
-        "; it does not race {mode}: its streaming plan is not distributed, so both modes would \
-         run it on this node alone"
-    )
+    format!("; it does not race {mode}: {NOT_DISTRIBUTED}")
+}
+
+/// What the routing reason adds when a query does not race `mode` because
+/// its memory could not hold both attempts: the state that cannot spill,
+/// which the estimates of the primary's mode and of `mode` expect on this
+/// node, needs more together than `limit`, the query's own limit
+/// (`SQL_QUERY_MEMORY_LIMIT_BYTES`), which both attempts share. `None` when
+/// the query has no limit of its own, an estimate is missing, or both fit.
+pub(crate) fn memory_conflict(
+    routing: &RoutingDecision,
+    mode: Backend,
+    limit: Option<usize>,
+) -> Option<String> {
+    let limit = limit?;
+    let required = |mode: Backend| {
+        routing
+            .candidates
+            .iter()
+            .find(|candidate| candidate.mode == mode)
+            .map(|candidate| candidate.required_bytes)
+            .filter(|bytes| bytes.is_finite())
+    };
+    let both = required(routing.mode)? + required(mode)?;
+    (both > limit as f64).then(|| {
+        format!(
+            "; it does not race {mode}: its two attempts are estimated to need {} that cannot \
+             spill, more than its {} memory limit, which they share",
+            format_bytes(both),
+            format_bytes(limit as f64)
+        )
+    })
 }
 
 /// Where a race is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RaceState {
-    /// The primary runs alone until the delay passes.
+    /// The primary runs alone: the delay has not passed, or the alternative
+    /// is still being planned or admitted.
     Waiting,
     /// Both attempts run.
     Racing,
@@ -226,7 +295,10 @@ pub struct RaceInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alternative_started_ms: Option<u64>,
     /// The attempt whose rows the query returns. The query's `stats` and
-    /// history profile describe this attempt.
+    /// history profile describe this attempt, except `stats.peak_memory_bytes`
+    /// (the most the query held at once, both attempts and their race
+    /// buffers included) and `stats.planning_ms` (the query's planning before
+    /// the primary started).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub winner: Option<Backend>,
     /// What happened, in order: an alternative that did not start, an
@@ -260,10 +332,37 @@ pub(super) struct Plan {
     pub prepared: PreparedQuery,
 }
 
-/// One way to run the query, before it is admitted.
+/// The primary, before it is admitted.
 pub(super) struct Contender {
     pub plan: Plan,
     pub demand: Demand,
+}
+
+/// Called with the plans a racing query's attempts execute, the primary's
+/// first, when its alternative is about to start (a test hook: see
+/// [`super::QueryService::observe_races`]).
+pub(crate) type Observer =
+    Arc<dyn Fn(&Arc<dyn ExecutionPlan>, &Arc<dyn ExecutionPlan>) + Send + Sync>;
+
+/// The alternative before it is planned: the backend that plans and runs
+/// it, what it asks of the node's admission, and the copy of the query it
+/// runs, still to be planned.
+pub(super) struct Alternative {
+    pub backend: Arc<dyn ExecutionBackend>,
+    pub demand: Demand,
+    /// Plans the copy when polled ([`PreparedQuery::replanned`]).
+    pub replan: BoxFuture<'static, Result<PreparedQuery, QueryError>>,
+    /// The query's id, which the backend plans the copy for.
+    pub query_id: String,
+    /// The node's planning slots: the copy is planned with one, taken only
+    /// if one is free at once.
+    pub planning: Arc<Semaphore>,
+    /// The query runtime, where the alternative is planned on a task of its
+    /// own.
+    pub runtime: tokio::runtime::Handle,
+    /// The query's history, which the alternative reports to if it wins.
+    pub history: Option<Arc<Recorder>>,
+    pub observer: Option<Observer>,
 }
 
 /// A contender admitted to run. Its fields drop in order: its worker
@@ -312,20 +411,25 @@ enum Held {
     Room,
     /// The buffer reached the race buffer bound.
     Full,
-    /// The query's memory could not hold the batch.
-    NoMemory,
+    /// The memory pool refused the batch, for this reason: the query's
+    /// limit, or the node's.
+    NoMemory(String),
 }
 
 impl Attempt {
     /// Hold a batch until the race is decided. The batch is held even when
-    /// it fills the buffer or the query's memory refuses it: the attempt
-    /// then wins, and the batch is published with the others.
+    /// it fills the buffer or the memory pool refuses it: the attempt then
+    /// wins, and the batch is published with the others.
     fn hold(&mut self, batch: RecordBatch, limit: usize) -> Held {
         let size = batch.get_array_memory_size();
         let held = if self.reservation.size().saturating_add(size) > limit {
             Held::Full
-        } else if self.reservation.try_grow(size).is_err() {
-            Held::NoMemory
+        } else if let Err(error) = self.reservation.try_grow(size) {
+            // The pool's error names the limit that refused: the query's
+            // (`SQL_QUERY_MEMORY_LIMIT_BYTES`) or the node's pool, whose
+            // largest consumers it lists on lines of their own.
+            let message = error.message();
+            Held::NoMemory(message.split_whitespace().collect::<Vec<_>>().join(" "))
         } else {
             Held::Room
         };
@@ -340,21 +444,21 @@ enum Decision {
     Finished,
     /// Its buffer reached the race buffer bound first.
     Full,
-    /// The query's memory could not hold more of its buffered rows.
-    NoMemory,
+    /// The memory pool refused more of its buffered rows, for this reason.
+    NoMemory(String),
     /// The other attempt did not start, or failed.
     Alone(String),
 }
 
-/// Run `primary`, start `alternative` after the configured delay, and
-/// publish the rows of exactly one of them to `sink`. The loser is dropped
-/// when the race is decided (see [`Attempt`]). Returns how execution ended
-/// and the plan that reports it, for its counters and history: the
-/// winner's, or the primary's when no attempt won.
+/// Run `primary`, plan `alternative` while it runs and start it after the
+/// configured delay, and publish the rows of exactly one of them to `sink`.
+/// The loser is dropped when the race is decided (see [`Attempt`]). Returns
+/// how execution ended and the plan that reports it, for its counters and
+/// history: the winner's, or the primary's when no attempt won.
 pub(super) async fn run(
     handle: &QueryHandle,
     primary: Contender,
-    alternative: Contender,
+    alternative: Alternative,
     config: &RaceConfig,
     sink: &mut ResultSink,
     queue: Arc<Admission>,
@@ -383,38 +487,126 @@ async fn admit(
     Ok((grant, pipeline))
 }
 
-/// Admit the alternative only if the node can take it at once, and wait a
-/// bounded time for its worker reservations. When this fails, or the future
-/// is dropped, the contender's plan is dropped before its slot.
-async fn admit_now(
-    contender: Contender,
+/// Plan the alternative, from now on: on a task of its own, with one of the
+/// node's planning slots if one is free at once, the copy of the query, then
+/// its execution in its mode. The future gives the alternative's plan, or
+/// why it has none: no slot was free, planning failed, panicked or did not
+/// end within `bound`, or the plan cannot race the query's, whose results
+/// have `schema`. Dropping the future stops the planning.
+fn plan(
+    alternative: Alternative,
+    schema: SchemaRef,
+    bound: Duration,
+) -> impl Future<Output = Result<Plan, String>> + Send + 'static {
+    let Alternative {
+        backend,
+        replan,
+        query_id,
+        planning,
+        runtime,
+        history,
+        ..
+    } = alternative;
+    let mode = backend.backend();
+    let until = tokio::time::Instant::now() + bound;
+    let task = planning.try_acquire_owned().ok().map(|slot| {
+        AbortOnDrop::new(runtime.spawn(async move {
+            // The slot is held while the copy is planned, as one is while
+            // the query itself is.
+            let copy = replan.await;
+            drop(slot);
+            let copy = copy
+                .map_err(|error| format!("planning the query again failed: {}", error.message))?;
+            let planned = backend.plan(&copy, &query_id).await.map_err(|error| {
+                format!("{mode} could not plan the query's copy: {}", error.message)
+            })?;
+            Ok::<_, String>((copy, planned))
+        }))
+    });
+    async move {
+        let task = task.ok_or_else(|| "no planning slot was free".to_string())?;
+        let (prepared, mut planned) = tokio::time::timeout_at(until, task)
+            .await
+            .map_err(|_| format!("it was not planned within {} ms", bound.as_millis()))?
+            .map_err(|error| format!("planning it failed: {error}"))??;
+        if runs_alone(&planned) {
+            return Err(NOT_DISTRIBUTED.to_string());
+        }
+        // Both come from one logical plan; the query's results are described
+        // by its own schema, whichever attempt wins.
+        if prepared.schema() != schema {
+            return Err("the query planned again has another result schema".to_string());
+        }
+        if let Some(history) = history {
+            planned.attach_history(history);
+        }
+        Ok(Plan {
+            backend: mode,
+            planned,
+            prepared,
+        })
+    }
+}
+
+/// Plan the alternative from now on, and once the delay has passed admit
+/// it, only if the node can admit it at once, waiting a bounded time for its
+/// plan and its worker reservations. An alternative that cannot be planned
+/// does not wait for the delay. When this fails, or the future is dropped,
+/// the alternative's planning stops, and its plan is dropped before its
+/// slot.
+fn start(
+    alternative: Alternative,
+    schema: SchemaRef,
+    delay: Duration,
     queue: Arc<Admission>,
-    wait: Duration,
-) -> Result<Admitted, String> {
-    let grant = queue
-        .try_admit(contender.demand)
-        .ok_or_else(|| "the node could not admit it at once".to_string())?;
-    let mut admitted = Admitted {
-        pipeline: None,
-        plan: contender.plan,
-        grant,
-    };
-    admitted.pipeline = tokio::time::timeout(wait, admitted.plan.planned.admit())
-        .await
-        .map_err(|_| {
-            format!(
-                "its worker reservations took longer than {} ms",
-                wait.as_millis()
-            )
-        })?
-        .map_err(|error| format!("its worker reservations failed: {}", error.message))?;
-    Ok(admitted)
+) -> BoxFuture<'static, Result<Admitted, String>> {
+    // Its planning and its reservations each take at most the delay, and at
+    // least a second.
+    let wait = delay.max(Duration::from_secs(1));
+    let demand = alternative.demand;
+    let planning = plan(alternative, schema, wait);
+    async move {
+        let delay = tokio::time::sleep(delay);
+        tokio::pin!(planning, delay);
+        let mut planned = None;
+        tokio::select! {
+            biased;
+            outcome = &mut planning => planned = Some(outcome?),
+            () = &mut delay => {}
+        }
+        if planned.is_some() {
+            delay.await;
+        }
+        let grant = queue
+            .try_admit(demand)
+            .ok_or_else(|| "the node could not admit it at once".to_string())?;
+        let plan = match planned {
+            Some(plan) => plan,
+            None => planning.await?,
+        };
+        let mut admitted = Admitted {
+            pipeline: None,
+            plan,
+            grant,
+        };
+        admitted.pipeline = tokio::time::timeout(wait, admitted.plan.planned.admit())
+            .await
+            .map_err(|_| {
+                format!(
+                    "its worker reservations took longer than {} ms",
+                    wait.as_millis()
+                )
+            })?
+            .map_err(|error| format!("its worker reservations failed: {}", error.message))?;
+        Ok(admitted)
+    }
+    .boxed()
 }
 
 async fn race(
     handle: &QueryHandle,
     primary: Contender,
-    alternative: Contender,
+    alternative: Alternative,
     config: &RaceConfig,
     sink: &mut ResultSink,
     queue: &Arc<Admission>,
@@ -460,9 +652,9 @@ async fn race(
             Decision::Full => format!(
                 "{backend} filled the {limit}-byte race buffer first, so its rows are published"
             ),
-            Decision::NoMemory => format!(
-                "the query's memory could hold no more than {held} bytes of {backend}'s \
-                 buffered rows, so its rows are published"
+            Decision::NoMemory(why) => format!(
+                "{backend} was refused memory for more than {held} bytes of buffered rows, so \
+                 its rows are published: {why}"
             ),
             Decision::Alone(reason) => format!("{reason}; {backend} runs alone"),
         });
@@ -471,25 +663,28 @@ async fn race(
     (result, winner.plan)
 }
 
-/// Start the alternative after the delay, and run both attempts until one
-/// wins. The loser is gone when this returns: an attempt that ran, an
-/// alternative still being admitted, or one that never started. When the
-/// query ends first, the primary's plan comes back with the error.
+/// Plan the alternative while the primary runs, start it after the delay,
+/// and run both attempts until one wins. The loser is gone when this
+/// returns: an attempt that ran, an alternative still being planned or
+/// admitted, or one that never started. When the query ends first, the
+/// primary's plan comes back with the error.
 async fn decide(
     handle: &QueryHandle,
     mut first: Attempt,
-    alternative: Contender,
+    alternative: Alternative,
     config: &RaceConfig,
     queue: &Arc<Admission>,
     deadline: tokio::time::Instant,
 ) -> Result<(Attempt, Decision), (QueryError, Box<Plan>)> {
     let started = Instant::now();
-    let delay = tokio::time::sleep(config.delay);
-    tokio::pin!(delay);
-    // The alternative before its delay, while it is being admitted, and
-    // once it runs.
-    let mut pending = Some(alternative);
-    let mut starting: Option<BoxFuture<'static, Result<Admitted, String>>> = None;
+    let observer = alternative.observer.clone();
+    // The alternative while it is planned and admitted, and once it runs.
+    let mut starting = Some(start(
+        alternative,
+        Arc::clone(&handle.meta.schema),
+        config.delay,
+        Arc::clone(queue),
+    ));
     let mut second: Option<Attempt> = None;
     let limit = config.buffer_bytes;
     let decided = loop {
@@ -502,15 +697,40 @@ async fn decide(
             _ = tokio::time::sleep_until(deadline) => {
                 return Err((handle.deadline_error(), Box::new(first.plan)));
             }
-            () = &mut delay, if pending.is_some() => {
-                let contender = pending.take().expect("checked above");
-                let wait = config.delay.max(Duration::from_secs(1));
-                starting = Some(admit_now(contender, Arc::clone(queue), wait).boxed());
-            }
+            // The primary's batches come before the alternative's start, so
+            // a batch that decides the race when the delay passes decides it
+            // before the alternative is admitted.
+            next = first.stream.next() => match next {
+                None => break (first, Decision::Finished),
+                Some(Ok(batch)) => {
+                    if batch.num_rows() > 0 {
+                        match first.hold(batch, limit) {
+                            Held::Room => {}
+                            Held::Full => break (first, Decision::Full),
+                            Held::NoMemory(why) => break (first, Decision::NoMemory(why)),
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    let error = QueryError::from(error);
+                    let failed = first.plan.backend;
+                    match second.take() {
+                        // The other attempt runs on alone.
+                        Some(other) => {
+                            drop(first);
+                            break (other, Decision::Alone(format!("{failed} failed: {}", error.message)));
+                        }
+                        None => return Err((error, Box::new(first.plan))),
+                    }
+                }
+            },
             Some(admitted) = OptionFuture::from(starting.as_mut()) => {
                 starting = None;
                 // An alternative that cannot start is dropped here.
                 let attempt = admitted.and_then(|admitted| {
+                    if let Some(observe) = &observer {
+                        observe(first.plan.planned.plan(), admitted.plan.planned.plan());
+                    }
                     admitted.start(handle).map_err(|(error, _)| error.message)
                 });
                 match attempt {
@@ -529,30 +749,6 @@ async fn decide(
                     }
                 }
             }
-            next = first.stream.next() => match next {
-                None => break (first, Decision::Finished),
-                Some(Ok(batch)) => {
-                    if batch.num_rows() > 0 {
-                        match first.hold(batch, limit) {
-                            Held::Room => {}
-                            Held::Full => break (first, Decision::Full),
-                            Held::NoMemory => break (first, Decision::NoMemory),
-                        }
-                    }
-                }
-                Some(Err(error)) => {
-                    let error = QueryError::from(error);
-                    let failed = first.plan.backend;
-                    match second.take() {
-                        // The other attempt runs on alone.
-                        Some(other) => {
-                            drop(first);
-                            break (other, Decision::Alone(format!("{failed} failed: {}", error.message)));
-                        }
-                        None => return Err((error, Box::new(first.plan))),
-                    }
-                }
-            },
             Some(next) = OptionFuture::from(second.as_mut().map(|second| second.stream.next())), if racing => {
                 let other = second.as_mut().expect("racing");
                 match next {
@@ -566,7 +762,7 @@ async fn decide(
                             let decision = match other.hold(batch, limit) {
                                 Held::Room => None,
                                 Held::Full => Some(Decision::Full),
-                                Held::NoMemory => Some(Decision::NoMemory),
+                                Held::NoMemory(why) => Some(Decision::NoMemory(why)),
                             };
                             if let Some(decision) = decision {
                                 let other = second.take().expect("racing");
@@ -589,11 +785,10 @@ async fn decide(
         }
     };
     // The loser is gone before the winner's rows are published: the
-    // primary was dropped above, an alternative that ran, was being
-    // admitted or had not started is dropped here.
+    // primary was dropped above; an alternative that ran, was being planned
+    // or admitted, or had not started is dropped here.
     drop(second);
     drop(starting);
-    drop(pending);
     Ok(decided)
 }
 
@@ -635,7 +830,8 @@ async fn publish(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Weak;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, Weak};
     use std::time::SystemTime;
 
     use arrow_array::Int64Array;
@@ -655,9 +851,9 @@ mod tests {
     use crate::error::ErrorCode;
     use crate::resources::QueryMemoryPool;
     use crate::service::admission::{AdmissionConfig, QueryClass};
-    use crate::service::handle::{QueryMeta, ResultFormat, ResultReader};
+    use crate::service::handle::{QueryMeta, QueryState, ResultFormat, ResultReader};
     use crate::service::id::QueryId;
-    use crate::service::routing::{Candidate, RoutingEstimate};
+    use crate::service::routing::{Candidate, DistributionInfo, RoutingEstimate};
     use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
 
     fn candidate(mode: Backend, infeasible: Option<&str>) -> Candidate {
@@ -763,6 +959,32 @@ mod tests {
         );
         let scales = routing(Backend::Scales, 5.0, 20.0, None);
         assert_eq!(alternative(&uncertain, &scales), None);
+    }
+
+    /// A query does not race when its own memory limit, which both attempts
+    /// share, cannot hold the state the two modes' estimates say cannot
+    /// spill.
+    #[test]
+    fn attempts_that_would_not_fit_in_the_query_memory_together_do_not_race() {
+        let mut routing = routing(Backend::Streaming, 5.0, 20.0, None);
+        routing.candidates[0].required_bytes = 600.0;
+        routing.candidates[1].required_bytes = 300.0;
+        // Without a limit of its own, the node's admission weighs each
+        // attempt.
+        assert_eq!(memory_conflict(&routing, Backend::Single, None), None);
+        assert_eq!(memory_conflict(&routing, Backend::Single, Some(900)), None);
+        assert_eq!(
+            memory_conflict(&routing, Backend::Single, Some(899)).as_deref(),
+            Some(
+                "; it does not race single: its two attempts are estimated to need 900 B that \
+                 cannot spill, more than its 899 B memory limit, which they share"
+            )
+        );
+        // An estimate that is missing or not finite says nothing.
+        routing.candidates[1].required_bytes = f64::NAN;
+        assert_eq!(memory_conflict(&routing, Backend::Single, Some(1)), None);
+        routing.candidates.pop();
+        assert_eq!(memory_conflict(&routing, Backend::Streaming, Some(1)), None);
     }
 
     #[test]
@@ -887,6 +1109,128 @@ mod tests {
         (contender, plans)
     }
 
+    /// What a test's [`Planner`] gives when it plans an alternative.
+    #[derive(Debug)]
+    enum Planned {
+        /// An execution of this plan, distributed as described.
+        Plan(Arc<dyn ExecutionPlan>, Option<DistributionInfo>),
+        /// An error.
+        Fail,
+        /// A panic.
+        Panic,
+    }
+
+    /// The backend of a test's alternative: once `gate` gives it a permit,
+    /// it plans what the test chose, and keeps weak references to the plan
+    /// it gave and to the physical plan of the copy it planned.
+    #[derive(Debug)]
+    struct Planner {
+        mode: Backend,
+        gate: Arc<Semaphore>,
+        /// How many times it was asked to plan.
+        calls: AtomicUsize,
+        planned: Mutex<Option<Planned>>,
+        plans: Mutex<Vec<Weak<dyn ExecutionPlan>>>,
+    }
+
+    impl Planner {
+        fn new(mode: Backend, gate: &Arc<Semaphore>, planned: Planned) -> Arc<Self> {
+            Arc::new(Self {
+                mode,
+                gate: Arc::clone(gate),
+                calls: AtomicUsize::new(0),
+                planned: Mutex::new(Some(planned)),
+                plans: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// The plans it gave: the execution's, then the copy's.
+        fn plans(&self) -> Vec<Weak<dyn ExecutionPlan>> {
+            self.plans.lock().unwrap().clone()
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExecutionBackend for Planner {
+        fn backend(&self) -> Backend {
+            self.mode
+        }
+
+        async fn plan(
+            &self,
+            prepared: &PreparedQuery,
+            _query_id: &str,
+        ) -> Result<PlannedExecution, QueryError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.gate
+                .acquire()
+                .await
+                .expect("the gate is open")
+                .forget();
+            let planned = self.planned.lock().unwrap().take().expect("planned once");
+            match planned {
+                Planned::Plan(plan, distribution) => {
+                    let planned =
+                        PlannedExecution::new(plan, prepared.session().task_ctx(), distribution);
+                    self.plans.lock().unwrap().extend([
+                        Arc::downgrade(planned.plan()),
+                        Arc::downgrade(prepared.physical_plan()),
+                    ]);
+                    Ok(planned)
+                }
+                Planned::Fail => Err(QueryError::new(ErrorCode::Internal, "injected")),
+                Planned::Panic => panic!("injected"),
+            }
+        }
+    }
+
+    /// A gate that lets one planning through.
+    fn open() -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(1))
+    }
+
+    /// A node's planning slots, `free` of them free.
+    fn slots(free: usize) -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(free))
+    }
+
+    /// An alternative that `planner` plans from a copy of `SELECT 1`, the
+    /// query of every test race, with one of `slots`.
+    async fn alternative_by(
+        engine: &QueryEngine,
+        planner: &Arc<Planner>,
+        slots: &Arc<Semaphore>,
+    ) -> Alternative {
+        let query = prepare(engine).await;
+        alternative_of(query.replanned().boxed(), planner, slots)
+    }
+
+    /// An alternative that `planner` plans from the copy `replan` gives.
+    fn alternative_of(
+        replan: BoxFuture<'static, Result<PreparedQuery, QueryError>>,
+        planner: &Arc<Planner>,
+        slots: &Arc<Semaphore>,
+    ) -> Alternative {
+        let backend: Arc<Planner> = Arc::clone(planner);
+        Alternative {
+            backend,
+            demand: Demand {
+                class: QueryClass::Interactive,
+                memory_bytes: 0,
+            },
+            replan,
+            query_id: "race".to_string(),
+            planning: Arc::clone(slots),
+            runtime: tokio::runtime::Handle::current(),
+            history: None,
+            observer: None,
+        }
+    }
+
     fn alive(plans: &[Weak<dyn ExecutionPlan>]) -> bool {
         plans.iter().all(|plan| plan.upgrade().is_some())
     }
@@ -999,8 +1343,12 @@ mod tests {
         let once = Arc::new(Semaphore::new(1));
         let (primary, primary_plans) =
             contender(&engine, Backend::Streaming, gated(&never, 1)).await;
-        let (alternative, alternative_plans) =
-            contender(&engine, Backend::Single, gated(&once, 1)).await;
+        let planner = Planner::new(
+            Backend::Single,
+            &open(),
+            Planned::Plan(gated(&once, 1), None),
+        );
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
         let (result, reported) = run(
             &race.handle,
             primary,
@@ -1013,6 +1361,8 @@ mod tests {
         result.unwrap();
         assert_eq!(reported.backend, Backend::Single);
         assert!(gone(&primary_plans));
+        let alternative_plans = planner.plans();
+        assert_eq!(alternative_plans.len(), 2);
         assert!(alive(&alternative_plans));
         drop(reported);
         assert!(gone(&alternative_plans));
@@ -1038,8 +1388,12 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let never = Arc::new(Semaphore::new(0));
         let (primary, primary_plans) = contender(&engine, Backend::Single, gated(&gate, 2)).await;
-        let (alternative, alternative_plans) =
-            contender(&engine, Backend::Streaming, gated(&never, 1)).await;
+        let planner = Planner::new(
+            Backend::Streaming,
+            &open(),
+            Planned::Plan(gated(&never, 1), None),
+        );
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
         let running = run(
             &race.handle,
             primary,
@@ -1054,6 +1408,8 @@ mod tests {
             while handle.info().race.unwrap().state != RaceState::Racing {
                 tokio::task::yield_now().await;
             }
+            let alternative_plans = planner.plans();
+            assert_eq!(alternative_plans.len(), 2);
             assert_eq!(queue.running(), ([2, 0], 0));
             gate.add_permits(1);
             assert_eq!(published.recv().await.unwrap().num_rows(), 1);
@@ -1076,8 +1432,8 @@ mod tests {
         assert!(info.events.iter().any(|event| event == decided), "{info:?}");
         assert_eq!(race.queue.running(), ([0, 0], 0));
 
-        // The primary finishes before the delay: the alternative, which never
-        // started, is gone too.
+        // The primary finishes before the delay: the alternative, planned
+        // and waiting for the delay, never started and is gone too.
         let mut race = race_of(
             &engine,
             Backend::Single,
@@ -1086,23 +1442,35 @@ mod tests {
             1 << 20,
         )
         .await;
-        let once = Arc::new(Semaphore::new(1));
+        let gate = Arc::new(Semaphore::new(0));
         let never = Arc::new(Semaphore::new(0));
-        let (primary, primary_plans) = contender(&engine, Backend::Single, gated(&once, 1)).await;
-        let (alternative, alternative_plans) =
-            contender(&engine, Backend::Streaming, gated(&never, 1)).await;
-        let (result, reported) = run(
+        let (primary, primary_plans) = contender(&engine, Backend::Single, gated(&gate, 1)).await;
+        let planner = Planner::new(
+            Backend::Streaming,
+            &open(),
+            Planned::Plan(gated(&never, 1), None),
+        );
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
+        let running = run(
             &race.handle,
             primary,
             alternative,
             &race.config,
             &mut race.sink,
             Arc::clone(&race.queue),
-        )
-        .await;
+        );
+        let watch = async {
+            while planner.plans().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            gate.add_permits(1);
+        };
+        let ((result, reported), ()) = tokio::join!(running, watch);
         result.unwrap();
         assert_eq!(reported.backend, Backend::Single);
         assert!(alive(&primary_plans));
+        let alternative_plans = planner.plans();
+        assert_eq!(alternative_plans.len(), 2);
         assert!(gone(&alternative_plans));
         let info = race.handle.info().race.unwrap();
         assert_eq!(info.winner, Some(Backend::Single));
@@ -1126,8 +1494,12 @@ mod tests {
         let never = Arc::new(Semaphore::new(0));
         let (primary, primary_plans) =
             contender(&engine, Backend::Streaming, gated(&never, 1)).await;
-        let (alternative, alternative_plans) =
-            contender(&engine, Backend::Single, gated(&never, 1)).await;
+        let planner = Planner::new(
+            Backend::Single,
+            &open(),
+            Planned::Plan(gated(&never, 1), None),
+        );
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
         let running = run(
             &race.handle,
             primary,
@@ -1150,6 +1522,8 @@ mod tests {
         assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
         assert_eq!(reported.backend, Backend::Streaming);
         assert!(alive(&primary_plans));
+        let alternative_plans = planner.plans();
+        assert_eq!(alternative_plans.len(), 2);
         assert!(gone(&alternative_plans));
         let info = race.handle.info().race.unwrap();
         assert_eq!(info.state, RaceState::Ended);
@@ -1158,8 +1532,9 @@ mod tests {
         assert_eq!(race.queue.running(), ([0, 0], 0));
     }
 
-    /// An attempt whose next batch the query's memory cannot hold decides
-    /// the race, and its event says that, not that the buffer was full.
+    /// An attempt whose next batch the memory pool refuses decides the race,
+    /// and its event says that, and which limit refused it, not that the
+    /// buffer was full.
     #[tokio::test]
     async fn the_query_memory_decides_a_race_it_cannot_buffer() {
         let engine = engine();
@@ -1177,8 +1552,12 @@ mod tests {
         let never = Arc::new(Semaphore::new(0));
         let (primary, primary_plans) =
             contender(&engine, Backend::Streaming, gated(&gate, 2)).await;
-        let (alternative, alternative_plans) =
-            contender(&engine, Backend::Single, gated(&never, 1)).await;
+        let planner = Planner::new(
+            Backend::Single,
+            &open(),
+            Planned::Plan(gated(&never, 1), None),
+        );
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
         let running = run(
             &race.handle,
             primary,
@@ -1197,15 +1576,28 @@ mod tests {
         let ((result, reported), ()) = tokio::join!(running, open);
         result.unwrap();
         assert_eq!(reported.backend, Backend::Streaming);
+        let alternative_plans = planner.plans();
+        assert_eq!(alternative_plans.len(), 2);
         assert!(gone(&alternative_plans));
         drop(reported);
         assert!(gone(&primary_plans));
         let info = race.handle.info().race.unwrap();
         assert_eq!(info.winner, Some(Backend::Streaming));
+        // The batch `Gated` gives.
+        let size = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1_i64]))],
+        )
+        .unwrap()
+        .get_array_memory_size();
         assert_eq!(
             info.events.last().unwrap(),
-            "the query's memory could hold no more than 0 bytes of streaming's buffered rows, \
-             so its rows are published"
+            &format!(
+                "streaming was refused memory for more than 0 bytes of buffered rows, so its \
+                 rows are published: cannot reserve {size} more bytes for race buffer \
+                 (streaming): the query holds 0 bytes and its memory limit is 1 \
+                 (SQL_QUERY_MEMORY_LIMIT_BYTES)"
+            )
         );
         // Both rows are published, the one the memory refused included.
         assert_eq!(race.published.recv().await.unwrap().num_rows(), 1);
@@ -1213,5 +1605,233 @@ mod tests {
         assert!(race.published.try_recv().is_err());
         assert_eq!(race.handle.meta.memory.reserved(), 0);
         assert_eq!(race.queue.running(), ([0, 0], 0));
+    }
+
+    /// The primary is admitted and runs while its alternative is still being
+    /// planned: here it finishes and publishes its rows while the planning
+    /// waits in its backend, and the planning stops.
+    #[tokio::test]
+    async fn the_primary_runs_while_its_alternative_is_planned() {
+        let engine = engine();
+        let mut race = race_of(
+            &engine,
+            Backend::Single,
+            Backend::Streaming,
+            Duration::from_secs(3600),
+            1 << 20,
+        )
+        .await;
+        let gate = Arc::new(Semaphore::new(0));
+        let (primary, primary_plans) = contender(&engine, Backend::Single, gated(&gate, 1)).await;
+        // Planning the alternative never ends.
+        let closed = Arc::new(Semaphore::new(0));
+        let never = Arc::new(Semaphore::new(0));
+        let planner = Planner::new(
+            Backend::Streaming,
+            &closed,
+            Planned::Plan(gated(&never, 1), None),
+        );
+        let slots = slots(1);
+        let alternative = alternative_by(&engine, &planner, &slots).await;
+        let running = run(
+            &race.handle,
+            primary,
+            alternative,
+            &race.config,
+            &mut race.sink,
+            Arc::clone(&race.queue),
+        );
+        let (handle, published) = (&race.handle, &mut race.published);
+        let watch = async {
+            // The primary runs, and the alternative's copy is planned and
+            // waits in its backend.
+            while handle.state() != QueryState::Running || planner.calls() == 0 {
+                tokio::task::yield_now().await;
+            }
+            gate.add_permits(1);
+            assert_eq!(published.recv().await.unwrap().num_rows(), 1);
+        };
+        let ((result, reported), ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(running, watch)
+        })
+        .await
+        .expect("the primary ran while its alternative was planned");
+        result.unwrap();
+        assert_eq!(reported.backend, Backend::Single);
+        drop(reported);
+        assert!(gone(&primary_plans));
+        let info = race.handle.info().race.unwrap();
+        assert_eq!(info.state, RaceState::Decided);
+        assert_eq!(info.winner, Some(Backend::Single));
+        assert_eq!(info.alternative_started_ms, None);
+        assert_eq!(info.events, ["single finished first"]);
+        assert_eq!(planner.calls(), 1);
+        assert!(planner.plans().is_empty());
+        assert_eq!(race.queue.running(), ([0, 0], 0));
+        // The planning stopped, and its slot came back.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while slots.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the planning slot came back");
+    }
+
+    /// Run a race whose alternative does not start, in `single` first, and
+    /// return its report: the primary runs alone, publishes its two rows and
+    /// succeeds, and the race is decided before its first row (with a long
+    /// delay, without waiting for it). The alternative leaves no admission
+    /// or planning slot behind.
+    async fn alone(engine: &QueryEngine, delay: Duration, alternative: Alternative) -> RaceInfo {
+        let mut race = race_of(engine, Backend::Single, Backend::Streaming, delay, 1 << 20).await;
+        let gate = Arc::new(Semaphore::new(0));
+        let (primary, primary_plans) = contender(engine, Backend::Single, gated(&gate, 2)).await;
+        let slots = Arc::clone(&alternative.planning);
+        let free = slots.available_permits();
+        let running = run(
+            &race.handle,
+            primary,
+            alternative,
+            &race.config,
+            &mut race.sink,
+            Arc::clone(&race.queue),
+        );
+        let (handle, published) = (&race.handle, &mut race.published);
+        let watch = async {
+            while handle.info().race.unwrap().state != RaceState::Decided {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(published.try_recv().is_err());
+            gate.add_permits(2);
+            for _ in 0..2 {
+                assert_eq!(published.recv().await.unwrap().num_rows(), 1);
+            }
+        };
+        let ((result, reported), ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(running, watch)
+        })
+        .await
+        .expect("the race was decided without the alternative");
+        result.unwrap();
+        assert_eq!(reported.backend, Backend::Single);
+        drop(reported);
+        assert!(gone(&primary_plans));
+        assert!(race.published.try_recv().is_err());
+        let info = race.handle.info().race.unwrap();
+        assert_eq!(info.state, RaceState::Decided);
+        assert_eq!(info.winner, Some(Backend::Single));
+        assert_eq!(info.alternative_started_ms, None);
+        assert_eq!(race.queue.running(), ([0, 0], 0));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while slots.available_permits() != free {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the planning slot came back");
+        info
+    }
+
+    /// An alternative that cannot be planned, or whose plan cannot race the
+    /// primary's, does not start; the query runs in its primary alone and
+    /// succeeds, and the race says why.
+    #[tokio::test]
+    async fn an_alternative_that_cannot_be_planned_leaves_the_primary_alone() {
+        let engine = engine();
+        let hour = Duration::from_secs(3600);
+        let never = Arc::new(Semaphore::new(0));
+        let runs = || Planned::Plan(gated(&never, 1), None);
+        let alone_because = |why: &str| {
+            [format!(
+                "the alternative did not start: {why}; single runs alone"
+            )]
+        };
+
+        // No planning slot is free: the alternative does not wait for one.
+        let planner = Planner::new(Backend::Streaming, &open(), runs());
+        let alternative = alternative_by(&engine, &planner, &slots(0)).await;
+        let info = alone(&engine, hour, alternative).await;
+        assert_eq!(info.events, alone_because("no planning slot was free"));
+        assert!(planner.plans().is_empty());
+
+        // Planning the query again fails.
+        let planner = Planner::new(Backend::Streaming, &open(), runs());
+        let failed = async { Err(QueryError::new(ErrorCode::Internal, "injected")) }.boxed();
+        let info = alone(&engine, hour, alternative_of(failed, &planner, &slots(1))).await;
+        assert_eq!(
+            info.events,
+            alone_because("planning the query again failed: injected")
+        );
+        assert!(planner.plans().is_empty());
+
+        // Its mode cannot plan the copy.
+        let planner = Planner::new(Backend::Streaming, &open(), Planned::Fail);
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
+        let info = alone(&engine, hour, alternative).await;
+        assert_eq!(
+            info.events,
+            alone_because("streaming could not plan the query's copy: injected")
+        );
+
+        // Planning panics.
+        let planner = Planner::new(Backend::Streaming, &open(), Planned::Panic);
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
+        let info = alone(&engine, hour, alternative).await;
+        let [event] = info.events.as_slice() else {
+            panic!("{info:?}");
+        };
+        assert!(
+            event.starts_with("the alternative did not start: planning it failed: task ")
+                && event.ends_with(" panicked with message \"injected\"; single runs alone"),
+            "{info:?}"
+        );
+
+        // Planning takes longer than the delay, or a second when the delay is
+        // shorter.
+        let planner = Planner::new(Backend::Streaming, &Arc::new(Semaphore::new(0)), runs());
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
+        let info = alone(&engine, Duration::ZERO, alternative).await;
+        assert_eq!(
+            info.events,
+            alone_because("it was not planned within 1000 ms")
+        );
+
+        // Its streaming plan is not distributed: it is dropped at once.
+        let local = DistributionInfo {
+            distributed: false,
+            stages: Vec::new(),
+            ready_workers: 2,
+        };
+        let planner = Planner::new(
+            Backend::Streaming,
+            &open(),
+            Planned::Plan(gated(&never, 1), Some(local)),
+        );
+        let alternative = alternative_by(&engine, &planner, &slots(1)).await;
+        let info = alone(&engine, hour, alternative).await;
+        assert_eq!(info.events, alone_because(NOT_DISTRIBUTED));
+        let plans = planner.plans();
+        assert_eq!(plans.len(), 2);
+        assert!(gone(&plans));
+
+        // The copy's result schema is not the query's.
+        let other = engine
+            .prepare(&QueryRequest {
+                sql: "SELECT 'one'".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let planner = Planner::new(Backend::Streaming, &open(), runs());
+        let alternative = alternative_of(other.replanned().boxed(), &planner, &slots(1));
+        let info = alone(&engine, hour, alternative).await;
+        assert_eq!(
+            info.events,
+            alone_because("the query planned again has another result schema")
+        );
+        let plans = planner.plans();
+        assert_eq!(plans.len(), 2);
+        assert!(gone(&plans));
     }
 }

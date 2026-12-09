@@ -93,7 +93,8 @@ pub enum DeliveryState {
 /// Timings and counters of one query. Durations are milliseconds.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct QueryStats {
-    /// Parsing, binding and planning.
+    /// Parsing, binding and planning. A racing query's alternative is
+    /// planned while its primary runs, which this does not include.
     pub planning_ms: f64,
     /// Waiting for owner admission and complete streaming pipeline capacity.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -150,7 +151,8 @@ pub struct QueryStats {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cached_stages: Vec<CachedStageStats>,
     /// The most memory the query's operators held at once in this node's
-    /// pool (for a distributed query, its part on the owner).
+    /// pool (for a distributed query, its part on the owner). For a racing
+    /// query it counts both attempts and their race buffers, whichever won.
     pub peak_memory_bytes: u64,
 }
 
