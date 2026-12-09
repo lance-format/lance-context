@@ -327,8 +327,13 @@ const WAITING: Duration = Duration::from_millis(500);
 const FILL_LIMIT: Duration = Duration::from_secs(20);
 
 /// The deadline of queries whose readers stall past it: long enough for
-/// every mode to send its first rows.
-const STALL_DEADLINE: Duration = Duration::from_secs(8);
+/// every mode to send its first rows on a loaded machine. Scales sends none
+/// until its stages have joined and written every row of [`WIDE`] (the
+/// other modes send theirs after their first batch), which takes CPU the
+/// test may have to share: with the test pinned to four CPUs, its first
+/// rows came after 1.8 to 3.6 s, with eight busy loops on those CPUs after
+/// 5.4 to 5.5 s, and with sixteen after 8.2 to 9.4 s.
+const STALL_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Wait until `query_id`, whose reader stopped reading, has produced no rows
 /// for [`WAITING`]: its buffers are full, and it waits for the reader.
