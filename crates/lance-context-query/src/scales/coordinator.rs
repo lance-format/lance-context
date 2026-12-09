@@ -55,7 +55,9 @@
 //! that the head stage computes over the merged output of a sorted stage
 //! runs over ranges of its sort key in two more stages, with split points
 //! chosen from the sorted stage's committed outputs (see the `ranges`
-//! module); every choice is reported in [`ProgressSnapshot::ranges`].
+//! module); every choice is reported in [`ProgressSnapshot::ranges`], and
+//! a window kept as planned because the head could not start one range in
+//! its memory on the `ScalesExec` line of EXPLAIN.
 //!
 //! When the query ends, however it ends, its intermediate objects are
 //! removed, and once more after
@@ -75,7 +77,7 @@ use std::time::Duration;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::error::DataFusionError;
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
@@ -2075,6 +2077,10 @@ pub struct ScalesExec {
     executed: Arc<OnceLock<Arc<dyn ExecutionPlan>>>,
     /// The planned stages whose consumers read another stage's outputs.
     reused: Vec<ReusedStage>,
+    /// The windows that could run over ranges but run as planned, because
+    /// the head could not start one range in its memory (see
+    /// [`Self::with_range_windows`]).
+    kept_windows: Vec<ranges::KeptWindow>,
     /// The key of every stage that may be cached, by stage (see
     /// [`Self::with_exchange_reuse`]).
     keys: HashMap<usize, [u8; 32]>,
@@ -2121,6 +2127,7 @@ impl ScalesExec {
             head: Arc::clone(head),
             executed: Arc::default(),
             reused: Vec::new(),
+            kept_windows: Vec::new(),
             keys: HashMap::new(),
             cache: None,
             query: query.into(),
@@ -2146,11 +2153,35 @@ impl ScalesExec {
     /// committed. The window stage returns batches of `batch_size` rows,
     /// the session's. Other windows, and all of them unless
     /// `range_window_tasks` is at least 2, run as planned (see the `ranges`
-    /// module). Apply before [`Self::with_exchange_reuse`].
-    pub fn with_range_windows(mut self, batch_size: usize) -> Result<Self> {
+    /// module), and so does a window when, under `memory_limit`, the
+    /// query's, the head could not start even one range: EXPLAIN shows
+    /// why. Apply before [`Self::with_exchange_reuse`].
+    pub fn with_range_windows(
+        mut self,
+        batch_size: usize,
+        memory_limit: MemoryLimit,
+    ) -> Result<Self> {
         if self.config.range_window_tasks >= 2 {
-            self.head =
-                ranges::route_windows(&self.head, self.config.range_window_tasks, batch_size)?;
+            let (head, kept) = ranges::route_windows(
+                &self.head,
+                self.config.range_window_tasks,
+                batch_size,
+                self.config.compression,
+                &memory_limit,
+            )?;
+            for window in &kept {
+                tracing::debug!(
+                    query = %self.query,
+                    stage = window.stage,
+                    ranges = window.ranges,
+                    one_range_bytes = window.one_range_bytes,
+                    share_bytes = window.share_bytes,
+                    "a window over the merged outputs of a stage runs as planned: the head \
+                     could not start one range in its share of the query's memory"
+                );
+            }
+            self.head = head;
+            self.kept_windows = kept;
         }
         Ok(self)
     }
@@ -2218,6 +2249,14 @@ impl DisplayAs for ScalesExec {
                 f,
                 ", reused stage {}=[stage {}]",
                 reused.stage, reused.reuses
+            )?;
+        }
+        for kept in &self.kept_windows {
+            write!(
+                f,
+                ", kept window over stage {}=[one_range_exceeds_memory, ranges={}, \
+                 one_range_bytes={}, memory_share_bytes={}]",
+                kept.stage, kept.ranges, kept.one_range_bytes, kept.share_bytes
             )?;
         }
         // After execution (EXPLAIN ANALYZE), what the stages did.
@@ -2350,6 +2389,7 @@ impl ExecutionPlan for ScalesExec {
             head: children.remove(0),
             executed: Arc::default(),
             reused: self.reused.clone(),
+            kept_windows: self.kept_windows.clone(),
             keys: self.keys.clone(),
             cache: self.cache.clone(),
             query: self.query.clone(),

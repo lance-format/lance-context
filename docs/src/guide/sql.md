@@ -1143,12 +1143,21 @@ times its size, plus the codec's workspace (64 KiB, or 16 MiB with `zstd`
 compression). A batch's size is estimated from the window stage's columns:
 the sampled rows' size, each window column's by its type (a `min` or `max`
 of strings or bytes as long as the longest value of its argument sampled),
-and each column's fixed cost in a batch. When none of the sample can be
-read, or it cannot be charged to the query's memory, every row goes to the
-first range: the result is the same, computed by one task, the decision is
-reported as failed and the server logs a warning. Adaptive coalescing can
-run the window stage as fewer tasks, each over consecutive ranges. Neither
-new stage is reproducible, so neither is reused or cached.
+and each column's fixed cost in a batch. Even one range can be too much: the
+owner reads the window stage's batches, which carry the window's columns,
+where the planned window reads the sorted stage's. So when, before the query
+runs, the owner could not start one range whose first batch is full in half
+the limit, with every column as wide as its type alone (strings and bytes as
+their offsets), the window runs as planned. That check cannot see how wide
+strings and bytes are, so wide ones can still leave one range more than the
+owner can start; the decision counts routed strings and bytes at their
+average width sampled (a range of wider rows takes more than its charge) and
+dictionaries not at all. When none of the sample can be read, or it cannot
+be charged to the query's memory, every row goes to the first range: the
+result is the same, computed by one task, the decision is reported as failed
+and the server logs a warning. Adaptive coalescing can run the window stage
+as fewer tasks, each over consecutive ranges. Neither new stage is
+reproducible, so neither is reused or cached.
 
 Range windows help when the sort key has many distinct values. All the rows
 of a key share a range, so a key with few distinct values, or a value
@@ -1175,8 +1184,11 @@ the new stages with `RangeRouteExec`, `CompactBatchesExec` and
 `RangeConcatExec` (split points are chosen when the query runs), and
 `stats.range_stages` and the `ScalesExec` line of `EXPLAIN ANALYZE` (`range
 stage <stage>=[ranges=<n>, split_points=<n>, sampled_rows=<n>[, failed]]`)
-report each decision. Streaming queries compute such windows on one task, as
-planned.
+report each decision; the `ScalesExec` line of `EXPLAIN` shows a window kept
+as planned for the owner's memory as `kept window over stage
+<stage>=[one_range_exceeds_memory, ranges=<n>, one_range_bytes=<n>,
+memory_share_bytes=<n>]`. Streaming queries compute such windows on one
+task, as planned.
 
 #### Intermediate outputs
 

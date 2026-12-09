@@ -7,13 +7,14 @@ use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::physical_plan::displayable;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_distributed::{DistributedCodec, DistributedExt};
+use datafusion_distributed::{DistributedCodec, DistributedExec, DistributedExt};
 use datafusion_proto::physical_plan::AsExecutionPlan;
 use datafusion_proto::protobuf::PhysicalPlanNode;
 use lance::io::ObjectStoreRegistry;
 use prost::Message;
+use url::Url;
 
-use super::super::stage_graph;
+use super::super::{stage_graph, ScalesConfig, ScalesExec, TaskPlacement};
 use super::*;
 use crate::codec::LanceQueryCodec;
 use crate::scales::{
@@ -116,6 +117,21 @@ fn stage(plan: &Arc<dyn ExecutionPlan>, num: usize) -> (usize, Arc<dyn Execution
     found.unwrap_or_else(|| panic!("no stage {num} in\n{}", shown(plan)))
 }
 
+/// `head` with its windows over `ranges` ranges where they can be, with no
+/// memory limit.
+fn over_ranges(head: &Arc<dyn ExecutionPlan>, ranges: usize) -> Arc<dyn ExecutionPlan> {
+    let (routed, kept) = route_windows(
+        head,
+        ranges,
+        BATCH_ROWS,
+        ObjectCompression::Lz4,
+        &MemoryLimit::Infinite,
+    )
+    .unwrap();
+    assert!(kept.is_empty(), "{kept:?}");
+    routed
+}
+
 /// The window of `head` directly above its first merge.
 fn merged_window(head: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     let mut found = None;
@@ -146,7 +162,7 @@ async fn windows_over_merged_sorted_stages_run_over_ranges() {
         "SELECT v, row_number() OVER (ORDER BY f, v) FROM t OFFSET 1",
     ] {
         let head = staged(sql, 2).await;
-        let routed = route_windows(&head, 3, BATCH_ROWS).unwrap();
+        let routed = over_ranges(&head, 3);
         let context = format!("{sql}\n{}", shown(&routed));
         let window = merged_window(&head);
         let RangeWindow { keys, fixups } = range_window(window.as_ref()).unwrap();
@@ -246,7 +262,7 @@ async fn other_windows_keep_their_plan() {
         ("SELECT k, rank() OVER (ORDER BY k) FROM t", 1),
     ] {
         let head = staged(sql, tasks).await;
-        let routed = route_windows(&head, 3, BATCH_ROWS).unwrap();
+        let routed = over_ranges(&head, 3);
         assert_eq!(shown(&routed), shown(&head), "{sql}");
     }
     // A window whose input is not a staged merge.
@@ -258,10 +274,7 @@ async fn other_windows_keep_their_plan() {
             .with_new_children(vec![Arc::clone(merge.children()[0].children()[0])])
             .unwrap()])
         .unwrap();
-    assert_eq!(
-        shown(&route_windows(&unstaged, 3, BATCH_ROWS).unwrap()),
-        shown(&unstaged)
-    );
+    assert_eq!(shown(&over_ranges(&unstaged, 3)), shown(&unstaged));
 }
 
 #[tokio::test]
@@ -274,11 +287,11 @@ async fn windows_with_a_filter_keep_their_plan() {
     ] {
         let filtered = staged(sql, 2).await;
         assert!(range_window(merged_window(&filtered).as_ref()).is_some());
-        let routed = route_windows(&filtered, 3, BATCH_ROWS).unwrap();
+        let routed = over_ranges(&filtered, 3);
         assert_eq!(shown(&routed), shown(&filtered), "{sql}");
     }
     let unfiltered = staged("SELECT k, count(*) OVER (ORDER BY k) FROM t", 2).await;
-    let routed = route_windows(&unfiltered, 3, BATCH_ROWS).unwrap();
+    let routed = over_ranges(&unfiltered, 3);
     assert!(head_operators(&routed).contains(&"RangeConcatExec".into()));
 }
 
@@ -291,7 +304,7 @@ async fn windows_above_a_routed_window_stay_in_the_head() {
         2,
     )
     .await;
-    let routed = route_windows(&head, 4, BATCH_ROWS).unwrap();
+    let routed = over_ranges(&head, 4);
     let operators = head_operators(&routed);
     let window = operators
         .iter()
@@ -306,6 +319,114 @@ async fn windows_above_a_routed_window_stay_in_the_head() {
         .input()
         .downcast_ref::<BoundedWindowAggExec>()
         .is_some());
+}
+
+/// A window over the merged outputs of a stage of two tasks, as [`staged`]
+/// plans it: its window stage's rows are `k`, `v` and two window columns,
+/// each eight bytes wide.
+const KEPT_SQL: &str =
+    "SELECT v, row_number() OVER (ORDER BY k, v), count(*) OVER (ORDER BY k, v) FROM t";
+
+/// What the head holds to start one range of `head`'s window over `ranges`
+/// ranges, whose first batch is full, with every column as wide as its
+/// type alone, as planning estimates it.
+fn one_range_bytes(
+    head: &Arc<dyn ExecutionPlan>,
+    ranges: usize,
+    compression: ObjectCompression,
+) -> usize {
+    let schema = merged_window(head).schema();
+    let first = FirstBatches::new(Arc::clone(&schema), 0, 0, &[], BATCH_ROWS, compression);
+    // Four columns of a value and a validity byte.
+    assert_eq!(
+        first.decoded(BATCH_ROWS, 1),
+        BATCH_ROWS * 4 * 9 + frame_bytes(&schema)
+    );
+    first.charge(ranges, 1, BATCH_ROWS)
+}
+
+/// A window stays as planned when half the query's memory limit cannot hold
+/// what the head would to start one range whose first batch is full, every
+/// column as wide as its type; it runs over ranges when half the limit
+/// can, or with no limit.
+#[tokio::test]
+async fn windows_the_head_cannot_start_one_range_of_stay_planned() {
+    let head = staged(KEPT_SQL, 2).await;
+    let one_range = one_range_bytes(&head, 3, ObjectCompression::Lz4);
+    let route = |limit: MemoryLimit| {
+        route_windows(&head, 3, BATCH_ROWS, ObjectCompression::Lz4, &limit).unwrap()
+    };
+    for limit in [
+        MemoryLimit::Infinite,
+        MemoryLimit::Unknown,
+        MemoryLimit::Finite(2 * one_range),
+    ] {
+        let (routed, kept) = route(limit);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert!(head_operators(&routed).contains(&"RangeConcatExec".into()));
+    }
+    let (planned, kept) = route(MemoryLimit::Finite(2 * one_range - 1));
+    assert_eq!(shown(&planned), shown(&head));
+    assert_eq!(
+        kept,
+        [KeptWindow {
+            stage: 1,
+            ranges: 3,
+            one_range_bytes: one_range,
+            share_bytes: one_range - 1,
+        }]
+    );
+    // Reading a frame written with zstd reserves its workspace too.
+    assert!(one_range_bytes(&head, 3, ObjectCompression::Zstd) > one_range + (15 << 20));
+}
+
+/// The `ScalesExec` line of EXPLAIN says why a window that could run over
+/// ranges runs as planned.
+#[tokio::test]
+async fn explain_says_why_a_window_runs_as_planned() {
+    #[derive(Debug)]
+    struct Local(Url);
+
+    impl TaskPlacement for Local {
+        fn owner(&self) -> &Url {
+            &self.0
+        }
+
+        fn ready_workers(&self) -> Vec<Url> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let head = staged(KEPT_SQL, 2).await;
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(Arc::clone(&head)));
+    let mut config = ScalesConfig::new("memory:///ranges");
+    config.range_window_tasks = 3;
+    let one_range = one_range_bytes(&head, 3, config.compression);
+    let under = |limit: usize| {
+        ScalesExec::try_new(
+            &plan,
+            "q",
+            config.clone(),
+            runtime(),
+            Arc::new(Local(Url::parse("http://127.0.0.1:1234").unwrap())),
+        )
+        .unwrap()
+        .with_range_windows(BATCH_ROWS, MemoryLimit::Finite(limit))
+        .unwrap()
+    };
+    let kept = under(2 * one_range - 1);
+    let line = displayable(&kept).one_line().to_string();
+    assert!(
+        line.contains(&format!(
+            ", kept window over stage 1=[one_range_exceeds_memory, ranges=3, \
+             one_range_bytes={one_range}, memory_share_bytes={}]",
+            one_range - 1
+        )),
+        "{line}"
+    );
+    let routed = under(2 * one_range);
+    let line = displayable(&routed).one_line().to_string();
+    assert!(!line.contains("kept window"), "{line}");
 }
 
 /// A window stage of `id` and `s`, routed, and `rn`, `c`, `d` and `m`,
@@ -559,7 +680,7 @@ async fn routed_stages_keep_their_plans_once_encoded() {
         2,
     )
     .await;
-    let routed = route_windows(&head, 3, BATCH_ROWS).unwrap();
+    let routed = over_ranges(&head, 3);
     let runtime = runtime();
     let opener = Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default()));
     let config = SessionConfig::new().with_distributed_user_codec(

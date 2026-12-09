@@ -45,6 +45,21 @@
 //! frame reserves up to about eleven times its size, plus the codec's
 //! workspace.
 //!
+//! Even one range can be too much: the head reads W's frames, which carry
+//! the window's columns, where the planned window reads S's narrower ones.
+//! So, before any row is known, [`route_windows`] keeps a window as planned
+//! when the head could not start one range whose first batch is full in
+//! half the query's memory limit, estimated with every column of W as wide
+//! as its type alone (strings and bytes as wide as their offsets); the
+//! `ScalesExec` line of EXPLAIN reports it ([`KeptWindow`]). Widths that
+//! only the rows show escape that check: when wide strings or bytes make
+//! even one range too much, the decision still gives one range every row.
+//! The decision's estimate has its limits too: routed strings and bytes
+//! count at their average width sampled, so a range of rows wider than the
+//! average holds more than it is charged (the other half of the limit
+//! absorbs some of it), and dictionaries, which W's batches can carry
+//! larger than S's frames, are not counted.
+//!
 //! A window stays in the head, as planned, unless the result stays exact
 //! and the plan reads no more than it must: no LIMIT or other fetch above
 //! it (those stop reading early, while every range would run to its end),
@@ -130,32 +145,90 @@ pub struct RangeDecision {
     pub failed: bool,
 }
 
+/// A window that ranges of its sort key could compute, kept in the head as
+/// planned because the head could not start even one range in its share
+/// of the query's memory limit ([`FIRST_BATCHES_SHARE`]), by what it would
+/// hold for one range of full batches of the window stage with every
+/// column as wide as its type alone (see the module documentation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct KeptWindow {
+    /// The sorted stage whose merged outputs the window reads.
+    pub(super) stage: usize,
+    /// The ranges it would have run over.
+    pub(super) ranges: usize,
+    /// What the head would hold to start one range, so estimated.
+    pub(super) one_range_bytes: usize,
+    /// The head's share of the query's memory limit.
+    pub(super) share_bytes: usize,
+}
+
 /// `head`, a staged plan's head stage, with every window it can compute
 /// over ranges of its sort key planned as stages that do (see the module
 /// documentation), over `ranges` ranges, each returning batches of
-/// `batch_rows` rows; new stages are numbered after the plan's.
+/// `batch_rows` rows, which it writes with `compression`; new stages are
+/// numbered after the plan's. Under a finite memory `limit`, the query's,
+/// a window the head could not start one range of stays as planned, and
+/// is returned with the plan ([`KeptWindow`]).
 pub(super) fn route_windows(
     head: &Arc<dyn ExecutionPlan>,
     ranges: usize,
     batch_rows: usize,
-) -> Result<Arc<dyn ExecutionPlan>> {
+    compression: ObjectCompression,
+    limit: &MemoryLimit,
+) -> Result<(Arc<dyn ExecutionPlan>, Vec<KeptWindow>)> {
+    let planning = Planning {
+        ranges,
+        batch_rows,
+        compression,
+        share: match limit {
+            MemoryLimit::Finite(limit) => Some(limit / FIRST_BATCHES_SHARE),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+        },
+    };
     let mut next = last_stage(head) + 1;
-    Arc::clone(head)
+    let mut kept = Vec::new();
+    let head = Arc::clone(head)
         .transform_down(|node| {
             // The stages below are not the head's; a fetch stops reading its
             // input early, which no range would.
             if node.fetch().is_some() || node.is_network_boundary() {
                 return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
             }
-            match routed(&node, ranges, batch_rows, next)? {
-                Some(plan) => {
+            match routed(&node, &planning, next)? {
+                Routing::Routed(plan) => {
                     next += 2;
                     Ok(Transformed::new(plan, true, TreeNodeRecursion::Jump))
                 }
-                None => Ok(Transformed::no(node)),
+                Routing::Kept(window) => {
+                    kept.push(window);
+                    Ok(Transformed::no(node))
+                }
+                Routing::Planned => Ok(Transformed::no(node)),
             }
-        })
-        .map(|transformed| transformed.data)
+        })?
+        .data;
+    Ok((head, kept))
+}
+
+/// How [`route_windows`] plans windows over ranges.
+struct Planning {
+    ranges: usize,
+    /// Rows of a batch of a window stage.
+    batch_rows: usize,
+    /// Of the window stage's outputs.
+    compression: ObjectCompression,
+    /// The head's share of the query's memory limit, if finite.
+    share: Option<usize>,
+}
+
+/// What planning a node as a window over ranges made of it.
+enum Routing {
+    /// The window, computed over ranges.
+    Routed(Arc<dyn ExecutionPlan>),
+    /// A window that ranges could compute, kept as planned.
+    Kept(KeptWindow),
+    /// Not a window that ranges compute: as planned.
+    Planned,
 }
 
 /// The highest stage number in `plan`.
@@ -170,29 +243,30 @@ fn last_stage(plan: &Arc<dyn ExecutionPlan>) -> usize {
     last
 }
 
-/// `node` computed over `ranges` ranges by stages `num` (R) and `num + 1`
-/// (W), which returns batches of `batch_rows` rows, when it is a window
-/// that can be.
-fn routed(
-    node: &Arc<dyn ExecutionPlan>,
-    ranges: usize,
-    batch_rows: usize,
-    num: usize,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+/// `node` computed over `planning.ranges` ranges by stages `num` (R) and
+/// `num + 1` (W), when it is a window that can be and the head can start
+/// one range.
+fn routed(node: &Arc<dyn ExecutionPlan>, planning: &Planning, num: usize) -> Result<Routing> {
+    let &Planning {
+        ranges,
+        batch_rows,
+        compression,
+        share,
+    } = planning;
     let Some(RangeWindow { keys, fixups }) = range_window(node.as_ref()) else {
-        return Ok(None);
+        return Ok(Routing::Planned);
     };
     let Some(window) = node.downcast_ref::<BoundedWindowAggExec>() else {
-        return Ok(None);
+        return Ok(Routing::Planned);
     };
     let Some(merge) = window.input().downcast_ref::<SortPreservingMergeExec>() else {
-        return Ok(None);
+        return Ok(Routing::Planned);
     };
     let Some(boundary) = merge.input().downcast_ref::<NetworkCoalesceExec>() else {
-        return Ok(None);
+        return Ok(Routing::Planned);
     };
     let Stage::Local(sorted) = boundary.input_stage() else {
-        return Ok(None);
+        return Ok(Routing::Planned);
     };
     let ordering = merge.expr();
     // Ranges in order are sorted only by a prefix of the merge's order.
@@ -202,7 +276,25 @@ fn routed(
             .zip(ordering.iter())
             .all(|(key, sort)| key == sort);
     if merge.fetch().is_some() || sorted.tasks < 2 || !prefix || filters_rows(window) {
-        return Ok(None);
+        return Ok(Routing::Planned);
+    }
+    // Before any row is known, the head must be able to start one range
+    // whose first batch is full, every column of W as wide as its type
+    // alone (strings and bytes as their offsets). When even that does not
+    // fit in its share of the memory limit, the decision could give every
+    // row to one range, whose frames the head reads wider than the S frames
+    // the planned window reads: the window stays as planned.
+    if let Some(share) = share {
+        let first = FirstBatches::new(node.schema(), 0, 0, &[], batch_rows, compression);
+        let one_range_bytes = first.charge(ranges, 1, batch_rows);
+        if one_range_bytes > share {
+            return Ok(Routing::Kept(KeptWindow {
+                stage: sorted.num,
+                ranges,
+                one_range_bytes,
+                share_bytes: share,
+            }));
+        }
     }
     // W sorts each range, so S's tasks need not.
     let unsorted = match sorted.plan.downcast_ref::<SortExec>() {
@@ -243,7 +335,7 @@ fn routed(
     let windows = numbered(&windows, query, num + 1, None)?;
     // W's committed outputs need not be read together.
     let concat = RangeConcatExec::try_new(windows, fixups)?.with_ranges_at_once(FIRST_READS);
-    Ok(Some(Arc::new(concat)))
+    Ok(Routing::Routed(Arc::new(concat)))
 }
 
 /// `boundary` reading stage `num` of query `query`, which runs `plan`
