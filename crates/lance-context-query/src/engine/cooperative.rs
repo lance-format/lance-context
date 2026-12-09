@@ -129,6 +129,7 @@ fn cooperative(node: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use arrow_array::{Int64Array, RecordBatch};
@@ -137,32 +138,96 @@ mod tests {
     use datafusion::execution::TaskContext;
     use datafusion::logical_expr::{JoinType, Operator};
     use datafusion::physical_expr::expressions::{lit, BinaryExpr, Column};
-    use datafusion::physical_expr::{Partitioning, PhysicalExpr};
-    use datafusion::physical_plan::displayable;
+    use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+    use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
     use datafusion::physical_plan::joins::utils::JoinFilter;
     use datafusion::physical_plan::limit::GlobalLimitExec;
-    use datafusion::physical_plan::repartition::RepartitionExec;
-    use datafusion::prelude::SessionConfig;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::{
+        displayable, DisplayAs, DisplayFormatType, PlanProperties, SendableRecordBatchStream,
+    };
     use futures::StreamExt;
 
     use super::*;
 
-    /// `count` batches of `size` rows, numbered from 0 in a column named
-    /// `name`, in one partition.
-    fn batches(name: &str, count: i64, size: i64) -> Arc<dyn ExecutionPlan> {
-        let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
-        let batches: Vec<RecordBatch> = (0..count)
-            .map(|batch| {
-                let values = Int64Array::from_iter_values(batch * size..(batch + 1) * size);
-                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)]).unwrap()
-            })
-            .collect();
-        MemorySourceConfig::try_new_exec(&[batches], schema, None).unwrap()
-    }
-
     /// One batch of `rows` rows in a column named `name`.
     fn rows(name: &str, rows: i64) -> Arc<dyn ExecutionPlan> {
-        batches(name, 1, rows)
+        let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..rows))],
+        )
+        .unwrap();
+        MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    }
+
+    /// Returns its batches, in one partition, without ever being pending and
+    /// without spending its task's Tokio budget, as the output of an
+    /// aggregation or a sort does, or that of a repartition whose channel
+    /// another thread keeps full.
+    #[derive(Debug)]
+    struct BudgetFreeExec {
+        batches: Vec<RecordBatch>,
+        properties: Arc<PlanProperties>,
+    }
+
+    impl BudgetFreeExec {
+        /// `count` batches of one row each, numbered from 0 in a column named
+        /// `name`.
+        fn rows(name: &str, count: i64) -> Arc<dyn ExecutionPlan> {
+            let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
+            let batches = (0..count)
+                .map(|row| {
+                    let values = Int64Array::from_iter_values(row..row + 1);
+                    RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)]).unwrap()
+                })
+                .collect();
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            ));
+            Arc::new(Self {
+                batches,
+                properties,
+            })
+        }
+    }
+
+    impl DisplayAs for BudgetFreeExec {
+        fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "BudgetFreeExec: batches={}", self.batches.len())
+        }
+    }
+
+    impl ExecutionPlan for BudgetFreeExec {
+        fn name(&self) -> &str {
+            "BudgetFreeExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(&self, _: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+            let batches = futures::stream::iter(self.batches.clone().into_iter().map(Ok));
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema(),
+                batches,
+            )))
+        }
     }
 
     /// An inner nested-loop join of `left`'s column `a` and `right`'s column
@@ -284,15 +349,12 @@ mod tests {
     /// Reads `plan` in a task of a one-thread runtime while a second task
     /// waits to run. Returns the batches read and whether the second task ran
     /// before the reader finished.
-    async fn read_beside_another_task(
-        plan: Arc<dyn ExecutionPlan>,
-        context: Arc<TaskContext>,
-    ) -> (usize, bool) {
+    async fn read_beside_another_task(plan: Arc<dyn ExecutionPlan>) -> (usize, bool) {
         let ran = Arc::new(AtomicBool::new(false));
         let reader = {
             let ran = Arc::clone(&ran);
             tokio::spawn(async move {
-                let mut stream = plan.execute(0, context).unwrap();
+                let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
                 let mut batches = 0;
                 while let Some(batch) = stream.next().await {
                     batch.unwrap();
@@ -315,72 +377,26 @@ mod tests {
         // One batch for each of the 300 left rows: more than Tokio's budget of
         // 128, from two batches of input.
         let join = || Arc::new(CrossJoinExec::new(rows("a", 300), rows("b", 10)));
-        let context = || Arc::new(TaskContext::default());
         // Without a yield point, the reader keeps the thread to the end. (If
         // DataFusion's joins start to spend the budget themselves, this rule
         // can go.)
+        assert_eq!(read_beside_another_task(join()).await, (300, false));
         assert_eq!(
-            read_beside_another_task(join(), context()).await,
-            (300, false)
-        );
-        assert_eq!(
-            read_beside_another_task(optimize(join()), context()).await,
+            read_beside_another_task(optimize(join())).await,
             (300, true)
         );
     }
 
-    /// Reads partition 1 of `repartition`, a repartition into two partitions,
-    /// to its end. The repartition has then read its whole input, and the
-    /// batches of partition 0 wait in that partition's channel, as they can
-    /// on a multi-thread runtime, where the repartition's input task, on
-    /// another thread, fills the channel faster than a slow join reads it.
-    async fn read_other_partition(
-        repartition: &Arc<dyn ExecutionPlan>,
-        context: &Arc<TaskContext>,
-    ) {
-        let mut other = repartition.execute(1, Arc::clone(context)).unwrap();
-        while let Some(batch) = other.next().await {
-            batch.unwrap();
-        }
-        // Let the repartition's tasks close partition 0's channel too.
-        tokio::task::yield_now().await;
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn a_task_reading_a_nested_loop_join_that_matches_nothing_lets_other_tasks_run() {
-        // Batches of 4 rows, which the repartition passes on as they are.
-        let context = Arc::new(
-            TaskContext::default().with_session_config(SessionConfig::new().with_batch_size(4)),
-        );
-        // One row joined with 300 batches, split round robin between two
-        // partitions: 150 batches for the join's partition 0, more than
-        // Tokio's budget of 128. The join matches no pair, so it returns only
+        // One row joined with 300 batches, more than Tokio's budget of 128,
+        // that spend no budget. The join matches no pair, so it returns only
         // an empty batch, at the end.
-        let join = || {
-            let repartition: Arc<dyn ExecutionPlan> = Arc::new(
-                RepartitionExec::try_new(batches("b", 300, 4), Partitioning::RoundRobinBatch(2))
-                    .unwrap(),
-            );
-            let join = matching_nothing(rows("a", 1), Arc::clone(&repartition));
-            (join, repartition)
-        };
-        // With a yield point above it only, the join probes every batch in
-        // its channel within one poll, as the repartition spends no budget
-        // for the batches it returns, and the reader keeps the thread to the
-        // end.
-        let (nested, repartition) = join();
-        let above: Arc<dyn ExecutionPlan> = Arc::new(CooperativeExec::new(nested));
-        read_other_partition(&repartition, &context).await;
-        assert_eq!(
-            read_beside_another_task(above, Arc::clone(&context)).await,
-            (1, false)
-        );
-        let (nested, repartition) = join();
-        let plan = optimize(nested);
-        read_other_partition(&repartition, &context).await;
-        assert_eq!(
-            read_beside_another_task(plan, Arc::clone(&context)).await,
-            (1, true)
-        );
+        let join = || matching_nothing(rows("a", 1), BudgetFreeExec::rows("b", 300));
+        // With a yield point above it only, the join probes every batch
+        // within one poll, and the reader keeps the thread to the end.
+        let above: Arc<dyn ExecutionPlan> = Arc::new(CooperativeExec::new(join()));
+        assert_eq!(read_beside_another_task(above).await, (1, false));
+        assert_eq!(read_beside_another_task(optimize(join())).await, (1, true));
     }
 }
