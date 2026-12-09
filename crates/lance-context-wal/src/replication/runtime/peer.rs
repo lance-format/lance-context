@@ -25,7 +25,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -138,6 +138,7 @@ pub struct Statistics {
 
 #[derive(Default)]
 struct DestinationStatistics {
+    enqueue_rejections: Mutex<super::PeerSendRejections>,
     queue_wait: timing::Counter,
     send: timing::Counter,
     sent_frames: AtomicU64,
@@ -148,6 +149,9 @@ struct DestinationStatistics {
 /// Local transport intervals, not remote receive or durable commit latency.
 #[derive(serde::Serialize)]
 pub struct DestinationObservation {
+    /// Refused destination enqueues by message kind and stage. These packets
+    /// never enter queue_wait/send; network failures retain separate counters.
+    pub enqueue_rejections: super::PeerSendRejections,
     pub queue_wait: timing::Observation,
     /// One interval per send batch; a batch contains one or more peer frames.
     pub send: timing::Observation,
@@ -165,6 +169,7 @@ impl Statistics {
                 (
                     id,
                     DestinationObservation {
+                        enqueue_rejections: s.enqueue_rejections.lock().unwrap().clone(),
                         queue_wait: s.queue_wait.snapshot(),
                         send: s.send.snapshot(),
                         sent_frames: s.sent_frames.load(Ordering::Relaxed),
@@ -344,8 +349,20 @@ struct Route {
 }
 impl Route {
     fn enqueue(&self, packet: Outbound, statistics: &Statistics) -> bool {
+        let destination = packet.packet().message.to;
+        let kind = packet.packet().message.get_msg_type();
+        let refused = |stage| {
+            if let Some(destination) = statistics.destinations.get(&destination) {
+                super::peer_observation::record_send_rejection(
+                    &mut destination.enqueue_rejections.lock().unwrap(),
+                    kind,
+                    stage,
+                );
+            }
+        };
         if !self.ready.load(Ordering::Acquire) {
             statistics.enqueue_not_ready.fetch_add(1, Ordering::Relaxed);
+            refused("not_ready");
             return false;
         }
         let size = packet.packet().message.compute_size().saturating_add(256);
@@ -353,6 +370,7 @@ impl Route {
             statistics
                 .enqueue_byte_capacity
                 .fetch_add(1, Ordering::Relaxed);
+            refused("byte_capacity");
             return false;
         };
         match self.send.try_send(Queued {
@@ -365,12 +383,14 @@ impl Route {
                 statistics
                     .enqueue_queue_full
                     .fetch_add(1, Ordering::Relaxed);
+                refused("queue_full");
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 statistics
                     .enqueue_queue_closed
                     .fetch_add(1, Ordering::Relaxed);
+                refused("queue_closed");
                 false
             }
         }

@@ -41,7 +41,7 @@ use tokio::sync::{mpsc as async_mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 pub mod client;
 mod images;
 mod peer_observation;
-pub use peer_observation::{PeerDiskRefusal, PeerRejections};
+pub use peer_observation::{PeerDiskRefusal, PeerRejections, PeerSendRejections, PeerStepObservation};
 mod poll_observation;
 pub use poll_observation::{EngineWriteObservation, PollObservation};
 mod append_observation;
@@ -343,6 +343,7 @@ type LocalWork = Box<dyn FnOnce(&mut Node) -> AfterPoll + Send>;
 struct PeerWork {
     packet: Packet,
     credit: Credit,
+    queued_at: Instant,
 }
 struct Route {
     data: mpsc::SyncSender<Work>,
@@ -364,6 +365,25 @@ struct Shared {
     rejected_incoming: AtomicU64,
     peer_rejections: Mutex<PeerRejections>,
 }
+impl Shared {
+    fn record_outbound_refusal(
+        &self,
+        to: u64,
+        kind: raft_proto::eraftpb::MessageType,
+        stage: &'static str,
+    ) {
+        peer_observation::record_send_rejection(
+            self.peer_rejections
+                .lock()
+                .unwrap()
+                .outbound
+                .entry(to)
+                .or_default(),
+            kind,
+            stage,
+        );
+    }
+}
 
 /// A stale, local observation. Its timestamp does not establish quorum freshness.
 #[derive(Clone, Debug)]
@@ -384,6 +404,9 @@ pub struct Observation {
     pub failure: Option<String>,
     /// Completed local fetch work. Excludes RPC admission and reply transport.
     pub fetch: FetchObservation,
+    /// Completed peer FIFO residence and Node::step service, by validated
+    /// voting member and message kind. Excludes receive, poll and reply delivery.
+    pub peer_step: BTreeMap<u64, BTreeMap<&'static str, PeerStepObservation>>,
     /// Completed durable polls and native write timings on this worker thread.
     pub durable_poll: PollObservation,
     /// Separate native-worker timing and pending ownership when asynchronous
@@ -664,7 +687,11 @@ impl Handle {
         let credit = self.shared.incoming.reserve(bytes)?;
         route
             .peers
-            .try_send(PeerWork { packet, credit })
+            .try_send(PeerWork {
+                packet,
+                credit,
+                queued_at: Instant::now(),
+            })
             .map_err(|_| anyhow::anyhow!("runtime peer queue unavailable"))?;
         route.wake.unpark();
         Ok(())
@@ -683,8 +710,8 @@ impl Handle {
             self.shared.rejected_incoming.load(Ordering::Relaxed),
         )
     }
-    /// Node-wide causes of packets rejected by the durable workers after queue
-    /// admission. Queue and transport refusals have their own counters.
+    /// Node-wide durable-worker rejections and runtime outbound refusals.
+    /// Incoming admission and destination transport have separate counters.
     pub fn peer_rejections(&self) -> PeerRejections {
         self.shared.peer_rejections.lock().unwrap().clone()
     }
@@ -797,6 +824,7 @@ impl Runtime {
         for (node, group, status, checkpoint_index, first_retained_index, retention) in nodes {
             let observation = Arc::new(Mutex::new(Observation {
                 fetch: FetchObservation::default(),
+                peer_step: BTreeMap::new(),
                 durable_poll: PollObservation::default(),
                 persistence: None,
                 append: AppendObservation::default(),
@@ -1174,9 +1202,26 @@ impl Worker {
                     }
                 }
                 if let Ok(peer) = self.peers.try_recv() {
+                    let dequeued = Instant::now();
                     let from = peer.packet.message.from;
                     let kind = peer.packet.message.get_msg_type();
-                    if let Err(error) = self.node.step(peer.packet) {
+                    let started = Instant::now();
+                    let result = self.node.step(peer.packet);
+                    let service = started.elapsed();
+                    self.observation
+                        .lock()
+                        .unwrap()
+                        .peer_step
+                        .entry(from)
+                        .or_default()
+                        .entry(peer_observation::message_kind(kind))
+                        .or_default()
+                        .record(
+                            dequeued.duration_since(peer.queued_at),
+                            service,
+                            result.is_ok(),
+                        );
+                    if let Err(error) = result {
                         self.shared
                             .peer_rejections
                             .lock()
@@ -1229,6 +1274,7 @@ impl Worker {
                         // through the same node-wide outbound credits. A full
                         // transport never blocks the durable owner thread.
                         let destination = packet.message.to;
+                        let kind = packet.message.get_msg_type();
                         let bytes = packet.message.compute_size() as usize;
                         if let Ok(credit) = shared.outgoing.reserve(bytes) {
                             let send_feedback = Some(images::SendFeedback::new(
@@ -1249,6 +1295,9 @@ impl Worker {
                             {
                                 return;
                             }
+                            shared.record_outbound_refusal(destination, kind, "outbox");
+                        } else {
+                            shared.record_outbound_refusal(destination, kind, "capacity");
                         }
                         shared.dropped_outgoing.fetch_add(1, Ordering::Relaxed);
                         early_unreachable.push(destination);
@@ -1284,6 +1333,7 @@ impl Worker {
                 }
                 for packet in events.messages {
                     let destination = packet.message.to;
+                    let kind = packet.message.get_msg_type();
                     let snapshot = packet.message.snapshot.is_some();
                     let image = if snapshot {
                         match self
@@ -1304,6 +1354,8 @@ impl Worker {
                     let credit = match self.shared.outgoing.reserve(bytes) {
                         Ok(credit) => credit,
                         Err(_) => {
+                            self.shared
+                                .record_outbound_refusal(destination, kind, "capacity");
                             if snapshot {
                                 self.node.report_snapshot(self.group, destination, false)?;
                             } else {
@@ -1339,6 +1391,7 @@ impl Worker {
                         })
                         .is_err()
                     {
+                        self.shared.record_outbound_refusal(destination, kind, "outbox");
                         if !snapshot {
                             self.report_unreachable(destination);
                         }
