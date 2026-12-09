@@ -530,6 +530,8 @@ pub struct OwnerBatchObservation {
     pub lookups_per_minute: u64,
     /// Lookups that used at least one scalar index on a key column.
     pub indexed_lookups: u64,
+    /// Optional index base reads that deferred maintenance, preserving its job.
+    pub index_base_read_failures: u64,
     /// Fragments written by owner batch publication and their rows.
     pub fragments: u64,
     pub fragment_rows: u64,
