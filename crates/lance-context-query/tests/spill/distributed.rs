@@ -5,7 +5,7 @@ use super::*;
 use lance_context_query::history::HistoryConfig;
 use lance_context_query::pool::{MemberState, NodePool, PoolConfig, PoolMember, PROTOCOL_VERSION};
 use lance_context_query::scales::{ScalesConfig, LATE_WRITE_GRACE};
-use lance_context_query::service::{Backend, PoolSetup, QueryInfo, StreamingConfig};
+use lance_context_query::service::{Backend, ErrorInfo, PoolSetup, QueryInfo, StreamingConfig};
 use lance_context_query::worker::WorkerConfig;
 
 const POOL_GROUPS: usize = GROUPS * 4;
@@ -167,7 +167,9 @@ impl SpillPool {
         let expected = match mode {
             ExecutionMode::Streaming => Backend::Streaming,
             ExecutionMode::Scales => Backend::Scales,
-            _ => panic!("this fixture requires an explicit distributed mode"),
+            // Callers check the mode auto selects.
+            ExecutionMode::Auto => return info,
+            _ => panic!("this fixture requires a distributed mode or auto"),
         };
         assert_eq!(info.execution.mode, expected);
         info
@@ -177,6 +179,27 @@ impl SpillPool {
         self.owner()
             .collect(&info.query_id, POOL_ROWS, 64 * MIB)
             .await
+    }
+
+    /// Collect `info`'s rows, and the most spill space a member used
+    /// meanwhile; no member's operators hold more than its memory.
+    async fn collect_watching_spill(
+        &self,
+        info: &QueryInfo,
+    ) -> (Result<(QueryInfo, Vec<RecordBatch>), QueryError>, u64) {
+        let mut collect = std::pin::pin!(self.collect(info));
+        let mut spilled = 0;
+        loop {
+            for node in &self.nodes {
+                let runtime = node.service.engine().runtime();
+                assert!(runtime.memory_pool.reserved() <= NODE_MEMORY);
+                spilled = spilled.max(runtime.disk_manager.used_disk_space());
+            }
+            tokio::select! {
+                outcome = &mut collect => return (outcome, spilled),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
     }
 
     async fn idle(&self) {
@@ -222,6 +245,29 @@ impl SpillPool {
     }
 }
 
+/// Assert that `batches` are the rows of `sql`, [`SORT`] or [`AGGREGATE`],
+/// over the pool's table.
+fn assert_external_rows(sql: &str, batches: &[RecordBatch], context: &str) {
+    if sql == SORT {
+        assert_eq!(column(batches, 0), sorted_ids(), "{context}");
+    } else {
+        assert_eq!(sql, AGGREGATE, "{context}");
+        assert_eq!(
+            column(batches, 0),
+            (0..POOL_GROUPS as i64).collect::<Vec<_>>(),
+            "{context}"
+        );
+        assert_eq!(
+            column(batches, 1),
+            (0..POOL_GROUPS)
+                .map(|id| ((id % 17) + ((id + POOL_GROUPS) % 17)) as i64)
+                .collect::<Vec<_>>(),
+            "{context}"
+        );
+        assert_eq!(column(batches, 2), vec![2; POOL_GROUPS], "{context}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_operators_preserve_distributed_rows_and_release_spill() {
     // Two disjoint fragments and wide distinct keys exceed each worker's
@@ -246,21 +292,7 @@ async fn external_operators_preserve_distributed_rows_and_release_spill() {
             assert_eq!(done.execution, info.execution);
             assert!(done.stats.remote_execution_tasks > 0);
             assert!(done.stats.peak_memory_bytes <= QUERY_MEMORY as u64);
-            if sql == SORT {
-                assert_eq!(column(&batches, 0), sorted_ids());
-            } else {
-                assert_eq!(
-                    column(&batches, 0),
-                    (0..POOL_GROUPS as i64).collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    column(&batches, 1),
-                    (0..POOL_GROUPS)
-                        .map(|id| ((id % 17) + ((id + POOL_GROUPS) % 17)) as i64)
-                        .collect::<Vec<_>>()
-                );
-                assert_eq!(column(&batches, 2), vec![2; POOL_GROUPS]);
-            }
+            assert_external_rows(sql, &batches, &format!("{mode:?}, {sql}"));
             let history = pool.owner().query_history(&done.query_id).await.unwrap();
             assert!(!history.truncated);
             eprintln!("{mode:?}, {sql}: rows={}, remote_tasks={}, owner_peak_bytes={}, task_spill_bytes={:?}", done.stats.rows, done.stats.remote_execution_tasks, done.stats.peak_memory_bytes, history.tasks.iter().map(|task| task.spill_bytes).collect::<Vec<_>>());
@@ -448,5 +480,91 @@ async fn cancellation_reclaims_live_distributed_spill() {
         );
         pool.idle().await;
         pool.healthy_control(mode).await;
+    }
+}
+
+/// Auto under memory and spill limits keeps the contract of the mode it
+/// selects, whichever that is, for queries a member cannot run within the
+/// memory it gives a query: while spilling is allowed, the external sort
+/// and aggregate return every row, spilling within the quota and holding
+/// no more memory than the query's limit; with spilling disabled or its
+/// space exhausted, the sort fails explicitly (resources exhausted, naming
+/// the refusal) instead of returning rows; and either way no member is left
+/// holding tasks, memory, spill files or staged outputs. (Explicit
+/// distributed modes: the tests above; single execution in the engine: the
+/// tests of `spill.rs`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_keeps_the_selected_modes_contract_under_spill_limits() {
+    let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 4)).await;
+    let cases: [(u64, &[&str], Option<&str>); 3] = [
+        (SPILL_QUOTA, &[SORT, AGGREGATE], None),
+        (0, &[DISK_REFUSAL_SORT], Some("DiskManager is disabled")),
+        (1, &[DISK_REFUSAL_SORT], Some("max_temp_directory_size")),
+    ];
+    for (quota, queries, refusal) in cases {
+        let pool = SpillPool::start(&fixture, quota).await;
+        for sql in queries {
+            let context = format!("quota {quota}, {sql}");
+            let info = pool.submit(sql, ExecutionMode::Auto).await;
+            let execution = &info.execution;
+            assert_eq!(execution.requested, ExecutionMode::Auto, "{context}");
+            assert!(
+                execution.reason.starts_with("auto: "),
+                "{context}: {execution:?}"
+            );
+            eprintln!(
+                "{context}: auto selected {}: {}; warnings {:?}",
+                execution.mode, execution.reason, execution.warnings
+            );
+            let (outcome, spilled) = pool.collect_watching_spill(&info).await;
+            let done = pool.owner().status(&info.query_id).unwrap();
+            assert_eq!(done.execution, info.execution, "{context}");
+            assert!(
+                done.stats.peak_memory_bytes <= QUERY_MEMORY as u64,
+                "{context}: {:?}",
+                done.stats
+            );
+            match (refusal, outcome) {
+                (None, Ok((_, batches))) => {
+                    assert_eq!(done.state, QueryState::Succeeded, "{context}");
+                    assert!(
+                        spilled > 0 && spilled <= quota,
+                        "{context}: spilled {spilled} bytes"
+                    );
+                    assert_external_rows(sql, &batches, &context);
+                }
+                (Some(refusal), Err(error)) => {
+                    assert_eq!(
+                        error.code,
+                        ErrorCode::ResourcesExhausted,
+                        "{context}: {error}"
+                    );
+                    assert!(error.message.contains(refusal), "{context}: {error}");
+                    assert_eq!(done.state, QueryState::Failed, "{context}");
+                    assert_eq!(done.error, Some(ErrorInfo::from(&error)), "{context}");
+                    // A disabled disk manager writes nothing. (A refused write
+                    // stays charged until its file is dropped, so an exhausted
+                    // quota can be exceeded by that write: `accounting`.)
+                    if quota == 0 {
+                        assert_eq!(spilled, 0, "{context}");
+                    }
+                }
+                (_, outcome) => panic!(
+                    "{context}: {:?}",
+                    outcome.map(|(done, batches)| (
+                        done.state,
+                        batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+                    ))
+                ),
+            }
+            // The selected mode ran as that mode runs.
+            if execution.mode == Backend::Single {
+                assert_eq!(done.stats.remote_execution_tasks, 0, "{context}");
+            } else {
+                assert!(done.stats.remote_execution_tasks > 0, "{context}");
+            }
+            pool.idle().await;
+        }
+        pool.healthy_control(ExecutionMode::Auto).await;
     }
 }
