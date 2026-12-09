@@ -292,21 +292,23 @@ impl Credits {
             .try_acquire_owned()
             .inspect_err(|_| increment_rejection(&self.rejected_slots))
             .map_err(|_| SubmissionFailure::RequestCredits)?;
-        let bytes = u32::try_from(
+        let bytes = self.reserve_bytes(
             bytes
                 .checked_add(256)
                 .context("runtime frame size overflow")?,
         )?;
-        let bytes = self
-            .bytes
-            .clone()
-            .try_acquire_many_owned(bytes)
-            .inspect_err(|_| increment_rejection(&self.rejected_bytes))
-            .map_err(|_| SubmissionFailure::ByteCredits)?;
         Ok(Credit {
             _slot: slot,
             _bytes: bytes,
         })
+    }
+    fn reserve_bytes(&self, bytes: usize) -> Result<OwnedSemaphorePermit> {
+        Ok(self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes)?)
+            .inspect_err(|_| increment_rejection(&self.rejected_bytes))
+            .map_err(|_| SubmissionFailure::ByteCredits)?)
     }
 }
 struct Completion<T> {
@@ -1151,13 +1153,19 @@ impl Worker {
                 index,
                 queued_at,
                 require_applied,
-                reply,
+                mut reply,
             } => {
                 // Only previously durable applied state is readable here. The
                 // owned, validated payload needs no subsequent poll; this does
                 // not release commits, quorum reads, or image mutations early.
                 let started = Instant::now();
-                let result = self.node.read_accepted(self.group, index);
+                let result = self.node.read_accepted_admitted(self.group, index, |bytes| {
+                    // Reserve the actual body before reading it, without waiting
+                    // on this owner or acquiring another request slot.
+                    let credit = self.shared.data.reserve_bytes(bytes)?;
+                    reply._credit._bytes.merge(credit);
+                    Ok(())
+                });
                 let service = started.elapsed();
                 self.observation.lock().unwrap().fetch.record(
                     started.duration_since(queued_at),

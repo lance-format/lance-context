@@ -1515,18 +1515,32 @@ impl Node {
     }
 
     pub fn read_accepted(&self, group: u64, index: u64) -> Result<Option<Batch>> {
+        self.read_accepted_admitted(group, index, |_| Ok(()))
+    }
+
+    // Admission and payload read share the same owner-held accepted metadata.
+    // The callback must not wait; failure returns before allocating a payload.
+    fn read_accepted_admitted(
+        &self,
+        group: u64,
+        index: u64,
+        admit: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<Option<Batch>> {
         self.healthy()?;
         let group = self.groups.get(&group).context("unhosted group")?;
         let Some(meta) = group.state.accepted.get(&index) else {
             return Ok(None);
         };
+        let limit = self.limits.max_record_bytes as usize;
+        let bytes = usize::try_from(meta.body_bytes)?;
+        meta.check_body_length(bytes, limit)?;
+        admit(bytes)?;
         let image_body = group
             .image
             .as_ref()
             .map(|image| image.read_for_validation(index))
             .transpose()?
             .flatten();
-        let limit = self.limits.max_record_bytes as usize;
         let body = if let Some(body) = image_body {
             // Pack ranges have no individual storage checksum.
             meta.validate_payload(&body, limit)?;

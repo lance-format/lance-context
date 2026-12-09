@@ -417,7 +417,9 @@ impl Handle {
     ) -> Result<Pending<Option<Batch>>> {
         ensure!(index > 0 && index < u64::MAX, "invalid accepted index");
         let route = self.route(group)?;
-        let credit = self.shared.data.reserve(self.max_record + 1024)?;
+        // The queued request has no body. Its owner reserves the accepted
+        // record's actual bytes before any payload read, using this same credit.
+        let credit = self.shared.data.reserve(1024)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let completion = super::Completion {
             reply,
