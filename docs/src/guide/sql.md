@@ -1586,6 +1586,12 @@ immediately; its REST response acknowledges history or returns the recording
 error. Embedded synchronous `cancel`/`shutdown` users can await
 `flush_query_history`/`History::flush` for that acknowledgement.
 
+Keep `SQL_HISTORY_DIR` on a disk of its own, apart from `SQL_SPILL_DIR`, the
+node's intermediate storage and `SQL_RESULT_SPOOL_DIR`. Spills, staged outputs
+and spooled results can write gigabytes within seconds, and on a shared disk a
+history snapshot can wait behind them past the five-second bound; the node then
+refuses new SQL until it restarts.
+
 After a crash, unfinished execution is recorded as `owner_lost`. An already
 recorded execution success stays successful; if delivery was incomplete, its
 results become `discarded` and `owner_lost` is true. A replayable result
