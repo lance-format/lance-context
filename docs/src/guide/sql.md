@@ -104,6 +104,26 @@ Neither budget is an RSS cap. Uninstrumented Lance allocations, cache metadata,
 network buffers, allocator overhead and other server work still need headroom.
 Size both pools and the cache limits for the node's complete workload.
 
+**Allocator.** The server binary uses jemalloc as its global allocator for
+every route it serves (the default `jemalloc` feature of `lance-context-server`;
+not on MSVC targets). glibc's malloc keeps much of the memory that finished
+queries freed resident in its per-thread arenas. In a TPC-H SF100 profile on one
+16-CPU node with a 24 GiB pool and a 6 GiB native budget, four concurrent query
+streams peaked at 40 GiB of RSS with glibc and 29 GiB with jemalloc, and left
+22 GiB resident with glibc and 2.7 GiB with jemalloc. Query times were the same
+or lower, though one run per allocator cannot tell differences that small from
+noise.
+
+- Build with `--no-default-features` to use the system allocator, for example
+  where `make` and a C compiler, which jemalloc's build needs, are missing.
+- jemalloc reads its options from `_RJEM_MALLOC_CONF`. glibc's malloc settings
+  (`MALLOC_ARENA_MAX`, `GLIBC_TUNABLES`) and allocators or profilers loaded with
+  `LD_PRELOAD` no longer apply to the server's Rust allocations.
+- jemalloc's page size is fixed when it is built. A server built where pages are
+  4 KiB stops at startup on a kernel with larger pages, such as aarch64 kernels
+  with 64 KiB pages. Build it on such a host, or set
+  `JEMALLOC_SYS_WITH_LG_PAGE=16` when building.
+
 **Local spill.** All local queries and worker tasks share one
 `SQL_SPILL_LIMIT_BYTES` budget per process. Reported file growth remains charged
 even when it exceeds that budget and the query fails. Dropping the last handle
