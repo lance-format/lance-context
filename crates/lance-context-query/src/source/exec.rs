@@ -468,6 +468,12 @@ impl ExecutionPlan for LanceScanExec {
             if let Some(readahead) = spec.options.fragment_readahead {
                 scanner.fragment_readahead(readahead);
             }
+            // Lance admits each read against the node's native budget before
+            // issuing it; a stream whose consumer falls behind reads until
+            // this buffer is full.
+            if let Some(bytes) = opener.scan_io_buffer_bytes() {
+                scanner.io_buffer_size(bytes);
+            }
             let plan = scanner
                 .create_plan()
                 .await

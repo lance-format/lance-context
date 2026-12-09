@@ -78,6 +78,10 @@ impl DatasetOpener for CountingOpener {
     async fn bind(&self, table: &str, uri: &str, version: Option<u64>) -> Result<BoundDataset> {
         self.inner.bind(table, uri, version).await
     }
+
+    fn scan_io_buffer_bytes(&self) -> Option<u64> {
+        self.inner.scan_io_buffer_bytes()
+    }
 }
 
 #[derive(Clone)]

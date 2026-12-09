@@ -27,6 +27,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill do so at the limit; others fail with `resources_exhausted`. |
 | `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory one query may hold in this node's DataFusion pool, shared by its coordinator and all worker tasks on the node; it spills, or fails with `resources_exhausted`, at this limit too. |
 | `SQL_NATIVE_MEMORY_LIMIT_BYTES` | 12.5% of the effective memory limit | Separate admission for Lance read, decode and index allocations across this node's SQL queries and worker tasks; `0` selects the default. Required allocations fail with `resources_exhausted` when they do not fit. |
+| `SQL_SCAN_IO_BUFFER_BYTES` | a share of the native budget, 8-512 MiB | Bytes each Lance scan stream reads ahead of decoding. `0` uses `LANCE_DEFAULT_IO_BUFFER_SIZE` when set, otherwise gives each stream an equal share of half of `SQL_NATIVE_MEMORY_LIMIT_BYTES` for four concurrent scans of `SQL_TARGET_PARTITIONS` streams (see below). |
 | `SQL_SPILL_DIR` / `SQL_SPILL_LIMIT_BYTES` | OS temp dir / 10 GiB | Spill location and budget across all queries; `0` disables spilling. |
 | `SQL_INDEX_CACHE_BYTES` / `SQL_METADATA_CACHE_BYTES` | 512 MiB / 256 MiB | Lance caches shared by all queries. |
 | `SQL_MAX_RUNNING_QUERIES` | CPUs, at most 8 | Queries executing at once. |
@@ -83,6 +84,19 @@ the limit; optional cache admission can be refused without failing a query.
 Cancellation or failure releases reservations when the last buffer owner is
 dropped. Cached backing remains charged while retained. The default is one
 eighth of effective memory, or 1 GiB if effective memory is unknown.
+
+Every read a scan issues is admitted first, so the read-ahead of the streams
+scanning at once must fit this budget. A stream reads ahead of decoding until
+its I/O buffer, `SQL_SCAN_IO_BUFFER_BYTES`, is full, which happens whenever its
+consumer falls behind, such as a repartition whose other output partitions are
+not read yet or an exchange whose readers are busy. Lance's own buffer for local
+files is 32 MiB per I/O thread (512 MiB at 16 threads), so sixteen stalled
+streams alone could hold 8 GiB. By default each stream gets an equal share of
+half the native budget, assuming four scans of `SQL_TARGET_PARTITIONS` streams
+each run at once, between 8 MiB and 512 MiB: 48 MiB for a 6 GiB budget and 16
+partitions. Lance's `LANCE_DEFAULT_IO_BUFFER_SIZE`, when set, replaces that
+default; `SQL_SCAN_IO_BUFFER_BYTES` replaces both. A larger buffer can help
+remote storage hide latency when the budget allows it.
 
 This budget is independent of the DataFusion pool and the per-query limit:
 DataFusion operators can also account for batches retaining native buffers.

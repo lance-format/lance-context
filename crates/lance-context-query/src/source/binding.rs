@@ -14,12 +14,15 @@ use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::common::Result;
 use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::scanner::get_default_io_buffer_size_override;
 use lance::io::ObjectStoreRegistry;
 use lance::session::Session;
 use lance::Dataset;
 
 use crate::error::{find_error, wire_error, QueryError, SourceError};
-use crate::resources::{default_native_memory_limit, LanceNativeMemoryPool};
+use crate::resources::{
+    default_native_memory_limit, default_scan_io_buffer_bytes, LanceNativeMemoryPool,
+};
 
 /// One committed Lance dataset version selected for a query.
 ///
@@ -111,6 +114,12 @@ pub trait DatasetOpener: fmt::Debug + Send + Sync {
     /// version when `version` is `None`. The manifest is always read from
     /// storage, so a binding never comes from a stale cache entry.
     async fn bind(&self, table: &str, uri: &str, version: Option<u64>) -> Result<BoundDataset>;
+
+    /// Bytes each scan stream over a dataset this opener opened reads ahead
+    /// of decoding; `None` keeps Lance's default.
+    fn scan_io_buffer_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Bounds for [`LanceDatasetOpener`]'s native allocations and caches.
@@ -129,6 +138,15 @@ pub struct DatasetOpenerConfig {
     /// Native read, decode and index admission shared by all queries and
     /// worker tasks using this opener. Separate from DataFusion's pool.
     pub native_memory_limit: usize,
+    /// Bytes each scan stream reads ahead of decoding (Lance's I/O buffer).
+    /// Every read is admitted against `native_memory_limit` before it is
+    /// issued, so the streams scanning at once must fit it. `None`: Lance's
+    /// `LANCE_DEFAULT_IO_BUFFER_SIZE` when set, otherwise
+    /// [`default_scan_io_buffer_bytes`] for `scan_partitions`.
+    pub scan_io_buffer_bytes: Option<u64>,
+    /// Streams of one scan (a query's target partitions), for the default
+    /// I/O buffer.
+    pub scan_partitions: usize,
 }
 
 impl Default for DatasetOpenerConfig {
@@ -140,6 +158,8 @@ impl Default for DatasetOpenerConfig {
             index_cache_bytes: 512 * 1024 * 1024,
             metadata_cache_bytes: 256 * 1024 * 1024,
             native_memory_limit: default_native_memory_limit(),
+            scan_io_buffer_bytes: None,
+            scan_partitions: std::thread::available_parallelism().map_or(1, usize::from),
         }
     }
 }
@@ -150,6 +170,7 @@ pub struct LanceDatasetOpener {
     storage_options: Option<HashMap<String, String>>,
     session: Arc<Session>,
     native_memory: Arc<LanceNativeMemoryPool>,
+    scan_io_buffer_bytes: Option<u64>,
     cache: moka::future::Cache<(String, u64), Arc<Dataset>>,
 }
 
@@ -159,6 +180,7 @@ impl fmt::Debug for LanceDatasetOpener {
             .field("has_storage_options", &self.storage_options.is_some())
             .field("cached_versions", &self.cache.entry_count())
             .field("native_memory", &self.native_memory)
+            .field("scan_io_buffer_bytes", &self.scan_io_buffer_bytes)
             .finish()
     }
 }
@@ -178,10 +200,17 @@ impl LanceDatasetOpener {
             .max_capacity(config.max_cached_versions)
             .time_to_idle(config.cached_version_idle)
             .build();
+        // An operator's LANCE_DEFAULT_IO_BUFFER_SIZE stays Lance's to apply.
+        let scan_io_buffer_bytes = config.scan_io_buffer_bytes.or_else(|| {
+            get_default_io_buffer_size_override().is_none().then(|| {
+                default_scan_io_buffer_bytes(config.native_memory_limit, config.scan_partitions)
+            })
+        });
         Self {
             storage_options: config.storage_options,
             session: Arc::new(session),
             native_memory,
+            scan_io_buffer_bytes,
             cache,
         }
     }
@@ -277,5 +306,9 @@ impl DatasetOpener for LanceDatasetOpener {
         // manifest is authoritative.
         self.remember(&bound.reference, dataset).await;
         Ok(bound)
+    }
+
+    fn scan_io_buffer_bytes(&self) -> Option<u64> {
+        self.scan_io_buffer_bytes
     }
 }
