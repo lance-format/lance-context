@@ -157,6 +157,7 @@ impl TaskPlacements {
             charged_output_bytes: None,
             stages: Vec::new(),
             adaptive: Vec::new(),
+            adaptive_joins: Vec::new(),
         }
     }
 }

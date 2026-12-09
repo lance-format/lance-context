@@ -275,6 +275,24 @@ pub struct SqlArgs {
         action = clap::ArgAction::Set
     )]
     pub sql_cost_based_joins: bool,
+    /// A hash join whose build input is estimated below this many bytes
+    /// collects it into one hash table, broadcast to every task of a
+    /// distributed plan; larger joins partition both inputs by key (see
+    /// docs/src/guide/sql.md). 0 partitions every hash join that can be.
+    #[arg(
+        long = "sql-join-collect-max-bytes",
+        env = "SQL_JOIN_COLLECT_MAX_BYTES",
+        default_value_t = 1024 * 1024
+    )]
+    pub sql_join_collect_max_bytes: usize,
+    /// The same limit in estimated rows, for build inputs without a byte
+    /// estimate.
+    #[arg(
+        long = "sql-join-collect-max-rows",
+        env = "SQL_JOIN_COLLECT_MAX_ROWS",
+        default_value_t = 128 * 1024
+    )]
+    pub sql_join_collect_max_rows: usize,
     /// Lance scans apply the filters hash joins and top-k sorts derive while
     /// queries run (see docs/src/guide/sql.md).
     #[arg(
@@ -482,6 +500,25 @@ pub struct SqlArgs {
         default_value_t = 0
     )]
     pub sql_scales_coalesce_target_bytes: u64,
+    /// Build each partitioned hash join of a staged query from whichever
+    /// input committed fewer bytes, swapping its inputs when the planned
+    /// build input committed more.
+    #[arg(
+        long = "sql-scales-adaptive-joins",
+        env = "SQL_SCALES_ADAPTIVE_JOINS",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_scales_adaptive_joins: bool,
+    /// Run no tasks for a staged stage whose committed inputs prove that it
+    /// produces no rows, and commit it as empty.
+    #[arg(
+        long = "sql-scales-skip-empty-stages",
+        env = "SQL_SCALES_SKIP_EMPTY_STAGES",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_scales_skip_empty_stages: bool,
     /// Intermediate outputs a staged query left behind (its owner stopped
     /// before removing them) are removed once this old. Must exceed
     /// SQL_MAX_TIMEOUT_MS.
@@ -655,6 +692,8 @@ pub fn start(
         batch_size: args.sql_batch_size,
         max_tables_per_query: args.sql_max_tables_per_query,
         cost_based_joins: args.sql_cost_based_joins,
+        join_collect_max_bytes: args.sql_join_collect_max_bytes,
+        join_collect_max_rows: args.sql_join_collect_max_rows,
         runtime_filters: args.sql_runtime_filters,
         query_memory_limit: (args.sql_query_memory_limit_bytes > 0)
             .then_some(args.sql_query_memory_limit_bytes),
@@ -850,6 +889,8 @@ fn pool_setup(
             scales.task_attempts = args.sql_scales_task_attempts;
             scales.max_running_tasks = args.sql_scales_max_running_tasks;
             scales.adaptive.coalesce_target_bytes = args.sql_scales_coalesce_target_bytes;
+            scales.adaptive.swap_join_inputs = args.sql_scales_adaptive_joins;
+            scales.adaptive.skip_empty_stages = args.sql_scales_skip_empty_stages;
             scales.shuffle.max_task_output_bytes = args.sql_scales_task_output_limit_bytes;
             scales.max_query_output_bytes = args.sql_scales_query_output_limit_bytes;
             scales.shuffle.max_fetches = args.sql_scales_max_fetches;

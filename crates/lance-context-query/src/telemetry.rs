@@ -261,6 +261,7 @@ mod tests {
                 charged_output_bytes: None,
                 stages: Vec::new(),
                 adaptive: Vec::new(),
+                adaptive_joins: Vec::new(),
             };
             query_finished(
                 Backend::Streaming,

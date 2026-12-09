@@ -151,17 +151,22 @@ impl Fixture {
         opener: Arc<CountingOpener>,
         query_memory_limit: Option<usize>,
         target_partitions: usize,
+        partition_joins: bool,
     ) -> QueryEngine {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
             .with_table("generic", "t", path("t.lance"))
             .with_table("generic", "dim", path("dim.lance"));
-        let config = EngineConfig {
+        let mut config = EngineConfig {
             batch_size: 100,
             target_partitions,
             query_memory_limit,
             ..Default::default()
         };
+        if partition_joins {
+            config.join_collect_max_bytes = 0;
+            config.join_collect_max_rows = 0;
+        }
         QueryEngine::new(
             config,
             Arc::new(directory),
@@ -200,6 +205,9 @@ struct PoolOptions {
     retentions: Vec<Duration>,
     unstaged: Vec<usize>,
     history: Option<HistoryConfig>,
+    /// Plan every hash join that can be partitioned as partitioned: no build
+    /// input is collected (broadcast), whatever its size.
+    partition_joins: bool,
 }
 
 impl Default for PoolOptions {
@@ -222,6 +230,7 @@ impl Default for PoolOptions {
             retentions: Vec::new(),
             unstaged: Vec::new(),
             history: None,
+            partition_joins: false,
         }
     }
 }
@@ -520,6 +529,7 @@ async fn start_node(
             Arc::clone(&opener),
             options.query_memory_limits.get(index).copied().flatten(),
             options.target_partitions,
+            options.partition_joins,
         ),
         runtime,
         service_config(&id, options),
@@ -2386,6 +2396,216 @@ async fn lost_outputs_of_coalesced_stages_are_recomputed_with_their_groups() {
     assert!(faults.injected().lost > 0, "{:?}", faults.injected());
     wait_until_removed(intermediate.path()).await;
     pool.wait_until_idle().await;
+}
+
+/// Joins whose planned build input commits about five times the bytes of
+/// their probe input (`v` is `id / 2`: `v % 2 = 0` keeps a quarter of the
+/// rows, `v % 10 = 0` a twentieth). Both inputs project the same columns and
+/// both filters estimate alike, so the planner keeps the written order; the
+/// filters are on a column outside the join keys, so the optimizer cannot
+/// copy either one to the other input.
+const SWAPPED_JOINS: &[&str] = &[
+    "SELECT count(*), sum(a.v), sum(b.v) FROM t a JOIN t b ON a.id = b.id WHERE a.v % 2 = 0 AND b.v % 10 = 0",
+    "SELECT a.k, count(b.k) FROM t a LEFT JOIN (SELECT id, k FROM t WHERE v % 10 = 0) b ON a.id = b.id WHERE a.v % 2 = 0 GROUP BY a.k",
+    "SELECT count(*) FROM t a WHERE a.v % 2 = 0 AND EXISTS (SELECT 1 FROM t b WHERE b.id = a.id AND b.v % 10 = 0)",
+];
+
+/// The join selections a staged query reported agree with the committed
+/// sizes they report; returns how many joins were swapped.
+fn checked_join_selections(context: &str, info: &QueryInfo) -> usize {
+    let stages: Vec<usize> = info
+        .execution
+        .distribution
+        .as_ref()
+        .map(|distribution| {
+            distribution
+                .stages
+                .iter()
+                .map(|stage| stage.stage)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut swapped = 0;
+    for join in &info.stats.adaptive_joins {
+        assert!(stages.contains(&join.stage), "{context}: {join:?}");
+        match (join.decision, join.build_bytes, join.probe_bytes) {
+            ("swapped", Some(build), Some(probe)) => {
+                assert!(build > probe, "{context}: {join:?}");
+                swapped += 1;
+            }
+            ("build_smaller", Some(build), Some(probe)) => {
+                assert!(build <= probe, "{context}: {join:?}")
+            }
+            ("unknown_sizes", build, probe) => {
+                assert!(build.is_none() || probe.is_none(), "{context}: {join:?}")
+            }
+            ("unswappable", _, _) => {}
+            _ => panic!("{context}: inconsistent join selection {join:?}"),
+        }
+    }
+    swapped
+}
+
+/// Adaptive join selection: every partitioned hash join of a staged query
+/// builds from its smaller committed input, results stay those of the
+/// reference, and each join's selection is reported with its sizes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_join_selection_keeps_cross_stage_results_and_explains_each_join() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let mut config = scales_config(intermediate.path());
+    config.adaptive.swap_join_inputs = true;
+    let pool = Pool::start(PoolOptions {
+        scales: Some(config),
+        partition_joins: true,
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let queries = common::CROSS_STAGE.iter().copied().chain(
+        SWAPPED_JOINS
+            .iter()
+            .map(|sql| (common::Compare::Multiset, *sql)),
+    );
+    let (mut selected, mut swapped) = (0, 0);
+    for (compare, sql) in queries {
+        let expected = reference(sql).await;
+        let context = format!("adaptive joins: {sql}");
+        let (info, rows) = run(receiver, sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+        common::assert_same_rows(compare, &rows, &expected, &context);
+        eprintln!("{context}: {:?}", info.stats.adaptive_joins);
+        selected += info.stats.adaptive_joins.len();
+        let query_swaps = checked_join_selections(&context, &info);
+        if SWAPPED_JOINS.contains(&sql) {
+            assert!(query_swaps > 0, "{context}: {:?}", info.stats);
+        }
+        swapped += query_swaps;
+        assert_eq!(info.stats.task_retries, 0, "{context}: {:?}", info.stats);
+    }
+    assert!(selected > swapped && swapped > 0, "{selected} {swapped}");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Committed outputs of a stage whose join was swapped, and of the stages
+/// it reads, are recomputed after they are lost; the stage reruns with the
+/// swapped plan (and its coalescing groups) and the results stay complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_outputs_of_swapped_joins_are_recomputed_with_the_selected_plan() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let faults = Arc::new(SeededFaults::new(
+        3,
+        FaultRates {
+            lose: 1.0,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let mut config = faulty_scales_config(intermediate.path(), &faults);
+    config.adaptive.swap_join_inputs = true;
+    config.adaptive.coalesce_target_bytes = u64::MAX;
+    let pool = Pool::start(PoolOptions {
+        scales: Some(config),
+        partition_joins: true,
+        ..Default::default()
+    })
+    .await;
+    for sql in SWAPPED_JOINS {
+        let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&reference(sql).await),
+            "{sql}"
+        );
+        assert!(
+            checked_join_selections(sql, &info) > 0,
+            "{sql}: {:?}",
+            info.stats
+        );
+        let stats = &info.stats;
+        let ran: u64 = stats.stages.iter().map(|stage| stage.tasks as u64).sum();
+        assert_eq!(stats.recomputed_tasks, ran, "{sql}: {stats:?}");
+        assert_eq!(
+            stats.execution_tasks,
+            ran + stats.task_retries + stats.recomputed_tasks,
+            "{sql}: {stats:?}"
+        );
+    }
+    assert!(faults.injected().lost > 0, "{:?}", faults.injected());
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Stages whose committed inputs prove them empty run no tasks and commit
+/// as empty, under broadcast and under partitioned joins; results stay those
+/// of the reference (global aggregates and grouping sets still return their
+/// rows, outer and anti joins keep their preserved rows, and those stages
+/// run), and every eliminated stage is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stages_whose_committed_inputs_are_empty_run_no_tasks() {
+    // Whether a stage of the query runs no tasks.
+    let cases = [
+        ("SELECT k, count(*), max(v) FROM t WHERE id < 0 GROUP BY k", true),
+        ("SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k WHERE b.id < 0", true),
+        ("SELECT DISTINCT a.s FROM t a JOIN t b ON a.\"order\" = b.\"order\" WHERE a.id < 0", true),
+        ("SELECT count(*), sum(v), max(s) FROM t WHERE id < 0", false),
+        ("SELECT k, count(*) FROM t WHERE id < 0 GROUP BY CUBE (k)", false),
+        ("SELECT a.id, b.id FROM t a LEFT JOIN (SELECT * FROM t WHERE id < 0) b ON a.k = b.k WHERE a.id < 50", false),
+        ("SELECT a.id FROM t a WHERE a.id < 40 AND NOT EXISTS (SELECT 1 FROM t b WHERE b.k = a.k AND b.id < 0)", false),
+    ];
+    for partition_joins in [false, true] {
+        let intermediate = tempfile::tempdir().unwrap();
+        let mut config = scales_config(intermediate.path());
+        config.adaptive.skip_empty_stages = true;
+        config.adaptive.coalesce_target_bytes = u64::MAX;
+        config.adaptive.swap_join_inputs = true;
+        let pool = Pool::start(PoolOptions {
+            scales: Some(config),
+            partition_joins,
+            ..Default::default()
+        })
+        .await;
+        let receiver = &pool.nodes[1];
+        for (sql, eliminated) in cases {
+            let context = format!("{sql} (partitioned joins: {partition_joins})");
+            let (info, rows) = run(receiver, sql, ExecutionMode::Scales)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            assert_eq!(
+                common::row_multiset(&rows),
+                common::row_multiset(&reference(sql).await),
+                "{context}"
+            );
+            let stats = &info.stats;
+            eprintln!("{context}: {:?} {:?}", stats.adaptive, stats.stages);
+            let empty: Vec<usize> = stats
+                .adaptive
+                .iter()
+                .filter(|decision| decision.decision == "empty_inputs")
+                .map(|decision| {
+                    assert_eq!(decision.tasks, 0, "{context}: {decision:?}");
+                    decision.stage
+                })
+                .collect();
+            for stage in &empty {
+                let committed = stats
+                    .stages
+                    .iter()
+                    .find(|committed| committed.stage == *stage)
+                    .unwrap_or_else(|| panic!("{context}: stage {stage} was not committed"));
+                assert_eq!(committed.tasks, 0, "{context}: {committed:?}");
+                assert_eq!(committed.output_rows, 0, "{context}: {committed:?}");
+            }
+            assert_eq!(!empty.is_empty(), eliminated, "{context}: {stats:?}");
+            let ran: u64 = stats.stages.iter().map(|stage| stage.tasks as u64).sum();
+            assert_eq!(stats.execution_tasks, ran, "{context}: {stats:?}");
+        }
+        wait_until_removed(intermediate.path()).await;
+        pool.wait_until_idle().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

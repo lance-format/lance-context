@@ -26,8 +26,8 @@ mod retention;
 mod storage;
 
 pub use coordinator::{
-    AdaptiveConfig, AdaptiveDecision, AdaptiveReason, ProgressSnapshot, ScalesConfig, ScalesExec,
-    ScalesProgress, StageSummary, TaskPlacement, LATE_WRITE_GRACE,
+    AdaptiveConfig, AdaptiveDecision, AdaptiveReason, JoinDecision, JoinReason, ProgressSnapshot,
+    ScalesConfig, ScalesExec, ScalesProgress, StageSummary, TaskPlacement, LATE_WRITE_GRACE,
 };
 pub use exec::{
     objects_for, producer_tasks_read, specialize_for_task, written_objects, written_schema,

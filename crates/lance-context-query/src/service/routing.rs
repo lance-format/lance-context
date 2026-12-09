@@ -33,7 +33,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
 use super::admission::memory_budget;
-use super::handle::{AdaptiveStats, ExecutionCounters, StageStats};
+use super::handle::{AdaptiveJoinStats, AdaptiveStats, ExecutionCounters, StageStats};
 use super::streaming::{self, TaskPlacements};
 pub use crate::cost::ReferenceBudget;
 use crate::cost::{Basis, Execution, MemoryEstimate, ModeCost, PlanCost, TimeBreakdown};
@@ -297,6 +297,18 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
                 tasks: decision.tasks,
                 input_bytes: decision.input_bytes,
                 max_task_input_bytes: decision.max_task_input_bytes,
+            })
+            .collect(),
+        adaptive_joins: progress
+            .joins
+            .iter()
+            .map(|join| AdaptiveJoinStats {
+                stage: join.stage,
+                join: join.join,
+                join_type: join.join_type.to_string(),
+                decision: join.reason.as_str(),
+                build_bytes: join.build_bytes,
+                probe_bytes: join.probe_bytes,
             })
             .collect(),
     }

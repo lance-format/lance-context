@@ -53,6 +53,15 @@ pub struct EngineConfig {
     /// every plan node, so it builds hash tables on the smaller side of a
     /// join; otherwise only Lance scans report statistics.
     pub cost_based_joins: bool,
+    /// A hash join collects its build input into one hash table (which
+    /// distributed plans broadcast to every task) when that input's
+    /// estimated bytes are below `join_collect_max_bytes` or, without a byte
+    /// estimate, its estimated rows are below `join_collect_max_rows`;
+    /// otherwise it partitions both inputs by key. DataFusion's
+    /// `hash_join_single_partition_threshold` and `..._rows`; 0 partitions
+    /// every hash join that can be partitioned.
+    pub join_collect_max_bytes: usize,
+    pub join_collect_max_rows: usize,
     /// Bytes of the node's memory pool one query may hold; `None` lets a
     /// query use the whole pool.
     pub query_memory_limit: Option<usize>,
@@ -75,6 +84,8 @@ impl Default for EngineConfig {
             sql_recursion_limit: 50,
             scan: ScanConfig::default(),
             cost_based_joins: true,
+            join_collect_max_bytes: 1024 * 1024,
+            join_collect_max_rows: 128 * 1024,
             query_memory_limit: None,
             runtime_filters: true,
         }
@@ -433,6 +444,9 @@ impl QueryEngine {
         if self.config.cost_based_joins {
             config.options_mut().optimizer.use_statistics_registry = true;
         }
+        let optimizer = &mut config.options_mut().optimizer;
+        optimizer.hash_join_single_partition_threshold = self.config.join_collect_max_bytes;
+        optimizer.hash_join_single_partition_threshold_rows = self.config.join_collect_max_rows;
         // Joins and top-k sorts make runtime filters only for scans that take
         // them: Lance scans do in sessions that ask, which run
         // `NullEqualJoinFilters` to take those of joins that need NULL keys

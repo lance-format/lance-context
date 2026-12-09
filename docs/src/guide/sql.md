@@ -46,6 +46,8 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
 | `SQL_RUNTIME_FILTERS` | `true` | Lance scans apply the filters hash joins and top-k sorts derive while a query runs (see [Runtime filters](#runtime-filters)); `false` turns them off. |
 | `SQL_COST_BASED_JOINS` | `true` | Choose hash join build sides from estimates of what every plan node produces (see [Join planning](#join-planning)); `false` leaves DataFusion with the statistics of the Lance scans alone. |
+| `SQL_JOIN_COLLECT_MAX_BYTES` | `1048576` | A hash join whose build input is estimated below this many bytes collects it into one hash table, broadcast to every task of a distributed plan; larger joins partition both inputs by key (see [Join planning](#join-planning)). `0` partitions every hash join that can be. |
+| `SQL_JOIN_COLLECT_MAX_ROWS` | `131072` | The same limit in estimated rows, for build inputs without a byte estimate. |
 | `SQL_FILTER_SAMPLE_ROWS` | `4096` | Rows a filtered scan of a large table reads from each sampled fragment to measure its filter (see [Join planning](#join-planning)); `0` keeps the guesses. |
 | `SQL_FILTER_SAMPLE_FRAGMENTS` | `8` | Fragments one scan samples, spread over the table; `0` keeps the guesses. |
 | `SQL_FILTER_SAMPLE_MIN_TABLE_ROWS` | `1000000` | Tables with fewer live rows keep the guesses. |
@@ -142,6 +144,16 @@ query is planned, never its result. At TPC-H scale factor 100, they let Q7,
 Q18 and Q21 run within the default memory pool on one node, where DataFusion
 alone built hash tables over hundreds of millions of lineitem rows and failed
 with `resources_exhausted`.
+
+A hash join whose build input is estimated below `SQL_JOIN_COLLECT_MAX_BYTES`
+(1 MiB, DataFusion's default) or, without a byte estimate, below
+`SQL_JOIN_COLLECT_MAX_ROWS` rows (131,072) collects that input into one hash
+table, which the node's partitions share and distributed plans broadcast to
+every task. Any other hash join partitions both inputs by key, and each
+partition (each task, in distributed plans) builds its table from its share.
+`0` partitions every hash join that can be partitioned. Staged execution can
+choose the build side of partitioned joins again from the committed sizes of
+their inputs (see [Adaptive join selection](#adaptive-join-selection)).
 
 ### Runtime filters
 
@@ -303,6 +315,8 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
 | `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member. |
 | `SQL_SCALES_COALESCE_TARGET_BYTES` | `0` | Adaptive coalescing (see [Adaptive coalescing](#adaptive-coalescing)): a staged stage that reads shuffled outputs runs as fewer tasks than planned, each covering consecutive planned tasks that together read at most this many committed (encoded) bytes. `0` keeps the planned tasks. |
+| `SQL_SCALES_ADAPTIVE_JOINS` | `false` | Adaptive join selection (see [Adaptive join selection](#adaptive-join-selection)): each partitioned hash join of a staged query builds its table from whichever input committed fewer bytes. |
+| `SQL_SCALES_SKIP_EMPTY_STAGES` | `false` | Empty-stage elimination (see [Empty stages](#empty-stages)): a staged stage whose committed inputs prove it produces no rows runs no tasks. |
 | `SQL_SCALES_RETENTION_SECONDS` | `86400` | Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed `SQL_MAX_TIMEOUT_MS`. |
 | `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted) and `duplicate` (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
@@ -776,6 +790,57 @@ format 2 (`codec/2` in the worker version, whether or not coalescing is
 enabled), so members of earlier versions and this one refuse each other's
 tasks instead of reading the wrong partitions.
 
+#### Empty stages
+
+With `SQL_SCALES_SKIP_EMPTY_STAGES=true`, a stage whose committed inputs prove
+that it produces no rows runs no tasks: the owner commits it as a stage of
+no tasks, which every consumer reads as empty. The proof is conservative. It
+starts from the rows each input stage committed and follows only operators
+that never produce a row from no rows: projections, filters, sorts, limits,
+repartitions, windows, grouped aggregates, unions whose every input is empty,
+and joins whose needed inputs are empty (an inner or semi join with either
+input empty, an outer or anti join with its preserved input empty, a full
+join with both empty). Global aggregates, which return a row for no input
+(`count(*)` is 0), the grouping sets of `CUBE`, `ROLLUP` and `GROUPING SETS`,
+scans and every other operator count as producing rows, so such stages run.
+An eliminated stage is reported in `stats.adaptive` with the decision
+`empty_inputs` and `tasks` 0, and its `stats.stages` entry shows `tasks` 0
+next to its `planned_tasks`. Its inputs' outputs stay committed for lineage;
+nothing reads them, so losing them later recomputes nothing.
+
+#### Adaptive join selection
+
+With `SQL_SCALES_ADAPTIVE_JOINS=true`, the same decision point also selects
+which input of each partitioned hash join builds its in-memory table. The
+distributed planner chose the build (left) input from estimates; before the
+join's stage first runs, the owner compares the encoded bytes its two inputs
+committed and, when the planned build input committed more, swaps the join's
+inputs, so the smaller one is held in memory. A swap mirrors the join type
+(a left outer join becomes a right outer join of the swapped inputs, a left
+semi join a right semi join) and keeps the keys, the join filter, NULL
+equality and the output columns, which a projection restores to the planned
+order. Both inputs stay partitioned as they were, so each task partition
+still joins matching hash buckets, and the swapped plan is kept for retries
+and recomputation of the stage like coalescing groups are.
+
+Only inputs whose committed size is the size of what the join reads qualify:
+an input that reads one shuffled stage through projections or batch
+coalescing. A join whose other input scans a table, reads a broadcast, or
+filters, aggregates or joins rows first keeps its plan (`unknown_sizes`), as
+does a join that cannot be mirrored (`unswappable`): the null-aware anti
+joins of `NOT IN` and joins whose output order the plan relies on.
+Collect-left joins, which build from a broadcast, are not candidates.
+
+Every partitioned hash join of a staged query is reported in
+`stats.adaptive_joins`: its stage, its position among the stage's
+partitioned hash joins (inputs before the joins that read them), its planned
+join type, the decision (`swapped`, `build_smaller`, `unknown_sizes` or
+`unswappable`) and the committed bytes of its planned build and probe inputs
+when known. The `ScalesExec` line of `EXPLAIN ANALYZE` lists them as
+`adaptive join stage <stage>#<join>=[...]`. The swap changes only which
+input a task holds in memory; the plan format and worker protocol are those
+of adaptive coalescing.
+
 Recovery consumes stage listings incrementally and retains presence and size
 information only for physical objects named by the selected committed
 manifest. Shared data/index files are tracked once, and abandoned attempts do
@@ -983,7 +1048,8 @@ the query ran:
 | `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. `0` for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived. |
 | `charged_output_bytes` | For staged queries, cumulative data, index and manifest bytes charged before writes across all workers and attempts. Includes failed/cancelled writes and remains charged after cleanup. This is the write budget's usage, not currently retained storage. |
 | `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks` (and `planned_tasks` when adaptive coalescing ran it as fewer), the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew) and its `shuffle_bytes`. |
-| `adaptive` | For a staged query with adaptive coalescing enabled, per stage planned as several tasks: `stage`, `decision`, `planned_tasks`, `tasks` and, for stages that qualified, `input_bytes` and `max_task_input_bytes` (see [Adaptive coalescing](#adaptive-coalescing)). Absent otherwise. |
+| `adaptive` | For a staged query with adaptive coalescing or empty-stage elimination enabled, per stage planned as several tasks and per stage run as no tasks: `stage`, `decision`, `planned_tasks`, `tasks` and, for stages that qualified, `input_bytes` and `max_task_input_bytes` (see [Adaptive coalescing](#adaptive-coalescing)). Absent otherwise. |
+| `adaptive_joins` | For a staged query with adaptive join selection enabled, per partitioned hash join: `stage`, `join`, `join_type`, `decision` and, when known, `build_bytes` and `probe_bytes` (see [Adaptive join selection](#adaptive-join-selection)). Absent otherwise. |
 
 A streaming stage of one task runs on the owner. A larger stage places its
 tasks round-robin over the ready members, starting one member further for each
