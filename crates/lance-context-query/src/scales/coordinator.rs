@@ -124,8 +124,10 @@ mod task_set;
 #[cfg(test)]
 mod task_queue_tests;
 
-use adaptive::StageAdaptation;
-pub use adaptive::{AdaptiveConfig, AdaptiveDecision, AdaptiveReason, JoinDecision, JoinReason};
+pub use adaptive::{
+    AdaptiveConfig, AdaptiveDecision, AdaptiveReason, JoinDecision, JoinReason, SkewSplit,
+};
+use adaptive::{Grouping, SkewSettings, StageAdaptation, TaskSettings};
 use attempts::AttemptCounters;
 use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
@@ -238,7 +240,7 @@ pub trait TaskPlacement: fmt::Debug + Send + Sync {
 pub struct StageSummary {
     pub stage: usize,
     /// Tasks the stage ran as, and tasks it was planned as (more when
-    /// adaptive execution coalesced it).
+    /// adaptive execution coalesced it, fewer when it split skewed tasks).
     pub tasks: usize,
     pub planned_tasks: usize,
     /// Rows the stage wrote, in total and for its tasks that wrote the
@@ -454,13 +456,17 @@ impl StagePlan {
         self.groups().map_or(self.planned_tasks, TaskGroups::tasks)
     }
 
-    /// The planned tasks each of its tasks covers, when it runs as fewer
-    /// tasks than planned.
-    fn groups(&self) -> Option<&TaskGroups> {
+    /// The planned tasks each of its tasks covers, and the producers the
+    /// parts of its split tasks read, when it runs as other tasks than
+    /// planned.
+    fn grouping(&self) -> Option<&Grouping> {
         self.adapted
             .get()
             .and_then(|adapted| adapted.grouping.as_ref())
-            .map(|grouping| &grouping.groups)
+    }
+
+    fn groups(&self) -> Option<&TaskGroups> {
+        self.grouping().map(|grouping| &grouping.groups)
     }
 
     /// The plan its tasks run: as planned, or with swapped joins.
@@ -652,13 +658,13 @@ fn aggregate_is_determinate(function: &AggregateFunctionExpr) -> bool {
 }
 
 /// `plan` with every network boundary replaced by a reader of the committed
-/// stage it reads. `groups` are those of the stage whose plan this is, when
-/// it runs as fewer tasks than planned; they change its shuffle reads.
+/// stage it reads. `grouping` is that of the stage whose plan this is, when
+/// it runs as other tasks than planned; it changes its shuffle reads.
 fn with_readers(
     plan: &Arc<dyn ExecutionPlan>,
     manifests: &ManifestIndex,
     stages: &StagePlans,
-    groups: Option<&TaskGroups>,
+    grouping: Option<&Grouping>,
     storage_uri: &str,
     runtime: &Arc<ScalesRuntime>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -682,9 +688,12 @@ fn with_readers(
                     .map(|producer| producer.planned_tasks),
                 ExchangeKind::Shuffle | ExchangeKind::Broadcast => None,
             };
-            let groups = match kind {
-                ExchangeKind::Shuffle => groups.cloned(),
-                ExchangeKind::Broadcast | ExchangeKind::Coalesce => None,
+            let (groups, ranges) = match (kind, grouping) {
+                (ExchangeKind::Shuffle, Some(grouping)) => (
+                    Some(grouping.groups.clone()),
+                    grouping.ranges(stage).cloned(),
+                ),
+                _ => (None, None),
             };
             let reader = MaterializedReadExec::with_input(
                 kind,
@@ -694,6 +703,7 @@ fn with_readers(
                 Arc::clone(runtime),
             )
             .with_task_groups(groups)
+            .with_producer_ranges(ranges)
             .with_planned_input_tasks(planned_input_tasks);
             Ok(Transformed::new(
                 Arc::new(reader),
@@ -847,7 +857,7 @@ impl Coordinator {
     fn read_plan(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
-        groups: Option<&TaskGroups>,
+        grouping: Option<&Grouping>,
     ) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
         let manifests = self
             .manifests
@@ -859,7 +869,7 @@ impl Coordinator {
             plan,
             &manifests,
             &self.stages,
-            groups,
+            grouping,
             &self.config.storage_uri,
             &self.runtime,
         )?)
@@ -915,13 +925,19 @@ impl Coordinator {
     }
 
     /// Decide, once and before it first runs, whether `stage` runs at all,
-    /// as fewer tasks than planned, and which input each of its partitioned
-    /// hash joins builds from (see [`AdaptiveConfig`]), from the committed
-    /// outputs of the stages it reads; all of them have committed.
+    /// as fewer tasks than planned or with skewed tasks split, and which
+    /// input each of its partitioned hash joins builds from (see
+    /// [`AdaptiveConfig`]), from the committed outputs of the stages it
+    /// reads; all of them have committed.
     fn adapt(&self, stage: &StagePlan, context: &Arc<TaskContext>) -> Result<(), QueryError> {
         let config = self.config.adaptive;
         let coalesce = config.coalesce_target_bytes > 0 && stage.planned_tasks >= 2;
-        if !(coalesce || config.swap_join_inputs || config.skip_empty_stages)
+        // A split stage runs as more tasks than planned, which only a
+        // shuffle read (of every producer task) reads unchanged.
+        let skew = config.skew_threshold_bytes > 0
+            && stage.planned_tasks >= 2
+            && stage.kind == ExchangeKind::Shuffle;
+        if !(coalesce || skew || config.swap_join_inputs || config.skip_empty_stages)
             || stage.adapted.get().is_some()
         {
             return Ok(());
@@ -958,8 +974,20 @@ impl Coordinator {
             self.progress.joins_selected(stage.num, joins);
             adaptation.plan = plan;
         }
-        if coalesce && !adaptation.empty {
-            let target = config.coalesce_target_bytes;
+        if (coalesce || skew) && !adaptation.empty {
+            let target = if coalesce {
+                config.coalesce_target_bytes
+            } else {
+                0
+            };
+            let settings = TaskSettings {
+                coalesce_target: coalesce.then_some(target),
+                skew: skew.then_some(SkewSettings {
+                    threshold: config.skew_threshold_bytes,
+                    factor: config.skew_factor.max(1),
+                    target,
+                }),
+            };
             let plan = adaptation.plan.as_ref().unwrap_or(&stage.plan);
             let metadata = MetadataBudget::new(context.memory_pool())?;
             let (decision, grouping) = adaptive::decide(
@@ -967,7 +995,7 @@ impl Coordinator {
                 plan,
                 || self.read_plan(plan, None),
                 stage.planned_tasks,
-                target,
+                settings,
                 &metadata,
             )?;
             tracing::debug!(
@@ -981,8 +1009,28 @@ impl Coordinator {
                 target,
                 "adaptive stage decision"
             );
+            for split in &decision.splits {
+                tracing::debug!(
+                    query = %self.query,
+                    stage = stage.num,
+                    planned_task = split.planned_task,
+                    input = split.input,
+                    parts = split.parts,
+                    input_bytes = split.input_bytes,
+                    median_bytes = split.median_bytes,
+                    max_part_bytes = split.max_part_bytes,
+                    "adaptive skew split"
+                );
+            }
             self.progress.decided(decision);
             adaptation.grouping = grouping;
+        }
+        if let Some(grouping) = &adaptation.grouping {
+            // Split tasks run as several: count their parts' attempts too.
+            self.next_attempts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(stage.num, grouping.groups.tasks())?;
         }
         if stage.adapted.set(adaptation).is_err() {
             return Err(QueryError::new(
@@ -1056,7 +1104,7 @@ impl Coordinator {
     /// The plan the tasks of `stage` run: its network boundaries read the
     /// current generations of the stages below.
     fn stage_plan(&self, stage: &StagePlan) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
-        let plan = self.read_plan(stage.plan(), stage.groups())?;
+        let plan = self.read_plan(stage.plan(), stage.grouping())?;
         Ok(match stage.kind {
             ExchangeKind::Broadcast => without_broadcast_head(plan),
             ExchangeKind::Shuffle | ExchangeKind::Coalesce => plan,
@@ -1776,6 +1824,19 @@ impl DisplayAs for ScalesExec {
                 if let Some(bytes) = decision.max_task_input_bytes {
                     write!(f, ", max_task_input_bytes={bytes}")?;
                 }
+                for split in &decision.splits {
+                    write!(
+                        f,
+                        ", split task {}=[stage {}, parts={}, input_bytes={}, median_bytes={}, \
+                         max_part_bytes={}]",
+                        split.planned_task,
+                        split.input,
+                        split.parts,
+                        split.input_bytes,
+                        split.median_bytes,
+                        split.max_part_bytes
+                    )?;
+                }
                 write!(f, "]")?;
             }
             for join in &progress.joins {
@@ -1852,7 +1913,8 @@ impl ExecutionPlan for ScalesExec {
             limit => limit,
         };
         let next_attempts = AttemptCounters::new(
-            // Adaptive execution only ever runs a stage as fewer tasks.
+            // Adaptive execution extends the counters of a stage it runs as
+            // more tasks than planned (see `adapt`).
             stages
                 .iter()
                 .map(|(num, stage)| (*num, stage.planned_tasks)),

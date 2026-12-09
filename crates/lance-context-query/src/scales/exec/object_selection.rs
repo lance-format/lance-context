@@ -4,7 +4,7 @@ use std::ops::{Deref, Range};
 
 use super::{
     input_statistics, task_group, CommittedInputStatistics, ExchangeKind, PartitionObject,
-    StageManifest, TaskGroups,
+    ProducerRanges, StageManifest, TaskGroups,
 };
 use crate::error::{ErrorCode, QueryError};
 use crate::scales::ManifestInput;
@@ -18,16 +18,22 @@ pub(super) struct Adaptation<'a> {
     /// coalescing read keeps the partition layout of the planned count,
     /// which the boundary's partition count assumes.
     pub planned_producers: Option<usize>,
+    /// The producers each consumer task reads, when split groups of the
+    /// consumer split this input.
+    pub producers: Option<&'a ProducerRanges>,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Selection {
-    /// `count` global indexes `index + k * stride`, each from every producer,
-    /// in that order. One index unless adaptive task groups apply.
+    /// `count` global indexes `index + k * stride`, each from the `producers`
+    /// producers from `first` on (every producer unless a split task reads a
+    /// range of them), in that order. One index unless adaptive task groups
+    /// apply.
     Shuffle {
         index: usize,
         stride: usize,
         count: usize,
+        first: usize,
         producers: usize,
     },
     Broadcast {
@@ -68,6 +74,31 @@ impl Selection {
             return Err(damaged("adaptive task groups of another task count".into()));
         }
         let producers = &input.tasks;
+        // A split task reads a range of this input's producers; the last
+        // part of its group reads through the last producer, so the parts
+        // together read every producer once.
+        let range = match adaptation.producers {
+            None => None,
+            Some(_) if kind != ExchangeKind::Shuffle || groups.is_none() => {
+                return Err(damaged(
+                    "only shuffle reads of adaptive task groups read producer ranges".into(),
+                ));
+            }
+            Some(ranges) => ranges.range(task).map(|range| {
+                let last = groups
+                    .and_then(|groups| groups.part(task))
+                    .is_some_and(|(part, parts)| part + 1 == parts);
+                if range.end > producers.len() || (last && range.end != producers.len()) {
+                    Err(damaged(format!(
+                        "a split task reads producers {range:?} of {}",
+                        producers.len()
+                    )))
+                } else {
+                    Ok(range.clone())
+                }
+            }),
+        }
+        .transpose()?;
         match kind {
             ExchangeKind::Shuffle | ExchangeKind::Broadcast => {
                 // A broadcast replica is the same for every consumer task, so
@@ -108,12 +139,14 @@ impl Selection {
                         _ => {}
                     }
                 }
+                let range = range.unwrap_or(0..producers.len());
                 Ok(match kind {
                     ExchangeKind::Shuffle => Self::Shuffle {
                         index,
                         stride: partitions,
                         count,
-                        producers: producers.len(),
+                        first: range.start,
+                        producers: range.len(),
                     },
                     _ => Self::Broadcast {
                         index,
@@ -178,10 +211,11 @@ impl Selection {
             Self::Shuffle {
                 index,
                 stride,
+                first,
                 producers,
                 ..
             } => (
-                position % producers,
+                first + position % producers,
                 index + (position / producers) * stride,
             ),
             Self::Broadcast { index, .. } => {
@@ -282,6 +316,17 @@ impl SelectedObjects {
 
     pub(super) fn statistics(&self) -> Result<CommittedInputStatistics, QueryError> {
         input_statistics::summarize(self.input.stage, self.input.generation, self.borrowed())
+    }
+
+    /// The producer and encoded data bytes of each selected object.
+    pub(super) fn producer_bytes(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.positions.clone().map(move |position| {
+            let (producer, partition) = self.selection.position(&self.input, position);
+            (
+                producer,
+                self.input.tasks[producer].partitions[partition].bytes,
+            )
+        })
     }
 }
 
@@ -492,6 +537,7 @@ mod tests {
         let grouped = Adaptation {
             groups: Some(&groups),
             planned_producers: None,
+            producers: None,
         };
         let read = |task, partition| {
             adapted(
@@ -580,6 +626,7 @@ mod tests {
         let coalesced = Adaptation {
             groups: None,
             planned_producers: Some(5),
+            producers: None,
         };
         let head: Vec<_> = (0..10)
             .map(|partition| {
@@ -627,6 +674,7 @@ mod tests {
             Adaptation {
                 groups: None,
                 planned_producers: Some(2),
+                producers: None,
             },
         )
         .unwrap_err();
@@ -670,5 +718,58 @@ mod tests {
         assert_eq!(reading.rows, 1);
         drop(reading);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn split_tasks_read_consecutive_producer_ranges_of_the_split_input() {
+        // Two planned consumer tasks of two partitions: planned task 0 runs
+        // as two parts that split this input's four producers, planned task
+        // 1 as one task reading every producer.
+        let input = manifest(4, 4);
+        let groups = TaskGroups::with_parts(vec![0, 1, 2], &[2, 1]).unwrap();
+        let ranges = ProducerRanges::new(&groups, vec![Some(0..3), Some(3..4), None]).unwrap();
+        let split = Adaptation {
+            groups: Some(&groups),
+            planned_producers: None,
+            producers: Some(&ranges),
+        };
+        let read = |adaptation, task, partition| {
+            adapted(
+                ExchangeKind::Shuffle,
+                &input,
+                2,
+                task,
+                3,
+                partition,
+                adaptation,
+            )
+        };
+        assert_eq!(read(split, 0, 1).unwrap(), [(0, 1), (1, 1), (2, 1)]);
+        assert_eq!(read(split, 1, 1).unwrap(), [(3, 1)]);
+        assert_eq!(read(split, 2, 0).unwrap(), [(0, 2), (1, 2), (2, 2), (3, 2)]);
+        // The other inputs of a split task read every producer.
+        let whole = Adaptation {
+            producers: None,
+            ..split
+        };
+        assert_eq!(read(whole, 1, 0).unwrap(), [(0, 0), (1, 0), (2, 0), (3, 0)]);
+        // The last part reads through the last producer.
+        let short = ProducerRanges::new(&groups, vec![Some(0..2), Some(2..3), None]).unwrap();
+        let short = Adaptation {
+            producers: Some(&short),
+            ..split
+        };
+        let error = read(short, 1, 0).unwrap_err();
+        assert!(
+            error.to_string().contains("reads producers 2..3 of 4"),
+            "{error}"
+        );
+        // Only shuffle reads of grouped consumers read producer ranges.
+        assert!(adapted(ExchangeKind::Broadcast, &input, 2, 0, 3, 0, split).is_err());
+        let ungrouped = Adaptation {
+            groups: None,
+            ..split
+        };
+        assert!(read(ungrouped, 0, 0).is_err());
     }
 }

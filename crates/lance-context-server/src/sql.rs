@@ -519,6 +519,25 @@ pub struct SqlArgs {
         action = clap::ArgAction::Set
     )]
     pub sql_scales_skip_empty_stages: bool,
+    /// Run a planned task of a staged stage that reads more than this many
+    /// committed (encoded) bytes from a splittable input of its partitioned
+    /// hash join, and more than SQL_SCALES_SKEW_FACTOR times that input's
+    /// median task, as several tasks that each read a range of the input's
+    /// producers; 0 never splits.
+    #[arg(
+        long = "sql-scales-skew-threshold-bytes",
+        env = "SQL_SCALES_SKEW_THRESHOLD_BYTES",
+        default_value_t = 0
+    )]
+    pub sql_scales_skew_threshold_bytes: u64,
+    /// See SQL_SCALES_SKEW_THRESHOLD_BYTES.
+    #[arg(
+        long = "sql-scales-skew-factor",
+        env = "SQL_SCALES_SKEW_FACTOR",
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub sql_scales_skew_factor: u64,
     /// Intermediate outputs a staged query left behind (its owner stopped
     /// before removing them) are removed once this old. Must exceed
     /// SQL_MAX_TIMEOUT_MS.
@@ -891,6 +910,8 @@ fn pool_setup(
             scales.adaptive.coalesce_target_bytes = args.sql_scales_coalesce_target_bytes;
             scales.adaptive.swap_join_inputs = args.sql_scales_adaptive_joins;
             scales.adaptive.skip_empty_stages = args.sql_scales_skip_empty_stages;
+            scales.adaptive.skew_threshold_bytes = args.sql_scales_skew_threshold_bytes;
+            scales.adaptive.skew_factor = args.sql_scales_skew_factor;
             scales.shuffle.max_task_output_bytes = args.sql_scales_task_output_limit_bytes;
             scales.max_query_output_bytes = args.sql_scales_query_output_limit_bytes;
             scales.shuffle.max_fetches = args.sql_scales_max_fetches;
