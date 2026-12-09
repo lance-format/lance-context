@@ -8,7 +8,10 @@
 
 use std::sync::Arc;
 
-use arrow_schema::Schema;
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{internal_err, Result};
 use datafusion::config::ConfigOptions;
@@ -22,8 +25,12 @@ use datafusion::physical_plan::joins::{
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::bytes::Serializeable;
-use datafusion_proto::physical_plan::from_proto::parse_protobuf_partitioning;
-use datafusion_proto::physical_plan::to_proto::serialize_partitioning;
+use datafusion_proto::physical_plan::from_proto::{
+    parse_physical_sort_exprs, parse_protobuf_partitioning,
+};
+use datafusion_proto::physical_plan::to_proto::{
+    serialize_partitioning, serialize_physical_sort_exprs,
+};
 use datafusion_proto::physical_plan::{
     DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
     PhysicalPlanDecodeContext,
@@ -33,23 +40,24 @@ use prost::Message;
 
 use crate::error::{wire_error, ErrorCode, QueryError};
 use crate::scales::{
-    ExchangeKind, ManifestInput, MaterializeExec, MaterializedReadExec, ProducerRanges,
-    ScalesRuntime, TaskGroups, TaskOutputSpec, TaskVariantsExec,
+    splitters_schema, ExchangeKind, ManifestInput, MaterializeExec, MaterializedReadExec,
+    ProducerRanges, RangeRouteExec, ScalesRuntime, TaskGroups, TaskOutputSpec, TaskVariantsExec,
 };
 use crate::source::{DatasetOpener, LanceScanExec, LanceScanSpec, ScanOptions, VersionRef};
 
 /// Version of the encoded plan-node format. A node rejects any other version
 /// explicitly instead of guessing at an incompatible encoding. Version 2 adds
 /// adaptive task groups and planned producer counts to staged readers; a
-/// version-1 node would ignore them and read the wrong partitions.
-pub const PLAN_FORMAT_VERSION: u32 = 2;
+/// version-1 node would ignore them and read the wrong partitions. Version 3
+/// adds range partitioning, which a version-2 node cannot decode.
+pub const PLAN_FORMAT_VERSION: u32 = 3;
 
 /// Envelope for every custom plan node of this engine.
 #[derive(Clone, PartialEq, Message)]
 pub struct QueryPlanNodeProto {
     #[prost(uint32, tag = "1")]
     pub format_version: u32,
-    #[prost(oneof = "query_plan_node_proto::Node", tags = "2, 3, 4, 5")]
+    #[prost(oneof = "query_plan_node_proto::Node", tags = "2, 3, 4, 5, 6")]
     pub node: Option<query_plan_node_proto::Node>,
 }
 
@@ -64,7 +72,22 @@ pub mod query_plan_node_proto {
         MaterializedRead(super::MaterializedReadProto),
         #[prost(message, tag = "5")]
         TaskVariants(super::TaskVariantsProto),
+        #[prost(message, tag = "6")]
+        RangeRoute(super::RangeRouteProto),
     }
+}
+
+/// Wire form of [`RangeRouteExec`]: the sort keys, the number of ranges, and
+/// the split points as an Arrow IPC stream with one column per key (the row
+/// format they are compared in is not stable across Arrow versions).
+#[derive(Clone, PartialEq, Message)]
+pub struct RangeRouteProto {
+    #[prost(message, repeated, tag = "1")]
+    pub keys: Vec<datafusion_proto::protobuf::PhysicalSortExprNode>,
+    #[prost(uint32, tag = "2")]
+    pub ranges: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub splitters: Vec<u8>,
 }
 
 /// Wire form of [`TaskVariantsExec`]: its inputs are the original plan and
@@ -428,6 +451,26 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                     inputs[1..].to_vec(),
                 )?))
             }
+            Some(query_plan_node_proto::Node::RangeRoute(route)) => {
+                let [input] = inputs else {
+                    return internal_err!("RangeRouteExec has one input, got {}", inputs.len());
+                };
+                let codec = DefaultPhysicalExtensionCodec {};
+                let decode = PhysicalPlanDecodeContext::new(ctx, &codec);
+                let keys = parse_physical_sort_exprs(
+                    &route.keys,
+                    &decode,
+                    &input.schema(),
+                    &DefaultPhysicalProtoConverter {},
+                )?;
+                let splitters = decode_splitters(&route.splitters)?;
+                Ok(Arc::new(RangeRouteExec::try_new(
+                    Arc::clone(input),
+                    keys,
+                    splitters,
+                    route.ranges as usize,
+                )?))
+            }
             None => internal_err!("lance-context-query plan node is empty"),
         }
     }
@@ -448,6 +491,20 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
         } else if let Some(variants) = node.downcast_ref::<TaskVariantsExec>() {
             query_plan_node_proto::Node::TaskVariants(TaskVariantsProto {
                 variants: variants.variants().len() as u32,
+            })
+        } else if let Some(route) = node.downcast_ref::<RangeRouteExec>() {
+            let codec = DefaultPhysicalExtensionCodec {};
+            query_plan_node_proto::Node::RangeRoute(RangeRouteProto {
+                keys: serialize_physical_sort_exprs(
+                    route.keys().iter().cloned(),
+                    &codec,
+                    &DefaultPhysicalProtoConverter {},
+                )?,
+                ranges: route.ranges() as u32,
+                splitters: encode_splitters(
+                    &splitters_schema(route.keys(), &route.input().schema())?,
+                    route.splitters(),
+                )?,
             })
         } else if let Some(read) = node.downcast_ref::<MaterializedReadExec>() {
             let codec = DefaultPhysicalExtensionCodec {};
@@ -504,6 +561,25 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
         envelope.encode(buf).map_err(|e| {
             DataFusionError::Internal(format!("cannot encode a lance-context-query node: {e}"))
         })
+    }
+}
+
+/// Split points as an Arrow IPC stream of one batch.
+fn encode_splitters(schema: &SchemaRef, splitters: &[ArrayRef]) -> Result<Vec<u8>> {
+    let batch = RecordBatch::try_new(Arc::clone(schema), splitters.to_vec())?;
+    let mut bytes = Vec::new();
+    let mut writer = StreamWriter::try_new(&mut bytes, schema)?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    drop(writer);
+    Ok(bytes)
+}
+
+fn decode_splitters(bytes: &[u8]) -> Result<Vec<ArrayRef>> {
+    let mut reader = StreamReader::try_new(bytes, None)?;
+    match reader.next() {
+        Some(batch) => Ok(batch?.columns().to_vec()),
+        None => internal_err!("RangeRouteExec is missing its split points"),
     }
 }
 
@@ -658,5 +734,57 @@ mod tests {
             assert_eq!(counted, rows);
             assert!(batches.iter().all(|batch| batch.num_columns() == 0));
         }
+    }
+
+    #[tokio::test]
+    async fn range_routes_keep_their_keys_and_split_points_once_encoded() {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::physical_expr::PhysicalSortExpr;
+        use datafusion::physical_plan::{collect_partitioned, displayable};
+
+        use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+
+        let ctx = SessionContext::new();
+        // Descending keys: the split points ascend in that order.
+        let key = PhysicalSortExpr {
+            expr: Arc::new(Column::new("k", 0)),
+            options: SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        };
+        let splitters: Vec<ArrayRef> = vec![Arc::new(Int32Array::from(vec![70, 30]))];
+        let route = Arc::new(
+            RangeRouteExec::try_new(keys((0..100).collect()), vec![key], splitters, 3).unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let codec = LanceQueryCodec::new(Arc::new(LanceDatasetOpener::new(
+            DatasetOpenerConfig::default(),
+        )));
+        let bytes = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&route), &codec)
+            .unwrap()
+            .encode_to_vec();
+        let decoded = PhysicalPlanNode::try_decode(&bytes)
+            .unwrap()
+            .try_into_physical_plan(&ctx.task_ctx(), &codec)
+            .unwrap();
+        let shown =
+            |plan: &Arc<dyn ExecutionPlan>| displayable(plan.as_ref()).indent(false).to_string();
+        assert_eq!(shown(&decoded), shown(&route));
+        let decoded_route = decoded.downcast_ref::<RangeRouteExec>().unwrap();
+        assert_eq!(decoded_route.ranges(), 3);
+        assert!(decoded_route.keys()[0].options.descending);
+        assert!(!decoded_route.keys()[0].options.nulls_first);
+        let points = decoded_route.splitters()[0]
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(points, &Int32Array::from(vec![70, 30]));
+        // Range 0 takes 99..=70, range 1 69..=30 and range 2 29..=0.
+        let ranges = collect_partitioned(decoded, ctx.task_ctx()).await.unwrap();
+        let counts: Vec<usize> = ranges
+            .iter()
+            .map(|batches| batches.iter().map(RecordBatch::num_rows).sum())
+            .collect();
+        assert_eq!(counts, [30, 40, 30]);
     }
 }
