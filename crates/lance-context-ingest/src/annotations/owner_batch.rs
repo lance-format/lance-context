@@ -576,6 +576,8 @@ pub struct OwnerBatchObservation {
     /// (transaction/manifest writes, descriptor reads) and select/confirm.
     pub commit_catalog_reads: u64,
     pub commit_catalog_read_us: u64,
+    /// Routed read deadlines retried within the original publication.
+    pub commit_catalog_read_timeouts: u64,
     pub commit_reserve_us: u64,
     /// Apply-side positions, backlog, rates, lookup and publish totals for
     /// this bucket owner. Filled at snapshot time; see `apply_progress`.

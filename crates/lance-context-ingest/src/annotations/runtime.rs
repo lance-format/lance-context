@@ -1101,7 +1101,8 @@ impl Publisher {
 }
 
 /// Manifest catalog that charges each quorum read and reservation to the
-/// owner batch commit metrics. Pure pass-through otherwise.
+/// owner batch commit metrics. Read deadlines retry within the publication;
+/// reservations and other errors pass through unchanged.
 struct TimedCatalog {
     inner: lance_context_wal::replication::runtime::client::Catalog,
     service: Service,
@@ -1118,15 +1119,33 @@ impl p::lance::ManifestCatalog for TimedCatalog {
         table: Uuid,
         version: Option<u64>,
     ) -> Result<lance_context_wal::replication::query::Outcome> {
-        let started = std::time::Instant::now();
-        let result = self.inner.read_manifest(table, version).await;
-        let mut metrics = self.service.shared.batch_metrics.lock().unwrap();
-        metrics.add(
-            |o| &mut o.commit_catalog_read_us,
-            super::owner_batch::elapsed_us(started),
-        );
-        metrics.observed.commit_catalog_reads += 1;
-        result
+        loop {
+            let started = std::time::Instant::now();
+            let result = self.inner.read_manifest(table, version).await;
+            {
+                let mut metrics = self.service.shared.batch_metrics.lock().unwrap();
+                metrics.add(
+                    |o| &mut o.commit_catalog_read_us,
+                    super::owner_batch::elapsed_us(started),
+                );
+                metrics.observed.commit_catalog_reads += 1;
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<tokio::time::error::Elapsed>())
+                {
+                    metrics.observed.commit_catalog_read_timeouts += 1;
+                }
+            }
+            match result {
+                Err(error) if error.is::<tokio::time::error::Elapsed>() => {
+                    // Retry the same read before Lance erases the typed timeout.
+                    // Keep the pending publication and any original reservation;
+                    // the owning runtime can still cancel this future on shutdown.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
     }
     async fn reserve_manifest(
         &self,
