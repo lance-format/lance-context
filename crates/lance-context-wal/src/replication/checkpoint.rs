@@ -40,14 +40,18 @@ fn magic(limits: &Limits, checksum: PayloadChecksum) -> &'static [u8; 8] {
 }
 pub const CHUNK_BYTES: usize = 1024 * 1024;
 
+mod candidate;
 mod segments;
+pub(super) use candidate::{candidate_warning, open_candidate, publish_candidate, remove_candidate};
 pub(super) use segments::{incremental_sizes, Record, RECORD_BATCH};
+
+const MAX_DESCRIPTOR_BYTES: u64 = 4096;
 
 fn codec() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_little_endian()
-        .with_limit(4096)
+        .with_limit(MAX_DESCRIPTOR_BYTES)
         .reject_trailing_bytes()
 }
 
@@ -160,7 +164,7 @@ impl Descriptor {
         });
         snapshot.data = codec().serialize(self)?.into();
         ensure!(
-            snapshot.compute_size() <= 4096,
+            u64::from(snapshot.compute_size()) <= MAX_DESCRIPTOR_BYTES,
             "oversized image descriptor"
         );
         Ok(snapshot)
@@ -168,7 +172,7 @@ impl Descriptor {
 
     fn decode(snapshot: &Snapshot, layout: &Layout, limits: &Limits, group: u64) -> Result<Self> {
         ensure!(
-            snapshot.compute_size() <= 4096,
+            u64::from(snapshot.compute_size()) <= MAX_DESCRIPTOR_BYTES,
             "oversized image descriptor"
         );
         let descriptor: Self = codec().deserialize(&snapshot.data)?;

@@ -412,10 +412,38 @@ struct Group {
     peer_reservations: Vec<crate::admission::Reservation>,
     reads: query::Tracker,
     image: Option<Arc<checkpoint::Image>>,
+    // Reuse only: this image never supplies application state or Raft progress.
+    candidate: Option<(u64, Arc<checkpoint::Image>)>,
     incoming: Option<PreparedCheckpoint>,
 }
 
 impl Group {
+    fn reuse_image(&self) -> Result<Option<Arc<checkpoint::Image>>> {
+        let installed = self
+            .image
+            .as_ref()
+            .map(|image| image.snapshot())
+            .transpose()?
+            .map(|snapshot| snapshot.get_metadata().index)
+            .unwrap_or(0);
+        Ok(self
+            .candidate
+            .as_ref()
+            .filter(|(index, _)| *index > installed)
+            .map(|(_, image)| image.clone())
+            .or_else(|| self.image.clone()))
+    }
+
+    fn release_candidate_through(&mut self, index: u64) {
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|(cut, _)| *cut <= index)
+        {
+            self.candidate = None;
+        }
+    }
+
     fn raft_role_and_term(&self) -> (StateRole, u64) {
         (self.raw.raft.state, self.raw.raft.term)
     }
@@ -597,6 +625,29 @@ impl Node {
                 ..Default::default()
             };
             let raw = RawNode::new(&config, LogView::Durable(store), &logger)?;
+            // Restore the durable reuse pin before exposing collection/runtime.
+            // This does not change the installed checkpoint, state or Raft cut.
+            let candidate =
+                checkpoint::open_candidate(directory, &layout, &limits, *group, checkpoint_index)
+                    .and_then(|image| {
+                        image
+                            .map(|image| -> Result<_> {
+                                images.track_candidate(&image)?;
+                                Ok((image.snapshot()?.get_metadata().index, image))
+                            })
+                            .transpose()
+                    });
+            let candidate = match candidate {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    // This is an optional cache, never authoritative recovery.
+                    checkpoint::candidate_warning(*group, "open", &error);
+                    if let Err(error) = checkpoint::remove_candidate(directory, *group) {
+                        checkpoint::candidate_warning(*group, "discard_invalid", &error);
+                    }
+                    None
+                }
+            };
             groups.insert(
                 *group,
                 Group {
@@ -613,6 +664,7 @@ impl Node {
                     peer_reservations: Vec::new(),
                     reads: query::Tracker::default(),
                     image,
+                    candidate,
                     incoming: None,
                 },
             );

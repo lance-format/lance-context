@@ -466,9 +466,16 @@ impl Handle {
     }
 
     /// Hand a fully validated received image back to Raft. The completion waits
-    /// for durable poll; Raft may ignore an obsolete cut. It is not a write ACK.
+    /// for durable poll. An ignored obsolete snapshot returns an ordinary error,
+    /// not an installation receipt or a node fence. It is not a write ACK.
     pub fn step_snapshot(&self, image: PreparedCheckpoint) -> Result<Pending<()>> {
-        self.local(image.group(), move |node| node.step_snapshot(image))
+        self.local(image.group(), move |node| {
+            ensure!(
+                node.step_snapshot_accepted(image)?,
+                "snapshot ignored by Raft; not installed"
+            );
+            Ok(())
+        })
     }
 
     /// Manual control-lane reporting for callers managing Node-level traffic.
