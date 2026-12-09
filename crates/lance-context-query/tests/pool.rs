@@ -30,6 +30,8 @@ mod timestamps;
 
 #[path = "pool_contract_matrix/mod.rs"]
 mod contract_matrix;
+#[path = "pool_range_windows/mod.rs"]
+mod range_windows;
 
 #[path = "pool_fallback/mod.rs"]
 mod fallback;
