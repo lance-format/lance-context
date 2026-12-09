@@ -75,7 +75,8 @@ or is reserved and ended staged queries' intermediate outputs are removed
 | `stats.queued_ms` | each query | wait for owner admission and streaming pipeline slots |
 | `sql_admitted_memory_bytes`; `sql_memory_reserved_bytes`, `sql_memory_limit_bytes`, `sql_memory_reservation_refusals_total` (by `pool`) | `/metrics` | admission's memory budget; the node's memory pools |
 | `sql_worker_running_tasks`, `sql_worker_tasks_total{outcome}`, `sql_task_retries_total` | `/metrics` | tasks the worker runs for any member and refuses; staged retries |
-| `worker.queued_requests`, `queued_task_slots`, `queue_wait_millis`, `reserved_tasks` | `GET /api/v1/sql/pool` only | the worker's capacity queue |
+| `sql_worker_queued_requests`, `sql_worker_queued_task_slots`, `sql_worker_queue_wait_seconds`, `sql_worker_unserved_requests_total{reason}` | `/metrics` | the worker's capacity queue: waiting requests and the slots they ask for, the wait of each granted request, requests that left unserved |
+| `worker.queued_requests`, `queued_task_slots`, `queue_wait_millis`, `reserved_tasks` | `GET /api/v1/sql/pool` | the same queue, and the reserved task slots not yet in use |
 | `members[].state`, `task_slots`, `available_slots`; `sql_pool_ready_members` | pool endpoint; `/metrics` | membership, free slots at the last heartbeat |
 
 ## Gaps
@@ -102,8 +103,7 @@ or is reserved and ended staged queries' intermediate outputs are removed
   `SQL_MAX_TIMEOUT_MS` (6 h); those a member owns at its drain deadline are
   cancelled ([owner recovery](sql-owner-recovery.md) is not implemented).
   Open queries, unread finished ones included, are not exported.
-- **Static pools cannot grow** past the members they list, and the worker
-  queue is in the pool endpoint, not in `/metrics`.
+- **Static pools cannot grow** past the members they list.
 
 ## Decisions
 
@@ -120,9 +120,9 @@ does not exist.
 **Decision:** leave capacity to an external autoscaler on the signals above.
 Before relying on one, close the first two gaps (a staged attempt waits for
 a ready member within its deadline; a refused streaming pipeline is placed
-again) and export the worker queue to `/metrics`. Revisit when pools span
-hosts, measured runs show how queue time and throughput change with members,
-and autoscalers on these metrics are seen to misjudge capacity.
+again). The worker queue is on `/metrics` since #1289. Revisit when pools
+span hosts, measured runs show how queue time and throughput change with
+members, and autoscalers on these metrics are seen to misjudge capacity.
 
 ### Storage- and cache-aware placement: not now
 
