@@ -320,7 +320,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_SKEW_THRESHOLD_BYTES` | `0` | Skew splits (see [Skew splits](#skew-splits)): a planned task of a staged join stage that reads more than this many committed (encoded) bytes from a splittable join input, and more than `SQL_SCALES_SKEW_FACTOR` times that input's median task, runs as several tasks, each reading a range of the input's producers. `0` never splits. |
 | `SQL_SCALES_SKEW_FACTOR` | `5` | How many times its input's median task a skewed task reads, at least (see `SQL_SCALES_SKEW_THRESHOLD_BYTES`); 1 or more. |
 | `SQL_SCALES_RETENTION_SECONDS` | `86400` | Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed `SQL_MAX_TIMEOUT_MS`. |
-| `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted) and `duplicate` (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
+| `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted), `duplicate` (a second attempt races the first) and `adapt` (an adaptive stage decision fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
 A task can read anything the member's storage settings can open, so the worker
 endpoint must only be reachable from the pool's network (for example, a
@@ -783,8 +783,9 @@ partitions as empty.
 Every decision is reported: the query's `stats.adaptive` lists, for each
 stage planned as several tasks, the decision (`coalesced`,
 `inputs_at_target`, `splits_sources`, `task_dependent` or
-`no_shuffle_input`, and with skew splits enabled `split_skewed` or
-`not_skewed`), its planned and executed tasks and, for a stage that
+`no_shuffle_input`, with skew splits enabled `split_skewed` or
+`not_skewed`, and `decision_failed` for a stage whose decision
+[failed](#failed-decisions)), its planned and executed tasks and, for a stage that
 qualified, the committed bytes its shuffle reads select in total and for its
 largest task. A coalesced stage's `stats.stages` entry carries
 `planned_tasks` next to the `tasks` it ran as, and the `ScalesExec` line of
@@ -853,6 +854,19 @@ input's median (`median_bytes`) and the most one part reads from it
 `split task <task>=[stage <input>, parts=<n>, ...]` within the stage's
 decision. Like coalescing groups, the split is decided once and kept for
 retries and recomputation of the stage.
+
+#### Failed decisions
+
+A stage's decision applies whole or not at all. When making it fails because
+what it needs could not be read or charged to the query's memory
+(`intermediate_unavailable` or `resources_exhausted`), the stage runs as
+planned: its planned tasks, no splits and its planned joins. Its
+`stats.adaptive` entry (any stage's, like `empty_inputs`) and `EXPLAIN
+ANALYZE` report `decision_failed`, none of its joins is listed in
+`stats.adaptive_joins`, and the server logs the cause as a warning. The
+planned run is kept for retries and recomputation of the stage, like any
+decision. Other errors fail the query. Fault drills inject such failures with
+the `adapt` point of `SQL_SCALES_FAULTS`.
 
 #### Adaptive join selection
 

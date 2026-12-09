@@ -2797,6 +2797,255 @@ async fn lost_outputs_of_split_stages_are_recomputed_with_their_parts() {
     pool.wait_until_idle().await;
 }
 
+/// Staged execution with every adaptive rule: coalescing to a target (off
+/// at 0), skew splits, join selection and empty stages.
+fn adaptive_config(config: ScalesConfig, coalesce_target_bytes: u64) -> ScalesConfig {
+    let mut config = skew_config(config);
+    config.adaptive.coalesce_target_bytes = coalesce_target_bytes;
+    config.adaptive.swap_join_inputs = true;
+    config.adaptive.skip_empty_stages = true;
+    config
+}
+
+/// The adaptive decisions of a staged query, each checked against the
+/// stage it committed: the stage ran as the tasks its decision says, and a
+/// stage whose decision failed ran as planned, without splits or selected
+/// joins.
+fn checked_decisions(context: &str, info: &QueryInfo) -> Vec<&'static str> {
+    let stats = &info.stats;
+    stats
+        .adaptive
+        .iter()
+        .map(|decision| {
+            let committed = stats
+                .stages
+                .iter()
+                .find(|stage| stage.stage == decision.stage)
+                .unwrap_or_else(|| panic!("{context}: {decision:?} was not committed"));
+            assert_eq!(committed.tasks, decision.tasks, "{context}: {decision:?}");
+            if decision.decision == "decision_failed" {
+                assert_eq!(decision.tasks, decision.planned_tasks, "{context}");
+                assert_eq!(committed.planned_tasks, None, "{context}: {committed:?}");
+                assert_eq!(decision.input_bytes, None, "{context}: {decision:?}");
+                assert!(decision.splits.is_empty(), "{context}: {decision:?}");
+                assert!(
+                    stats
+                        .adaptive_joins
+                        .iter()
+                        .all(|join| join.stage != decision.stage),
+                    "{context}: {stats:?}"
+                );
+            }
+            decision.decision
+        })
+        .collect()
+}
+
+/// Every adaptive decision fails after it is made, before it applies: each
+/// stage runs as planned (its planned tasks, no splits, its planned joins,
+/// even over empty inputs), results stay those of the reference, and every
+/// stage reports `decision_failed` in `stats.adaptive` and EXPLAIN ANALYZE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_adaptive_decisions_run_stages_as_planned() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let faults = Arc::new(SeededFaults::new(
+        7,
+        FaultRates {
+            adapt: 1.0,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let pool = Pool::start(PoolOptions {
+        scales: Some(adaptive_config(
+            faulty_scales_config(intermediate.path(), &faults),
+            u64::MAX,
+        )),
+        partition_joins: true,
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let empty = "SELECT k, count(*), max(v) FROM t WHERE id < 0 GROUP BY k";
+    let mut failed = 0;
+    for sql in SKEWED_JOINS
+        .iter()
+        .chain(SWAPPED_JOINS)
+        .chain(std::iter::once(&empty))
+    {
+        let context = format!("failed decisions: {sql}");
+        let (info, rows) = run(receiver, sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&reference(sql).await),
+            "{context}"
+        );
+        let stats = &info.stats;
+        eprintln!("{context}: {:?} {:?}", stats.adaptive, stats.stages);
+        let decisions = checked_decisions(&context, &info);
+        // Every stage that ran decided, and its decision failed.
+        assert_eq!(decisions.len(), stats.stages.len(), "{context}: {stats:?}");
+        assert!(
+            decisions
+                .iter()
+                .all(|decision| *decision == "decision_failed"),
+            "{context}: {stats:?}"
+        );
+        assert!(stats.adaptive_joins.is_empty(), "{context}: {stats:?}");
+        // Each stage ran its planned tasks, each once.
+        let planned: usize = info
+            .execution
+            .distribution
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .filter(|stage| stats.stages.iter().any(|ran| ran.stage == stage.stage))
+            .map(|stage| stage.tasks)
+            .sum();
+        let ran: usize = stats.stages.iter().map(|stage| stage.tasks).sum();
+        assert_eq!(ran, planned, "{context}: {stats:?}");
+        assert_eq!(stats.execution_tasks, ran as u64, "{context}: {stats:?}");
+        failed += decisions.len();
+    }
+    assert_eq!(faults.injected().adapt, failed as u64);
+    let (info, batches) = run(
+        receiver,
+        &format!("EXPLAIN ANALYZE {}", SKEWED_JOINS[0]),
+        ExecutionMode::Scales,
+    )
+    .await
+    .unwrap();
+    checked_decisions("EXPLAIN ANALYZE", &info);
+    let analyzed = explain_rows(&batches)
+        .into_iter()
+        .map(|(_, plan)| plan)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!info.stats.adaptive.is_empty());
+    for decision in &info.stats.adaptive {
+        assert!(
+            analyzed.contains(&format!(
+                "adaptive stage {}=[decision_failed, tasks={} of {}]",
+                decision.stage, decision.tasks, decision.planned_tasks
+            )),
+            "{analyzed}"
+        );
+    }
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Staged queries with every adaptive rule survive faults at every point,
+/// failed adaptive decisions included: results stay those of the reference,
+/// some stages adapt (coalesced, then split) while others' decisions fail,
+/// every stage commits as the tasks its decision says, and lost outputs are
+/// recomputed with the stage's adaptation, whether it applied or failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_staged_queries_survive_faults_at_every_point() {
+    for (seed, coalesce_target_bytes) in [(13, u64::MAX), (17, 0)] {
+        let intermediate = tempfile::tempdir().unwrap();
+        let faults = Arc::new(SeededFaults::new(
+            seed,
+            FaultRates {
+                before_task: 0.15,
+                while_writing: 0.15,
+                after_write: 0.15,
+                before_read: 0.15,
+                lose: 0.25,
+                duplicate: 0.15,
+                adapt: 0.3,
+                ..FaultRates::default()
+            },
+            1,
+        ));
+        let pool = Pool::start(PoolOptions {
+            scales: Some(adaptive_config(
+                faulty_scales_config(intermediate.path(), &faults),
+                coalesce_target_bytes,
+            )),
+            partition_joins: true,
+            ..Default::default()
+        })
+        .await;
+        let queries: Vec<(common::Compare, &str)> = if coalesce_target_bytes > 0 {
+            common::CROSS_STAGE
+                .iter()
+                .copied()
+                .chain(
+                    SWAPPED_JOINS
+                        .iter()
+                        .map(|sql| (common::Compare::Multiset, *sql)),
+                )
+                .collect()
+        } else {
+            // Without coalescing, skewed tasks split. Each query runs three
+            // times: its split stage's decision fails in some runs only.
+            SKEWED_JOINS
+                .iter()
+                .cycle()
+                .take(3 * SKEWED_JOINS.len())
+                .map(|sql| (common::Compare::Multiset, *sql))
+                .collect()
+        };
+        let runs = queries.len();
+        let mut decisions: Vec<&str> = Vec::new();
+        let (mut recovered, mut swapped) = (0, 0);
+        for (compare, sql) in queries {
+            let context = format!("adaptive faults (target {coalesce_target_bytes}): {sql}");
+            let expected = reference(sql).await;
+            let (info, rows) = run(&pool.nodes[1], sql, ExecutionMode::Scales)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            common::assert_same_rows(compare, &rows, &expected, &context);
+            decisions.extend(checked_decisions(&context, &info));
+            swapped += checked_join_selections(&context, &info);
+            if info.stats.task_retries + info.stats.recomputed_tasks > 0 {
+                recovered += 1;
+            }
+        }
+        let count = |name: &str| {
+            decisions
+                .iter()
+                .filter(|decision| **decision == name)
+                .count()
+        };
+        let injected = faults.injected();
+        println!(
+            "target {coalesce_target_bytes}: injected faults {injected:?}; {recovered} of {runs} \
+             queries recovered; {} decisions failed, {} coalesced, {} split, {swapped} joins swapped",
+            count("decision_failed"),
+            count("coalesced"),
+            count("split_skewed"),
+        );
+        assert!(
+            injected.before_task > 0
+                && injected.while_writing > 0
+                && injected.after_write > 0
+                && injected.before_read > 0
+                && injected.lost > 0
+                && injected.duplicates > 0
+                && injected.adapt > 0,
+            "{injected:?}"
+        );
+        // Each injected failure is a reported failed decision.
+        assert_eq!(count("decision_failed") as u64, injected.adapt);
+        if coalesce_target_bytes > 0 {
+            assert!(count("coalesced") > 0 && swapped > 0, "{decisions:?}");
+        } else {
+            assert!(count("split_skewed") > 0, "{decisions:?}");
+        }
+        assert!(
+            recovered * 2 >= runs,
+            "only {recovered} of {runs} queries recovered from faults"
+        );
+        wait_until_removed(intermediate.path()).await;
+        pool.wait_until_idle().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_routes_three_ways_when_it_selects_scales() {
     // dim's one small fragment estimates below the single threshold; t's

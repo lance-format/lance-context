@@ -110,6 +110,9 @@ pub enum AdaptiveReason {
     SplitSkewed,
     /// No planned task was skewed, and coalescing is off.
     NotSkewed,
+    /// The decision failed (what it needs could not be read or charged):
+    /// the stage runs as planned, with its planned joins.
+    DecisionFailed,
 }
 
 impl AdaptiveReason {
@@ -123,6 +126,7 @@ impl AdaptiveReason {
             Self::EmptyInputs => "empty_inputs",
             Self::SplitSkewed => "split_skewed",
             Self::NotSkewed => "not_skewed",
+            Self::DecisionFailed => "decision_failed",
         }
     }
 }
@@ -158,6 +162,11 @@ impl AdaptiveDecision {
             max_task_input_bytes: None,
             splits: Vec::new(),
         }
+    }
+
+    /// A stage whose decision failed: it runs as planned.
+    pub(super) fn failed(stage: usize, planned_tasks: usize) -> Self {
+        Self::kept(stage, AdaptiveReason::DecisionFailed, planned_tasks)
     }
 
     fn kept(stage: usize, reason: AdaptiveReason, planned_tasks: usize) -> Self {
@@ -215,6 +224,16 @@ pub(super) struct StageAdaptation {
     pub(super) empty: bool,
     pub(super) grouping: Option<Grouping>,
     pub(super) plan: Option<Arc<dyn ExecutionPlan>>,
+}
+
+/// A stage's adaptation as decided, with what to report about it once it
+/// applies.
+#[derive(Debug, Default)]
+pub(super) struct Decided {
+    pub(super) adaptation: StageAdaptation,
+    /// Its joins' selections, when it selects them.
+    pub(super) joins: Option<Vec<JoinDecision>>,
+    pub(super) decision: Option<AdaptiveDecision>,
 }
 
 /// Why a stage with this plan cannot run as fewer tasks than planned, if
