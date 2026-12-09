@@ -455,6 +455,55 @@ pub const CROSS_STAGE: &[(Compare, &str)] = &[
     ),
 ];
 
+/// Queries whose window aggregates with a FILTER clause run in the tasks of
+/// a distributed plan, each with the first of them as DataFusion names it:
+/// windows over partitions, cumulative and sliding frames, and one below a
+/// join.
+pub const TASK_WINDOW_FILTERS: &[(Compare, &str, &str)] = &[
+    (
+        Compare::Multiset,
+        "SELECT id, count(*) FILTER (WHERE v > 300) OVER (PARTITION BY k) FROM t",
+        "count(Int64(1)) FILTER (WHERE t.v > Int64(300)) PARTITION BY [t.k] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, sum(v) FILTER (WHERE \"order\" = 1) OVER (PARTITION BY k ORDER BY id) FROM t",
+        "sum(t.v) FILTER (WHERE t.order = Int64(1)) PARTITION BY [t.k] ORDER BY [t.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT id, min(v) FILTER (WHERE s IS NOT NULL) OVER (PARTITION BY \"order\" ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING), max(id) FILTER (WHERE k > 25) OVER (PARTITION BY \"order\" ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING) FROM t",
+        "min(t.v) FILTER (WHERE t.s IS NOT NULL) PARTITION BY [t.order] ORDER BY [t.id ASC NULLS LAST] ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING",
+    ),
+    (
+        Compare::Approximate,
+        "SELECT id, avg(v) FILTER (WHERE k IS NULL) OVER (PARTITION BY \"Mixed Case\") FROM t",
+        "avg(t.v) FILTER (WHERE t.k IS NULL) PARTITION BY [t.Mixed Case] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT DISTINCT x.k, x.c, dim.label FROM (SELECT k, count(*) FILTER (WHERE v > 300) OVER (PARTITION BY k) AS c FROM t) x JOIN dim ON x.k = dim.k",
+        "count(Int64(1)) FILTER (WHERE t.v > Int64(300)) PARTITION BY [t.k] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+    ),
+];
+
+/// Queries whose window aggregates with a FILTER clause run on the owner,
+/// each with the first of them as DataFusion names it: windows over all
+/// rows of the table (a plan that is not distributed) and of a distributed
+/// aggregation (above every stage of the plan).
+pub const OWNER_WINDOW_FILTERS: &[(Compare, &str, &str)] = &[
+    (
+        Compare::Multiset,
+        "SELECT id, count(*) FILTER (WHERE v > 300) OVER (), sum(v) FILTER (WHERE k < 10) OVER () FROM t",
+        "count(Int64(1)) FILTER (WHERE t.v > Int64(300)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+    ),
+    (
+        Compare::Multiset,
+        "SELECT k, n, count(*) FILTER (WHERE n > 25) OVER (), sum(n) FILTER (WHERE k < 10) OVER () FROM (SELECT k, count(*) AS n FROM t GROUP BY k)",
+        "count(Int64(1)) FILTER (WHERE n > Int64(25)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+    ),
+];
+
 /// Assert that `actual` has the rows of `expected`, compared as `compare`
 /// says, and the same column types.
 pub fn assert_same_rows(

@@ -936,14 +936,15 @@ impl fmt::Debug for MaterializeExec {
 
 impl MaterializeExec {
     /// A head for `plan`, the task's plan, already specialized for its task
-    /// (see [`specialize_for_task`]); `codec` encodes it.
+    /// (see [`specialize_for_task`]); `codec` encodes it, refusing a plan
+    /// the encoding would change ([`crate::codec::encode_plan`]).
     pub fn try_new(
         plan: Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
         spec: TaskOutputSpec,
         runtime: Arc<ScalesRuntime>,
     ) -> Result<Self> {
-        let plan = PhysicalPlanNode::try_from_physical_plan(plan, codec)?.encode_to_vec();
+        let plan = crate::codec::encode_plan(plan, codec)?.encode_to_vec();
         Ok(Self::encoded(Bytes::from(plan), spec, runtime))
     }
 

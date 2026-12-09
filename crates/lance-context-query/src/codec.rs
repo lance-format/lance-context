@@ -12,18 +12,23 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{Schema, SchemaRef};
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::config::ConfigOptions;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::window::SlidingAggregateWindowExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::joins::{
     HashJoinExec, NestedLoopJoinExec, NestedLoopJoinExecBuilder,
 };
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::windows::{
+    BoundedWindowAggExec, PlainAggregateWindowExpr, WindowAggExec, WindowExpr,
+};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion_distributed::NetworkBoundaryExt;
 use datafusion_proto::bytes::Serializeable;
 use datafusion_proto::physical_plan::from_proto::{
     parse_physical_sort_exprs, parse_protobuf_partitioning,
@@ -32,10 +37,11 @@ use datafusion_proto::physical_plan::to_proto::{
     serialize_partitioning, serialize_physical_sort_exprs,
 };
 use datafusion_proto::physical_plan::{
-    DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
-    PhysicalPlanDecodeContext,
+    AsExecutionPlan, DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter,
+    PhysicalExtensionCodec, PhysicalPlanDecodeContext,
 };
 use datafusion_proto::protobuf;
+use datafusion_proto::protobuf::PhysicalPlanNode;
 use prost::Message;
 
 use crate::error::{wire_error, ErrorCode, QueryError};
@@ -647,10 +653,104 @@ impl PhysicalOptimizerRule for EmptyJoinProjections {
     }
 }
 
+/// The name of a window aggregate with a FILTER clause in `plan`, if any.
+///
+/// DataFusion's plan encoding (`datafusion-proto` 54) has no field for the
+/// FILTER clause of a window aggregate and decodes every window aggregate
+/// without one, so a task running a decoded plan would aggregate every row
+/// of each frame: `count(*) FILTER (WHERE v > 5) OVER (PARTITION BY k)`
+/// would count all rows. DataFusion 54 offers no way to read the clause
+/// back either, so it cannot be carried separately. Plans with such windows
+/// are therefore never encoded: [`encode_plan`] refuses them, and
+/// distributed planning refuses a window aggregate with FILTER in any stage
+/// that its tasks run ([`task_window_filter`]).
+pub fn window_filter(plan: &Arc<dyn ExecutionPlan>) -> Option<String> {
+    let mut found = None;
+    // The closure never fails.
+    let _ = plan.apply(|node| {
+        let windows = if let Some(window) = node.downcast_ref::<BoundedWindowAggExec>() {
+            window.window_expr()
+        } else if let Some(window) = node.downcast_ref::<WindowAggExec>() {
+            window.window_expr()
+        } else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        found = windows
+            .iter()
+            .find(|window| filters(window.as_ref()))
+            .map(|window| window.name().to_string());
+        Ok(match found {
+            Some(_) => TreeNodeRecursion::Stop,
+            None => TreeNodeRecursion::Continue,
+        })
+    });
+    found
+}
+
+/// The name of a window aggregate with a FILTER clause in a stage of the
+/// distributed `plan` that tasks run: in any stage below a network
+/// boundary, which DataFusion Distributed and staged execution send to
+/// their tasks encoded. The stage above every boundary runs on the owner as
+/// planned, so its windows keep their filters.
+pub fn task_window_filter(plan: &Arc<dyn ExecutionPlan>) -> Option<String> {
+    let mut found = None;
+    // The closure never fails.
+    let _ = plan.apply(|node| {
+        if !node.is_network_boundary() {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        // The boundary's stage, and every stage below it.
+        found = window_filter(node);
+        Ok(match found {
+            Some(_) => TreeNodeRecursion::Stop,
+            None => TreeNodeRecursion::Jump,
+        })
+    });
+    found
+}
+
+/// Whether `window` aggregates only the rows its FILTER clause selects.
+///
+/// DataFusion 54 keeps the clause of the two aggregate window expressions
+/// behind a private trait, so it is read from their derived `Debug` form,
+/// whose last field it is. A form that does not end in `filter: None }`
+/// counts as a filter: should the form change, windows are refused rather
+/// than computed without their filters. Other window expressions take no
+/// FILTER clause (DataFusion rejects one when it plans the query).
+fn filters(window: &dyn WindowExpr) -> bool {
+    let any = window.as_any();
+    (any.is::<PlainAggregateWindowExpr>() || any.is::<SlidingAggregateWindowExpr>())
+        && !format!("{window:?}").ends_with("filter: None }")
+}
+
+/// `plan`, encoded with `codec` for a task to decode and run.
+///
+/// A plan with a window aggregate with FILTER is refused with
+/// `unsupported_mode`: the encoding would drop the clause
+/// ([`window_filter`]).
+pub fn encode_plan(
+    plan: Arc<dyn ExecutionPlan>,
+    codec: &dyn PhysicalExtensionCodec,
+) -> Result<PhysicalPlanNode> {
+    if let Some(window) = window_filter(&plan) {
+        return Err(QueryError::new(
+            ErrorCode::UnsupportedMode,
+            format!(
+                "the window aggregate {window} cannot run in a distributed task: DataFusion \
+                 54's plan encoding drops the FILTER clause of a window aggregate; run the \
+                 query in single or auto mode"
+            ),
+        )
+        .into_datafusion());
+    }
+    PhysicalPlanNode::try_from_physical_plan(plan, codec)
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field};
+    use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
     use datafusion::common::NullEquality;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::logical_expr::JoinType;
@@ -658,9 +758,8 @@ mod tests {
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::joins::PartitionMode;
-    use datafusion::prelude::SessionContext;
-    use datafusion_proto::physical_plan::AsExecutionPlan;
-    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion_distributed::{DistributedExec, NetworkCoalesceExec};
 
     use super::*;
 
@@ -786,5 +885,155 @@ mod tests {
             .map(|batches| batches.iter().map(RecordBatch::num_rows).sum())
             .collect();
         assert_eq!(counts, [30, 40, 30]);
+    }
+
+    /// Every row of `batches`, its cells joined by `|`.
+    fn rendered(batches: &[RecordBatch]) -> Vec<String> {
+        let options = FormatOptions::default().with_null("NULL");
+        let mut rows = Vec::new();
+        for batch in batches {
+            let cells: Vec<ArrayFormatter> = batch
+                .columns()
+                .iter()
+                .map(|column| ArrayFormatter::try_new(column.as_ref(), &options).unwrap())
+                .collect();
+            for row in 0..batch.num_rows() {
+                let row: Vec<String> = cells
+                    .iter()
+                    .map(|cell| cell.value(row).to_string())
+                    .collect();
+                rows.push(row.join("|"));
+            }
+        }
+        rows
+    }
+
+    /// A session with table `t (k, v)`: `k` 1 has `v` 1, 6 and 7, `k` 2 has
+    /// `v` 2 and 8.
+    fn keyed_values() -> SessionContext {
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 1, 2, 2])),
+                Arc::new(Int32Array::from(vec![1, 6, 7, 2, 8])),
+            ],
+        )
+        .unwrap();
+        ctx.register_batch("t", batch).unwrap();
+        ctx
+    }
+
+    async fn planned(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
+        ctx.sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap()
+    }
+
+    const FILTERED: &str = "SELECT k, v, count(*) FILTER (WHERE v > 5) OVER (PARTITION BY k) AS c \
+                            FROM t ORDER BY k, v";
+
+    #[tokio::test]
+    async fn datafusion_plan_encoding_drops_window_filters() {
+        let ctx = keyed_values();
+        let plan = planned(&ctx, FILTERED).await;
+        let run = |plan| collect(plan, ctx.task_ctx());
+        let rows = rendered(&run(Arc::clone(&plan)).await.unwrap());
+        assert_eq!(rows, ["1|1|2", "1|6|2", "1|7|2", "2|2|1", "2|8|1"]);
+        // Decoded, the window counts every row of its partition.
+        let decoded = rendered(&run(round_trip(plan, &ctx)).await.unwrap());
+        assert_eq!(decoded, ["1|1|3", "1|6|3", "1|7|3", "2|2|2", "2|8|2"]);
+    }
+
+    #[tokio::test]
+    async fn plans_with_window_filters_are_never_encoded() {
+        let ctx = keyed_values();
+        let codec = DefaultPhysicalExtensionCodec {};
+        // A cumulative and a sliding window aggregate with FILTER.
+        let sliding = "SELECT k, v, sum(v) FILTER (WHERE v > 5) OVER (PARTITION BY k ORDER BY v \
+                       ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t";
+        for (sql, window) in [
+            (
+                FILTERED,
+                "count(Int64(1)) FILTER (WHERE t.v > Int64(5)) PARTITION BY [t.k] ROWS BETWEEN \
+                 UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+            ),
+            (
+                sliding,
+                "sum(t.v) FILTER (WHERE t.v > Int64(5)) PARTITION BY [t.k] ORDER BY [t.v ASC \
+                 NULLS LAST] ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+            ),
+        ] {
+            let plan = planned(&ctx, sql).await;
+            assert_eq!(window_filter(&plan).as_deref(), Some(window), "{sql}");
+            let error = QueryError::from(encode_plan(plan, &codec).unwrap_err());
+            let message = format!(
+                "the window aggregate {window} cannot run in a distributed task: DataFusion \
+                 54's plan encoding drops the FILTER clause of a window aggregate; run the \
+                 query in single or auto mode"
+            );
+            assert_eq!(
+                error,
+                QueryError::new(ErrorCode::UnsupportedMode, message),
+                "{sql}"
+            );
+        }
+        // Without FILTER, the same window encodes and keeps its results.
+        let plan = planned(
+            &ctx,
+            "SELECT k, v, count(*) OVER (PARTITION BY k) AS c FROM t ORDER BY k, v",
+        )
+        .await;
+        assert_eq!(window_filter(&plan), None);
+        let bytes = encode_plan(plan, &codec).unwrap().encode_to_vec();
+        let decoded = PhysicalPlanNode::try_decode(&bytes)
+            .unwrap()
+            .try_into_physical_plan(&ctx.task_ctx(), &codec)
+            .unwrap();
+        let rows = rendered(&collect(decoded, ctx.task_ctx()).await.unwrap());
+        assert_eq!(rows, ["1|1|3", "1|6|3", "1|7|3", "2|2|2", "2|8|2"]);
+    }
+
+    #[tokio::test]
+    async fn only_windows_below_a_network_boundary_run_in_tasks() {
+        let ctx = keyed_values();
+        let plan = planned(&ctx, FILTERED).await;
+        let window = window_filter(&plan);
+        assert!(window.is_some());
+        // A plan that is not distributed runs on the owner as planned.
+        assert_eq!(task_window_filter(&plan), None);
+        // Below a boundary, tasks run the window from an encoded plan.
+        let boundary = NetworkCoalesceExec::try_new(Arc::clone(&plan), 1, 1).unwrap();
+        let below: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(Arc::new(boundary)));
+        assert_eq!(task_window_filter(&below), window);
+        // Above the boundary that reads the table, the owner runs it.
+        let above = plan
+            .transform_up(|node| {
+                if !node.children().is_empty() {
+                    return Ok(Transformed::no(node));
+                }
+                let boundary: Arc<dyn ExecutionPlan> =
+                    Arc::new(NetworkCoalesceExec::try_new(node, 1, 1)?);
+                Ok(Transformed::yes(boundary))
+            })
+            .unwrap()
+            .data;
+        let mut boundaries = 0;
+        above
+            .apply(|node| {
+                boundaries += usize::from(node.is_network_boundary());
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(boundaries, 1);
+        assert_eq!(window_filter(&above), window);
+        assert_eq!(task_window_filter(&above), None);
     }
 }

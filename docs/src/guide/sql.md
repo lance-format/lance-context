@@ -596,6 +596,16 @@ the estimate with its range, breakdown and memory, every candidate with its
 estimate and feasibility, warnings and, for distributed modes, the stages and
 their task counts.
 
+Window aggregates with `FILTER`, such as
+`count(*) FILTER (WHERE v > 5) OVER (PARTITION BY k)`, never run in
+distributed tasks: tasks run encoded plans, and DataFusion 54's plan encoding
+drops the `FILTER` clause of a window aggregate. `auto` runs a query with such
+a window on its owner alone, and `streaming` and `scales` refuse with
+`unsupported_mode` a query whose window aggregate with `FILTER` would run in a
+task. A window that runs above every stage, on the owner, keeps its `FILTER`,
+so such a query runs in either mode: a window over all rows of an aggregated
+subquery, for example.
+
 **Staged execution.** `scales` plans a query exactly as `streaming` does (the
 same stages, tasks and scan assignments) but runs the stages one after
 another instead of all at once: every task of a stage writes its output to the
@@ -1330,7 +1340,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `parameters` | Typed values for `$1, $2, ...` (an array) or `$name` (an object), each `{"type": ..., "value": ...}`. Types are SQL names (`BIGINT`, `DOUBLE`, `VARCHAR`, `DATE`, `TIMESTAMP`, `DECIMAL(p, s)`, `BOOLEAN`, `BYTEA`) or the Arrow type names results report. Values convert exactly or fail: 64-bit integers may be strings, decimals and temporal values are strings, binary values are base64, `null` is a typed NULL. |
 | `format` | `json` (default) or `ndjson`: the results format when the results request does not choose. |
 | `replayable` | `true` keeps the complete result on the node's disk, readable again from any row until it expires (see [Replayable results](#replayable-results)). Needs `SQL_RESULT_SPOOL_DIR`; default `false`. |
-| `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#query-pools)); `auto` chooses one of them ([routing](#query-pools)). A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements) fails with `unsupported_mode`; it is never replaced by another mode. |
+| `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#query-pools)); `auto` chooses one of them ([routing](#query-pools)). A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements or for a query whose window aggregate with `FILTER` would run in a distributed task, see [Routing](#routing)) fails with `unsupported_mode`; it is never replaced by another mode. |
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
 | `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |

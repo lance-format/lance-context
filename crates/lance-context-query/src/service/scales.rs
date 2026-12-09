@@ -173,7 +173,10 @@ impl ExecutionBackend for ScalesBackend {
     ) -> Result<PlannedExecution, QueryError> {
         let ready_workers = self.context.pool.ready_workers().len();
         let state = self.context.state(prepared, query_id, route_staged_task)?;
-        let plan = self.context.distribute(prepared, &state).await?;
+        let plan = self
+            .context
+            .distribute(prepared, &state, Backend::Scales)
+            .await?;
         let mut distribution = describe(&plan, ready_workers);
         if !distribution.distributed {
             return Ok(PlannedExecution::new(

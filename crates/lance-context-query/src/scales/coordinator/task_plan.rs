@@ -8,12 +8,11 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_distributed::DistributedCodec;
-use datafusion_proto::physical_plan::AsExecutionPlan;
-use datafusion_proto::protobuf::PhysicalPlanNode;
 use prost::Message;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::super::exec::specialize_for_task;
+use crate::codec::encode_plan;
 use crate::error::{ErrorCode, QueryError};
 
 #[derive(Debug)]
@@ -49,7 +48,7 @@ pub(super) async fn admit<'a>(
     let plan = specialize_for_task(plan, task, tasks)?;
     let partitions = plan.output_partitioning().partition_count();
     let codec = DistributedCodec::new_combined_with_user(context.session_config());
-    let node = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
+    let node = encode_plan(plan, &codec)?;
     let size = node.encoded_len();
     let memory = MemoryConsumer::new("ScalesTaskPlanEncoding").register(context.memory_pool());
     memory.try_grow(size).map_err(QueryError::from)?;
@@ -94,6 +93,8 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion_proto::physical_plan::AsExecutionPlan;
+    use datafusion_proto::protobuf::PhysicalPlanNode;
 
     use super::*;
 
