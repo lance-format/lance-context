@@ -921,13 +921,30 @@ async fn cancellation_stops_execution_and_discards_results() {
 const MULTIPLYING: &str =
     "SELECT count(*) FROM t a, t b, t c, t d WHERE a.id + b.id + c.id + d.id < 0";
 
-/// Wait until the service runs no query and holds no open one.
-async fn wait_until_stopped(server: &Server) {
+/// The tasks alive on the service's query runtime.
+fn query_tasks(server: &Server) -> usize {
+    server
+        .service
+        .runtime()
+        .handle()
+        .metrics()
+        .num_alive_tasks()
+}
+
+/// Wait until the service runs no query and holds no open one, and its query
+/// runtime runs no more tasks than it did before the query (`before`). The
+/// service counts a query as stopped once its driver drops the result
+/// stream; the partition tasks of the stream stop at their next yield.
+async fn wait_until_stopped(server: &Server, before: usize) {
     let start = Instant::now();
-    while server.service.running_queries() > 0 || server.service.open_queries() > 0 {
+    while server.service.running_queries() > 0
+        || server.service.open_queries() > 0
+        || query_tasks(server) > before
+    {
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "query did not stop"
+            "query did not stop: {} tasks on the query runtime, {before} before it",
+            query_tasks(server)
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -936,6 +953,7 @@ async fn wait_until_stopped(server: &Server) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_stops_a_query_whose_joins_multiply_rows() {
     let server = Server::start(config()).await;
+    let before = query_tasks(&server);
     let submitted = server.submit(json!({"sql": MULTIPLYING})).await;
     server
         .wait_for(&submitted, |s| s["state"] == "running")
@@ -947,13 +965,14 @@ async fn cancellation_stops_a_query_whose_joins_multiply_rows() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cancelled["state"], "cancelled");
-    // Execution stopped and released its slot and handle.
-    wait_until_stopped(&server).await;
+    // Execution stopped and released its slot, its handle and its tasks.
+    wait_until_stopped(&server, before).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_deadline_stops_a_query_whose_joins_multiply_rows() {
     let server = Server::start(config()).await;
+    let before = query_tasks(&server);
     let submitted = server
         .submit(json!({"sql": MULTIPLYING, "timeout_ms": 1000}))
         .await;
@@ -964,7 +983,7 @@ async fn the_deadline_stops_a_query_whose_joins_multiply_rows() {
         .await;
     assert_eq!(status["state"], "failed", "{status}");
     assert_eq!(status["error"]["code"], "deadline_exceeded", "{status}");
-    wait_until_stopped(&server).await;
+    wait_until_stopped(&server, before).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

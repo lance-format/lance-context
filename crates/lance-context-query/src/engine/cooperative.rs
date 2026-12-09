@@ -1,4 +1,5 @@
-//! Yield points above the joins whose output is a product of their inputs.
+//! Yield points above the joins whose output is a product of their inputs,
+//! and above the probe sides of nested-loop joins.
 
 use std::sync::Arc;
 
@@ -10,24 +11,39 @@ use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::ExecutionPlan;
 
-/// Puts a [`CooperativeExec`] above every cross join and nested-loop join, so
-/// that each batch such a join returns spends its task's Tokio budget.
+/// Puts a [`CooperativeExec`] above every cross join and nested-loop join, and
+/// above the probe side of every nested-loop join, so that each batch such a
+/// join returns, and each batch a nested-loop join probes with, spends its
+/// task's Tokio budget.
 ///
-/// DataFusion yields to the runtime at its sources and exchanges, which spend
-/// the budget for each batch they return. A cross join or a nested-loop join
-/// returns one batch for each row of its build side and each batch of its
-/// probe side, so a task whose plan multiplies rows this way
-/// (`SELECT count(*) FROM t a, t b, t c`) can run for minutes without polling
-/// a source, and so without yielding. Until it yields, the task keeps its
-/// runtime thread. A cancellation or deadline only stops it at its next yield,
-/// and the runtime's other tasks wait. Among them is the race loop of a raced
-/// query, which watches both attempts and cannot see a cancellation, or the
-/// other attempt's rows, while the first attempt's tasks hold every thread.
+/// A task yields to the runtime when its budget is spent, and in DataFusion
+/// only sources, spill readers, the Tokio channels that merge partitions and
+/// `CooperativeExec` spend it. A cross join returns a batch for each row of
+/// its build side and each batch of its probe side, so a task whose plan
+/// multiplies rows this way (`SELECT count(*) FROM t a, t b, t c`) can run for
+/// minutes without polling a source, and so without yielding. Until it yields,
+/// the task keeps its runtime thread. A cancellation or deadline only stops it
+/// at its next yield, and the runtime's other tasks wait. Among them is the
+/// race loop of a raced query, which watches both attempts and cannot see a
+/// cancellation, or the other attempt's rows, while the first attempt's tasks
+/// hold every thread. Above the join, the wrapper makes the task yield after
+/// at most 128 (Tokio's budget) of the batches the join returns.
 ///
-/// Below the wrapper, such a task yields after at most Tokio's budget of
-/// batches (128). A nested-loop join that rejects every pair returns no batch,
-/// but it reads its probe side batch by batch, and that side is a source, an
-/// exchange or another wrapped join, which spend the budget.
+/// A nested-loop join instead collects the pairs it accepts into batches of
+/// the session's batch size. It probes one batch after another until it has
+/// such a batch, its probe side is pending, or it has read that side to the
+/// end. One that rejects every pair returns nothing before the end, so the
+/// wrapper above it sees no batch, and its probe side need not spend the
+/// budget either: the output of a repartition does not, nor does that of an
+/// aggregation or a sort. `EnforceDistribution` puts a round-robin
+/// repartition there when that side may hold more than a batch of rows and
+/// has fewer partitions than the session's target, and on a multi-thread
+/// runtime the repartition's input task, on another thread, can keep the
+/// join's channel full. The wrapper above the probe side makes such a join
+/// yield at least every 128 probe batches, each compared with the whole
+/// build side. The build side is not wrapped: DataFusion Distributed's
+/// `normalize_collect_joins` and `insert_broadcast_execs` look for a
+/// `CoalescePartitionsExec` there.
 ///
 /// The wrapper keeps its input's rows, partitioning and ordering, and
 /// `datafusion-proto` encodes it, so tasks run it as planned.
@@ -42,14 +58,30 @@ impl PhysicalOptimizerRule for CooperativeJoins {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let plan = plan
             .transform_up(|node| {
-                let wraps = node.downcast_ref::<CooperativeExec>().is_some();
-                if wraps || !node.children().into_iter().any(multiplies) {
+                // A wrapper's input needs no second one.
+                if node.downcast_ref::<CooperativeExec>().is_some() {
                     return Ok(Transformed::no(node));
                 }
-                let children = node
-                    .children()
+                let children = node.children();
+                let wrap: Vec<bool> = children
+                    .iter()
+                    .enumerate()
+                    .map(|(index, child)| needs_wrapper(&node, index, child))
+                    .collect();
+                if !wrap.contains(&true) {
+                    return Ok(Transformed::no(node));
+                }
+                let children = children
                     .into_iter()
-                    .map(|child| cooperative(Arc::clone(child)))
+                    .zip(wrap)
+                    .map(|(child, wrap)| {
+                        let child = Arc::clone(child);
+                        if wrap {
+                            Arc::new(CooperativeExec::new(child)) as Arc<dyn ExecutionPlan>
+                        } else {
+                            child
+                        }
+                    })
                     .collect();
                 Ok(Transformed::yes(node.with_new_children(children)?))
             })?
@@ -73,6 +105,19 @@ fn multiplies(node: &Arc<dyn ExecutionPlan>) -> bool {
         || node.downcast_ref::<NestedLoopJoinExec>().is_some()
 }
 
+/// Whether `child`, input `index` of `node`, needs a [`CooperativeExec`] above
+/// it: when it is such a join, or the probe side of a nested-loop join and not
+/// a wrapper already.
+fn needs_wrapper(
+    node: &Arc<dyn ExecutionPlan>,
+    index: usize,
+    child: &Arc<dyn ExecutionPlan>,
+) -> bool {
+    // A nested-loop join's inputs are its build side, then its probe side.
+    let probe = index == 1 && node.downcast_ref::<NestedLoopJoinExec>().is_some();
+    multiplies(child) || (probe && child.downcast_ref::<CooperativeExec>().is_none())
+}
+
 /// `node` below a [`CooperativeExec`] when it is such a join.
 fn cooperative(node: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     if multiplies(&node) {
@@ -90,22 +135,56 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::execution::TaskContext;
-    use datafusion::logical_expr::JoinType;
+    use datafusion::logical_expr::{JoinType, Operator};
+    use datafusion::physical_expr::expressions::{lit, BinaryExpr, Column};
+    use datafusion::physical_expr::{Partitioning, PhysicalExpr};
     use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::joins::utils::JoinFilter;
     use datafusion::physical_plan::limit::GlobalLimitExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::prelude::SessionConfig;
     use futures::StreamExt;
 
     use super::*;
 
+    /// `count` batches of `size` rows, numbered from 0 in a column named
+    /// `name`, in one partition.
+    fn batches(name: &str, count: i64, size: i64) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
+        let batches: Vec<RecordBatch> = (0..count)
+            .map(|batch| {
+                let values = Int64Array::from_iter_values(batch * size..(batch + 1) * size);
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)]).unwrap()
+            })
+            .collect();
+        MemorySourceConfig::try_new_exec(&[batches], schema, None).unwrap()
+    }
+
     /// One batch of `rows` rows in a column named `name`.
     fn rows(name: &str, rows: i64) -> Arc<dyn ExecutionPlan> {
-        let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from_iter_values(0..rows))],
+        batches(name, 1, rows)
+    }
+
+    /// An inner nested-loop join of `left`'s column `a` and `right`'s column
+    /// `b` on `a + b < 0`, which no pair of their values satisfies.
+    fn matching_nothing(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let sum = Arc::new(BinaryExpr::new(a, Operator::Plus, b));
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(sum, Operator::Lt, lit(0_i64))),
+            JoinFilter::build_column_indices(vec![0], vec![0]),
+            Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Int64, false),
+            ])),
+        );
+        Arc::new(
+            NestedLoopJoinExec::try_new(left, right, Some(filter), &JoinType::Inner, None).unwrap(),
         )
-        .unwrap();
-        MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap()
     }
 
     /// The plan's operators, one per line, indented by depth.
@@ -129,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_and_nested_loop_joins_get_a_yield_point_once() {
+    fn joins_and_nested_loop_probe_sides_get_a_yield_point_once() {
         let cross = Arc::new(CrossJoinExec::new(rows("a", 3), rows("b", 2)));
         let nested = Arc::new(
             NestedLoopJoinExec::try_new(cross, rows("c", 2), None, &JoinType::Inner, None).unwrap(),
@@ -147,7 +226,8 @@ mod tests {
             "        CrossJoinExec",
             "          DataSourceExec",
             "          DataSourceExec",
-            "      DataSourceExec",
+            "      CooperativeExec",
+            "        DataSourceExec",
         ];
         let plan = optimize(limit);
         assert_eq!(shape(&plan), expected);
@@ -163,6 +243,39 @@ mod tests {
         // Optimizing again adds nothing.
         assert_eq!(shape(&optimize(Arc::clone(&plan))), expected);
         assert_eq!(shape(&optimize(Arc::clone(&root))), shape(&root));
+        // A probe side that is such a join, or a wrapper already, gets one
+        // wrapper, and a build side that is neither gets none.
+        let probes = |probe: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+            Arc::new(
+                NestedLoopJoinExec::try_new(rows("a", 3), probe, None, &JoinType::Inner, None)
+                    .unwrap(),
+            )
+        };
+        let cross: Arc<dyn ExecutionPlan> =
+            Arc::new(CrossJoinExec::new(rows("b", 2), rows("c", 2)));
+        assert_eq!(
+            shape(&optimize(probes(cross))),
+            [
+                "CooperativeExec",
+                "  NestedLoopJoinExec",
+                "    DataSourceExec",
+                "    CooperativeExec",
+                "      CrossJoinExec",
+                "        DataSourceExec",
+                "        DataSourceExec",
+            ]
+        );
+        let wrapped: Arc<dyn ExecutionPlan> = Arc::new(CooperativeExec::new(rows("b", 2)));
+        assert_eq!(
+            shape(&optimize(probes(wrapped))),
+            [
+                "CooperativeExec",
+                "  NestedLoopJoinExec",
+                "    DataSourceExec",
+                "    CooperativeExec",
+                "      DataSourceExec",
+            ]
+        );
         // Other operators are left as they are.
         let scan = rows("a", 3);
         assert_eq!(shape(&optimize(Arc::clone(&scan))), shape(&scan));
@@ -171,12 +284,15 @@ mod tests {
     /// Reads `plan` in a task of a one-thread runtime while a second task
     /// waits to run. Returns the batches read and whether the second task ran
     /// before the reader finished.
-    async fn read_beside_another_task(plan: Arc<dyn ExecutionPlan>) -> (usize, bool) {
+    async fn read_beside_another_task(
+        plan: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+    ) -> (usize, bool) {
         let ran = Arc::new(AtomicBool::new(false));
         let reader = {
             let ran = Arc::clone(&ran);
             tokio::spawn(async move {
-                let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+                let mut stream = plan.execute(0, context).unwrap();
                 let mut batches = 0;
                 while let Some(batch) = stream.next().await {
                     batch.unwrap();
@@ -199,13 +315,72 @@ mod tests {
         // One batch for each of the 300 left rows: more than Tokio's budget of
         // 128, from two batches of input.
         let join = || Arc::new(CrossJoinExec::new(rows("a", 300), rows("b", 10)));
+        let context = || Arc::new(TaskContext::default());
         // Without a yield point, the reader keeps the thread to the end. (If
         // DataFusion's joins start to spend the budget themselves, this rule
         // can go.)
-        assert_eq!(read_beside_another_task(join()).await, (300, false));
         assert_eq!(
-            read_beside_another_task(optimize(join())).await,
+            read_beside_another_task(join(), context()).await,
+            (300, false)
+        );
+        assert_eq!(
+            read_beside_another_task(optimize(join()), context()).await,
             (300, true)
+        );
+    }
+
+    /// Reads partition 1 of `repartition`, a repartition into two partitions,
+    /// to its end. The repartition has then read its whole input, and the
+    /// batches of partition 0 wait in that partition's channel, as they can
+    /// on a multi-thread runtime, where the repartition's input task, on
+    /// another thread, fills the channel faster than a slow join reads it.
+    async fn read_other_partition(
+        repartition: &Arc<dyn ExecutionPlan>,
+        context: &Arc<TaskContext>,
+    ) {
+        let mut other = repartition.execute(1, Arc::clone(context)).unwrap();
+        while let Some(batch) = other.next().await {
+            batch.unwrap();
+        }
+        // Let the repartition's tasks close partition 0's channel too.
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_task_reading_a_nested_loop_join_that_matches_nothing_lets_other_tasks_run() {
+        // Batches of 4 rows, which the repartition passes on as they are.
+        let context = Arc::new(
+            TaskContext::default().with_session_config(SessionConfig::new().with_batch_size(4)),
+        );
+        // One row joined with 300 batches, split round robin between two
+        // partitions: 150 batches for the join's partition 0, more than
+        // Tokio's budget of 128. The join matches no pair, so it returns only
+        // an empty batch, at the end.
+        let join = || {
+            let repartition: Arc<dyn ExecutionPlan> = Arc::new(
+                RepartitionExec::try_new(batches("b", 300, 4), Partitioning::RoundRobinBatch(2))
+                    .unwrap(),
+            );
+            let join = matching_nothing(rows("a", 1), Arc::clone(&repartition));
+            (join, repartition)
+        };
+        // With a yield point above it only, the join probes every batch in
+        // its channel within one poll, as the repartition spends no budget
+        // for the batches it returns, and the reader keeps the thread to the
+        // end.
+        let (nested, repartition) = join();
+        let above: Arc<dyn ExecutionPlan> = Arc::new(CooperativeExec::new(nested));
+        read_other_partition(&repartition, &context).await;
+        assert_eq!(
+            read_beside_another_task(above, Arc::clone(&context)).await,
+            (1, false)
+        );
+        let (nested, repartition) = join();
+        let plan = optimize(nested);
+        read_other_partition(&repartition, &context).await;
+        assert_eq!(
+            read_beside_another_task(plan, Arc::clone(&context)).await,
+            (1, true)
         );
     }
 }

@@ -6,8 +6,9 @@ use datafusion::common::{JoinType, NullEquality};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::union::UnionExec;
@@ -117,6 +118,22 @@ fn reads_of_empty_inputs_through_row_preserving_operators_are_empty() {
     assert!(!empty(&aggregate(shuffled(2), grouped())));
     let no_rows: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema()));
     assert!(empty(&no_rows));
+    // The query engine puts each nested-loop join and its probe side below a
+    // `CooperativeExec` (`engine::cooperative`).
+    let cooperative = |input: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+        Arc::new(CooperativeExec::new(input))
+    };
+    assert!(empty(&cooperative(shuffled(1))));
+    assert!(!empty(&cooperative(shuffled(2))));
+    let nested = |left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>| {
+        let join: Arc<dyn ExecutionPlan> = Arc::new(
+            NestedLoopJoinExec::try_new(left, cooperative(right), None, &JoinType::Inner, None)
+                .unwrap(),
+        );
+        cooperative(join)
+    };
+    assert!(empty(&nested(shuffled(2), shuffled(1))));
+    assert!(!empty(&nested(shuffled(2), shuffled(2))));
 }
 
 #[test]

@@ -497,7 +497,11 @@ impl QueryEngine {
             // Tasks decode the plan: keep joins that project no columns
             // encodable.
             .with_physical_optimizer_rule(Arc::new(EmptyJoinProjections))
-            // Last, so that the rules before it see each join's own parent.
+            // Last, so that the rules before it see each join's own parent
+            // and probe side. Workers run filter pushdown and the two runtime
+            // filter rules again on task plans that hold the wrappers
+            // (`within_task`): filters pass through a wrapper, and
+            // `RuntimeFilterCarry` counts it as an operator of 1 ns a row.
             .with_physical_optimizer_rule(Arc::new(CooperativeJoins));
         if self.config.cost_based_joins {
             builder = builder.with_statistics_registry(crate::cost::statistics_registry());
