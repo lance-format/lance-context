@@ -184,7 +184,7 @@ async fn tls_client_cannot_substitute_committed_source_for_fresh_quorum_or_the_r
                     },
                 }
             };
-            let (reply, payload) = execute(&handle, wrong, Bytes::new()).await?;
+            let (reply, payload) = execute(&handle, wrong, Bytes::new(), || Ok(())).await?;
             assert!(matches!(
                 reply,
                 Reply::Query(query::Outcome::Observed { .. }) | Reply::Source(_)

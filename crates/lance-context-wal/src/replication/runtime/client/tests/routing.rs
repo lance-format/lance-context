@@ -76,7 +76,7 @@ async fn routed(append: bool, after: AfterRedirect) -> Result<()> {
                 (Reply::Redirect { leader: 0 }, Bytes::new())
             } else {
                 match after {
-                    AfterRedirect::Execute => execute(&handle, request, body).await?,
+                    AfterRedirect::Execute => execute(&handle, request, body, || Ok(())).await?,
                     AfterRedirect::Unknown => (Reply::Unknown, Bytes::new()),
                     AfterRedirect::Disconnect => break,
                     AfterRedirect::KeepRedirecting => unreachable!(),
@@ -84,7 +84,7 @@ async fn routed(append: bool, after: AfterRedirect) -> Result<()> {
                     | AfterRedirect::GenericUnknownThenExecute
                         if call > 1 =>
                     {
-                        execute(&handle, request, body).await?
+                        execute(&handle, request, body, || Ok(())).await?
                     }
                     AfterRedirect::QueryUnknownThenExecute | AfterRedirect::KeepQueryUnknown => {
                         assert!(!append);

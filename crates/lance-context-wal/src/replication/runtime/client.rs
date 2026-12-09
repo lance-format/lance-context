@@ -78,7 +78,7 @@ pub struct Endpoint {
 #[cfg_attr(feature = "service", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "service", serde(default, deny_unknown_fields))]
 pub struct Options {
-    /// Logical live request/response bytes, independent for the two lanes.
+    /// Logical transport-owned request/response bytes, independent for the two lanes.
     /// Caller allocations and allocator/decoded metadata overhead are separate.
     pub data_bytes: usize,
     pub control_bytes: usize,
@@ -608,7 +608,8 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // The validated request must fit the ceiling selected above: data requests
     // can only be Append or Fetch. Only shrink after validation; never wait for
-    // an upgrade while holding request credit. Keep this credit through send.
+    // an upgrade while holding request credit. Keep reply credit through send;
+    // Append body credit transfers only after runtime admission owns its bytes.
     let reply_meta = request.reply_metadata_limit();
     if reply_meta < initial_reply_meta {
         drop(
@@ -637,7 +638,20 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(transport) = &mut transport {
         transport.advance(observation::TransportStage::Execute);
     }
-    let executed = execute(handle, request, body).await;
+    let executed = execute(handle, request, body, || {
+        // Runtime admission now owns the exact Append body through completion,
+        // including cancellation of this receiver. Retain metadata/reply credit.
+        drop(
+            credit
+                .split(body_len)
+                .context("client append body reservation underflow")?,
+        );
+        if let Some(transport) = &mut transport {
+            transport.shrink(credit.num_permits());
+        }
+        Ok(())
+    })
+    .await;
     drop(execution);
     if let Some(observation) = observation {
         observation.finish(&executed);
@@ -687,7 +701,12 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     let _reply_send = data.then(|| handle.shared.appends.data_transport.reply_send(append));
     send(io, id, &metadata, &body).await
 }
-async fn execute(handle: &Handle, request: WireRequest, body: Bytes) -> Result<(Reply, Bytes)> {
+async fn execute(
+    handle: &Handle,
+    request: WireRequest,
+    body: Bytes,
+    append_admitted: impl FnOnce() -> Result<()>,
+) -> Result<(Reply, Bytes)> {
     let group = match &request {
         WireRequest::Append { group, .. }
         | WireRequest::Query { group, .. }
@@ -703,14 +722,14 @@ async fn execute(handle: &Handle, request: WireRequest, body: Bytes) -> Result<(
     }
     let mut output = Bytes::new();
     let reply = match request {
-        WireRequest::Append { group, meta } => Reply::Commit(
-            handle
-                .commit(Command::Append {
-                    group,
-                    batch: Batch { meta, body },
-                })?
-                .await?,
-        ),
+        WireRequest::Append { group, meta } => {
+            let pending = handle.commit(Command::Append {
+                group,
+                batch: Batch { meta, body },
+            })?;
+            append_admitted()?;
+            Reply::Commit(pending.await?)
+        }
         WireRequest::Control(command) => {
             ensure!(
                 !matches!(*command, Command::Append { .. }),

@@ -49,7 +49,7 @@ async fn unknown_keeps_next_append_on_leader(execute_before_unknown: bool) -> Re
             assert_eq!(body, batch.body);
             let (reply, body) = if number == 0 {
                 if execute_before_unknown {
-                    let (reply, _) = execute(&handle, request, body).await?;
+                    let (reply, _) = execute(&handle, request, body, || Ok(())).await?;
                     assert!(matches!(
                         reply,
                         Reply::Commit(Outcome::Committed(Applied::Accepted { .. }))
@@ -59,7 +59,7 @@ async fn unknown_keeps_next_append_on_leader(execute_before_unknown: bool) -> Re
                     (Reply::Unknown, Bytes::new())
                 }
             } else {
-                execute(&handle, request, body).await?
+                execute(&handle, request, body, || Ok(())).await?
             };
             send(
                 &mut stream,
