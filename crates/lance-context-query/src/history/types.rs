@@ -29,8 +29,8 @@ pub struct HistoryConfig {
     /// Aggregate retained display bytes per plan, further limited to a
     /// quarter of max_record_bytes. Structure is captured independently.
     pub max_plan_detail_bytes: usize,
-    /// Progress writes beyond this buffer may be coalesced. Each live query
-    /// also reserves one slot for its final snapshot.
+    /// Bounds queued and in-flight progress writes across the node. Each query
+    /// keeps only its newest waiting snapshot and reserves a separate final slot.
     pub pending_writes: usize,
 }
 

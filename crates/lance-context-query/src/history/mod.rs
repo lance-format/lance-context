@@ -37,12 +37,12 @@ enum Command {
         reply: Reply<Arc<Recorder>>,
     },
     Write {
-        record: HistoryRecord,
+        record: Box<HistoryRecord>,
         release: bool,
         reply: Option<Reply<()>>,
     },
     Progress {
-        record: HistoryRecord,
+        pending: Arc<Mutex<PendingProgress>>,
         slot: OwnedSemaphorePermit,
     },
     Read {
@@ -170,7 +170,7 @@ impl History {
                             release,
                             reply,
                         } => {
-                            let result = disk.write(record, release);
+                            let result = disk.write(*record, release);
                             if let Err(error) = &result {
                                 note(error);
                             }
@@ -178,10 +178,19 @@ impl History {
                                 let _ = reply.send(result);
                             }
                         }
-                        Command::Progress { record, slot } => {
-                            let result = disk.write(record, false);
-                            if let Err(error) = &result {
-                                note(error);
+                        Command::Progress { pending, slot } => {
+                            let record = {
+                                let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+                                pending.queued = false;
+                                pending.record.take()
+                            };
+                            // Take the newest queued snapshot, then release the
+                            // slot lock before any blocking filesystem work.
+                            if let Some(record) = record {
+                                let result = disk.write(record, false);
+                                if let Err(error) = result {
+                                    note(&error);
+                                }
                             }
                             drop(slot);
                         }
@@ -393,6 +402,7 @@ impl History {
         let recorder = Arc::new(Recorder {
             history: self.clone(),
             record: Mutex::new(record),
+            pending_progress: Arc::new(Mutex::new(PendingProgress::default())),
             final_slot: Mutex::new(Some(final_slot)),
             admitted: AtomicBool::new(false),
             sealed: AtomicBool::new(false),
@@ -404,11 +414,21 @@ impl History {
     }
 }
 
+/// One waiting progress snapshot per query, shared with its queue marker.
+/// No recorder reference is retained, so queued progress cannot defer Drop.
+#[derive(Default)]
+struct PendingProgress {
+    record: Option<HistoryRecord>,
+    queued: bool,
+    sealed: bool,
+}
+
 /// Owned by one live query. The reserved queue slot makes its last snapshot
 /// independent of progress traffic and synchronous cancellation/drop paths.
 pub(crate) struct Recorder {
     history: History,
     record: Mutex<HistoryRecord>,
+    pending_progress: Arc<Mutex<PendingProgress>>,
     final_slot: Mutex<Option<mpsc::OwnedPermit<Command>>>,
     admitted: AtomicBool,
     sealed: AtomicBool,
@@ -440,6 +460,24 @@ impl Recorder {
         if self.sealed.load(Ordering::Acquire) {
             return;
         }
+        let mut pending = self
+            .pending_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.sealed {
+            return;
+        }
+        if pending.queued {
+            // Replace an obsolete waiting snapshot without taking another
+            // global slot. Drop its backing before constructing the replacement.
+            // The marker remains queued even if the new snapshot cannot fit.
+            self.note_dropped_progress();
+            pending.record = None;
+            if let Ok(record) = self.snapshot() {
+                pending.record = Some(record);
+            }
+            return;
+        }
         // Unused final-write capacity belongs to future queries. It must not
         // let a burst of progress snapshots exceed the configured buffer.
         let queued = (|| {
@@ -447,16 +485,27 @@ impl Recorder {
                 .try_acquire_owned()
                 .ok()?;
             let record = self.snapshot().ok()?;
+            pending.record = Some(record);
             self.history
                 .tx
-                .try_send(Command::Progress { record, slot })
+                .try_send(Command::Progress {
+                    pending: Arc::clone(&self.pending_progress),
+                    slot,
+                })
                 .ok()
         })();
-        if queued.is_none() {
-            let mut record = self.lock();
-            record.dropped_progress_writes += 1;
-            record.summary.revision += 1;
+        if queued.is_some() {
+            pending.queued = true;
+        } else {
+            pending.record = None;
+            self.note_dropped_progress();
         }
+    }
+
+    fn note_dropped_progress(&self) {
+        let mut record = self.lock();
+        record.dropped_progress_writes = record.dropped_progress_writes.saturating_add(1);
+        record.summary.revision = record.summary.revision.saturating_add(1);
     }
 
     pub(crate) fn update(&self, info: impl FnOnce() -> QueryInfo, kind: EventKind) {
@@ -600,7 +649,7 @@ impl Recorder {
         self.history
             .request(
                 Command::Write {
-                    record,
+                    record: Box::new(record),
                     release: false,
                     reply: Some(reply),
                 },
@@ -616,6 +665,16 @@ impl Recorder {
         if self.sealed.swap(true, Ordering::AcqRel) {
             return;
         }
+        {
+            let mut pending = self
+                .pending_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.sealed = true;
+            // The reserved final snapshot supersedes queued progress. An I/O
+            // operation already in flight still completes in queue order.
+            pending.record = None;
+        }
         let slot = self
             .final_slot
             .lock()
@@ -625,7 +684,7 @@ impl Recorder {
             match self.snapshot() {
                 Ok(record) if record.summary.sequence > 0 => {
                     slot.send(Command::Write {
-                        record,
+                        record: Box::new(record),
                         release: true,
                         reply: None,
                     });
