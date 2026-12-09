@@ -332,17 +332,25 @@ pub(super) struct Plan {
     pub prepared: PreparedQuery,
 }
 
+impl Plan {
+    /// The plans the attempt holds: the one it executes, and its prepared
+    /// query's physical plan, which that one runs or distributes.
+    fn plans(&self) -> [&Arc<dyn ExecutionPlan>; 2] {
+        [self.planned.plan(), self.prepared.physical_plan()]
+    }
+}
+
 /// The primary, before it is admitted.
 pub(super) struct Contender {
     pub plan: Plan,
     pub demand: Demand,
 }
 
-/// Called with the plans a racing query's attempts execute, the primary's
-/// first, when its alternative is about to start (a test hook: see
-/// [`super::QueryService::observe_races`]).
+/// Called with the plans each attempt of a racing query holds (see
+/// [`Plan::plans`]), the primary's first, when its alternative is about to
+/// start (a test hook: see [`super::QueryService::observe_races`]).
 pub(crate) type Observer =
-    Arc<dyn Fn(&Arc<dyn ExecutionPlan>, &Arc<dyn ExecutionPlan>) + Send + Sync>;
+    Arc<dyn Fn(&[&Arc<dyn ExecutionPlan>], &[&Arc<dyn ExecutionPlan>]) + Send + Sync>;
 
 /// The alternative before it is planned: the backend that plans and runs
 /// it, what it asks of the node's admission, and the copy of the query it
@@ -729,7 +737,7 @@ async fn decide(
                 // An alternative that cannot start is dropped here.
                 let attempt = admitted.and_then(|admitted| {
                     if let Some(observe) = &observer {
-                        observe(first.plan.planned.plan(), admitted.plan.planned.plan());
+                        observe(&first.plan.plans(), &admitted.plan.plans());
                     }
                     admitted.start(handle).map_err(|(error, _)| error.message)
                 });

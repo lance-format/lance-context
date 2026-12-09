@@ -473,13 +473,18 @@ impl QueryService {
         self.inner.distribution.as_ref().map(|d| &d.pool)
     }
 
-    /// Call `observer` with the plans a racing query's two attempts execute,
-    /// the primary's first, when its alternative is about to start: a hook
-    /// for tests, which check that the attempts share no operator.
+    /// Call `observer` with the plans each attempt of a racing query holds,
+    /// the primary's first, when its alternative is about to start: the plan
+    /// the attempt executes, and its prepared query's physical plan, which
+    /// that one runs or distributes. A hook for tests, which check that the
+    /// attempts share no operator.
     #[doc(hidden)]
     pub fn observe_races(
         &self,
-        observer: impl Fn(&Arc<dyn ExecutionPlan>, &Arc<dyn ExecutionPlan>) + Send + Sync + 'static,
+        observer: impl Fn(&[&Arc<dyn ExecutionPlan>], &[&Arc<dyn ExecutionPlan>])
+            + Send
+            + Sync
+            + 'static,
     ) {
         *self
             .inner

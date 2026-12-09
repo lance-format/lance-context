@@ -1435,22 +1435,25 @@ async fn racing_a_single_primary_publishes_one_attempt() {
 /// Operators by address and name.
 type Operators = Vec<(usize, String)>;
 
-/// Each operator of `plan` and of its children.
-fn operators(plan: &Arc<dyn ExecutionPlan>) -> Operators {
+/// Each operator of `plans` and of their children.
+fn operators(plans: &[&Arc<dyn ExecutionPlan>]) -> Operators {
     let mut operators = Vec::new();
-    plan.apply(|node| {
-        let address = Arc::as_ptr(node) as *const () as usize;
-        operators.push((address, node.name().to_string()));
-        Ok(TreeNodeRecursion::Continue)
-    })
-    .unwrap();
+    for plan in plans {
+        plan.apply(|node| {
+            let address = Arc::as_ptr(node) as *const () as usize;
+            operators.push((address, node.name().to_string()));
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    }
     operators
 }
 
-/// The two attempts of a racing query execute plans that share no operator,
+/// The two attempts of a racing query hold plans that share no operator,
 /// whichever mode runs first: an operator keeps the state of its execution.
-/// The service shows a test both plans when the alternative is about to
-/// start.
+/// The service shows a test each attempt's plans when the alternative is
+/// about to start: the one it executes, and its prepared query's, which
+/// that one runs (`single`) or distributes (`streaming`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_attempts_share_no_operator() {
     // Far too many rows to finish: the alternative starts.
