@@ -70,9 +70,10 @@ pub struct QueryRun {
     /// The server's statistics from the final record.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub stats: Value,
-    /// A racing query's race from the final record: its primary and
-    /// alternative modes, the winner and what happened. Absent when the
-    /// query did not race, and in samples written by older clients.
+    /// The race of a query submitted to race, from the final record: its
+    /// primary and alternative modes, when the alternative started (absent
+    /// when it did not), the winner and what happened. Absent when the query
+    /// was not submitted to race, and in samples written by older clients.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub race: Value,
     /// Set when the run failed: the server's error, or what the client saw.

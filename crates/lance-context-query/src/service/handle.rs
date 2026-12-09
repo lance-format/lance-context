@@ -94,7 +94,8 @@ pub enum DeliveryState {
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct QueryStats {
     /// Parsing, binding and planning. A racing query's alternative is
-    /// planned while its primary runs, which this does not include.
+    /// planned while its primary runs, which this does not include; the
+    /// race's event of its start says how long that took.
     pub planning_ms: f64,
     /// Waiting for owner admission and complete streaming pipeline capacity.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,7 +363,8 @@ pub struct QueryInfo {
     /// A replayable query's spooled result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayInfo>,
-    /// The attempts of a query that races two modes (`SQL_RACE`).
+    /// The attempts of a query submitted to race two modes (`SQL_RACE`),
+    /// whether or not its alternative started (`alternative_started_ms`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub race: Option<RaceInfo>,
 }
