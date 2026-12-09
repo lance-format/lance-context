@@ -833,6 +833,7 @@ impl Runtime {
                 writes: BTreeMap::new(),
                 reads: BTreeMap::new(),
                 checkpoint: None,
+                deferred_append: None,
             };
             let join = match thread::Builder::new()
                 .name(format!("wal-group-{group}"))
@@ -917,6 +918,9 @@ struct Worker {
     writes: BTreeMap<u64, PendingWrite>,
     reads: BTreeMap<u64, Completion<query::Outcome>>,
     checkpoint: Option<Box<images::CheckpointWork>>,
+    // One already-admitted data-lane head, not an additional queue or credit.
+    // Keep its original term so a leadership change cannot silently repropose it.
+    deferred_append: Option<(u64, Work)>,
 }
 struct PendingWrite {
     reply: Completion<Outcome>,
@@ -956,20 +960,110 @@ impl Worker {
         }
         pending.reply.finish(result);
     }
-    fn work(&mut self, work: Work, after_poll: &mut Vec<AfterPoll>) {
-        match work {
-            Work::Append(token, batch, queued, reply) => {
-                let dequeued = Instant::now();
-                let result = self.node.propose(self.group, token, batch);
-                let pending = PendingWrite {
+    fn append(
+        &mut self,
+        token: u64,
+        batch: Batch,
+        queued: Instant,
+        reply: Completion<Outcome>,
+        was_deferred: bool,
+    ) {
+        let dequeued = Instant::now();
+        // The body is shared Bytes. Retain ownership only if this exact proposal
+        // was refused before insertion; no payload copy or second credit.
+        let result = self.node.propose(self.group, token, batch.clone());
+        if let Err(error) = &result {
+            if let Some(failure) = error.downcast_ref::<super::ProposalFailure>().filter(|f| {
+                f.phase == "raft_step"
+                    && f.class == "proposal_dropped_uncommitted_capacity"
+                    && f.role == Some("leader")
+                    && matches!(
+                        error.downcast_ref::<raft::Error>(),
+                        Some(raft::Error::ProposalDropped)
+                    )
+            }) {
+                if let Some(term) = failure.term {
+                    debug_assert!(self.deferred_append.is_none());
+                    self.deferred_append = Some((term, Work::Append(token, batch, queued, reply)));
+                    let mut observation = self.observation.lock().unwrap();
+                    observation.append.capacity_deferrals =
+                        observation.append.capacity_deferrals.saturating_add(1);
+                    observation.append.capacity_waiting = true;
+                    return;
+                }
+            }
+        }
+        self.track_write(
+            token,
+            PendingWrite {
+                reply,
+                append: Some(AppendTiming {
+                    queued,
+                    dequeued,
+                    proposed: Instant::now(),
+                    was_deferred,
+                }),
+            },
+            result,
+        );
+    }
+    /// Retry the retained data head after actual Raft capacity becomes available.
+    /// A blocked head does not create activity: existing peer/persistence wakeups
+    /// and ticks drive progress, without a timer, spin or repeated body hashing.
+    fn resume_deferred_append(&mut self) -> bool {
+        let Some((term, Work::Append(_, batch, _, _))) = self.deferred_append.as_ref() else {
+            return false;
+        };
+        let raft = &self.node.groups[&self.group].raw.raft;
+        let leadership_changed = raft.term != *term || raft.state != raft::StateRole::Leader;
+        let capacity_available = raft.uncommitted_size() == 0
+            || (raft.uncommitted_size() as u64).saturating_add(batch.body.len() as u64)
+                <= self.node.limits.max_uncommitted_bytes;
+        // Non-cap refusals must escape normally, not wait behind a cap predicate.
+        let no_longer_eligible = raft.prs().get(self.node.id).is_none()
+            || raft.lead_transferee.is_some();
+        if !leadership_changed
+            && (self.checkpoint_draining() || (!capacity_available && !no_longer_eligible))
+        {
+            return false;
+        }
+        let (_, work) = self.deferred_append.take().unwrap();
+        let Work::Append(token, batch, queued, reply) = work else {
+            unreachable!("only an append can retain the data head");
+        };
+        {
+            let mut observation = self.observation.lock().unwrap();
+            observation.append.capacity_waiting = false;
+            if !leadership_changed {
+                observation.append.capacity_retries =
+                    observation.append.capacity_retries.saturating_add(1);
+            }
+        }
+        if leadership_changed {
+            // This local attempt never entered Raft, but an earlier client
+            // attempt may be ambiguous. Preserve the existing Unknown contract.
+            let now = Instant::now();
+            self.finish_write(
+                PendingWrite {
                     reply,
                     append: Some(AppendTiming {
                         queued,
-                        dequeued,
-                        proposed: Instant::now(),
+                        dequeued: now,
+                        proposed: now,
+                        was_deferred: true,
                     }),
-                };
-                self.track_write(token, pending, result);
+                },
+                Ok(Outcome::Unknown),
+            );
+        } else {
+            self.append(token, batch, queued, reply, true);
+        }
+        true
+    }
+    fn work(&mut self, work: Work, after_poll: &mut Vec<AfterPoll>) {
+        match work {
+            Work::Append(token, batch, queued, reply) => {
+                self.append(token, batch, queued, reply, false);
             }
             Work::Commit(token, command, reply) => {
                 let result = command.execute(&mut self.node, token);
@@ -1099,7 +1193,12 @@ impl Worker {
                 // persistence window drains. Dequeuing them here would turn
                 // our own checkpoint pause into PendingCapacity refusals.
                 // Peer/control work and ticks must keep making progress.
-                if !self.checkpoint_draining() {
+                // Cap deferral retains one head with its existing credit. Fetch
+                // shares this FIFO and waits too; only Raft uncommitted capacity
+                // is deferred, since it drains through peers/poll, not Fetch.
+                if self.resume_deferred_append() {
+                    any = true;
+                } else if self.deferred_append.is_none() && !self.checkpoint_draining() {
                     if let Ok(work) = self.data.try_recv() {
                         self.work(work, &mut after_poll);
                         any = true;
@@ -1297,6 +1396,7 @@ impl Worker {
         observation.persistence = self.node.persistence_observation(self.group);
         observation.polling = false;
         observation.stopped = true;
+        observation.append.capacity_waiting = false;
         observation.failure = result.as_ref().err().map(ToString::to_string);
         drop(observation);
         // Dropping all queued and pending completions resolves receivers as

@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AppendIntervals {
     pub completed: u64,
-    /// Enqueue attempt to dequeue, including time blocked behind a durable poll.
+    /// Enqueue to final proposal attempt, including polls and local cap deferral.
+    /// For deferred work this includes its earlier refused proposal validation.
     pub queue_micros: u64,
     pub queue_max_micros: u64,
     /// Node::propose: validation, disk reservation, and local Raft proposal.
@@ -29,6 +30,14 @@ pub struct AppendIntervals {
 /// sample is the worker result, not evidence that the caller received its ACK.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AppendObservation {
+    /// Exact pre-insertion uncommitted-cap refusals retained on this worker.
+    pub capacity_deferrals: u64,
+    /// Local retries of retained work, without a new client body or request.
+    pub capacity_retries: u64,
+    /// Retried work durably accepted; not proof the client received its ACK.
+    pub capacity_retry_accepted: u64,
+    /// One already-admitted data head is waiting; false after worker shutdown.
+    pub capacity_waiting: bool,
     pub accepted: AppendIntervals,
     /// Committed as `Applied::Capacity`: refused by the replicated state
     /// (record cap or a full producer-receipt table).
@@ -45,6 +54,7 @@ pub(super) struct AppendTiming {
     pub queued: Instant,
     pub dequeued: Instant,
     pub proposed: Instant,
+    pub was_deferred: bool,
 }
 
 fn record(total: &mut u64, maximum: &mut u64, elapsed: Duration) {
@@ -60,6 +70,11 @@ impl AppendObservation {
         finished: Instant,
         result: &Result<Outcome>,
     ) {
+        if timing.was_deferred
+            && matches!(result, Ok(Outcome::Committed(Applied::Accepted { .. })))
+        {
+            self.capacity_retry_accepted = self.capacity_retry_accepted.saturating_add(1);
+        }
         let intervals = match result {
             Ok(Outcome::Committed(Applied::Accepted { .. })) => &mut self.accepted,
             Ok(Outcome::Committed(Applied::Capacity)) => &mut self.committed_capacity,
