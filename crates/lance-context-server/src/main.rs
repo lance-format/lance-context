@@ -6,6 +6,7 @@ mod demand_publish;
 use lance_context_server::drain;
 mod error;
 mod legacy_merge;
+mod logging;
 mod merge_execution;
 mod routes;
 mod sql;
@@ -19,7 +20,6 @@ use std::sync::Arc;
 use clap::Parser;
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
-use tracing_subscriber::EnvFilter;
 
 use lance_context_core::create_local_dir_if_needed;
 
@@ -28,9 +28,7 @@ use crate::state::AppState;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
-        .init();
+    logging::init();
 
     let config = ServerConfig::parse();
     let sql_args = config.sql.clone();
