@@ -1,7 +1,8 @@
 //! Range windows: a window without PARTITION BY that a staged query computes
 //! in its head runs over ranges of its sort key, one task per range, and
-//! returns the reference's rows in every mode, with adaptive execution and
-//! the stage cache, and through faults.
+//! returns the reference's rows in every mode, with adaptive execution (the
+//! window stage partly coalesced too) and the stage cache, under a small
+//! query memory limit, and through faults.
 
 use super::common::Compare::{Approximate, Multiset, Ordered};
 use super::*;
@@ -134,17 +135,23 @@ async fn explained(node: &Node, sql: &str) -> String {
         .to_string()
 }
 
-/// The range decision of a staged query that routed its window, checked
-/// against the stages it committed: the routing stage ran as planned, and
-/// the window stage as one task per range unless adaptive execution
-/// coalesced it, both over the same rows.
+/// The range decision of a staged query that routed its window over
+/// [`RANGES`] ranges (see [`checked_ranges`]).
 fn checked_range(context: &str, info: &QueryInfo) -> RangeStageStats {
+    checked_ranges(context, info, RANGES)
+}
+
+/// The range decision of a staged query that routed its window over
+/// `ranges` ranges, checked against the stages it committed: the routing
+/// stage ran as planned, and the window stage as one task per range unless
+/// adaptive execution coalesced it, both over the same rows.
+fn checked_ranges(context: &str, info: &QueryInfo, ranges: usize) -> RangeStageStats {
     let stats = &info.stats;
     let [decision] = stats.range_stages.as_slice() else {
         panic!("{context}: one window should route its rows: {stats:?}");
     };
-    assert_eq!(decision.ranges, RANGES, "{context}: {decision:?}");
-    assert!(decision.split_points < RANGES, "{context}: {decision:?}");
+    assert_eq!(decision.ranges, ranges, "{context}: {decision:?}");
+    assert!(decision.split_points < ranges, "{context}: {decision:?}");
     if decision.failed {
         assert_eq!(decision.split_points, 0, "{context}: {decision:?}");
         assert_eq!(decision.sampled_rows, 0, "{context}: {decision:?}");
@@ -159,7 +166,7 @@ fn checked_range(context: &str, info: &QueryInfo) -> RangeStageStats {
     );
     assert_eq!(
         windows.planned_tasks.unwrap_or(windows.tasks),
-        RANGES,
+        ranges,
         "{context}: {windows:?}"
     );
     // The routed rows are the windows' rows.
@@ -389,6 +396,98 @@ async fn failed_range_decisions_route_every_row_to_the_first_range() {
     pool.wait_until_idle().await;
 }
 
+/// Adaptive coalescing can run the window stage as fewer tasks than it has
+/// ranges, each over consecutive ranges, and the windows keep their rows:
+/// with coalescing targets from 1 KiB to 64 KiB, the window stages of six
+/// ranges run as one task, as one per range, or partly coalesced, a task
+/// over several of the ranges that received rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partly_coalesced_window_stages_keep_their_rows() {
+    let ranges = 2 * RANGES;
+    let mut runs = Vec::new();
+    for target in [1 << 10, 1 << 12, 1 << 14, 1 << 16] {
+        let intermediate = tempfile::tempdir().unwrap();
+        let mut config = adaptive_config(scales_config(intermediate.path()), target);
+        config.range_window_tasks = ranges;
+        let pool = Pool::start(PoolOptions {
+            scales: Some(config),
+            ..Default::default()
+        })
+        .await;
+        for (compare, sql) in ROUTED {
+            let context = format!("coalesced to {target} bytes: {sql}");
+            let (info, rows) = run(&pool.nodes[1], sql, ExecutionMode::Scales)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            common::assert_same_rows(*compare, &rows, &reference(sql).await, &context);
+            let decision = checked_ranges(&context, &info, ranges);
+            assert!(!decision.failed, "{context}: {decision:?}");
+            let windows = info
+                .stats
+                .stages
+                .iter()
+                .find(|stage| stage.stage == decision.stage + 1)
+                .unwrap_or_else(|| panic!("{context}: {:?}", info.stats));
+            runs.push((target, decision.split_points, windows.tasks));
+        }
+        wait_until_removed(intermediate.path()).await;
+        pool.wait_until_idle().await;
+    }
+    println!("(target, split points, window tasks): {runs:?}");
+    // Some window stages ran as more than one task, but fewer than the
+    // ranges that received rows.
+    assert!(
+        runs.iter()
+            .any(|(_, split_points, tasks)| 1 < *tasks && *tasks <= *split_points),
+        "(target, split points, window tasks): {runs:?}"
+    );
+}
+
+/// Only as many ranges receive rows as the owner can read the first
+/// batches of at once in half its query memory limit: under a small limit,
+/// a window over wide rows routes them to fewer ranges than an owner
+/// without a limit does, and keeps its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_ranges_whose_first_batches_fit_the_owner_receive_rows() {
+    let ranges = 16;
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        // Tasks that need more than node-1's limit run again on node-0.
+        query_memory_limits: vec![None, Some(2 << 20)],
+        scales: Some(ScalesConfig {
+            range_window_tasks: ranges,
+            ..scales_config(intermediate.path())
+        }),
+        ..Default::default()
+    })
+    .await;
+    // Every sorted row is a few hundred bytes wide, and its key unique.
+    let sql = "SELECT id, w, row_number() OVER (ORDER BY k NULLS FIRST, id) \
+               FROM (SELECT id, k, repeat(coalesce(s, 'x'), 100) AS w FROM t)";
+    let expected = reference(sql).await;
+    let mut split_points = Vec::new();
+    for owner in &pool.nodes {
+        let context = format!("owned by {}: {sql}", owner.id);
+        let (info, rows) = run(owner, sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+        common::assert_same_rows(Multiset, &rows, &expected, &context);
+        let decision = checked_ranges(&context, &info, ranges);
+        assert!(!decision.failed, "{context}: {decision:?}");
+        split_points.push(decision.split_points);
+    }
+    println!("split points with no limit and under it: {split_points:?}");
+    // Without a limit every range receives rows; under it, more than one
+    // range but fewer than all.
+    assert_eq!(split_points[0], ranges - 1, "{split_points:?}");
+    assert!(
+        (1..ranges - 1).contains(&split_points[1]),
+        "{split_points:?}"
+    );
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
 /// Loses the committed outputs of every task of the stages numbered from
 /// its first, once per stage and query.
 #[derive(Debug)]
@@ -497,7 +596,8 @@ async fn range_windows_survive_faults_at_every_point() {
             && injected.adapt > 0,
         "{injected:?}"
     );
-    // Decisions also fail when lost inputs cannot be sampled.
+    // Decisions also fail when none of the sampled inputs can be read (all
+    // were lost); lost ones are otherwise left out of the sample.
     assert!(failed >= injected.adapt, "{failed} {injected:?}");
     assert!(
         recovered * 2 >= ROUTED.len(),
