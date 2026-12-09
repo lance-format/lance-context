@@ -230,6 +230,9 @@ pub struct Image {
     paths: [PathBuf; 2],
     locations: BTreeMap<u64, Location>,
     segments: Option<segments::Segments>,
+    // Durable Records images may open with only metadata/root and file bounds
+    // verified. Such records must be checked before reusing their file ranges.
+    payload_verified: bool,
 }
 impl std::fmt::Debug for Image {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -315,6 +318,31 @@ impl Image {
             location.offset,
             location.bytes,
         )?))
+    }
+
+    // Only actual reference adoption calls this, on the existing image file
+    // worker. Size estimates and manifest planning remain metadata-only.
+    fn verify_reused_record(&self, index: u64) -> Result<()> {
+        if self.payload_verified {
+            return Ok(());
+        }
+        let location = self
+            .locations
+            .get(&index)
+            .context("missing reusable image record")?;
+        let mut digest = DigestContext::new(&SHA256);
+        let mut offset = 0;
+        while offset < location.bytes {
+            let bytes = (location.bytes - offset).min(CHUNK_BYTES);
+            let body = self.read_at(Part::Payload, location.offset + offset as u64, bytes)?;
+            digest.update(&body);
+            offset += bytes;
+        }
+        ensure!(
+            digest.finish().as_ref() == location.digest,
+            "image record checksum mismatch"
+        );
+        Ok(())
     }
 }
 
@@ -512,7 +540,8 @@ fn locations(state: &State) -> Result<(BTreeMap<u64, Location>, u64)> {
 }
 
 // Format 11/12 binds the ordered record identities instead of concatenated
-// bodies. Metadata has its own checksum; full load still verifies every body.
+// bodies. Metadata has its own checksum; full load still verifies every body,
+// while durable startup can defer bodies protected by this record root.
 fn record_digest(locations: &BTreeMap<u64, Location>) -> [u8; 32] {
     let mut digest = DigestContext::new(&SHA256);
     digest.update(b"lance-context-wal/checkpoint-records/v1\0");
@@ -700,8 +729,11 @@ pub(super) fn build_incremental(
             previous.and_then(|image| image.reusable(*index, meta.body_bytes, meta.digest));
         let (segment, offset) =
             if let (PayloadChecksum::Records, Some(reference)) = (checksum, reference) {
-                // The held immutable Image already authenticated this exact record.
-                // The ordered record root does not require rereading its body.
+                // Authenticate a lazily opened record before adopting its range.
+                // Already verified immutable Images need no repeated body read.
+                previous
+                    .expect("reusable reference has an image")
+                    .verify_reused_record(*index)?;
                 reference
             } else {
                 let body = read(*index, meta)?;
@@ -743,6 +775,7 @@ pub(super) fn build_incremental(
             owner: std::sync::OnceLock::new(),
             locations,
             segments,
+            payload_verified: true,
             #[cfg(not(unix))]
             paths,
         }),
@@ -907,6 +940,30 @@ pub(super) fn load(
     limits: &Limits,
     group: u64,
 ) -> Result<Loaded> {
+    load_image(directory, snapshot, layout, limits, group, false)
+}
+
+/// Open an already durable checkpoint. Records metadata authenticates each
+/// body's identity; fetches and reference adoption validate bytes on demand.
+/// Legacy Bytes images retain their complete concatenated checksum validation.
+pub(super) fn open(
+    directory: &Path,
+    snapshot: &Snapshot,
+    layout: &Layout,
+    limits: &Limits,
+    group: u64,
+) -> Result<Loaded> {
+    load_image(directory, snapshot, layout, limits, group, true)
+}
+
+fn load_image(
+    directory: &Path,
+    snapshot: &Snapshot,
+    layout: &Layout,
+    limits: &Limits,
+    group: u64,
+    defer_records: bool,
+) -> Result<Loaded> {
     let descriptor = Descriptor::decode(snapshot, layout, limits, group)?;
     let ValidatedMetadata {
         state,
@@ -917,8 +974,11 @@ pub(super) fn load(
     let payload_bytes = descriptor.payload_bytes;
     let whole_digest =
         (descriptor.checksum() == PayloadChecksum::Bytes).then_some(descriptor.payload_digest);
+    let payload_verified = !defer_records || descriptor.checksum() != PayloadChecksum::Records;
     if let Some(segments) = segments::Segments::open(directory, &descriptor, &locations)? {
-        segments.verify(&locations, descriptor.payload_bytes, whole_digest)?;
+        if payload_verified {
+            segments.verify(&locations, descriptor.payload_bytes, whole_digest)?;
+        }
         return Ok(Loaded {
             image: Arc::new(Image {
                 descriptor,
@@ -926,6 +986,7 @@ pub(super) fn load(
                 owner: std::sync::OnceLock::new(),
                 locations,
                 segments: Some(segments),
+                payload_verified,
                 #[cfg(not(unix))]
                 paths,
             }),
@@ -933,24 +994,30 @@ pub(super) fn load(
         });
     }
     let mut pack = Reader::new(&paths[1], payload_bytes)?;
-    REOPEN_TOTAL_BYTES.fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
-    let mut scratch = [0; 64 * 1024];
-    for location in locations.values() {
-        let mut remaining = location.bytes;
-        let mut hash = DigestContext::new(&SHA256);
-        while remaining > 0 {
-            let n = remaining.min(scratch.len());
-            pack.read_exact(&mut scratch[..n])?;
-            hash.update(&scratch[..n]);
-            REOPEN_READ_BYTES.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-            remaining -= n;
+    let pack_file = if payload_verified {
+        REOPEN_TOTAL_BYTES.fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
+        let mut scratch = [0; 64 * 1024];
+        for location in locations.values() {
+            let mut remaining = location.bytes;
+            let mut hash = DigestContext::new(&SHA256);
+            while remaining > 0 {
+                let n = remaining.min(scratch.len());
+                pack.read_exact(&mut scratch[..n])?;
+                hash.update(&scratch[..n]);
+                REOPEN_READ_BYTES.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                remaining -= n;
+            }
+            ensure!(
+                hash.finish().as_ref() == location.digest,
+                "image record checksum mismatch"
+            );
         }
-        ensure!(
-            hash.finish().as_ref() == location.digest,
-            "image record checksum mismatch"
-        );
-    }
-    let pack_file = pack.finish(descriptor.payload_bytes, whole_digest)?;
+        pack.finish(descriptor.payload_bytes, whole_digest)?
+    } else {
+        // Reader::new checked the complete flat file length. No payload byte
+        // is exposed here; reads retain their per-record digest validation.
+        pack.file.into_inner()
+    };
     Ok(Loaded {
         image: Arc::new(Image {
             descriptor,
@@ -958,6 +1025,7 @@ pub(super) fn load(
             owner: std::sync::OnceLock::new(),
             locations,
             segments: None,
+            payload_verified,
             #[cfg(not(unix))]
             paths,
         }),
@@ -1073,10 +1141,11 @@ impl Receiver {
             let segments = segments::Segments::open(&self.directory, &self.descriptor, &locations)?
                 .context("received incremental segment map missing")?;
             // Every manifest identity matched the checksum-validated metadata;
-            // every new body was hashed, and reused bodies came from a validated
-            // immutable Image. Do not reread all packs to recompute the redundant
-            // concatenated payload hash here. Startup/full-wire always rereads
-            // and verifies each body, plus the whole hash for legacy formats.
+            // every new body was hashed, and reused bodies were authenticated
+            // before adopting their immutable ranges. Do not reread all packs
+            // to recompute the redundant concatenated payload hash here.
+            // Full-wire reception still verifies every body; legacy startup
+            // also retains complete body and concatenated-hash verification.
             let loaded = Loaded {
                 image: Arc::new(Image {
                     descriptor: self.descriptor,
@@ -1084,6 +1153,7 @@ impl Receiver {
                     owner: std::sync::OnceLock::new(),
                     locations,
                     segments: Some(segments),
+                    payload_verified: true,
                     #[cfg(not(unix))]
                     paths,
                 }),
