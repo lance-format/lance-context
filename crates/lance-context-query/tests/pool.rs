@@ -25,6 +25,9 @@ mod retention;
 #[path = "pool_stage_cache/mod.rs"]
 mod stage_cache;
 
+#[path = "pool_timestamps/mod.rs"]
+mod timestamps;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -160,6 +163,7 @@ impl Fixture {
         target_partitions: usize,
         partition_joins: bool,
         runtime_filters: bool,
+        time_zone: Option<&str>,
     ) -> QueryEngine {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
@@ -175,6 +179,9 @@ impl Fixture {
         if partition_joins {
             config.join_collect_max_bytes = 0;
             config.join_collect_max_rows = 0;
+        }
+        if let Some(time_zone) = time_zone {
+            config.time_zone = time_zone.to_string();
         }
         QueryEngine::new(
             config,
@@ -227,6 +234,9 @@ struct PoolOptions {
     broadcast_joins: bool,
     /// Rows per batch of worker stages; 0 uses the query's batch size.
     shuffle_batch_size: usize,
+    /// Node `i`'s session time zone; the engine's (UTC) for nodes past the
+    /// end.
+    time_zones: Vec<&'static str>,
 }
 
 impl Default for PoolOptions {
@@ -254,6 +264,7 @@ impl Default for PoolOptions {
             partial_reduce: false,
             broadcast_joins: true,
             shuffle_batch_size: 0,
+            time_zones: Vec::new(),
         }
     }
 }
@@ -557,6 +568,7 @@ async fn start_node(
             options.target_partitions,
             options.partition_joins,
             options.runtime_filters,
+            options.time_zones.get(index).copied(),
         ),
         runtime,
         service_config(&id, options),
