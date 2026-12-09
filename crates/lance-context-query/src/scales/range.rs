@@ -7,6 +7,8 @@
 //! share a range, and every key of a range sorts before every key of the
 //! next, so sorting each range and reading the ranges in order sorts all the
 //! rows. [`choose_splitters`] picks split points from a sample of the keys.
+//! A window can then run over each range separately ([`range_window`],
+//! [`RangeConcatExec`]).
 //!
 //! Keys compare as DataFusion sorts them: in each key's direction, with its
 //! NULL placement, and floats in IEEE 754 total order (`-0.0` before `0.0`,
@@ -34,6 +36,10 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 
 use super::indexed::MAX_OUTPUT_PARTITIONS;
+
+mod window;
+
+pub use window::{range_window, Fixup, RangeConcatExec, RangeWindow};
 
 /// Batches each range's channel holds before its producers wait.
 const CHANNEL_BATCHES: usize = 2;
