@@ -707,15 +707,50 @@ impl QueryService {
         };
         let mut race = match race_with {
             None => None,
+            // A streaming primary that runs on this node alone would race a
+            // single attempt doing the same work.
+            Some(mode) if race::runs_alone(&planned) => {
+                routing.reason.push_str(&race::runs_alone_reason(mode));
+                None
+            }
             Some(mode) => {
-                let planned = tokio::time::timeout_at(
+                // The alternative runs a copy of the query planned again, so
+                // that the attempts share no operator. Like the query, the
+                // copy is planned on the query runtime with a planning slot.
+                let planning =
+                    tokio::time::timeout_at(deadline, Arc::clone(&inner.planning).acquire_owned())
+                        .await
+                        .map_err(|_| deadline_error())?
+                        .map_err(|_| shutting_down())?;
+                let copy = tokio::time::timeout_at(
                     deadline,
-                    inner.backend(mode)?.plan(&prepared, &id.to_string()),
+                    inner.runtime.spawn_scoped(prepared.replanned()),
                 )
                 .await
-                .map_err(|_| deadline_error())?;
-                match planned {
-                    Ok(planned) => {
+                .map_err(|_| deadline_error())?
+                .unwrap_or_else(|error| {
+                    Err(QueryError::new(
+                        ErrorCode::Internal,
+                        format!("planning failed: {error}"),
+                    ))
+                });
+                drop(planning);
+                let alternative = match copy {
+                    Ok(copy) => tokio::time::timeout_at(
+                        deadline,
+                        inner.backend(mode)?.plan(&copy, &id.to_string()),
+                    )
+                    .await
+                    .map_err(|_| deadline_error())?
+                    .map(|planned| (copy, planned)),
+                    Err(error) => Err(error),
+                };
+                match alternative {
+                    Ok((_, planned)) if race::runs_alone(&planned) => {
+                        routing.reason.push_str(&race::runs_alone_reason(mode));
+                        None
+                    }
+                    Ok((copy, planned)) => {
                         let mut alternative = routing.clone();
                         alternative.mode = mode;
                         let demand = admission_demand(&alternative, &inner.queue, &config.routing);
@@ -727,6 +762,7 @@ impl QueryService {
                         Some(RaceSetup {
                             backend: mode,
                             planned,
+                            prepared: copy,
                             demand,
                             config: config.race.clone(),
                         })
@@ -1629,6 +1665,9 @@ enum ResultSink {
 struct RaceSetup {
     backend: Backend,
     planned: PlannedExecution,
+    /// The copy of the query that `planned` runs or distributes (see
+    /// [`PreparedQuery::replanned`]).
+    prepared: PreparedQuery,
     demand: Demand,
     config: RaceConfig,
 }
@@ -1645,23 +1684,32 @@ async fn produce(
     demand: Demand,
     admitted: OwnedSemaphorePermit,
 ) {
-    let (result, planned) = match race {
+    let (result, planned, prepared) = match race {
         None => (
             execute(&handle, &planned, &mut sink, queue, demand).await,
             planned,
+            prepared,
         ),
         Some(race) => {
             let primary = race::Contender {
-                backend: handle.meta.routing.mode,
-                planned: &planned,
+                plan: race::Plan {
+                    backend: handle.meta.routing.mode,
+                    planned,
+                    prepared,
+                },
                 demand,
             };
             let alternative = race::Contender {
-                backend: race.backend,
-                planned: &race.planned,
+                plan: race::Plan {
+                    backend: race.backend,
+                    planned: race.planned,
+                    prepared: race.prepared,
+                },
                 demand: race.demand,
             };
-            let (result, published) = race::run(
+            // The loser is gone; the plan that produced the published rows
+            // (the primary's when no attempt won) reports the tasks.
+            let (result, reported) = race::run(
                 &handle,
                 primary,
                 alternative,
@@ -1670,12 +1718,7 @@ async fn produce(
                 queue,
             )
             .await;
-            // The plan that produced the published rows reports the tasks.
-            if published == race.backend {
-                (result, race.planned)
-            } else {
-                (result, planned)
-            }
+            (result, reported.planned, reported.prepared)
         }
     };
     // The plan's stream is gone, which makes the workers report the tasks'

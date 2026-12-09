@@ -70,6 +70,11 @@ pub struct QueryRun {
     /// The server's statistics from the final record.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub stats: Value,
+    /// A racing query's race from the final record: its primary and
+    /// alternative modes, the winner and what happened. Absent when the
+    /// query did not race, and in samples written by older clients.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub race: Value,
     /// Set when the run failed: the server's error, or what the client saw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
@@ -273,11 +278,13 @@ impl Client {
             Some("complete") => {
                 run.row_count = record["row_count"].as_u64().unwrap_or_default();
                 run.stats = record["stats"].clone();
+                run.race = record["race"].clone();
                 Ok(true)
             }
             Some("error") => {
                 run.row_count = record["row_count"].as_u64().unwrap_or_default();
                 run.error = Some(record["error"].clone());
+                run.race = record["race"].clone();
                 Ok(true)
             }
             other => anyhow::bail!("an NDJSON record of unknown type {other:?}"),
@@ -287,4 +294,85 @@ impl Client {
 
 fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The run that `records`, read as NDJSON lines, make.
+    fn read(records: &[Value]) -> QueryRun {
+        let client = Client::new(Duration::from_secs(1)).unwrap();
+        let mut run = QueryRun::default();
+        for record in records {
+            let line = serde_json::to_vec(record).unwrap();
+            client.record(&line, Instant::now(), &mut run).unwrap();
+        }
+        run
+    }
+
+    #[tokio::test]
+    async fn final_records_carry_a_racing_querys_race() {
+        let race = json!({
+            "primary": "single",
+            "alternative": "streaming",
+            "delay_ms": 1000,
+            "state": "decided",
+            "alternative_started_ms": 1001,
+            "winner": "streaming",
+            "events": ["streaming started", "streaming finished first"],
+        });
+        let run = read(&[
+            json!({"type": "schema", "query_id": "q", "schema": {"fields": [{"name": "n"}]}}),
+            json!({"type": "rows", "rows": [["1"]]}),
+            json!({"type": "complete", "query_id": "q", "row_count": 1, "stats": {"rows": 1},
+                   "race": race}),
+        ]);
+        assert!(run.succeeded());
+        assert_eq!(run.race, race);
+        // The sample keeps it.
+        let sample = serde_json::to_value(&run).unwrap();
+        assert_eq!(sample["race"], race);
+        let read_back: QueryRun = serde_json::from_value(sample).unwrap();
+        assert_eq!(read_back.race, race);
+
+        // An error record carries the race as it was when the query failed.
+        let interrupted = json!({
+            "primary": "streaming",
+            "alternative": "single",
+            "delay_ms": 0,
+            "state": "racing",
+            "alternative_started_ms": 0,
+        });
+        let failed = read(&[json!({
+            "type": "error",
+            "query_id": "q",
+            "row_count": 0,
+            "error": {"code": "cancelled", "message": "the query was cancelled"},
+            "race": interrupted,
+        })]);
+        assert_eq!(failed.error_code(), Some("cancelled"));
+        assert_eq!(failed.race, interrupted);
+
+        // A query that did not race has none, and its sample says nothing of
+        // racing; samples of older clients read without one.
+        let plain = read(&[json!({
+            "type": "complete",
+            "query_id": "q",
+            "row_count": 0,
+            "stats": {},
+        })]);
+        assert!(plain.race.is_null());
+        assert!(serde_json::to_value(&plain).unwrap().get("race").is_none());
+        let older: QueryRun = serde_json::from_value(json!({
+            "endpoint": "http://node",
+            "http_status": 202,
+            "submit_ms": 1.0,
+            "total_ms": 2.0,
+            "row_count": 0,
+            "result_bytes": 0,
+        }))
+        .unwrap();
+        assert!(older.race.is_null());
+    }
 }

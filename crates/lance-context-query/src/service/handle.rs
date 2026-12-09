@@ -646,6 +646,11 @@ impl QueryHandle {
         self.progress().race.as_ref().and_then(|race| race.winner)
     }
 
+    /// The query's race as its status reports it now, if it races.
+    pub(crate) fn race(&self) -> Option<RaceInfo> {
+        self.progress().race.clone()
+    }
+
     /// Whether the handle can be dropped from the live set.
     pub fn settled(&self) -> bool {
         self.progress().settled()
@@ -1289,6 +1294,11 @@ impl ResultStream {
 
     pub(crate) fn memory_pool(&self) -> Arc<dyn MemoryPool> {
         self.handle().meta.memory.clone()
+    }
+
+    /// The query's race as its status reports it now, if it races.
+    pub(crate) fn race(&self) -> Option<RaceInfo> {
+        self.handle().race()
     }
 
     pub(crate) fn cancellation_token(&self) -> CancellationToken {

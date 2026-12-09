@@ -76,6 +76,7 @@ wrong results) are recorded like every other run and never dropped.
 | `total_ms` | From submission to the final NDJSON record: the REST end-to-end time. |
 | `row_count`, `result_bytes` | Rows returned and NDJSON bytes received. |
 | `stats` | The server's statistics: planning, queueing, first-batch and execution times, rows, batches and bytes produced, distributed tasks (remote ones too), shuffle bytes and per-stage rows (task skew). |
+| `race` | For a query that raced (`SQL_RACE`), its race from the final record: the primary and alternative modes, when the alternative started, the `winner`, whose rows were returned and whose run `stats` describe, and what happened (see [Racing](sql.md#racing)). Omitted when the query did not race, and in older samples. |
 | `error`, `verified`, `mismatch` | The failure, or the verification result. |
 
 Older samples without `sql` or `schema` remain readable; these missing fields

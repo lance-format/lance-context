@@ -213,6 +213,42 @@ impl PreparedQuery {
         execute_stream(Arc::clone(&self.physical_plan), self.session.task_ctx())
             .map_err(QueryError::from)
     }
+
+    /// The query planned again from its logical plan, in its session: the
+    /// copy reads the same bound table versions with the same parameters,
+    /// settings, clock (`now()`), memory pool, bindings and authorization
+    /// scope, but its physical plan shares no operator with this one, so
+    /// both can run at once. An operator keeps the state of its execution (a
+    /// repartition's channels, a hash join's collected build side), which
+    /// two executions of one operator would share. The copy explains no
+    /// statement. The future borrows nothing from this query, so it can run
+    /// on another task.
+    pub fn replanned(
+        &self,
+    ) -> impl std::future::Future<Output = Result<PreparedQuery, QueryError>> + Send + 'static {
+        // The session's own state: `SessionContext::state` would start the
+        // query's clock again.
+        let state = self.session.state_ref().read().clone();
+        let session = self.session.clone();
+        let kind = self.kind;
+        let logical_plan = self.logical_plan.clone();
+        let bindings = self.bindings.clone();
+        let memory = Arc::clone(&self.memory);
+        let authorization_scope = self.authorization_scope.clone();
+        async move {
+            let physical_plan = state.create_physical_plan(&logical_plan).await?;
+            Ok(PreparedQuery {
+                session,
+                kind,
+                logical_plan,
+                physical_plan,
+                bindings,
+                explained: None,
+                memory,
+                authorization_scope,
+            })
+        }
+    }
 }
 
 /// Sum the planning estimates of every Lance scan in `plan`.
@@ -546,4 +582,203 @@ fn listing_scope(
     } else {
         ListingScope::All
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::arrow::util::display::array_value_to_string;
+    use futures::TryStreamExt as _;
+    use lance::dataset::{Dataset, WriteMode, WriteParams};
+
+    use super::*;
+    use crate::catalog::StaticDirectory;
+    use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+
+    fn engine(directory: StaticDirectory) -> QueryEngine {
+        QueryEngine::new(
+            EngineConfig {
+                target_partitions: 4,
+                ..Default::default()
+            },
+            Arc::new(directory),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        )
+    }
+
+    /// Write ids `start..start + 400` (`k` is `id % 7`) to the dataset at
+    /// `uri`, 100 rows per fragment.
+    async fn write(uri: &str, start: i64, mode: WriteMode) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false),
+        ]));
+        let ids: Vec<i64> = (start..start + 400).collect();
+        let keys: Vec<i64> = ids.iter().map(|id| id % 7).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(keys)),
+            ],
+        )
+        .unwrap();
+        let params = WriteParams {
+            mode,
+            max_rows_per_file: 100,
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(params),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Every operator of `plan`.
+    fn operators(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+        let mut operators = Vec::new();
+        plan.apply(|node| {
+            operators.push(Arc::clone(node));
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        operators
+    }
+
+    /// The dataset versions `plan`'s scans read.
+    fn versions(plan: &Arc<dyn ExecutionPlan>) -> Vec<(String, u64)> {
+        operators(plan)
+            .iter()
+            .filter_map(|node| node.downcast_ref::<LanceScanExec>())
+            .map(|scan| {
+                let dataset = &scan.spec().dataset;
+                (dataset.uri.clone(), dataset.version)
+            })
+            .collect()
+    }
+
+    /// The query's rows, rendered and sorted.
+    async fn rows(query: &PreparedQuery) -> Vec<String> {
+        let batches: Vec<RecordBatch> = query.execute().unwrap().try_collect().await.unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let cells: Vec<String> = batch
+                    .columns()
+                    .iter()
+                    .map(|column| array_value_to_string(column, row).unwrap())
+                    .collect();
+                rows.push(cells.join("|"));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// A query planned again shares no operator with the original, so both
+    /// can run at once, and it reads the same table versions with the same
+    /// parameters.
+    #[tokio::test]
+    async fn a_replanned_query_shares_no_operator_and_reads_the_same_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+        write(&uri, 0, WriteMode::Create).await;
+        // A later version, which the query's pin keeps it from reading.
+        write(&uri, 400, WriteMode::Append).await;
+        let engine = engine(StaticDirectory::new().with_table("generic", "t", uri.as_str()));
+        let prepared = engine
+            .prepare(&QueryRequest {
+                sql: "SELECT a.k, count(b.id) AS n FROM t a LEFT JOIN t b ON a.k = b.k \
+                      AND b.id < $1 GROUP BY a.k"
+                    .to_string(),
+                params: Some(
+                    QueryParams::from_json(serde_json::json!([{"type": "BIGINT", "value": 50}]))
+                        .unwrap(),
+                ),
+                versions: vec![VersionPin {
+                    catalog: None,
+                    schema: None,
+                    table: "t".to_string(),
+                    version: 1,
+                }],
+                authorization_scope: Some("reader".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let copy = prepared.replanned().await.unwrap();
+
+        let original = operators(prepared.physical_plan());
+        let replanned = operators(copy.physical_plan());
+        // The plan has operators that keep the state of their execution.
+        let names: BTreeSet<&str> = original.iter().map(|node| node.name()).collect();
+        assert!(
+            names.contains("HashJoinExec") && names.contains("RepartitionExec"),
+            "{names:?}"
+        );
+        assert_eq!(replanned.len(), original.len());
+        for node in &replanned {
+            assert!(
+                !original.iter().any(|other| Arc::ptr_eq(node, other)),
+                "{} is in both plans",
+                node.name()
+            );
+        }
+        // The same versions, memory, authorization scope and result.
+        assert_eq!(copy.bindings(), prepared.bindings());
+        assert_eq!(prepared.bindings()[0].version, 1);
+        let read = versions(prepared.physical_plan());
+        assert!(
+            !read.is_empty() && read.iter().all(|(_, version)| *version == 1),
+            "{read:?}"
+        );
+        assert_eq!(versions(copy.physical_plan()), read);
+        assert!(Arc::ptr_eq(copy.memory(), prepared.memory()));
+        assert_eq!(copy.authorization_scope(), Some("reader"));
+        assert_eq!(copy.kind(), prepared.kind());
+        assert_eq!(copy.schema(), prepared.schema());
+        assert!(copy.explained().is_none());
+        // Both run at once, with the bound parameter, over version 1 alone:
+        // each key has 57 or 58 ids below 400, and 7 or 8 below 50.
+        let (original, replanned) = tokio::join!(rows(&prepared), rows(&copy));
+        assert_eq!(original, replanned);
+        let expected: Vec<String> = {
+            let mut rows: Vec<String> = (0..7)
+                .map(|k| {
+                    let left = (0..400).filter(|id| id % 7 == k).count();
+                    let right = (0..50).filter(|id| id % 7 == k).count();
+                    format!("{k}|{}", left * right)
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(original, expected);
+    }
+
+    /// A query planned again keeps the original's clock: `now()` is the time
+    /// the query was prepared in both.
+    #[tokio::test]
+    async fn a_replanned_query_keeps_the_query_clock() {
+        let engine = engine(StaticDirectory::new().with_kind("generic"));
+        let prepared = engine
+            .prepare(&QueryRequest {
+                sql: "SELECT now() AS t".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Long enough for a clock started again to read another time.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let copy = prepared.replanned().await.unwrap();
+        assert_eq!(rows(&copy).await, rows(&prepared).await);
+    }
 }

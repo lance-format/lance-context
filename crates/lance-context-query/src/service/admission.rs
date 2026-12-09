@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn immediate_admission_never_waits_or_overtakes() {
+    async fn immediate_admission_never_waits_or_overtakes_its_class() {
         let admission = Admission::new(config(2, 0, Some(100)));
         let first = admission.try_admit(heavy(60)).expect("a free slot");
         // The memory budget cannot take a second 60 bytes next to the first.
