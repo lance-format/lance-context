@@ -611,12 +611,22 @@ async fn receive_image<S: AsyncRead + AsyncWrite + Unpin>(
     // owns the physical image slot. The connection limit and whole-transfer
     // deadline bound this wait; no file worker or Raft owner is blocked.
     observation.phase("image_admission");
-    let permit = handle
+    let owner = handle
         .images
         .upgrade()
-        .context("node image owner stopped")?
-        .acquire_queued()
-        .await?;
+        .context("node image owner stopped")?;
+    let observed = handle.observation(packet.group)?;
+    // This is only a hint to abandon a rebuildable local image. Header
+    // validation is not Raft acceptance; installation still uses normal step.
+    let waiting = if packet.message.term >= observed.status.term
+        && incoming.index > observed.status.applied
+    {
+        Some(owner.snapshot_waiter(incoming.group, incoming.index)?)
+    } else {
+        None
+    };
+    let permit = owner.acquire_queued().await?;
+    drop(waiting);
     observation.phase("disk_admission");
     let reservation = files
         .run(move || admission.map(|a| a.reserve(&incoming)).transpose())

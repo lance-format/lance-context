@@ -689,8 +689,42 @@ pub(super) fn build_incremental(
     state: State,
     previous: Option<&Image>,
     checksum: PayloadChecksum,
-    mut read: impl FnMut(u64, &BatchMeta) -> Result<Bytes>,
+    read: impl FnMut(u64, &BatchMeta) -> Result<Bytes>,
 ) -> Result<Loaded> {
+    match build_incremental_yielding(
+        directory,
+        layout,
+        limits,
+        cut,
+        state,
+        previous,
+        checksum,
+        read,
+        || Ok(false),
+    )? {
+        Build::Prepared(loaded) => Ok(loaded),
+        Build::Superseded(_) => unreachable!("uninterruptible checkpoint"),
+    }
+}
+
+pub(super) enum Build {
+    Prepared(Loaded),
+    // These paths were all created successfully by this build; no writer remains.
+    Superseded([PathBuf; 3]),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_incremental_yielding(
+    directory: &Path,
+    layout: &Layout,
+    limits: &Limits,
+    cut: Cut,
+    state: State,
+    previous: Option<&Image>,
+    checksum: PayloadChecksum,
+    mut read: impl FnMut(u64, &BatchMeta) -> Result<Bytes>,
+    mut superseded: impl FnMut() -> Result<bool>,
+) -> Result<Build> {
     let Cut {
         group,
         index,
@@ -727,8 +761,18 @@ pub(super) fn build_incremental(
     (descriptor.metadata_bytes, descriptor.metadata_digest) = metadata.finish()?;
     let mut pack = Writer::new(&paths[1], payload_bytes)?;
     let mut map = segments::MapWriter::new(directory, &descriptor)?;
+    let created = [
+        paths[0].clone(),
+        paths[1].clone(),
+        paths[0].with_extension("segments"),
+    ];
     let mut digest = DigestContext::new(&SHA256);
     for (index, meta) in &state.accepted {
+        if superseded()? {
+            drop(map);
+            drop(pack);
+            return Ok(Build::Superseded(created));
+        }
         let reference =
             previous.and_then(|image| image.reusable(*index, meta.body_bytes, meta.digest));
         let (segment, offset) =
@@ -759,6 +803,11 @@ pub(super) fn build_incremental(
             };
         map.push(*index, segment, offset)?;
     }
+    if superseded()? {
+        drop(map);
+        drop(pack);
+        return Ok(Build::Superseded(created));
+    }
     pack.sync()?;
     map.finish()?;
     if checksum == PayloadChecksum::Records {
@@ -772,7 +821,12 @@ pub(super) fn build_incremental(
     File::open(directory)?.sync_all()?;
     let files = [File::open(&paths[0])?, File::open(&paths[1])?];
     let segments = segments::Segments::open(directory, &descriptor, &locations)?;
-    Ok(Loaded {
+    if superseded()? {
+        drop(segments);
+        drop(files);
+        return Ok(Build::Superseded(created));
+    }
+    Ok(Build::Prepared(Loaded {
         image: Arc::new(Image {
             descriptor,
             files,
@@ -784,7 +838,7 @@ pub(super) fn build_incremental(
             paths,
         }),
         state,
-    })
+    }))
 }
 
 /// Process-wide progress of checkpoint pack verification during open/install.
