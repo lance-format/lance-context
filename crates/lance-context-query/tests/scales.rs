@@ -266,14 +266,28 @@ async fn read(
     tasks: usize,
 ) -> BTreeMap<(usize, usize), Vec<i64>> {
     let mut read = BTreeMap::new();
+    let committed = reader.downcast_ref::<MaterializedReadExec>().unwrap();
+    let mut expected_rows = 0;
     for task in 0..tasks {
         let context = task_context(runtime, task, tasks);
         for partition in 0..reader.properties().partitioning.partition_count() {
+            let statistics = committed
+                .committed_input_statistics(task, tasks, partition)
+                .unwrap();
             let stream = reader.execute(partition, Arc::clone(&context)).unwrap();
-            read.insert(
-                (task, partition),
-                ids(&common::collect(stream).await.unwrap()),
+            let rows = ids(&common::collect(stream).await.unwrap());
+            assert_eq!(statistics.rows, rows.len() as u64);
+            expected_rows += rows.len();
+            assert_eq!(
+                reader
+                    .metrics()
+                    .unwrap()
+                    .sum_by_name("committed_input_rows")
+                    .unwrap()
+                    .as_usize(),
+                expected_rows
             );
+            read.insert((task, partition), rows);
         }
     }
     read
@@ -517,6 +531,69 @@ async fn tasks_run_their_own_scan_assignment() {
     assert!(Arc::ptr_eq(decoded.original(), chooser.original()));
     assert_eq!(decoded.variants().len(), 3);
     assert!(codec.try_decode(&buf, &inputs[..3], &context).is_err());
+}
+
+#[tokio::test]
+async fn committed_input_statistics_survive_codec_and_still_require_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let runtime = runtime();
+    let manifest = materialize(&runtime, uri, 17, 2, TaskSliceExec::plan).await;
+    let original = reader(
+        ExchangeKind::Coalesce,
+        uri,
+        manifest,
+        Partitioning::UnknownPartitioning(LEAF_PARTITIONS),
+        &runtime,
+    );
+    let before = original
+        .downcast_ref::<MaterializedReadExec>()
+        .unwrap()
+        .committed_input_statistics(1, 2, 2)
+        .unwrap();
+    assert_eq!((before.stage, before.generation), (17, 0));
+    assert_eq!(before.partition_objects, 1);
+    assert_eq!(before.rows, ROWS as u64);
+    assert!(before.encoded_data_bytes > 0);
+
+    let codec = LanceQueryCodec::new(opener()).with_scales(Arc::clone(&runtime));
+    let context = task_context(&runtime, 1, 2);
+    let mut encoded = Vec::new();
+    codec.try_encode(original, &mut encoded).unwrap();
+    let decoded = codec.try_decode(&encoded, &[], &context).unwrap();
+    let committed = decoded.downcast_ref::<MaterializedReadExec>().unwrap();
+    assert_eq!(
+        committed.committed_input_statistics(1, 2, 2).unwrap(),
+        before
+    );
+    let results = read(&runtime, &decoded, 2).await;
+    let expected = produced(&runtime, TaskSliceExec::plan, 2).await;
+    for ((task, partition), rows) in results {
+        assert_eq!(rows, expected[task][partition]);
+    }
+
+    let storage = runtime
+        .query_storage(uri, std::time::Duration::from_secs(7200))
+        .await
+        .unwrap();
+    storage
+        .remove_attempt(&AttemptId {
+            query: QUERY.into(),
+            stage: 17,
+            task: 1,
+            attempt: 0,
+        })
+        .await
+        .unwrap();
+    // Statistics describe the committed generation. They neither prove file
+    // availability nor let a required read silently skip a lost object.
+    assert_eq!(
+        committed.committed_input_statistics(1, 2, 2).unwrap(),
+        before
+    );
+    let stream = decoded.execute(2, context).unwrap();
+    let error = common::collect(stream).await.unwrap_err();
+    assert_eq!(QueryError::from(error).code, ErrorCode::IntermediateMissing);
 }
 
 #[tokio::test]
