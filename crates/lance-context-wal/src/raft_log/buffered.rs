@@ -97,6 +97,7 @@ pub(crate) struct CheckpointWrite {
     previous: u64,
     snapshot: Snapshot,
     retained_bytes: u64,
+    protected_first: Option<u64>,
     truncated: (u64, u64),
 }
 
@@ -119,8 +120,11 @@ impl CheckpointWrite {
                 "buffered writer failed"
             );
             ensure!(*last == self.previous, "out-of-order checkpoint write");
-            self.log
-                .checkpoint_retaining(&self.snapshot, self.retained_bytes)?;
+            self.log.checkpoint_retaining_from(
+                &self.snapshot,
+                self.retained_bytes,
+                self.protected_first,
+            )?;
             ensure!(
                 self.log.read()?.truncated == self.truncated,
                 "checkpoint truncation differs from staged view"
@@ -242,13 +246,16 @@ impl BufferedLog {
         &mut self,
         snapshot: Snapshot,
         retained_bytes: u64,
+        protected_first: Option<u64>,
     ) -> Result<CheckpointWrite> {
         self.check()?;
         ensure!(
             self.pending.is_empty() && self.checkpoint.is_none(),
             "checkpoint requires drained writer"
         );
-        let next = self.log.checkpoint_view(&snapshot, retained_bytes)?;
+        let next = self
+            .log
+            .checkpoint_view(&snapshot, retained_bytes, protected_first)?;
         let bytes = 2 * snapshot.compute_size() as usize
             + std::mem::size_of::<PendingCheckpoint>()
             + std::mem::size_of::<CheckpointWrite>();
@@ -262,6 +269,7 @@ impl BufferedLog {
             previous: self.last,
             snapshot: snapshot.clone(),
             retained_bytes,
+            protected_first,
             truncated: next.truncated,
         };
         self.checkpoint = Some(PendingCheckpoint {
