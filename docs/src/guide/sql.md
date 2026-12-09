@@ -268,8 +268,11 @@ incremental chunk encoding, staged attempt measurements and staged query output
 budget calls. Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
 listener.
-The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/e6491062e5016775bf8b8ecee67aa919414bc23c/BACKPORT.md)
+The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/0885279beabebce3cecc6bcc0d93fbf17362a3ae/BACKPORT.md)
 without changing the resolved DataFusion 54 / Arrow 58 versions or features.
+It also includes [upstream task-cache cleanup](https://github.com/datafusion-contrib/datafusion-distributed/pull/780):
+closing a coordinator channel releases the worker cache's plan and session
+references immediately. Existing partition streams retain their own references.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
