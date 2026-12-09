@@ -177,6 +177,63 @@ writes it: 0.0001000000 at scale factor 1 (the validation value),
 - **Concurrency.** `--streams 1` measures queries in isolation;
   `--streams N` measures them under load.
 
+## Comparing runs
+
+```bash
+lance-context-tpch compare before.jsonl after.jsonl --out comparison.json --fail-on-regression
+```
+
+summarizes two samples files and compares every label and mode they both
+have (runs are labelled with `--label`, `run` by default), query by query:
+the median end-to-end time of each run's successful measured runs, the
+relative change and a verdict. A change counts only when it is larger than
+`--min-change` (5%) and `--spread-factor` (2) times the larger relative
+spread, `(max - min) / median`, of the query's measured runs in the two
+runs: a query whose runs vary by 10% needs a change beyond 20%. A query
+measured once in either run has no spread, so only the minimum applies; the
+report counts such queries.
+
+| Verdict | Meaning |
+| --- | --- |
+| `faster`, `SLOWER` | The median changed beyond the noise bound. |
+| `~` | The change is within the noise bound. |
+| `BROKEN` | The query failed or returned wrong results in the new run only. |
+| `fixed`, `failing` | It failed in the base run only, or in both. |
+| `missing` | Only one of the runs ran it. |
+
+The sums of medians cover the queries that succeeded in both runs, and the
+report says how many those are. `--fail-on-regression` exits with an error
+when a query is `SLOWER` or `BROKEN`. The JSON output has the same
+comparison with every query's spreads.
+
+### Regression workflow
+
+Compare runs only when they used the same host, node count, settings,
+fixture and options; only the engine revision should differ.
+
+1. **While developing:** scale factor 1 on one node, before and after the
+   change: `--modes single,auto,streaming --verify official --warmups 1
+   --iterations 5`, then `compare`.
+2. **Changes to scans, joins, aggregation, spill, exchanges or scheduling:**
+   scale factor 10 on a local pool of two processes (`local_pool.py`), in
+   `single`, `streaming` and `scales` with `--verify answers:<dir>` and DuckDB's
+   SF10 answers, then `compare`.
+3. **Acceptance:** scale factor 100, all 22 queries in every mode on one,
+   two and four nodes, verified against the SF100 answers: a cold run
+   (`--label cold --iterations 1`, on fresh servers with the fixture's files
+   out of the page cache), at least three warm runs (`--label warm
+   --iterations 3`), and a run of four concurrent streams (`--label streams4
+   --streams 4`). Then `compare` against the last accepted run of the same
+   setup. `compare` matches runs by label and mode, so give runs that should
+   be compared the same label, and runs that should not (cold and warm)
+   different ones.
+
+Investigate every `SLOWER` and `BROKEN` query, even when the sum of medians
+improved. A wide spread hides changes: when the bound is far above 5%,
+rerun with more iterations, check the host for other load
+(`query_resources.py` reports it per query run), and compare again before
+deciding.
+
 ## Calibrating routing
 
 `auto` compares each query's estimated time on a reference node with its

@@ -5,6 +5,7 @@
 //! lance-context-tpch run --endpoint http://127.0.0.1:3000 --manifest sf1.json \
 //!     --modes single,auto,streaming --verify official --out samples.jsonl
 //! lance-context-tpch summarize samples.jsonl
+//! lance-context-tpch compare before.jsonl after.jsonl --fail-on-regression
 //! lance-context-tpch calibrate samples.jsonl --profile profile.json
 //! lance-context-tpch query 15
 //! ```
@@ -20,6 +21,7 @@ use anyhow::{bail, Context as _};
 use clap::{Parser, Subcommand};
 use lance_context_query::cost::ReferenceBudget;
 use lance_context_tpch::calibrate;
+use lance_context_tpch::compare::{self, NoiseRule};
 use lance_context_tpch::fixture::{self, FixtureOptions, Manifest};
 use lance_context_tpch::queries;
 use lance_context_tpch::run::{self, JsonLines, RunOptions, Sample, Verify};
@@ -116,6 +118,29 @@ enum Command {
         files: Vec<PathBuf>,
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Compare two runs query by query: each query's median end-to-end
+    /// time, with a change counted only beyond the runs' noise.
+    Compare {
+        /// The base run's samples file.
+        base: PathBuf,
+        /// The new run's samples file.
+        new: PathBuf,
+        /// The smallest relative change of a median that counts.
+        #[arg(long, default_value_t = 0.05)]
+        min_change: f64,
+        /// A change counts only beyond this multiple of the larger relative
+        /// spread, (max - min) / median, of the query's measured runs in
+        /// the two runs.
+        #[arg(long, default_value_t = 2.0)]
+        spread_factor: f64,
+        /// Where to write the comparison (JSON).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Exit with an error when a query got slower beyond the noise, or
+        /// fails in the new run but not in the base run.
+        #[arg(long)]
+        fail_on_regression: bool,
     },
     /// Fit the routing cost model's reference node to measured runs, and
     /// write it as a profile for `SQL_COST_PROFILE`.
@@ -257,6 +282,39 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Summarize { files, out } => {
             report(&read_samples(&files)?, out)?;
+        }
+        Command::Compare {
+            base,
+            new,
+            min_change,
+            spread_factor,
+            out,
+            fail_on_regression,
+        } => {
+            if !(min_change.is_finite() && min_change >= 0.0)
+                || !(spread_factor.is_finite() && spread_factor >= 0.0)
+            {
+                bail!("--min-change and --spread-factor must be finite and not negative");
+            }
+            let rule = NoiseRule {
+                min_change,
+                spread_factor,
+            };
+            let base = run::summarize(&read_samples(std::slice::from_ref(&base))?);
+            let new = run::summarize(&read_samples(std::slice::from_ref(&new))?);
+            let comparison = compare::compare(&base, &new, rule);
+            print!("{}", compare::render(&comparison));
+            if let Some(out) = out {
+                let text = serde_json::to_string_pretty(&comparison)?;
+                std::fs::write(&out, format!("{text}\n"))
+                    .with_context(|| format!("cannot write {}", out.display()))?;
+            }
+            if comparison.modes.is_empty() {
+                bail!("the runs have no label and mode in common");
+            }
+            if fail_on_regression && comparison.regressed() {
+                bail!("queries regressed beyond the noise; see the report above");
+            }
         }
         Command::Calibrate {
             files,
