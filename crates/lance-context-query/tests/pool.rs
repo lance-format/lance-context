@@ -53,8 +53,8 @@ use lance_context_query::pool::{
     MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
 };
 use lance_context_query::scales::{
-    AttemptId, FaultInjector, FaultRates, PartitionObject, ScalesConfig, SeededFaults,
-    StageManifest, LATE_WRITE_GRACE,
+    AttemptId, FaultInjector, FaultRates, InjectedFaults, PartitionObject, ScalesConfig,
+    SeededFaults, StageManifest, LATE_WRITE_GRACE,
 };
 use lance_context_query::service::{
     new_instance_id, Backend, ExecutionMode, NodeState, PoolSetup, QueryId, QueryInfo,
@@ -3887,10 +3887,24 @@ async fn adaptive_staged_queries_survive_faults_at_every_point() {
                 .map(|sql| (common::Compare::Multiset, *sql))
                 .collect()
         };
-        let runs = queries.len();
+        // Few first attempts reach some points: without coalescing, about 35
+        // of a phase's 104 first attempts reach after_write (most join and
+        // aggregation attempts find an input lost first, and scan attempts
+        // fail while writing one of their four outputs), so its 12 queries
+        // inject no after_write fault in about one phase in 200. A phase that
+        // left a point without a fault runs its repeated queries again, up to
+        // eight more times.
+        let repeated = if coalesce_target_bytes > 0 {
+            SWAPPED_JOINS
+        } else {
+            SKEWED_JOINS
+        };
+        let mut queries = std::collections::VecDeque::from(queries);
+        let (mut runs, mut rounds) = (0, 0);
         let mut decisions: Vec<&str> = Vec::new();
         let (mut recovered, mut swapped) = (0, 0);
-        for (compare, sql) in queries {
+        while let Some((compare, sql)) = queries.pop_front() {
+            runs += 1;
             let context = format!("adaptive faults (target {coalesce_target_bytes}): {sql}");
             let expected = reference(sql).await;
             let (info, rows) = run(&pool.nodes[1], sql, ExecutionMode::Scales)
@@ -3917,6 +3931,10 @@ async fn adaptive_staged_queries_survive_faults_at_every_point() {
             if info.stats.task_retries + info.stats.recomputed_tasks > 0 {
                 recovered += 1;
             }
+            if queries.is_empty() && rounds < 8 && !every_point_failed(&faults.injected()) {
+                rounds += 1;
+                queries.extend(repeated.iter().map(|sql| (common::Compare::Multiset, *sql)));
+            }
         }
         let count = |name: &str| {
             decisions
@@ -3932,16 +3950,7 @@ async fn adaptive_staged_queries_survive_faults_at_every_point() {
             count("coalesced"),
             count("split_skewed"),
         );
-        assert!(
-            injected.before_task > 0
-                && injected.while_writing > 0
-                && injected.after_write > 0
-                && injected.before_read > 0
-                && injected.lost > 0
-                && injected.duplicates > 0
-                && injected.adapt > 0,
-            "{injected:?}"
-        );
+        assert!(every_point_failed(&injected), "{injected:?}");
         // Each injected failure is a reported failed decision.
         assert_eq!(count("decision_failed") as u64, injected.adapt);
         if coalesce_target_bytes > 0 {
@@ -3956,6 +3965,17 @@ async fn adaptive_staged_queries_survive_faults_at_every_point() {
         wait_until_removed(intermediate.path()).await;
         pool.wait_until_idle().await;
     }
+}
+
+/// Whether `injected` holds a fault at every point but `slow`.
+fn every_point_failed(injected: &InjectedFaults) -> bool {
+    injected.before_task > 0
+        && injected.while_writing > 0
+        && injected.after_write > 0
+        && injected.before_read > 0
+        && injected.lost > 0
+        && injected.duplicates > 0
+        && injected.adapt > 0
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
