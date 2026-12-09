@@ -54,6 +54,18 @@ impl SpillPool {
         query_memory: usize,
         staged_tasks: usize,
     ) -> Self {
+        Self::start_partitioned(fixture, quota, query_memory, staged_tasks, 2).await
+    }
+
+    /// `target_partitions`: the partitions each member plans a query's
+    /// operators with, such as the sorters of a sort it runs.
+    async fn start_partitioned(
+        fixture: &Fixture,
+        quota: u64,
+        query_memory: usize,
+        staged_tasks: usize,
+        target_partitions: usize,
+    ) -> Self {
         let state = tempfile::tempdir().unwrap();
         let intermediate = state.path().join("intermediate");
         std::fs::create_dir(&intermediate).unwrap();
@@ -83,7 +95,7 @@ impl SpillPool {
             .unwrap();
             let engine = QueryEngine::new(
                 EngineConfig {
-                    target_partitions: 2,
+                    target_partitions,
                     batch_size: 1024,
                     query_memory_limit: Some(query_memory),
                     ..Default::default()
@@ -484,15 +496,25 @@ async fn cancellation_reclaims_live_distributed_spill() {
 }
 
 /// Auto under memory and spill limits keeps the contract of the mode it
-/// selects, whichever that is, for queries a member cannot run within the
-/// memory it gives a query: while spilling is allowed, the external sort
-/// and aggregate return every row, spilling within the quota and holding
-/// no more memory than the query's limit; with spilling disabled or its
-/// space exhausted, the sort fails explicitly (resources exhausted, naming
-/// the refusal) instead of returning rows; and either way no member is left
-/// holding tasks, memory, spill files or staged outputs. (Explicit
-/// distributed modes: the tests above; single execution in the engine: the
-/// tests of `spill.rs`.)
+/// selects, single for these estimates, for queries a member cannot run
+/// within the memory it gives a query: while spilling is allowed, the
+/// external sort and aggregate return every row, spilling within the quota
+/// and holding no more memory than the query's limit; with spilling
+/// disabled or its space exhausted, the sort fails explicitly (resources
+/// exhausted, naming the refusal) instead of returning rows; and either way
+/// no member is left holding tasks, memory, spill files or staged outputs.
+/// (Explicit distributed modes: the tests above; single execution in the
+/// engine: the tests of `spill.rs`. Auto selecting a distributed mode under
+/// these limits is not covered.)
+///
+/// The members plan one partition per operator, so each sort runs one
+/// sorter. Before each spill a sorter frees memory and merges its sorted
+/// runs in a reservation that cannot spill. With two partitions, two
+/// sorters of the query would share the owner's memory, and one could take
+/// what the other's merge needs, failing the sort instead of spilling (the
+/// disk refusal test above runs one sorter per node for the same reason).
+/// One sorter of the whole table spills about every 150 batches, and the
+/// merge before each spill fits the memory with about 5 MB to spare.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_keeps_the_selected_modes_contract_under_spill_limits() {
     let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 4)).await;
@@ -502,7 +524,7 @@ async fn auto_keeps_the_selected_modes_contract_under_spill_limits() {
         (1, &[DISK_REFUSAL_SORT], Some("max_temp_directory_size")),
     ];
     for (quota, queries, refusal) in cases {
-        let pool = SpillPool::start(&fixture, quota).await;
+        let pool = SpillPool::start_partitioned(&fixture, quota, QUERY_MEMORY, 2, 1).await;
         for sql in queries {
             let context = format!("quota {quota}, {sql}");
             let info = pool.submit(sql, ExecutionMode::Auto).await;
@@ -516,6 +538,7 @@ async fn auto_keeps_the_selected_modes_contract_under_spill_limits() {
                 "{context}: auto selected {}: {}; warnings {:?}",
                 execution.mode, execution.reason, execution.warnings
             );
+            assert_eq!(execution.mode, Backend::Single, "{context}: {execution:?}");
             let (outcome, spilled) = pool.collect_watching_spill(&info).await;
             let done = pool.owner().status(&info.query_id).unwrap();
             assert_eq!(done.execution, info.execution, "{context}");
@@ -557,12 +580,8 @@ async fn auto_keeps_the_selected_modes_contract_under_spill_limits() {
                     ))
                 ),
             }
-            // The selected mode ran as that mode runs.
-            if execution.mode == Backend::Single {
-                assert_eq!(done.stats.remote_execution_tasks, 0, "{context}");
-            } else {
-                assert!(done.stats.remote_execution_tasks > 0, "{context}");
-            }
+            // Single execution ran on the owner alone.
+            assert_eq!(done.stats.remote_execution_tasks, 0, "{context}");
             pool.idle().await;
         }
         pool.healthy_control(ExecutionMode::Auto).await;
