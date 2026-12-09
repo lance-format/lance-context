@@ -1951,33 +1951,51 @@ mod tests {
     /// Every task registered, and then the owner cannot reach one of the
     /// workers for less than a lease. Renewals time out meanwhile, but the
     /// next one reaches the worker before a renewal that started a whole
-    /// lease after the last successful one could time out: the query goes on
+    /// lease after the last answered one could time out: the query goes on
     /// and reads every row.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_worker_unreachable_for_less_than_a_lease_does_not_fail_the_stream() {
+        stall_a_worker_after_every_task_registered("short-stall", false).await;
+    }
+
+    /// The same, after the worker's lease ended, and the renewals found it
+    /// ended for longer than a lease. Those answers count as contact: had
+    /// they not, the first renewal that times out in the stall would fail the
+    /// query, as a whole lease would have passed since the last renewal the
+    /// worker granted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_briefly_unreachable_after_its_lease_ended_does_not_fail_the_stream() {
+        stall_a_worker_after_every_task_registered("ended-then-short-stall", true).await;
+    }
+
+    async fn stall_a_worker_after_every_task_registered(query: &str, lease_ended: bool) {
         // A nine-second lease renews every three seconds, and a renewal times
         // out after two seconds. The stall lasts six seconds. The first
         // renewal in it starts within three seconds and times out before it
-        // ends. The last successful renewal started at most three seconds
+        // ends. The last answered renewal started at most three seconds
         // before the stall, so a renewal that starts a lease after that one
         // cannot time out until about eight seconds into the stall.
-        let workers = Workers::build(2, 0, true, Duration::from_secs(9)).await;
-        let admission = workers.admission("short-stall");
+        let lease = Duration::from_secs(9);
+        let workers = Workers::build(2, 0, true, lease).await;
+        let admission = workers.admission(query);
         let mut active = admission.acquire().await.unwrap();
         let channels = admission.routes.channels(&workers.pool.channels());
         let plan = one_row().await;
         let tasks = register_all(&admission, &channels, &plan).await;
-        let lost = workers.index(&workers.pool.ready_workers()[0]);
+        let url = workers.pool.ready_workers()[0].clone();
+        let lost = workers.index(&url);
+        if lease_ended {
+            workers.end_lease(&active, &url, query).await;
+            tokio::time::sleep(lease + Duration::from_millis(500)).await;
+        }
 
         workers.proxies[lost].pause(true);
         tokio::time::sleep(Duration::from_secs(6)).await;
         workers.proxies[lost].pause(false);
+        let outcome = active.errors.try_recv();
         assert!(
-            matches!(
-                active.errors.try_recv(),
-                Err(mpsc::error::TryRecvError::Empty)
-            ),
-            "the stall failed the query"
+            matches!(outcome, Err(mpsc::error::TryRecvError::Empty)),
+            "the stall failed the query: {outcome:?}"
         );
         let rows = read_through(active, &channels, &tasks, &plan)
             .await
@@ -1991,8 +2009,8 @@ mod tests {
     /// view of the pool membership (as when its registration lapses) while
     /// its tasks run. The tasks were registered through a snapshot of the
     /// membership, as the streaming backend registers them, and the lease is
-    /// renewed through one too: the worker keeps its lease, and the query
-    /// reads every row.
+    /// renewed and released through one too: the worker keeps its lease, the
+    /// query reads every row, and the release at its end reaches the worker.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_worker_that_leaves_the_membership_view_keeps_its_lease() {
         // A three-second lease renews every second. Renewals that this node
@@ -2023,6 +2041,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, vec![7; 4]);
+        // The stream's end released the leases. The last renewal started at
+        // most a second earlier, so the lease would otherwise last two more
+        // seconds at least.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while workers.workers[left].stats().reservations != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the release did not reach the worker that left the view");
         drop(tasks);
         workers.idle().await;
     }
