@@ -1,7 +1,9 @@
 //! Reserve all slots of a static streaming graph before DFD registers any
 //! stage. A global process-identity order prevents cycles while owners wait
 //! for capacity. Earlier leases renew during later acquisitions; a refusal
-//! or cancellation releases the partial reservation set.
+//! or cancellation releases the partial reservation set. A worker that
+//! reserved nothing because it is draining or unreachable (before any task
+//! started) is left out, and the graph is placed again on the others.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -134,8 +136,57 @@ impl PipelineAdmission {
                 "a streaming pipeline cannot execute twice",
             ));
         }
-        let capacity = self.pool.ready_worker_capacity();
-        let (routes, counts) = place(&self.demands, &capacity, &self.owner, &self.next_worker)?;
+        // Workers that refused the pipeline without reserving anything:
+        // draining, stopping, replaced or unreachable before any of its
+        // tasks started, which this node's last probe may not show yet. The
+        // pipeline is placed again on the other ready workers; it fails as
+        // the refusal did only when they cannot take it. Every round
+        // excludes one more worker, at most as many as the pool has members.
+        let mut refused: Vec<Url> = Vec::new();
+        let mut refusal = None;
+        loop {
+            let capacity: Vec<_> = self
+                .pool
+                .ready_worker_capacity()
+                .into_iter()
+                .filter(|(url, _, _)| !refused.contains(url))
+                .collect();
+            let (routes, counts) =
+                match place(&self.demands, &capacity, &self.owner, &self.next_worker) {
+                    Ok(placed) => placed,
+                    Err(error) => return Err(refusal.unwrap_or(error)),
+                };
+            match self.reserve(&capacity, counts).await? {
+                Reserved::Granted(active) => {
+                    *self.routes.routes.lock().unwrap_or_else(|p| p.into_inner()) = routes.into();
+                    return Ok(active);
+                }
+                Reserved::Refused { worker, error } => {
+                    if refused.len() + 1 >= self.pool.size().max(1) {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        query = %self.query_id,
+                        %worker,
+                        error = %error.message,
+                        "a worker refused a streaming pipeline's capacity; placing the pipeline on the other ready workers"
+                    );
+                    refused.push(worker);
+                    refusal = Some(error);
+                }
+            }
+        }
+    }
+
+    /// Reserve `counts` slots on the workers of `capacity`, in one global
+    /// order. A worker that refuses without reserving anything (see
+    /// [`crate::pool::ReservationFailure::unavailable`]) makes it return
+    /// [`Reserved::Refused`] once what the others granted is released.
+    async fn reserve(
+        &self,
+        capacity: &[(Url, usize, usize)],
+        counts: Vec<u32>,
+    ) -> Result<Reserved, QueryError> {
         let (errors_tx, errors) = mpsc::channel(1);
         let mut active = ActivePipeline {
             cancel: CancellationToken::new(),
@@ -165,6 +216,7 @@ impl PipelineAdmission {
                 "the pipeline contains multiple addresses for one worker process",
             ));
         }
+        let mut maintenance = Vec::new();
         for (_, url, slots) in requests {
             let request = ReservationRequest {
                 operation: Operation::Reserve as i32,
@@ -173,10 +225,26 @@ impl PipelineAdmission {
                 slots,
                 ..Default::default()
             };
-            let reply = tokio::select! {
+            let result = tokio::select! {
                 biased;
                 Some(error) = active.errors.recv() => return Err(error),
-                result = channels.reservation(url, request) => result?,
+                result = channels.try_reservation(url, request) => result,
+            };
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(failure) if failure.unavailable() => {
+                    // Released before the pipeline is placed again, so that
+                    // it does not wait for, or get refused, its own slots.
+                    active.close();
+                    for task in maintenance {
+                        let _ = task.await;
+                    }
+                    return Ok(Reserved::Refused {
+                        worker: url.clone(),
+                        error: failure.into(),
+                    });
+                }
+                Err(failure) => return Err(failure.into()),
             };
             validate_reply(&reply)?;
             let token = reply.token.clone();
@@ -189,7 +257,7 @@ impl PipelineAdmission {
                 .insert(url.clone(), value);
             // Renewal starts as soon as each worker grants capacity, even
             // while subsequent workers are still being contacted.
-            maintain(
+            maintenance.push(maintain(
                 channels.clone(),
                 url.clone(),
                 self.query_id.clone(),
@@ -200,14 +268,22 @@ impl PipelineAdmission {
                 Instant::now(),
                 active.cancel.clone(),
                 errors_tx.clone(),
-            );
+            ));
         }
         if let Ok(error) = active.errors.try_recv() {
             return Err(error);
         }
-        *self.routes.routes.lock().unwrap_or_else(|p| p.into_inner()) = routes.into();
-        Ok(active)
+        Ok(Reserved::Granted(active))
     }
+}
+
+/// The outcome of one round of reservations for a pipeline.
+enum Reserved {
+    /// Every worker granted its slots.
+    Granted(ActivePipeline),
+    /// `worker` refused without reserving anything, and the slots the others
+    /// granted were released.
+    Refused { worker: Url, error: QueryError },
 }
 
 fn place(
@@ -293,6 +369,8 @@ fn invalid_reply() -> QueryError {
     )
 }
 
+/// Renew a granted reservation until `cancel`, then release it. The returned
+/// task ends once the release was answered or timed out.
 fn maintain(
     channels: PoolChannels,
     url: Url,
@@ -301,7 +379,7 @@ fn maintain(
     first_renewal: Instant,
     cancel: CancellationToken,
     errors: mpsc::Sender<QueryError>,
-) {
+) -> tokio::task::JoinHandle<()> {
     let maintenance = channels.clone();
     maintenance.spawn_control(async move {
         let mut renewal = first_renewal;
@@ -347,7 +425,7 @@ fn maintain(
                 },
             )
             .await;
-    });
+    })
 }
 
 pub(super) struct ActivePipeline {
@@ -588,6 +666,52 @@ mod tests {
             .iter()
             .all(|worker| worker.stats().reserved_tasks == 2));
         drop(admitted);
+        workers.released(&[0, 1]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_draining_worker_refusal_places_the_pipeline_on_the_others() {
+        let workers = Workers::start().await;
+        // The worker acquired last in the global order drains after the
+        // owner's last probe, so the other one has granted its share when it
+        // refuses, and must release it before the pipeline is placed again.
+        let mut ordered = workers.pool.ready_workers();
+        ordered.sort_by_key(|url| split_worker_url(url).unwrap().1.unwrap());
+        let index = |url: &Url| {
+            workers
+                .workers
+                .iter()
+                .position(|worker| Some(worker.instance_id()) == split_worker_url(url).unwrap().1)
+                .unwrap()
+        };
+        let (kept, draining) = (index(&ordered[0]), index(&ordered[1]));
+        workers.workers[draining].drain();
+        assert_eq!(workers.pool.ready_workers().len(), 2);
+
+        // Two tasks, placed one on each worker, fit on the other one alone.
+        let mut admission = workers.admission("replaced");
+        admission.demands = vec![2];
+        let active = admission.acquire().await.unwrap();
+        let routes = admission.routes.routes.lock().unwrap().clone();
+        assert_eq!(routes, VecDeque::from([vec![ordered[0].clone(); 2]]));
+        assert_eq!(workers.workers[kept].stats().reserved_tasks, 2);
+        assert_eq!(workers.workers[kept].stats().reservations, 1);
+        let refused = workers.workers[draining].stats();
+        assert_eq!(refused.reservations, 0, "{refused:?}");
+        assert_eq!(refused.tasks_admitted, 0, "{refused:?}");
+        drop(active);
+        workers.released(&[kept]).await;
+
+        // Four tasks do not fit on the other worker: the pipeline fails as
+        // the refusal did, and leaves nothing reserved.
+        let error = workers
+            .admission("too-large")
+            .acquire()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::ExecutionFailed, "{error:?}");
+        assert!(error.message.contains("draining"), "{error:?}");
         workers.released(&[0, 1]).await;
     }
 

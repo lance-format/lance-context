@@ -272,3 +272,123 @@ async fn registered_processes_join_fence_restart_and_drain() {
     wait_exit(&mut first).await;
     assert!(records(&mut registry, &nodes_prefix).await.is_empty());
 }
+
+/// A staged query keeps placing tasks while another registered member
+/// drains on SIGTERM and its lease goes. The owner then discards every
+/// member's readiness until a probe shows the members observed the change,
+/// and the query's tasks wait for a ready member instead of failing. Needs
+/// a server built with the `sql-fault-injection` feature.
+#[cfg(feature = "sql-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated ETCD_TEST_ENDPOINTS"]
+async fn staged_queries_survive_a_registered_member_draining_away() {
+    let endpoints =
+        std::env::var("ETCD_TEST_ENDPOINTS").unwrap_or_else(|_| "http://127.0.0.1:2379".into());
+    let mut registry = Client::connect(endpoints.split(',').collect::<Vec<_>>(), None)
+        .await
+        .unwrap();
+    let prefix = format!("/sql-registration-drain/{}", uuid::Uuid::new_v4());
+    let nodes_prefix = format!("{prefix}/sql/pools/test/nodes/");
+    let env = [
+        ("ETCD_ENDPOINTS", endpoints.as_str()),
+        ("ETCD_PREFIX", prefix.as_str()),
+        ("SQL_POOL_REGISTRY", "test"),
+        ("SQL_POOL_MAX_MEMBERS", "3"),
+        ("SQL_REGISTRATION_LEASE_SECONDS", "10"),
+        ("SQL_DRAIN_TIMEOUT_MS", "12000"),
+    ];
+    // The first attempt of every task on the members that stay takes a
+    // while, so the query still places tasks once the drained member's
+    // lease is gone.
+    let mut slow = env.to_vec();
+    slow.push(("SQL_SCALES_FAULTS", "seed=1,slow=1,delay_ms=1500"));
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(dir.path().join("intermediate")).unwrap();
+    let ports: Vec<_> = (0..3).map(|_| (free_port(), free_port())).collect();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap();
+    let mut nodes = Vec::new();
+    for (index, (http, worker)) in ports.iter().enumerate() {
+        let id = format!("node-{index}");
+        let mut node = Node::spawn_with(
+            &id,
+            &data_dir,
+            http,
+            worker,
+            &format!("{id}=http://127.0.0.1:{http},http://127.0.0.1:{worker}"),
+            if index < 2 {
+                slow.as_slice()
+            } else {
+                env.as_slice()
+            },
+        );
+        node.wait_healthy(&client).await;
+        nodes.push(node);
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1], &nodes[2]], 3).await;
+    assert_eq!(records(&mut registry, &nodes_prefix).await.len(), 3);
+    create_store(&client, &nodes[0]).await;
+    let sql = QUERIES[2];
+    let (_, expected) = run(&client, &nodes[0], sql, "single").await;
+
+    let (status, submitted) = send(
+        client
+            .post(nodes[0].url("/api/v1/sql"))
+            .json(&json!({"sql": sql, "execution": "scales"})),
+    )
+    .await;
+    assert_eq!(status, 202, "{submitted}");
+    let start = Instant::now();
+    loop {
+        let mut running = 0;
+        for node in &nodes[..2] {
+            running += pool_status(&client, node).await["worker"]["running_tasks"]
+                .as_u64()
+                .unwrap();
+        }
+        if running > 0 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the staged query ran no task"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    terminate(&nodes[2]);
+    wait_exit(&mut nodes[2]).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while records(&mut registry, &nodes_prefix).await.len() != 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the drained member kept its registration");
+    eprintln!("drain {:?}: node-2 left", start.elapsed());
+
+    let (status, result) =
+        send(client.get(nodes[0].url(submitted["results_url"].as_str().unwrap()))).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["rows"], expected["rows"], "{}", result["stats"]);
+    eprintln!(
+        "drain {:?}: staged query succeeded: {}",
+        start.elapsed(),
+        result["stats"]
+    );
+
+    // The two members that stay settle and run staged queries again.
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    let (_, again) = run(&client, &nodes[1], sql, "scales").await;
+    assert_eq!(again["rows"], expected["rows"]);
+    for node in &nodes[..2] {
+        terminate(node);
+    }
+    for node in &mut nodes[..2] {
+        wait_exit(node).await;
+    }
+    assert!(records(&mut registry, &nodes_prefix).await.is_empty());
+}

@@ -276,3 +276,96 @@ async fn registry_outage_and_hung_refresh_stop_new_work_but_preserve_open_result
     wait_until_removed(intermediate.path()).await;
     pool.wait_until_idle().await;
 }
+
+/// A staged task placed while no member is ready, as after the membership
+/// changed until a probe shows the members observed the change, waits for
+/// a member instead of failing the query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_tasks_wait_for_a_ready_member_across_a_membership_change() {
+    let registry = Arc::new(Registry::default());
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        registry: Some(registry.clone()),
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, count(*), sum(v) FROM t GROUP BY k ORDER BY k";
+    let expected = reference(sql).await;
+    // The first stage's scans take a while, so the membership changes
+    // while they run.
+    for node in &pool.nodes {
+        node.opener.delay_ms.store(300, Ordering::SeqCst);
+    }
+    let submitted = pool.nodes[0]
+        .service
+        .submit(request(sql, ExecutionMode::Scales))
+        .await
+        .unwrap();
+    until(|| {
+        pool.nodes
+            .iter()
+            .any(|node| node.service.running_tasks() > 0)
+    })
+    .await;
+
+    // A member registers whose worker accepts connections but never
+    // answers. The change discards every member's readiness, and each probe
+    // round now lasts the probe timeout, so the later stages' tasks find no
+    // member ready.
+    let silent = [
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+    ];
+    let joining = WorkerRegistration {
+        member: PoolMember::parse(&format!(
+            "node-2=http://{},http://{}",
+            silent[0].local_addr().unwrap(),
+            silent[1].local_addr().unwrap()
+        ))
+        .unwrap(),
+        instance_id: uuid::Uuid::new_v4(),
+        version: PROTOCOL_VERSION.to_string(),
+    };
+    {
+        let mut state = registry.state.lock().unwrap();
+        state.0 += 1;
+        state.1.insert("node-2".to_string(), joining);
+    }
+    until(|| pool.nodes[0].service.pool().unwrap().size() == 3).await;
+    for node in &pool.nodes {
+        node.opener.delay_ms.store(0, Ordering::SeqCst);
+    }
+
+    let (done, rows) = pool.nodes[0]
+        .service
+        .collect(&submitted.query_id, 1_000_000, 1 << 30)
+        .await
+        .unwrap();
+    assert_eq!(done.state, QueryState::Succeeded, "{:?}", done.error);
+    assert_eq!(done.execution.mode, Backend::Scales);
+    assert_eq!(common::row_multiset(&rows), common::row_multiset(&expected));
+    assert!(done.stats.placement_waits > 0, "{:?}", done.stats);
+    assert!(
+        done.stats.execution_tasks
+            >= done.execution.distribution.as_ref().unwrap().stages.len() as u64,
+        "{:?}",
+        done.stats
+    );
+
+    // The member leaves again, and the pool settles.
+    {
+        let mut state = registry.state.lock().unwrap();
+        state.0 += 1;
+        state.1.remove("node-2");
+    }
+    until(|| {
+        pool.nodes
+            .iter()
+            .all(|node| node.service.pool().unwrap().size() == 2)
+    })
+    .await;
+    pool.wait_until_ready(2).await;
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}

@@ -411,7 +411,10 @@ those intervals (seven seconds by default), using a monotonic clock. Expiry
 also applies when the local probe loop stops progressing. A member that
 does not answer, answers with an incompatible protocol, or refuses this
 node's secret is not ready, and new queries place no tasks on it until it
-answers again. A
+answers again. A staged task that finds no member ready waits for one, at
+most the heartbeat lifetime and with worker registration also a registry
+refresh and its request limit (7 or 14 seconds by default), never past the
+query's deadline, before it fails with `resources_exhausted`. A
 member that answers it is draining (see [Draining](#draining)) gets no new
 reservations or unreserved tasks, and finishes accepted pipelines. `GET /api/v1/sql/pool` reports this
 node's state (`ready`, `unavailable`, `draining` or `stopped`), each member's state
@@ -426,7 +429,11 @@ and `available_slots`. Free slots are a heartbeat snapshot, not a reservation;
 Before a streaming query registers any task, it reserves real worker slots
 for all stages of its live execution graph. Every worker must grant its
 share; a refusal releases the partial reservation set and fails the query
-explicitly without starting partial work. Each worker uses one bounded FIFO
+explicitly without starting partial work. A worker that reserved nothing
+because it is draining, stopping or unreachable, which this node's last
+probe may not show yet, is the exception: the owner releases the partial
+set and places the whole graph again on the other ready members, and fails
+the query only when they cannot take it. Each worker uses one bounded FIFO
 for complete pipeline reservations and individual staged tasks whose inputs
 are already committed. A large head request accumulates free slots; later
 small requests cannot take them first. Waiting occurs before task registration.
@@ -516,7 +523,12 @@ and SQL readiness returns `503` with `"state": "unavailable"`.
 
 Workers must also answer heartbeats with their registered UUID, compatible
 protocol and the same member-list fingerprint. A worker still learning a
-changed membership reports `synchronizing` and receives no new placements.
+changed membership reports `synchronizing` and receives no new placements:
+it would refuse to connect to a member it has not observed. A node that
+applies a changed membership discards every member's readiness, probes the
+members at once and, while one is still `synchronizing`, again after 200 ms,
+doubling the delay up to the probe interval. Staged tasks placed meanwhile
+wait for a ready member (see [Query pools](#query-pools)).
 The fingerprint covers records, so unrelated etcd/catalog revisions do not
 invalidate readiness. Pool diagnostics include `registration.ready`,
 `revision`, `membership_id`, `max_members` and any error, plus each probed
@@ -1385,6 +1397,7 @@ produced and delivered, and where the query ran:
 | `execution_tasks` | Distributed tasks the query ran, on any pool member (for a staged query, every attempt). `0` for a query that ran on its owner alone. |
 | `remote_execution_tasks` | Those tasks that ran on members other than the owner. |
 | `task_retries` | Staged task attempts that failed and ran again; `0` for other modes. |
+| `placement_waits` | Staged task placements that found no pool member ready, as briefly after the membership changed, and waited for one; `0` for other modes. |
 | `recomputed_tasks` | Staged tasks that ran again because committed intermediate outputs were lost: the tasks that wrote them, and consumer tasks whose inputs changed; `0` for other modes. |
 | `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. `0` for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived. |
 | `charged_output_bytes` | For staged queries, cumulative data, index and manifest bytes charged before writes across all workers and attempts. Includes failed/cancelled writes and remains charged after cleanup. This is the write budget's usage, not currently retained storage. |

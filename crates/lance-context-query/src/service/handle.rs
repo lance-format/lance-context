@@ -118,6 +118,10 @@ pub struct QueryStats {
     pub remote_execution_tasks: u64,
     /// Task attempts that failed and ran again (staged execution only).
     pub task_retries: u64,
+    /// Task placements that found no pool member ready to run tasks (as for
+    /// a moment after the pool's membership changed) and waited for one
+    /// (staged execution only).
+    pub placement_waits: u64,
     /// Tasks that ran again because committed intermediate outputs were
     /// lost: the tasks that wrote them, and consumer tasks whose inputs that
     /// changed (staged execution only).
@@ -272,6 +276,7 @@ pub struct ExecutionCounters {
     pub execution_tasks: u64,
     pub remote_execution_tasks: u64,
     pub task_retries: u64,
+    pub placement_waits: u64,
     pub recomputed_tasks: u64,
     pub shuffle_bytes: Option<u64>,
     pub charged_output_bytes: Option<u64>,
@@ -599,6 +604,7 @@ impl QueryHandle {
             execution_tasks: progress.counters.execution_tasks,
             remote_execution_tasks: progress.counters.remote_execution_tasks,
             task_retries: progress.counters.task_retries,
+            placement_waits: progress.counters.placement_waits,
             recomputed_tasks: progress.counters.recomputed_tasks,
             shuffle_bytes: progress.counters.shuffle_bytes,
             charged_output_bytes: progress.counters.charged_output_bytes,

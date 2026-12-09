@@ -286,6 +286,7 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
         execution_tasks: progress.attempts,
         remote_execution_tasks: progress.remote_attempts,
         task_retries: progress.retries,
+        placement_waits: progress.placement_waits,
         recomputed_tasks: progress.recomputed_tasks,
         shuffle_bytes: Some(stages.iter().map(|stage| stage.shuffle_bytes).sum()),
         charged_output_bytes: Some(progress.charged_output_bytes),

@@ -163,6 +163,7 @@ impl TaskPlacements {
             execution_tasks: urls.len() as u64,
             remote_execution_tasks: urls.iter().filter(|url| **url != self.owner).count() as u64,
             task_retries: 0,
+            placement_waits: 0,
             recomputed_tasks: 0,
             shuffle_bytes: None,
             charged_output_bytes: None,

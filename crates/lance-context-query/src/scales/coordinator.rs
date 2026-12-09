@@ -21,7 +21,9 @@
 //! intermediate storage, a worker without slots or memory, a lost
 //! connection, a stopping worker) runs again, on another member when there
 //! is one, up to `task_attempts` attempts; any other failure fails the
-//! query at once, and the query's deadline is never extended. Attempts
+//! query at once, and the query's deadline is never extended. A task that
+//! finds no member ready (as for a moment after the pool's membership
+//! changed) waits a bounded time for one, within the deadline. Attempts
 //! write to paths of their own. Once every task of a stage succeeded, the
 //! coordinator commits the stage's manifest, which names exactly one
 //! attempt per task; readers only read what a manifest names, so the output
@@ -254,6 +256,13 @@ pub trait TaskPlacement: fmt::Debug + Send + Sync {
     fn owner(&self) -> &Url;
     /// The members ready to run tasks now.
     fn ready_workers(&self) -> Vec<Url>;
+    /// The members ready to run tasks, waiting a bounded time for one when
+    /// none is (as briefly after the pool's membership changed, until its
+    /// members are probed again); empty when none became ready. The default
+    /// does not wait.
+    fn wait_ready_workers(&self) -> BoxFuture<'_, Vec<Url>> {
+        Box::pin(std::future::ready(self.ready_workers()))
+    }
 }
 
 /// One committed stage of a staged query.
@@ -285,6 +294,9 @@ pub struct ProgressSnapshot {
     pub remote_attempts: u64,
     /// Attempts that failed and were tried again.
     pub retries: u64,
+    /// Task placements that found no member ready to run tasks and waited
+    /// for one.
+    pub placement_waits: u64,
     /// Tasks that ran again because committed outputs were lost: the tasks
     /// that wrote them, and consumer tasks whose inputs those changed.
     pub recomputed_tasks: u64,
@@ -371,6 +383,10 @@ impl ScalesProgress {
 
     fn retried_tasks(&self, tasks: usize) {
         self.lock().retries += tasks as u64;
+    }
+
+    fn waited_for_member(&self) {
+        self.lock().placement_waits += 1;
     }
 
     fn recomputed(&self, tasks: usize) {
@@ -1521,7 +1537,7 @@ impl Coordinator {
         loop {
             self.output_budget.budget().ensure_available()?;
             let attempt = self.attempt_id(stage.num, task)?;
-            let worker = self.place(&failed_on)?;
+            let worker = self.place(&failed_on).await?;
             let duplicate = self
                 .runtime
                 .faults()
@@ -1529,7 +1545,7 @@ impl Coordinator {
             let result = if duplicate {
                 let mut avoid = failed_on.clone();
                 avoid.push(worker.clone());
-                let other = self.place(&avoid)?;
+                let other = self.place(&avoid).await?;
                 let twin = self.attempt_id(stage.num, task)?;
                 tracing::info!(
                     query = %self.query,
@@ -1770,15 +1786,9 @@ impl Coordinator {
 
     /// The member for a task's next attempt: round robin over the ready
     /// members, avoiding those the task already failed on while others are
-    /// ready.
-    fn place(&self, failed_on: &[Url]) -> Result<Url, QueryError> {
-        let ready = self.placement.ready_workers();
-        if ready.is_empty() {
-            return Err(QueryError::new(
-                ErrorCode::ResourcesExhausted,
-                "no query pool member is ready to execute tasks",
-            ));
-        }
+    /// ready. When none is ready, it waits for one (see [`ready_members`]).
+    async fn place(&self, failed_on: &[Url]) -> Result<Url, QueryError> {
+        let ready = ready_members(self.placement.as_ref(), &self.progress, &self.query).await?;
         let fresh: Vec<&Url> = ready
             .iter()
             .filter(|url| !failed_on.contains(url))
@@ -1806,6 +1816,44 @@ impl Coordinator {
             });
         }
     }
+}
+
+/// The members ready to run a task. When none is, as for a moment after the
+/// pool's membership changed (members are ready again once a probe saw them
+/// observe the change), it waits the placement's bound for one and counts
+/// the wait; the query's deadline and cancellation still stop it, as they
+/// drop the query. Fails as before when none became ready.
+async fn ready_members(
+    placement: &dyn TaskPlacement,
+    progress: &ScalesProgress,
+    query: &str,
+) -> Result<Vec<Url>, QueryError> {
+    let ready = placement.ready_workers();
+    if !ready.is_empty() {
+        return Ok(ready);
+    }
+    let started = std::time::Instant::now();
+    let ready = placement.wait_ready_workers().await;
+    progress.waited_for_member();
+    let waited_ms = started.elapsed().as_millis() as u64;
+    if ready.is_empty() {
+        tracing::warn!(
+            query,
+            waited_ms,
+            "no query pool member became ready to execute tasks"
+        );
+        return Err(QueryError::new(
+            ErrorCode::ResourcesExhausted,
+            "no query pool member is ready to execute tasks",
+        ));
+    }
+    tracing::info!(
+        query,
+        waited_ms,
+        members = ready.len(),
+        "a staged task waited for a query pool member to become ready"
+    );
+    Ok(ready)
 }
 
 /// The output of the first of two attempts of a task to succeed, or the
@@ -2078,6 +2126,9 @@ impl DisplayAs for ScalesExec {
                     ", recomputed_tasks={}, head_restarts={}",
                     progress.recomputed_tasks, progress.head_restarts
                 )?;
+            }
+            if progress.placement_waits > 0 {
+                write!(f, ", placement_waits={}", progress.placement_waits)?;
             }
             for stage in &progress.stages {
                 write!(f, ", stage {}=[tasks={}", stage.stage, stage.tasks)?;
