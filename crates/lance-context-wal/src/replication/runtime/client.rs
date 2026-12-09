@@ -50,6 +50,7 @@ const MAX_APPEND_META: usize = 256;
 const PREFIX: usize = 24;
 
 pub(super) mod observation;
+pub use observation::{DataTransportObservation, TransportStageObservation};
 pub mod payload_memory;
 pub mod timing;
 
@@ -395,6 +396,11 @@ impl Handle {
             ("body", self.shared.appends.receive_body.snapshot()),
         ])
     }
+    /// Server data transport credit across all Append/Fetch requests. Excludes
+    /// client-side and runtime budgets; fields are independently sampled.
+    pub fn data_transport_observation(&self) -> DataTransportObservation {
+        self.shared.appends.data_transport.snapshot()
+    }
     /// Read on the owner thread with data-lane credit, separate from small
     /// control replies. Returned bytes describe local committed state only.
     /// Complete after validating that already durable payload, without waiting
@@ -573,11 +579,22 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         0
     };
+    let reservation_bytes = 2 * meta_len + body_len + 2 * initial_reply_meta + reply_body;
+    // Declared before the permit so cancellation returns credit before removing
+    // its gauge. No variable payload has been received while waiting.
+    let mut transport = data.then(|| {
+        handle
+            .shared
+            .appends
+            .data_transport
+            .waiting(reservation_bytes)
+    });
     let admission_started = std::time::Instant::now();
-    let mut credit = budgets
-        .reserve(data, 2 * meta_len + body_len + 2 * initial_reply_meta + reply_body)
-        .await?;
+    let mut credit = budgets.reserve(data, reservation_bytes).await?;
     let admission_elapsed = admission_started.elapsed();
+    if let Some(transport) = &mut transport {
+        transport.advance(observation::TransportStage::Receive);
+    }
     let metadata = receive(io, meta_len).await?;
     let (request_scope, request): (Scope, WireRequest) = codec().deserialize(&metadata)?;
     ensure!(
@@ -599,6 +616,9 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
                 .split(2 * (initial_reply_meta - reply_meta))
                 .context("client reply reservation underflow")?,
         );
+        if let Some(transport) = &mut transport {
+            transport.shrink(credit.num_permits());
+        }
     }
     let body_started = std::time::Instant::now();
     let body = receive(io, body_len).await?;
@@ -614,10 +634,17 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let observation = append.then(|| handle.shared.appends.start());
     let execution = append.then(|| handle.shared.appends.execution.start());
+    if let Some(transport) = &mut transport {
+        transport.advance(observation::TransportStage::Execute);
+    }
     let executed = execute(handle, request, body).await;
     drop(execution);
     if let Some(observation) = observation {
         observation.finish(&executed);
+    }
+    if let Some(transport) = &mut transport {
+        // This phase retains the permit through reply encoding and transmission.
+        transport.advance(observation::TransportStage::Send);
     }
     let (reply, body) = match executed {
         Ok(response) => response,
@@ -645,6 +672,7 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     let metadata = codec()
         .with_limit(reply_meta as u64)
         .serialize(&(scope(handle), reply))?;
+    let _reply_send = data.then(|| handle.shared.appends.data_transport.reply_send(append));
     send(io, id, &metadata, &body).await
 }
 async fn execute(handle: &Handle, request: WireRequest, body: Bytes) -> Result<(Reply, Bytes)> {

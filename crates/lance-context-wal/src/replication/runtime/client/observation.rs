@@ -1,13 +1,15 @@
-//! Fixed-cardinality append execution diagnostics, independent of wire replies.
-//! Starts after the complete RPC body is received. Excludes TLS/frame errors,
-//! time waiting for transport memory, and reply delivery. A cancelled execution
-//! may still commit; none of these counters changes the caller's retry contract.
+//! Fixed-cardinality append execution and data-transport diagnostics.
+//! Append execution starts after the complete RPC body is received. Excludes
+//! TLS/frame errors, time waiting for transport memory, and reply delivery.
+//! A cancelled execution may still commit; none of these counters changes the
+//! caller's retry contract.
 use super::{Bytes, Outcome, Reply};
 use crate::{
     admission::DiskBudgetExhausted,
     replication::{runtime::SubmissionFailure, Applied, ProposalRejection},
 };
 use anyhow::Result;
+use serde::Serialize;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -70,7 +72,126 @@ pub(in crate::replication::runtime) struct Counters {
     pub(super) execution: super::timing::Counter,
     pub(super) receive_admission: super::timing::Counter,
     pub(super) receive_body: super::timing::Counter,
+    pub(super) data_transport: DataTransportCounters,
 }
+
+/// Live transport demand, independently sampled rather than an atomic snapshot.
+/// Waiting bytes are requested credit; other stages hold actual byte permits.
+/// A pending semaphore acquisition may already reserve part of its request.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransportStageObservation {
+    pub requests: u64,
+    pub bytes: u64,
+}
+
+/// All server data-lane requests, separate from runtime admission and appends.
+/// Stage transitions and fields are sampled independently. Reply intervals end
+/// on success, error or cancellation; they do not prove a durable/client ACK.
+#[derive(Debug, Clone, Serialize)]
+pub struct DataTransportObservation {
+    pub waiting: TransportStageObservation,
+    pub receive: TransportStageObservation,
+    pub execute: TransportStageObservation,
+    pub send: TransportStageObservation,
+    pub reply_send: BTreeMap<&'static str, super::timing::Observation>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TransportStage {
+    Waiting,
+    Receive,
+    Execute,
+    Send,
+}
+
+#[derive(Default)]
+struct TransportGauge {
+    requests: AtomicU64,
+    bytes: AtomicU64,
+}
+impl TransportGauge {
+    fn snapshot(&self) -> TransportStageObservation {
+        TransportStageObservation {
+            requests: self.requests.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DataTransportCounters {
+    stages: [TransportGauge; 4],
+    append_send: super::timing::Counter,
+    fetch_send: super::timing::Counter,
+}
+impl DataTransportCounters {
+    pub(super) fn snapshot(&self) -> DataTransportObservation {
+        DataTransportObservation {
+            waiting: self.stages[TransportStage::Waiting as usize].snapshot(),
+            receive: self.stages[TransportStage::Receive as usize].snapshot(),
+            execute: self.stages[TransportStage::Execute as usize].snapshot(),
+            send: self.stages[TransportStage::Send as usize].snapshot(),
+            reply_send: BTreeMap::from([
+                ("append", self.append_send.snapshot()),
+                ("fetch", self.fetch_send.snapshot()),
+            ]),
+        }
+    }
+
+    pub(super) fn waiting(&self, bytes: usize) -> TransportGuard<'_> {
+        let stage = &self.stages[TransportStage::Waiting as usize];
+        stage.requests.fetch_add(1, Ordering::Relaxed);
+        stage.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        TransportGuard {
+            counters: self,
+            stage: TransportStage::Waiting,
+            bytes: bytes as u64,
+        }
+    }
+
+    pub(super) fn reply_send(&self, append: bool) -> super::timing::Guard<'_> {
+        if append {
+            self.append_send.start()
+        } else {
+            self.fetch_send.start()
+        }
+    }
+}
+
+pub(super) struct TransportGuard<'a> {
+    counters: &'a DataTransportCounters,
+    stage: TransportStage,
+    bytes: u64,
+}
+impl TransportGuard<'_> {
+    pub(super) fn advance(&mut self, next: TransportStage) {
+        self.leave();
+        self.stage = next;
+        let stage = &self.counters.stages[next as usize];
+        stage.requests.fetch_add(1, Ordering::Relaxed);
+        stage.bytes.fetch_add(self.bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn shrink(&mut self, remaining: usize) {
+        let remaining = remaining as u64;
+        self.counters.stages[self.stage as usize]
+            .bytes
+            .fetch_sub(self.bytes - remaining, Ordering::Relaxed);
+        self.bytes = remaining;
+    }
+
+    fn leave(&self) {
+        let stage = &self.counters.stages[self.stage as usize];
+        stage.requests.fetch_sub(1, Ordering::Relaxed);
+        stage.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+impl Drop for TransportGuard<'_> {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
 impl Counters {
     fn increment(&self, kind: Kind) {
         super::super::increment_rejection(&self.outcomes[kind as usize]);

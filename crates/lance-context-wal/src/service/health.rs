@@ -90,6 +90,7 @@ struct View {
     last_append_proposal_failure: Option<crate::replication::ProposalFailure>,
     append_execution: runtime::client::timing::Observation,
     append_receive: BTreeMap<&'static str, runtime::client::timing::Observation>,
+    data_transport: runtime::client::DataTransportObservation,
     disk: Option<crate::admission::Snapshot>,
     /// Bucketed pack+state file bytes minus those of installed images.
     orphan_image_bytes: Option<u64>,
@@ -173,6 +174,7 @@ impl State {
             last_append_proposal_failure: handle.last_append_proposal_failure(),
             append_execution: handle.append_execution_timing(),
             append_receive: handle.append_receive_timings(),
+            data_transport: handle.data_transport_observation(),
             disk,
             orphan_image_bytes,
             opening: opening(),
