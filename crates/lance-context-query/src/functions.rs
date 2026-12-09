@@ -2,10 +2,13 @@
 //! work around defects of the DataFusion version the engine runs.
 //!
 //! [`replacements`] are `array_agg` and `string_agg`, never run in reverse
-//! ([`Unreversed`]); [`scalar_replacements`] are the `to_timestamp`
-//! functions, whose results always carry the session time zone they promise
-//! ([`SessionZoned`]). Coordinators and workers both use them: a task plan
-//! names its functions, and both sides resolve a name to the same behavior.
+//! ([`Unreversed`]); [`scalar_replacements`] are the functions that read
+//! strings as times (the `to_timestamp` functions, `to_date` and
+//! `to_unixtime`), whose results are always of the type they promise: in
+//! the session time zone it names, and a NULL of that type where DataFusion's
+//! fail on NULL strings ([`AsPromised`]). Coordinators and workers both use
+//! them: a task plan names its functions, and both sides resolve a name to
+//! the same behavior.
 
 use std::sync::Arc;
 
@@ -16,8 +19,8 @@ use datafusion::common::{ExprSchema, Result, ScalarValue};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::FunctionRegistry;
 use datafusion::functions::datetime::{
-    to_timestamp, to_timestamp_micros, to_timestamp_millis, to_timestamp_nanos,
-    to_timestamp_seconds,
+    to_date, to_timestamp, to_timestamp_micros, to_timestamp_millis, to_timestamp_nanos,
+    to_timestamp_seconds, to_unixtime,
 };
 use datafusion::functions_aggregate::array_agg::array_agg_udaf;
 use datafusion::functions_aggregate::string_agg::string_agg_udaf;
@@ -48,8 +51,9 @@ pub fn replacements() -> Vec<Arc<AggregateUDF>> {
 }
 
 /// The engine's replacements for DataFusion scalar functions, under the
-/// same names: the `to_timestamp` functions. They take a session's time
-/// zone when the session is built, as DataFusion's own do.
+/// same names: the `to_timestamp` functions, `to_date` and `to_unixtime`.
+/// The `to_timestamp` functions take a session's time zone when the session
+/// is built, as DataFusion's own do.
 pub fn scalar_replacements() -> Vec<Arc<ScalarUDF>> {
     let config = ConfigOptions::default();
     [
@@ -58,9 +62,15 @@ pub fn scalar_replacements() -> Vec<Arc<ScalarUDF>> {
         to_timestamp_millis(&config),
         to_timestamp_micros(&config),
         to_timestamp_nanos(&config),
+        // `to_date` reads strings with formats as the `to_timestamp`
+        // functions do, and `to_unixtime` with DataFusion's own
+        // `to_timestamp_seconds`, not the session's: both need replacements
+        // of their own.
+        to_date(),
+        to_unixtime(),
     ]
     .iter()
-    .map(|function| Arc::new(SessionZoned::of(function)))
+    .map(|function| Arc::new(AsPromised::of(function)))
     .collect()
 }
 
@@ -78,7 +88,7 @@ pub fn replace_in(builder: &mut SessionStateBuilder) {
         .extend(scalar_replacements());
 }
 
-/// Register [`replacements`] in `registry`, replacing DataFusion's. The
+/// Register [`replacements`] in `registry`, replacing DataFusion's. Some
 /// [`scalar_replacements`] take the time zone of the session being built,
 /// so only [`replace_in`] adds them.
 pub fn register(registry: &mut dyn FunctionRegistry) -> Result<()> {
@@ -256,9 +266,8 @@ impl AggregateUDFImpl for Unreversed {
     }
 }
 
-/// A scalar function whose array results carry the time zone its return
-/// type promises, as its scalar results do; otherwise the function it
-/// wraps.
+/// A function that reads strings as times, whose results are always of the
+/// type it promises; otherwise the function it wraps.
 ///
 /// DataFusion 54's `to_timestamp` functions return `Timestamp(unit, zone)`
 /// in the session's time zone, which the engine always sets, and read
@@ -269,14 +278,20 @@ impl AggregateUDFImpl for Unreversed {
 /// of type 'Timestamp(ns)' while the following type was promised at
 /// planning time and expected: 'Timestamp(ns, "+00:00")'", and a projection
 /// with "column types must match schema types". Such a result is given the
-/// promised zone; the instants stay as they are.
+/// promised zone; the instants stay as they are. (The results of `to_date`
+/// and `to_unixtime` have no zone.)
+///
+/// With formats, these functions, `to_date` and `to_unixtime` also fail
+/// with an internal error where their result is NULL
+/// ([`null_from_strings`]); a NULL of the promised type is returned
+/// instead.
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub struct SessionZoned {
+pub struct AsPromised {
     inner: ScalarUDF,
 }
 
-impl SessionZoned {
-    /// `function`, with the promised time zone on its array results.
+impl AsPromised {
+    /// `function`, with results of the type it promises.
     pub fn of(function: &ScalarUDF) -> ScalarUDF {
         ScalarUDF::new_from_impl(Self {
             inner: function.clone(),
@@ -288,23 +303,36 @@ impl SessionZoned {
     }
 }
 
-/// Whether the arguments are a string value and formats, all scalars, where
-/// the value is NULL or every format is: the result is NULL. DataFusion 54's
-/// array branch returns NULL for such a row, and a NULL format is skipped,
-/// but its scalar branch fails with an internal error ("a should not be
-/// None", or "ret should not be None" when no format remains).
-fn null_from_scalars(args: &[ColumnarValue]) -> bool {
-    let null_string = |arg: &ColumnarValue| match arg {
-        ColumnarValue::Scalar(scalar) => matches!(scalar.try_as_str(), Some(None)),
-        ColumnarValue::Array(_) => false,
+/// Whether the arguments are a string value and formats whose result is
+/// NULL: the value is a NULL literal, whatever the formats, or a literal
+/// whose formats are all NULL literals. DataFusion 54 returns NULL for such
+/// a row of a column (a NULL literal format is skipped), but a literal
+/// value takes its scalar branch, which fails with an internal error ("a
+/// should not be None", before it reads the formats, or "ret should not be
+/// None" when no format remains). Arguments of other types are left to
+/// DataFusion's function, which refuses them.
+fn null_from_strings(args: &[ColumnarValue]) -> bool {
+    let string = |arg: &ColumnarValue| {
+        matches!(
+            arg.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
     };
-    let string = |arg: &ColumnarValue| match arg {
-        ColumnarValue::Scalar(scalar) => scalar.try_as_str().is_some(),
-        ColumnarValue::Array(_) => false,
+    let null = |arg: &ColumnarValue| {
+        matches!(
+            arg,
+            ColumnarValue::Scalar(
+                ScalarValue::Utf8(None)
+                    | ScalarValue::LargeUtf8(None)
+                    | ScalarValue::Utf8View(None)
+            )
+        )
     };
     match args {
-        [value, formats @ ..] if !formats.is_empty() => {
-            args.iter().all(string) && (null_string(value) || formats.iter().all(null_string))
+        [value @ ColumnarValue::Scalar(_), formats @ ..]
+            if !formats.is_empty() && args.iter().all(string) =>
+        {
+            null(value) || formats.iter().all(null)
         }
         _ => false,
     }
@@ -329,7 +357,7 @@ fn with_promised_zone(array: ArrayRef, promised: &DataType) -> Result<ArrayRef> 
     }
 }
 
-impl ScalarUDFImpl for SessionZoned {
+impl ScalarUDFImpl for AsPromised {
     fn name(&self) -> &str {
         self.inner().name()
     }
@@ -362,7 +390,7 @@ impl ScalarUDFImpl for SessionZoned {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let promised = args.return_field.data_type().clone();
-        if null_from_scalars(&args.args) {
+        if null_from_strings(&args.args) {
             return Ok(ColumnarValue::Scalar(ScalarValue::try_from(&promised)?));
         }
         match self.inner().invoke_with_args(args)? {
@@ -595,9 +623,13 @@ mod tests {
         (3, Some("1969-12-31T23:59:59.5")),
     ];
 
+    /// A format that reads each of [`TIMES`].
+    const FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f";
+
     /// A session as the engine builds one, in time zone `zone`, with the
     /// engine's replacements or DataFusion's own functions, and the table
-    /// `times` of [`TIMES`] in two partitions.
+    /// `times` of [`TIMES`] in two partitions: `n`, the string `s`, and `f`,
+    /// [`FORMAT`] for a string and NULL for the NULL.
     fn zoned(zone: &str, replaced: bool) -> SessionContext {
         let mut config = SessionConfig::new().with_target_partitions(2);
         config.options_mut().execution.time_zone = Some(zone.to_string());
@@ -611,6 +643,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![
             Field::new("n", DataType::Int64, false),
             Field::new("s", DataType::Utf8, true),
+            Field::new("f", DataType::Utf8, true),
         ]));
         let batch = |times: &[(i64, Option<&str>)]| {
             RecordBatch::try_new(
@@ -618,6 +651,9 @@ mod tests {
                 vec![
                     Arc::new(Int64Array::from_iter_values(times.iter().map(|(n, _)| *n))),
                     Arc::new(StringArray::from_iter(times.iter().map(|(_, s)| *s))),
+                    Arc::new(StringArray::from_iter(
+                        times.iter().map(|(_, s)| s.map(|_| FORMAT)),
+                    )),
                 ],
             )
             .unwrap()
@@ -643,10 +679,11 @@ mod tests {
     }
 
     /// The `to_timestamp` functions read a column of strings, with or
-    /// without formats, in the session's time zone and return timestamps in
-    /// that zone: row for row what the row's string returns as a literal,
-    /// and NULL for a NULL. DataFusion's own functions fail on the column;
-    /// literals and other arguments are unchanged.
+    /// without formats (literals or a column), in the session's time zone
+    /// and return timestamps in that zone: row for row what the row's
+    /// string returns as a literal, and NULL for a NULL. DataFusion's own
+    /// functions fail on the column; literals and other arguments are
+    /// unchanged.
     #[tokio::test]
     async fn timestamps_from_string_columns_carry_the_session_time_zone() {
         let functions = [
@@ -656,13 +693,22 @@ mod tests {
             ("to_timestamp_micros", TimeUnit::Microsecond),
             ("to_timestamp_nanos", TimeUnit::Nanosecond),
         ];
-        // A zone east of UTC, and the engine's default.
-        for zone in ["+08:00", "+00:00"] {
+        let with_format = format!(", '{FORMAT}'");
+        // A zone east of UTC, the engine's default, and a named zone, on
+        // daylight saving time for the 2024 strings and not for the 1969
+        // one.
+        for zone in ["+08:00", "+00:00", "America/New_York"] {
             let replaced = zoned(zone, true);
             let own = zoned(zone, false);
             for (function, unit) in functions {
                 let promised = DataType::Timestamp(unit, Some(zone.into()));
-                for formats in ["", ", '%Y-%m-%dT%H:%M:%S%.f'"] {
+                // No formats, a literal format, and the formats of the
+                // column `f`, which the literal forms take as a literal.
+                for (formats, literal_formats) in [
+                    ("", ""),
+                    (&*with_format, &*with_format),
+                    (", f", &*with_format),
+                ] {
                     let context = format!("{zone}: {function}(s{formats})");
                     let column =
                         format!("SELECT n, {function}(s{formats}) AS t FROM times ORDER BY n");
@@ -678,7 +724,7 @@ mod tests {
                             continue;
                         };
                         let literal =
-                            format!("SELECT {n} AS n, {function}('{time}'{formats}) AS t");
+                            format!("SELECT {n} AS n, {function}('{time}'{literal_formats}) AS t");
                         let typed = typed_rows(&replaced, &literal)
                             .await
                             .unwrap_or_else(|error| panic!("{literal}: {error}"));
@@ -696,10 +742,10 @@ mod tests {
                     // Once they no longer do, the replacements can go.
                     assert!(typed_rows(&own, &column).await.is_err(), "{context}");
                 }
-                // A NULL string with formats, or a string whose formats are
-                // all NULL, is a NULL timestamp. DataFusion's own functions
-                // fail on both with an internal error; a NULL format next to
-                // a valid one is skipped by both.
+                // A NULL string literal with literal formats, or a string
+                // literal whose formats are all NULL literals, is a NULL
+                // timestamp. DataFusion's own functions fail on both with
+                // an internal error.
                 let null = "CAST(NULL AS VARCHAR)";
                 for arguments in [
                     format!("{null}, '%Y-%m-%dT%H:%M:%S%.f'"),
@@ -716,6 +762,22 @@ mod tests {
                         "{zone}: {literal}"
                     );
                 }
+                // So is a NULL string literal with formats from a column,
+                // on every row: DataFusion's own functions fail before they
+                // read the formats.
+                for arguments in [format!("{null}, f"), format!("{null}, f{with_format}")] {
+                    let query =
+                        format!("SELECT n, {function}({arguments}) AS t FROM times ORDER BY n");
+                    let typed = typed_rows(&replaced, &query)
+                        .await
+                        .unwrap_or_else(|error| panic!("{zone}: {query}: {error}"));
+                    let nulls: Vec<String> =
+                        TIMES.iter().map(|(n, _)| format!("{n}|NULL")).collect();
+                    assert_eq!(typed, (promised.clone(), nulls), "{zone}: {query}");
+                    assert!(typed_rows(&own, &query).await.is_err(), "{zone}: {query}");
+                }
+                // A NULL literal format next to a valid one is skipped by
+                // both.
                 let skipped = format!(
                     "SELECT {function}('2024-02-03T04:05:06', {null}, '%Y-%m-%dT%H:%M:%S%.f') AS t"
                 );
@@ -724,6 +786,29 @@ mod tests {
                     typed_rows(&own, &skipped).await.unwrap(),
                     "{zone}: {skipped}"
                 );
+                // A NULL row of a format column is not skipped: DataFusion
+                // reads it as an empty format, so its string fails unless a
+                // later format reads it. (`coalesce` gives a string to the
+                // row whose string and format are NULL.)
+                let value = "coalesce(s, '2024-02-03T04:05:06')";
+                let failing =
+                    format!("SELECT n, {function}({value}, f) AS t FROM times ORDER BY n");
+                let error = typed_rows(&replaced, &failing).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("using format ''"),
+                    "{zone}: {failing}: {error}"
+                );
+                let later = format!(
+                    "SELECT n, {function}({value}, f{with_format}) AS t FROM times ORDER BY n"
+                );
+                let literal = format!(
+                    "SELECT n, {function}({value}{with_format}) AS t FROM times ORDER BY n"
+                );
+                assert_eq!(
+                    typed_rows(&replaced, &later).await.unwrap(),
+                    typed_rows(&replaced, &literal).await.unwrap(),
+                    "{zone}: {later}"
+                );
                 // Other arguments (seconds since the epoch) are unchanged.
                 let seconds = format!("SELECT n, {function}(n * 1000) AS t FROM times ORDER BY n");
                 assert_eq!(
@@ -731,6 +816,54 @@ mod tests {
                     typed_rows(&own, &seconds).await.unwrap(),
                     "{zone}: {seconds}"
                 );
+            }
+        }
+    }
+
+    /// `to_date` and `to_unixtime` read strings with formats as the
+    /// `to_timestamp` functions do, `to_unixtime` with DataFusion's own
+    /// `to_timestamp_seconds`: a NULL string literal with formats (literals
+    /// or a column), or a string literal whose formats are all NULL
+    /// literals, gives a NULL of their type, where DataFusion's own
+    /// functions fail with an internal error. Other arguments give what
+    /// DataFusion's own functions give.
+    #[tokio::test]
+    async fn dates_and_unix_times_of_null_strings_with_formats_are_null() {
+        let replaced = zoned("+08:00", true);
+        let own = zoned("+08:00", false);
+        let null = "CAST(NULL AS VARCHAR)";
+        let time = "'2024-02-03T04:05:06'";
+        for (function, promised) in [
+            ("to_date", DataType::Date32),
+            ("to_unixtime", DataType::Int64),
+        ] {
+            for arguments in [
+                format!("{null}, '{FORMAT}'"),
+                format!("{null}, f"),
+                format!("{time}, {null}"),
+                format!("{null}, {null}, {null}"),
+            ] {
+                let query = format!("SELECT n, {function}({arguments}) AS t FROM times ORDER BY n");
+                let typed = typed_rows(&replaced, &query)
+                    .await
+                    .unwrap_or_else(|error| panic!("{query}: {error}"));
+                let nulls: Vec<String> = TIMES.iter().map(|(n, _)| format!("{n}|NULL")).collect();
+                assert_eq!(typed, (promised.clone(), nulls), "{query}");
+                assert!(typed_rows(&own, &query).await.is_err(), "{query}");
+            }
+            for arguments in [
+                format!("s, '{FORMAT}'"),
+                "s, f".to_string(),
+                format!("{time}, '{FORMAT}'"),
+                format!("{time}, {null}, '{FORMAT}'"),
+                "n".to_string(),
+            ] {
+                let query = format!("SELECT n, {function}({arguments}) AS t FROM times ORDER BY n");
+                let typed = typed_rows(&replaced, &query)
+                    .await
+                    .unwrap_or_else(|error| panic!("{query}: {error}"));
+                assert_eq!(typed.0, promised, "{query}");
+                assert_eq!(typed, typed_rows(&own, &query).await.unwrap(), "{query}");
             }
         }
     }
