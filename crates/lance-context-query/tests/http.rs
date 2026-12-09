@@ -976,38 +976,90 @@ async fn a_stream_that_fails_ends_with_an_error_record() {
     assert_eq!(status["error"]["code"], "deadline_exceeded");
 }
 
+/// Bound on each step of a streaming test that would otherwise wait forever:
+/// generous, so that only a hang trips it.
+const STEP_LIMIT: Duration = Duration::from_secs(60);
+
+/// Run one step of a streaming test, failing with the query's status as the
+/// service reports it (not over HTTP, which may be what is stuck) if the step
+/// does not finish within [`STEP_LIMIT`].
+async fn within<T>(
+    server: &Server,
+    submitted: &Value,
+    step: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    match tokio::time::timeout(STEP_LIMIT, work).await {
+        Ok(output) => output,
+        Err(_) => {
+            let id = submitted["query_id"].as_str().unwrap();
+            let status = match server.service.status(id) {
+                Ok(info) => serde_json::to_string(&info).unwrap(),
+                Err(error) => format!("{error:?}"),
+            };
+            panic!("{step} did not finish within {STEP_LIMIT:?}; the service reports {status}")
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_its_reader_stalls_fails_at_the_deadline() {
     let server = Server::start(config()).await;
     let submitted = server
         .submit(json!({"sql": ENDLESS, "format": "ndjson", "timeout_ms": 400}))
         .await;
-    let response = server
-        .client
-        .get(server.url(submitted["results_url"].as_str().unwrap()))
-        .send()
-        .await
-        .unwrap();
+    // The stream has a client of its own, so that the status requests below
+    // cannot wait behind it. hyper 1.10 can leave a connection marked ready
+    // while a response is still arriving on it (hyperium/hyper#4207); the
+    // pooled client then lends that connection to the next request, which is
+    // written only once the response has been read: here never, since this
+    // test reads the stream only after the status shows the query failed.
+    let reader = reqwest::Client::new();
+    let response = within(
+        &server,
+        &submitted,
+        "the results request",
+        reader
+            .get(server.url(submitted["results_url"].as_str().unwrap()))
+            .send(),
+    )
+    .await
+    .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut body = response.bytes_stream();
-    let mut text = body.next().await.unwrap().unwrap().to_vec();
+    let mut text = within(&server, &submitted, "the first record", body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_vec();
     assert!(text.starts_with(b"{\"type\":\"schema\""));
 
     // The client stays connected but stops reading. Whether the deadline
     // finds the stream waiting on the client or on the query, the query
-    // fails with the deadline (it is not reported as cancelled).
-    let status = server
-        .wait_for(&submitted, |s| s["state"] != "running")
-        .await;
+    // fails with the deadline (it is not reported as cancelled). The schema
+    // can arrive before the query starts running, so wait for it to end
+    // rather than to leave running.
+    let status = within(
+        &server,
+        &submitted,
+        "the query's end",
+        server.wait_for(&submitted, |s| {
+            !matches!(s["state"].as_str(), Some("queued" | "running"))
+        }),
+    )
+    .await;
     assert_eq!(status["state"], "failed", "{status}");
     assert_eq!(status["error"]["code"], "deadline_exceeded");
     assert_eq!(status["results"], "discarded");
 
     // Reading again delivers what was sent and a final record that agrees
     // with the status.
-    while let Some(chunk) = body.next().await {
-        text.extend_from_slice(&chunk.unwrap());
-    }
+    within(&server, &submitted, "the rest of the stream", async {
+        while let Some(chunk) = body.next().await {
+            text.extend_from_slice(&chunk.unwrap());
+        }
+    })
+    .await;
     let records: Vec<Value> = text
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
