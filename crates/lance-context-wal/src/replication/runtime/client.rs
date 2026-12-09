@@ -669,6 +669,18 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Err(_) => (Reply::Unknown, Bytes::new()),
     };
+    // Fetch admission covers the largest possible reply. Once its size is
+    // known, retain only the actual body while encoding and sending the reply.
+    if body.len() < reply_body {
+        drop(
+            credit
+                .split(reply_body - body.len())
+                .context("client reply body reservation underflow")?,
+        );
+        if let Some(transport) = &mut transport {
+            transport.shrink(credit.num_permits());
+        }
+    }
     let metadata = codec()
         .with_limit(reply_meta as u64)
         .serialize(&(scope(handle), reply))?;
