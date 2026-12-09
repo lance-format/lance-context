@@ -2653,9 +2653,25 @@ class RolloutStore:
         store has no such timer, so a write-then-read sequence returns nothing
         until you call this.
 
+        Flushed rows are readable through this store only. LanceDB, pylance and
+        other Lance readers see them after :meth:`cleanup_wal` merges them into
+        the base table.
+
         No-op for stores connected to a remote server.
         """
         self._sync.flush()
+
+    def cleanup_wal(self) -> int:
+        """Merge pending WAL generations into the base table (embedded only).
+
+        Seals buffered rows first and returns how many generations were merged.
+        Each call merges at most 8, so call it again while it returns a positive
+        count. Without this, generations accumulate, every read unions all of
+        them, and other Lance readers never see the rows.
+
+        Raises for stores connected to a remote server, which merges on its own.
+        """
+        return self._sync.cleanup_wal()
 
     def list(
         self,
