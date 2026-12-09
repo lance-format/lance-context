@@ -1,11 +1,13 @@
 //! Reserve all slots of a static streaming graph before DFD registers any
 //! stage. A global process-identity order prevents cycles while owners wait
 //! for capacity. Earlier leases renew during later acquisitions; a refusal
-//! or cancellation releases the partial reservation set. A worker that
-//! reserved nothing because it is draining, replaced or unreachable (before
-//! any task started) is left out, and so is a worker that did not answer the
-//! release of its share; the graph is placed again on the others, which
-//! include the new process of a replaced member once a probe found it ready.
+//! or cancellation releases the partial reservation set. Before any task
+//! starts, a worker that refuses because it is draining or replaced, or
+//! whose reservation fails in this node's transport (it is unreachable, or
+//! the connection broke, which may lose a grant that then lapses with its
+//! lease), is left out, and so is a worker that did not answer the release
+//! of its share; the graph is placed again on the others, which include the
+//! new process of a replaced member once a probe found it ready.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -216,8 +218,9 @@ impl PipelineAdmission {
     }
 
     /// Reserve `counts` slots on the workers of `capacity`, in one global
-    /// order. A worker that refuses without reserving anything (see
-    /// [`crate::pool::ReservationFailure::unavailable`]) makes it return
+    /// order. A worker that refuses as unavailable, or whose call fails in
+    /// this node's transport (see
+    /// [`crate::pool::ReservationFailure::unavailable`]), makes it return
     /// [`Reserved::Refused`] once the releases of what the others granted
     /// were answered or failed.
     async fn reserve(
@@ -331,7 +334,8 @@ impl PipelineAdmission {
 enum Reserved {
     /// Every worker granted its slots.
     Granted(ActivePipeline),
-    /// `worker` refused without reserving anything, and the slots the others
+    /// `worker` refused, or its call failed in this node's transport, which
+    /// may have lost a grant that its lease then frees; the slots the others
     /// granted were released, except on the `unreleased` workers, which did
     /// not answer the release (it failed or timed out).
     Refused {
@@ -738,19 +742,26 @@ mod tests {
         }
     }
 
-    /// Forwards the connections to a worker. While paused it holds what
-    /// either side sends, as if the worker's host had stopped answering.
+    /// Forwards the connections to a worker. Each direction can be held on
+    /// its own: a held direction keeps what it read until it is released.
+    /// Paused, both are held, as if the worker's host had stopped answering.
     struct Proxy {
         address: std::net::SocketAddr,
-        paused: tokio::sync::watch::Sender<bool>,
+        requests: tokio::sync::watch::Sender<bool>,
+        answers: tokio::sync::watch::Sender<bool>,
         accepting: tokio::task::JoinHandle<()>,
+        /// The tasks forwarding either direction of each connection so far.
+        forwards: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     }
 
     impl Proxy {
         async fn start(worker: std::net::SocketAddr) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let (paused, held) = tokio::sync::watch::channel(false);
+            let (requests, held_requests) = tokio::sync::watch::channel(false);
+            let (answers, held_answers) = tokio::sync::watch::channel(false);
+            let forwards: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+            let tracked = Arc::clone(&forwards);
             let accepting = tokio::spawn(async move {
                 while let Ok((inbound, _)) = listener.accept().await {
                     let Ok(outbound) = tokio::net::TcpStream::connect(worker).await else {
@@ -758,19 +769,37 @@ mod tests {
                     };
                     let (from_owner, to_owner) = inbound.into_split();
                     let (from_worker, to_worker) = outbound.into_split();
-                    tokio::spawn(forward(from_owner, to_worker, held.clone()));
-                    tokio::spawn(forward(from_worker, to_owner, held.clone()));
+                    let sent = tokio::spawn(forward(from_owner, to_worker, held_requests.clone()));
+                    let answered =
+                        tokio::spawn(forward(from_worker, to_owner, held_answers.clone()));
+                    tracked.lock().unwrap().extend([sent, answered]);
                 }
             });
             Self {
                 address,
-                paused,
+                requests,
+                answers,
                 accepting,
+                forwards,
             }
         }
 
         fn pause(&self, paused: bool) {
-            self.paused.send_replace(paused);
+            self.hold(paused, paused);
+        }
+
+        /// Hold, or release, what this node sends the worker and what the
+        /// worker answers.
+        fn hold(&self, requests: bool, answers: bool) {
+            self.requests.send_replace(requests);
+            self.answers.send_replace(answers);
+        }
+
+        /// Close every connection forwarded so far, with what it holds.
+        fn cut(&self) {
+            for forward in self.forwards.lock().unwrap().drain(..) {
+                forward.abort();
+            }
         }
     }
 
@@ -950,6 +979,49 @@ mod tests {
         assert_eq!(workers.workers[1].stats().tasks_admitted, 0);
         drop(active);
         workers.released(&[0, 1]).await;
+    }
+
+    /// The worker contacted first grants its share, and the connection to it
+    /// breaks before its answer arrives: the reservation failed in this
+    /// node's transport, so the pipeline is placed on the other workers. The
+    /// grant, which nothing renews, lapses with its lease.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_lost_with_its_connection_places_the_pipeline_on_the_others() {
+        let workers = Workers::build(3, 0, true, Duration::from_secs(5)).await;
+        // Four tasks go to all three members, which grant in process order.
+        let mut ordered = workers.pool.ready_workers();
+        ordered.sort_by_key(|url| split_worker_url(url).unwrap().1.unwrap());
+        let lost = workers.index(&ordered[0]);
+        let admission = Arc::new(workers.admission("lost-grant"));
+        workers.proxies[lost].hold(false, true);
+        let acquiring = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move { admission.acquire().await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while workers.workers[lost].stats().reservations != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first worker did not grant its share");
+        workers.proxies[lost].cut();
+        workers.proxies[lost].hold(false, false);
+        let active = tokio::time::timeout(Duration::from_secs(10), acquiring)
+            .await
+            .expect("the pipeline was not placed again")
+            .unwrap()
+            .unwrap();
+        let routes = admission.routes.routes.lock().unwrap().clone();
+        let placed: Vec<_> = routes.iter().flatten().collect();
+        assert_eq!(placed.len(), 4, "{routes:?}");
+        assert!(!placed.contains(&&ordered[0]), "{routes:?}");
+        let kept: Vec<usize> = (0..3).filter(|index| *index != lost).collect();
+        for index in &kept {
+            assert_eq!(workers.workers[*index].stats().reserved_tasks, 2);
+        }
+        drop(active);
+        workers.released(&kept).await;
     }
 
     /// A worker that granted its share and does not answer its release may

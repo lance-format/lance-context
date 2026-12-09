@@ -437,16 +437,16 @@ share; a refusal releases the partial reservation set and fails the query
 explicitly without starting partial work. A worker that reserved nothing
 because it is draining, stopping, restarted or unreachable, which this node's
 last probe may not show yet, is the exception, and so is a reservation that
-failed in this node's connection to the worker, as one sent on the connection
-to a process that has just stopped can: the owner releases the partial set,
-probes that member again, and places the whole graph again on the ready
-members, leaving out each worker that refused or whose reservation failed and
-each worker that did not answer the release of its share. A worker that
-granted slots before its connection failed, or that did not answer their
-release, may hold them until its lease expires. A restarted member takes part
-with its new process once that probe finds it ready. The query fails with the
-first refusal only when the remaining members cannot take the graph. Each
-worker uses one bounded FIFO
+failed in this node's connection to the worker, as one sent on the
+connection to a process that has just stopped can: the owner releases the
+partial set, probes that member again, and places the whole graph again on
+the ready members, leaving out each worker that refused or whose
+reservation failed and each worker that did not answer the release of its
+share. A worker that granted slots before its connection failed, or that
+did not answer their release, may hold them until its lease expires. A
+restarted member takes part with its new process once that probe finds it
+ready. The query fails with the first refusal only when the remaining
+members cannot take the graph. Each worker uses one bounded FIFO
 for complete pipeline reservations and individual staged tasks whose inputs
 are already committed. A large head request accumulates free slots; later
 small requests cannot take them first. Waiting occurs before task registration.
