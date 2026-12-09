@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, StringArray, UInt64Array};
+use datafusion::arrow::array::{Array, BooleanArray, StringArray, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -54,8 +54,10 @@ use super::storage::{
 use crate::error::{wire_error, ErrorCode, QueryError};
 
 mod object_selection;
+mod worker_report;
 
 use object_selection::{SelectedObject, SelectedObjects};
+use worker_report::written_batch;
 
 /// What a node needs to run staged plans: its own storage options for the
 /// intermediate storage, and the stores it has opened. Plans name the
@@ -982,7 +984,7 @@ impl ExecutionPlan for MaterializeExec {
                     budget,
                 )
                 .await?;
-            for object in &objects {
+            for object in objects.iter() {
                 written_rows.add(object.rows as usize);
             }
             written_bytes.add(output_bytes(&objects) as usize);
@@ -997,7 +999,7 @@ impl ExecutionPlan for MaterializeExec {
             } else {
                 TaskMeasurements::default()
             };
-            written_batch(&objects, measurements)
+            written_batch(&objects, measurements, task_context.memory_pool())
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             written_schema(),
@@ -1138,46 +1140,6 @@ impl ExecutionPlan for TaskVariantsExec {
     }
 }
 
-fn written_batch(
-    objects: &[PartitionObject],
-    measurements: TaskMeasurements,
-) -> Result<RecordBatch> {
-    let indexes = objects
-        .iter()
-        .map(|object| object.index.as_ref().map(serde_json::to_string).transpose())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let columns: Vec<ArrayRef> = vec![
-        Arc::new(UInt64Array::from_iter_values(0..objects.len() as u64)),
-        Arc::new(StringArray::from_iter_values(
-            objects.iter().map(|object| object.path.as_str()),
-        )),
-        Arc::new(UInt64Array::from_iter_values(
-            objects.iter().map(|object| object.bytes),
-        )),
-        Arc::new(UInt64Array::from_iter_values(
-            objects.iter().map(|object| object.rows),
-        )),
-        Arc::new(UInt64Array::from_iter_values(
-            objects.iter().map(|object| object.batches),
-        )),
-        Arc::new(StringArray::from(indexes)),
-        Arc::new(UInt64Array::from(vec![
-            measurements.compute_nanos;
-            objects.len()
-        ])),
-        Arc::new(UInt64Array::from(vec![
-            measurements.spill_bytes;
-            objects.len()
-        ])),
-        Arc::new(BooleanArray::from(vec![
-            measurements.truncated;
-            objects.len()
-        ])),
-    ];
-    Ok(RecordBatch::try_new(written_schema(), columns)?)
-}
-
 /// `stream`, failing where `faults` say while output `partition` of the
 /// attempt in `spec` is written.
 fn failing_while_writing(
@@ -1222,6 +1184,14 @@ mod tests {
     use super::*;
     use crate::scales::indexed::PartitionIndex;
     use crate::scales::storage::CommittedTask;
+
+    fn written_batch(
+        objects: &[PartitionObject],
+        measurements: TaskMeasurements,
+    ) -> Result<RecordBatch> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        worker_report::written_batch(objects, measurements, &pool)
+    }
 
     fn manifest(tasks: usize, partitions: usize) -> StageManifest {
         StageManifest {

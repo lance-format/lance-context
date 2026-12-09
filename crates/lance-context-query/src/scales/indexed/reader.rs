@@ -461,7 +461,10 @@ impl NativeMemoryReservation for SharedReservation {
 
 /// Attach one shared charge to every backing buffer, including dictionaries
 /// and null masks. A clone/slice remains charged after its stream is dropped.
-fn retain_batch(batch: RecordBatch, memory: MemoryReservation) -> Result<RecordBatch> {
+pub(in crate::scales) fn retain_batch(
+    batch: RecordBatch,
+    memory: MemoryReservation,
+) -> Result<RecordBatch> {
     fn retain(data: ArrayData, memory: &Arc<MemoryReservation>) -> Result<ArrayData> {
         let wrap = |buffer| {
             retain_buffer(

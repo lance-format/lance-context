@@ -647,6 +647,17 @@ at the end. Empty frames do not occupy buffer slots and remain cancellable.
 The collection keeps this reservation through report parsing. Arrow payloads
 retain their producer/transport ownership.
 
+Workers keep their written partition descriptors charged until report conversion
+finishes. Before constructing the nine-column Arrow report, the worker counts
+index JSON without allocating strings and admits its payloads, offsets, numeric
+and validity buffers plus a fixed metadata allowance. Indexes are encoded
+directly into the admitted final buffer. Row/offset overflow and insufficient
+memory fail explicitly; the wire schema and NULL/measurement encodings are
+unchanged. Report backing buffers share one charge through clones and slices,
+released only after the final backing owner drops. The low-level public writer
+still returns caller-owned descriptors; provider allocations and total RSS have
+separate contracts.
+
 Each stage also admits its fixed completed-task slots before execution. Parsing
 reports admits the copied paths, partition descriptors, index metadata and JSON
 scratch to the query memory pool before allocation. Successful tasks transfer

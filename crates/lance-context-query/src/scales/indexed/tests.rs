@@ -156,6 +156,11 @@ async fn repeated_attempt_outputs_share_the_query_budget_and_keep_committed_byte
         .is_ok());
     storage.remove_query(&attempt().query).await.unwrap();
     assert_eq!(registration.budget().charged(), stored_bytes);
+    assert!(
+        memory.reserved() > 0,
+        "the worker still owns its report metadata"
+    );
+    drop(written);
     assert_eq!(memory.reserved(), 0);
 }
 
