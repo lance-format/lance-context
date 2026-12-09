@@ -1241,7 +1241,8 @@ async fn cancelling_a_race_stops_both_attempts() {
     // sees the cancellation only if their tasks yield.
     tokio::time::sleep(Duration::from_millis(300)).await;
     node.service.cancel(&info.query_id).unwrap();
-    // The race ends once its attempts saw the cancellation.
+    // The race ends with the query, before its attempts see the
+    // cancellation; the status shows the query ended at once.
     let start = Instant::now();
     let status = loop {
         let status = node.service.status(&info.query_id).unwrap();
@@ -1259,9 +1260,8 @@ async fn cancelling_a_race_stops_both_attempts() {
     let race = status.race.expect("raced");
     assert_eq!(race.state, RaceState::Ended);
     assert_eq!(race.winner, None);
-    // The reader's final record reports the cancellation, and the race as it
-    // was when the record was written: possibly before the attempts saw the
-    // cancellation, never with a winner.
+    // The reader's final record reports the cancellation, and the race
+    // ended, with no winner.
     let body = tokio::time::timeout(Duration::from_secs(20), body)
         .await
         .expect("the result ended")
@@ -1276,8 +1276,7 @@ async fn cancelling_a_race_stops_both_attempts() {
         json!(race.alternative),
         "{last}"
     );
-    let state = last["race"]["state"].as_str();
-    assert!(state == Some("racing") || state == Some("ended"), "{last}");
+    assert_eq!(last["race"]["state"], json!("ended"), "{last}");
     assert!(last["race"].get("winner").is_none(), "{last}");
     pool.wait_until_idle().await;
 }

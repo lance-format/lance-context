@@ -804,6 +804,12 @@ impl QueryHandle {
     fn end(progress: &mut Progress, state: QueryState, error: QueryError) {
         progress.state = state;
         progress.error = Some(error);
+        // Before the race sees the end: the status a settled query is
+        // retired with, its history and its result's final record report the
+        // race ended from now on.
+        if let Some(race) = progress.race.as_mut() {
+            race.end();
+        }
         if progress.delivery != DeliveryState::Delivered || progress.finalizing {
             progress.delivery = DeliveryState::Discarded;
         }

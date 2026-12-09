@@ -339,6 +339,34 @@ impl RaceInfo {
             events: Vec::new(),
         }
     }
+
+    /// The alternative started: both attempts run, unless the query ended
+    /// meanwhile.
+    pub(crate) fn start_racing(&mut self, started_ms: u64, event: String) {
+        if self.state == RaceState::Waiting {
+            self.state = RaceState::Racing;
+        }
+        self.alternative_started_ms = Some(started_ms);
+        self.events.push(event);
+    }
+
+    /// `winner`'s rows are published, unless the query ended meanwhile: then
+    /// no attempt won.
+    pub(crate) fn decide(&mut self, winner: Backend, event: String) {
+        if self.state == RaceState::Ended {
+            return;
+        }
+        self.state = RaceState::Decided;
+        self.winner = Some(winner);
+        self.events.push(event);
+    }
+
+    /// The query ended: a race that no attempt has won ends with it.
+    pub(crate) fn end(&mut self) {
+        if self.state != RaceState::Decided {
+            self.state = RaceState::Ended;
+        }
+    }
 }
 
 /// An attempt's plan: the execution planned in its mode, and the prepared
@@ -493,11 +521,7 @@ pub(super) async fn run(
 ) -> (Result<(), QueryError>, Plan) {
     let (result, reported) = race(handle, primary, alternative, config, sink, &queue).await;
     if result.is_err() {
-        handle.update_race(|race| {
-            if race.state != RaceState::Decided {
-                race.state = RaceState::Ended;
-            }
-        });
+        handle.update_race(RaceInfo::end);
     }
     (result, reported)
 }
@@ -675,21 +699,18 @@ async fn race(
     let limit = config.buffer_bytes;
     let held = winner.reservation.size();
     let finished = matches!(decision, Decision::Finished);
-    handle.update_race(|race| {
-        race.state = RaceState::Decided;
-        race.winner = Some(backend);
-        race.events.push(match decision {
-            Decision::Finished => format!("{backend} finished first"),
-            Decision::Full => format!(
-                "{backend} filled the {limit}-byte race buffer first, so its rows are published"
-            ),
-            Decision::NoMemory(why) => format!(
-                "{backend} was refused memory for more than {held} bytes of buffered rows, so \
-                 its rows are published: {why}"
-            ),
-            Decision::Alone(reason) => format!("{reason}; {backend} runs alone"),
-        });
-    });
+    let event = match decision {
+        Decision::Finished => format!("{backend} finished first"),
+        Decision::Full => format!(
+            "{backend} filled the {limit}-byte race buffer first, so its rows are published"
+        ),
+        Decision::NoMemory(why) => format!(
+            "{backend} was refused memory for more than {held} bytes of buffered rows, so \
+             its rows are published: {why}"
+        ),
+        Decision::Alone(reason) => format!("{reason}; {backend} runs alone"),
+    };
+    handle.update_race(|race| race.decide(backend, event));
     let result = publish(handle, &mut winner, finished, sink, deadline).await;
     (result, winner.plan)
 }
@@ -770,12 +791,10 @@ async fn decide(
                         let backend = attempt.plan.backend;
                         second = Some(attempt);
                         handle.update_race(|race| {
-                            race.state = RaceState::Racing;
-                            race.alternative_started_ms = Some(started.elapsed().as_millis() as u64);
-                            race.events.push(format!(
-                                "{backend} started; it was planned in {} ms",
-                                took.as_millis()
-                            ));
+                            race.start_racing(
+                                started.elapsed().as_millis() as u64,
+                                format!("{backend} started; it was planned in {} ms", took.as_millis()),
+                            );
                         });
                     }
                     Err(why) => {
@@ -1038,6 +1057,34 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    /// A race's state only moves forward: from waiting to racing, then to
+    /// decided or ended. Once its query has ended, its alternative starting
+    /// or an attempt winning does not make it racing or decided again, and
+    /// a decided race stays decided when its query ends.
+    #[test]
+    fn a_race_moves_only_forward() {
+        let config = config(RaceMode::Always);
+        let mut race = RaceInfo::new(Backend::Single, Backend::Streaming, &config);
+        race.end();
+        race.start_racing(5, "streaming started".to_string());
+        assert_eq!(race.state, RaceState::Ended);
+        assert_eq!(race.alternative_started_ms, Some(5));
+        race.decide(Backend::Streaming, "streaming finished first".to_string());
+        assert_eq!((race.state, race.winner), (RaceState::Ended, None));
+        assert_eq!(race.events, ["streaming started"]);
+
+        let mut race = RaceInfo::new(Backend::Single, Backend::Streaming, &config);
+        race.start_racing(5, "streaming started".to_string());
+        assert_eq!(race.state, RaceState::Racing);
+        race.decide(Backend::Single, "single finished first".to_string());
+        race.end();
+        assert_eq!(
+            (race.state, race.winner),
+            (RaceState::Decided, Some(Backend::Single))
+        );
+        assert_eq!(race.events, ["streaming started", "single finished first"]);
     }
 
     /// One partition whose stream yields `batches` one-row batches, each once
@@ -1618,6 +1665,78 @@ mod tests {
         assert_eq!(info.winner, None);
         assert!(race.published.try_recv().is_err());
         assert_eq!(race.queue.running(), ([0, 0], 0));
+        planner.dropped_once().await;
+    }
+
+    /// A query that ends just as its alternative starts reports its race
+    /// ended from that moment, before the race sees the end: the status that
+    /// the service retires a settled query with cannot show it racing. The
+    /// alternative's start does not make it racing again, and neither
+    /// attempt wins.
+    #[tokio::test]
+    async fn a_race_ends_with_its_query() {
+        let engine = engine();
+        let Race {
+            handle,
+            mut sink,
+            mut published,
+            queue,
+            config,
+        } = race_of(
+            &engine,
+            Backend::Streaming,
+            Backend::Single,
+            Duration::ZERO,
+            1 << 20,
+        )
+        .await;
+        let handle = Arc::new(handle);
+        let never = Arc::new(Semaphore::new(0));
+        let (primary, _) = contender(&engine, Backend::Streaming, gated(&never, 1)).await;
+        let planner = Planner::new(
+            Backend::Single,
+            &open(),
+            Planned::Plan(gated(&never, 1), None),
+        );
+        let mut alternative = alternative_by(&engine, &planner, &slots(1)).await;
+        // Cancel the query when its alternative is about to start, on the
+        // race's own task, so the race sees the cancellation only after the
+        // alternative started.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (cancelling, states) = (Arc::clone(&handle), Arc::clone(&seen));
+        alternative.observer = Some(Arc::new(move |_, _| {
+            let before = cancelling.info().race.unwrap().state;
+            cancelling.cancel(QueryError::new(
+                ErrorCode::Cancelled,
+                "cancelled by the test",
+            ));
+            let after = cancelling.info().race.unwrap().state;
+            states.lock().unwrap().extend([before, after]);
+        }));
+        let (result, reported) = run(
+            &handle,
+            primary,
+            alternative,
+            &config,
+            &mut sink,
+            Arc::clone(&queue),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(reported.backend, Backend::Streaming);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [RaceState::Waiting, RaceState::Ended]
+        );
+        let info = handle.info();
+        assert_eq!(info.state, QueryState::Cancelled);
+        let race = info.race.unwrap();
+        assert_eq!(race.state, RaceState::Ended);
+        assert_eq!(race.winner, None);
+        // The alternative did start before the race saw the cancellation.
+        assert!(race.alternative_started_ms.is_some(), "{race:?}");
+        assert!(published.try_recv().is_err());
+        assert_eq!(queue.running(), ([0, 0], 0));
         planner.dropped_once().await;
     }
 
