@@ -16,13 +16,14 @@ use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedExt, DistributedLeafExec,
-    ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, WorkerQueryContext, WorkerSessionBuilder,
+    ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, WorkerPlanRewriteEvent,
+    WorkerPlanRewriteEventResponse, WorkerQueryContext, WorkerSessionBuilder,
 };
 
 use crate::codec::LanceQueryCodec;
 use crate::pool::PoolChannels;
 use crate::resources::QueryMemoryRegistry;
-use crate::source::LanceScanExec;
+use crate::source::{configure_runtime_filters, within_task, LanceScanExec, RuntimeFilterOptions};
 
 extensions_options! {
     /// Distributed sizing of Lance scans.
@@ -140,7 +141,9 @@ pub const TASK_REJECTED_HEADER: &str = "x-lance-query-task-rejected";
 
 /// Builds the session each worker task runs in: DataFusion defaults plus this
 /// engine's codec (registered at the same codec position as on coordinators),
-/// the coordinator's session options and the pool's worker connections. A
+/// the coordinator's session options (with whether scans take runtime
+/// filters, which the task plan's joins and top-k sorts then push to the
+/// task's scans) and the pool's worker connections. A
 /// task the worker endpoint had no slot for fails here with
 /// `resources_exhausted`, which reaches the coordinator as such.
 #[derive(Clone)]
@@ -222,7 +225,12 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
         let mut builder = ctx
             .builder
             .with_distributed_user_codec_arc(Arc::clone(&self.codec) as _)
-            .with_distributed_option_extension_from_headers::<LanceSessionOptions>(&ctx.headers)?;
+            .with_distributed_option_extension_from_headers::<LanceSessionOptions>(&ctx.headers)?
+            .with_distributed_option_extension_from_headers::<RuntimeFilterOptions>(&ctx.headers)?
+            .with_distributed_worker_plan_rewrite_handler(|event: WorkerPlanRewriteEvent<'_>| {
+                within_task(event.plan, event.session_config.options())
+                    .map(WorkerPlanRewriteEventResponse::new)
+            });
         if let Some(channels) = &self.channels {
             builder = builder.with_distributed_channel_resolver(channels.snapshot());
         }
@@ -239,6 +247,7 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
             .unwrap_or_default();
         tracing::debug!(query = %options.query_id, "starting a distributed task");
         config.options_mut().execution.time_zone = Some(options.time_zone);
+        configure_runtime_filters(config.options_mut());
         if let Some(memory) = &self.memory {
             builder = builder.with_runtime_env(
                 memory

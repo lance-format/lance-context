@@ -152,6 +152,7 @@ impl Fixture {
         query_memory_limit: Option<usize>,
         target_partitions: usize,
         partition_joins: bool,
+        runtime_filters: bool,
     ) -> QueryEngine {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
@@ -161,6 +162,7 @@ impl Fixture {
             batch_size: 100,
             target_partitions,
             query_memory_limit,
+            runtime_filters,
             ..Default::default()
         };
         if partition_joins {
@@ -208,6 +210,8 @@ struct PoolOptions {
     /// Plan every hash join that can be partitioned as partitioned: no build
     /// input is collected (broadcast), whatever its size.
     partition_joins: bool,
+    /// Whether scans take runtime filters (on by default, as in the engine).
+    runtime_filters: bool,
 }
 
 impl Default for PoolOptions {
@@ -231,6 +235,7 @@ impl Default for PoolOptions {
             unstaged: Vec::new(),
             history: None,
             partition_joins: false,
+            runtime_filters: true,
         }
     }
 }
@@ -530,6 +535,7 @@ async fn start_node(
             options.query_memory_limits.get(index).copied().flatten(),
             options.target_partitions,
             options.partition_joins,
+            options.runtime_filters,
         ),
         runtime,
         service_config(&id, options),
@@ -2014,6 +2020,68 @@ async fn explain_reports_the_routing_without_running_the_query() {
         .join("\n");
     assert!(analyzed.contains("output_rows"), "{analyzed}");
     pool.wait_until_idle().await;
+}
+
+/// A count as EXPLAIN ANALYZE shows it: DataFusion rounds large counts to
+/// three significant digits ("1.23 K").
+fn shown_count(text: &str) -> f64 {
+    let (number, scale) = match text.trim().split_once(' ') {
+        None => (text.trim(), 1.0),
+        Some((number, "K")) => (number, 1e3),
+        Some((number, "M")) => (number, 1e6),
+        Some(_) => panic!("not a count: {text}"),
+    };
+    number.parse::<f64>().unwrap() * scale
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workers_filter_the_scans_of_their_tasks_at_runtime() {
+    // The broadcast join runs on the workers, with its probe-side scan in
+    // the same task. When the query's session takes runtime filters, each
+    // task's join filters its own scan of t to the keys of dim's rows that
+    // the join reads; otherwise every live row of t reaches the join.
+    let sql = "SELECT t.id, dim.label FROM t JOIN dim ON t.k = dim.k WHERE dim.weight > 11";
+    let expected = common::row_multiset(&reference(sql).await);
+    let live = common::live_count() as f64;
+    for runtime_filters in [true, false] {
+        let pool = Pool::start(PoolOptions {
+            runtime_filters,
+            ..Default::default()
+        })
+        .await;
+        let (info, batches) = run(
+            &pool.nodes[0],
+            &format!("EXPLAIN ANALYZE {sql}"),
+            ExecutionMode::Streaming,
+        )
+        .await
+        .unwrap();
+        assert_ran_distributed(&info);
+        let analyzed = plan_of(&explain_rows(&batches), "Plan with Metrics")
+            .unwrap()
+            .to_string();
+        // The workers' join: the probe rows it read, and those that matched.
+        let join = analyzed
+            .lines()
+            .find(|line| line.contains("HashJoinExec: mode=CollectLeft"))
+            .unwrap_or_else(|| panic!("{analyzed}"));
+        let rate = join.split("probe_hit_rate=").nth(1).unwrap();
+        let (hits, probes) = rate[rate.find('(').unwrap() + 1..rate.find(')').unwrap()]
+            .split_once('/')
+            .unwrap();
+        assert_eq!(shown_count(hits), expected.len() as f64, "{join}");
+        let probes = shown_count(probes);
+        if runtime_filters {
+            assert!(probes * 5.0 < live, "{probes} of {live}: {join}");
+        } else {
+            assert!(probes >= live * 0.99, "{probes} of {live}: {join}");
+        }
+        let (_, rows) = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+            .await
+            .unwrap();
+        assert_eq!(common::row_multiset(&rows), expected);
+        pool.wait_until_idle().await;
+    }
 }
 
 /// Staged execution with its intermediate outputs in `dir`.

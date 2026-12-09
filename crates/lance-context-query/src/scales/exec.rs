@@ -52,6 +52,7 @@ use super::storage::{
     output_bytes, AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
 };
 use crate::error::{wire_error, ErrorCode, QueryError};
+use crate::source::within_task;
 
 mod input_statistics;
 mod object_selection;
@@ -994,10 +995,15 @@ impl MaterializeExec {
         &self.plan
     }
 
-    /// Decode the task's plan with the codecs of `context`'s session.
+    /// The task's plan as the task runs it: decoded with the codecs of
+    /// `context`'s session, with the runtime filters its joins and top-k
+    /// sorts push to its scans when the session's scans take them
+    /// ([`RuntimeFilterOptions`](crate::source::RuntimeFilterOptions)).
     pub fn decode_plan(&self, context: &TaskContext) -> Result<Arc<dyn ExecutionPlan>> {
         let codec = DistributedCodec::new_combined_with_user(context.session_config());
-        PhysicalPlanNode::try_decode(&self.plan)?.try_into_physical_plan(context, &codec)
+        let plan =
+            PhysicalPlanNode::try_decode(&self.plan)?.try_into_physical_plan(context, &codec)?;
+        within_task(plan, context.session_config().options())
     }
 }
 
