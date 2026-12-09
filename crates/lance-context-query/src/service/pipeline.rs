@@ -11,12 +11,17 @@
 //!
 //! A worker accepts a registered task only once the task claimed one of the
 //! slots reserved there, and the task keeps that slot until its coordinator
-//! stream ends; an expired or released lease returns only unclaimed slots. A
-//! failed renewal therefore fails the query only until the owner has seen
-//! every task placed on that worker accepted. After that, a failed renewal
-//! (after an owner stall longer than the lease, for example) is logged and
-//! the query goes on: a worker that loses those tasks fails the query
-//! through them.
+//! stream ends; an expired or released lease returns only unclaimed slots.
+//! Until the owner has seen every task placed on a worker accepted, a failed
+//! renewal of that worker's lease fails the query. After that, the worker's
+//! own answer that the lease expired or was released (after an owner stall
+//! longer than the lease, say) ends the lease's renewals without failing the
+//! query, while any other failure (a timeout, a lost connection) fails it
+//! only once no renewal succeeded for a whole lease (see [`maintain`]). A
+//! lease whose renewals ended is still released, which frees nothing a task
+//! holds. Renewals are the owner's prompt check of a worker whose tasks
+//! other workers read: if only a task's coordinator stream is lost, DFD
+//! reports it when the query's output ends, not before.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -51,9 +56,11 @@ use uuid::Uuid;
 mod runtime_tests;
 
 use crate::error::{ErrorCode, QueryError};
-use crate::pool::{NodePool, PoolChannels, ReservationTokens};
+use crate::pool::{NodePool, PoolChannels, ReservationFailure, ReservationTokens};
 use crate::worker_protocol::split_worker_url;
-use crate::worker_reservations::{Operation, ReservationReply, ReservationRequest};
+use crate::worker_reservations::{
+    reservation_ended, Operation, ReservationReply, ReservationRequest,
+};
 
 #[derive(Default)]
 pub(crate) struct PipelineRoutes {
@@ -405,7 +412,7 @@ impl PipelineAdmission {
                 }
                 Err(failure) => return Err(failure.into()),
             };
-            validate_reply(&reply)?;
+            let lease = validate_reply(&reply)?;
             let token = reply.token.clone();
             let mut value = HeaderValue::try_from(token.as_str()).map_err(|_| invalid_reply())?;
             value.set_sensitive(true);
@@ -429,10 +436,7 @@ impl PipelineAdmission {
                 url.clone(),
                 self.query_id.clone(),
                 token,
-                // Queueing may last longer than one lease. Confirm the
-                // newly received token immediately; later renewals use the
-                // worker's returned interval as before.
-                Instant::now(),
+                lease,
                 unclaimed,
                 active.cancel.clone(),
                 errors_tx.clone(),
@@ -549,27 +553,47 @@ fn invalid_reply() -> QueryError {
 /// worker answered it: until then, or its lease expires, the worker may still
 /// hold the slots.
 ///
-/// A failed renewal ends the renewals. While some of the share's slots are
-/// `unclaimed`, it fails the query through `errors`: the worker refuses a
+/// While some of the share's slots are `unclaimed`, a failed renewal fails
+/// the query through `errors` and ends the renewals: the worker refuses a
 /// task that registers after the lease expired or was released. Once every
 /// slot was claimed, the registered tasks hold their slots themselves, and
-/// neither expiry nor release takes them away, so the failure is only
-/// logged; a worker that lost those tasks (its process died, say) fails the
-/// query through them.
+/// neither expiry nor release takes them away:
+/// - The worker's answer that the lease expired or was released (after an
+///   owner stall longer than the lease, say) is logged and ends the
+///   renewals; the query goes on.
+/// - Any other failure (a timeout, a connection that broke or could not be
+///   made, a replaced process) is logged, and renewals go on at their usual
+///   interval. If a renewal that started a whole lease after the last
+///   successful one (or the grant) fails too, the query fails through
+///   `errors`: the owner has probably lost its path to the worker, and must
+///   not wait until HTTP/2 keep-alive (20 to 30 s by default) closes the
+///   connection of the task registrations, which frees their slots on the
+///   worker although the tasks may still stream to other workers.
+///   Measuring from when renewals start, not from when they fail, keeps an
+///   owner stall shorter than the lease harmless: a renewal under way across
+///   it can time out once the owner resumes, and the next one succeeds.
+///
+/// A lease whose renewals ended is still released, which frees nothing a
+/// registered task holds.
 #[allow(clippy::too_many_arguments)]
 fn maintain(
     channels: PoolChannels,
     url: Url,
     query_id: String,
     token: String,
-    first_renewal: Instant,
+    mut lease: Duration,
     unclaimed: Arc<AtomicU32>,
     cancel: CancellationToken,
     errors: mpsc::Sender<QueryError>,
 ) -> tokio::task::JoinHandle<bool> {
     let maintenance = channels.clone();
     maintenance.spawn_control(async move {
-        let mut renewal = first_renewal;
+        // Queueing may last longer than one lease: confirm the newly received
+        // token at once. Later renewals follow the lease the worker returns.
+        let mut renewal = Instant::now();
+        // When the last renewal the worker granted started (at first, when
+        // its grant arrived).
+        let mut answered = renewal;
         loop {
             tokio::select! {
                 biased;
@@ -580,34 +604,57 @@ fn maintain(
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                result = channels.reservation(&url, ReservationRequest {
+                result = channels.try_reservation(&url, ReservationRequest {
                     operation: Operation::Renew as i32,
                     query_id: query_id.clone(), token: token.clone(), ..Default::default()
                 }) => result,
             };
             let renewed = result.and_then(|reply| {
                 if reply.token != token {
-                    return Err(invalid_reply());
+                    return Err(invalid_reply().into());
                 }
-                validate_reply(&reply)
+                validate_reply(&reply).map_err(ReservationFailure::from)
             });
-            match renewed {
-                Ok(lease) => renewal = started + lease / 3,
-                Err(error) if unclaimed.load(Ordering::Acquire) == 0 => {
-                    tracing::warn!(
-                        query = %query_id,
-                        worker = %url,
-                        code = %error.code.as_str(),
-                        error = %error.message,
-                        "could not renew a streaming pipeline's reservation after all its tasks on the worker registered; they keep their own slots, so the query goes on"
-                    );
-                    break;
+            let failure = match renewed {
+                Ok(granted) => {
+                    lease = granted;
+                    answered = started;
+                    renewal = started + lease / 3;
+                    continue;
                 }
-                Err(error) => {
-                    let _ = errors.try_send(error);
-                    break;
-                }
+                Err(failure) => failure,
+            };
+            let ended = matches!(
+                &failure,
+                ReservationFailure::Refused { status, .. } if reservation_ended(status)
+            );
+            let error = QueryError::from(failure);
+            if unclaimed.load(Ordering::Acquire) > 0 {
+                let _ = errors.try_send(error);
+                break;
             }
+            if ended {
+                tracing::warn!(
+                    query = %query_id,
+                    worker = %url,
+                    error = %error.message,
+                    "a streaming pipeline's reservation ended after all its tasks on the worker registered; they keep their own slots, so the query goes on"
+                );
+                break;
+            }
+            let deadline = answered + lease;
+            if started >= deadline {
+                let _ = errors.try_send(error);
+                break;
+            }
+            tracing::warn!(
+                query = %query_id,
+                worker = %url,
+                code = %error.code.as_str(),
+                error = %error.message,
+                "could not renew a streaming pipeline's reservation after all its tasks on the worker registered; renewing again, the query fails if no renewal succeeds for a whole lease"
+            );
+            renewal = (started + lease / 3).min(deadline);
         }
         // A bounded release attempt improves cleanup latency. Worker-side
         // monotonic expiry remains authoritative after owner/network loss.
@@ -1674,9 +1721,9 @@ mod tests {
 
     /// Every task of the pipeline registered, holding the slot it claimed,
     /// before the leases end as after an owner stall longer than the lease
-    /// (which used to fail a healthy query). The failed renewals stop
-    /// renewing without failing the query, and the stream reads every task's
-    /// rows to its end.
+    /// (which used to fail a healthy query). The workers answer the next
+    /// renewals that the leases ended, which stops the renewals without
+    /// failing the query, and the stream reads every task's rows to its end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_renewals_after_every_task_registered_do_not_fail_the_stream() {
         let workers = Workers::start().await;
@@ -1739,15 +1786,17 @@ mod tests {
         workers.idle().await;
     }
 
-    /// The stall itself: the owner cannot reach the workers for longer than
-    /// their lease (here their connections stall rather than the owner), and
-    /// its next renewals find the leases expired. Every task had registered,
-    /// so the query reads all their rows once the workers answer again.
+    /// The stall itself: the owner cannot reach the workers until they
+    /// expired its leases (here their connections stall rather than the
+    /// owner), and its renewals held meanwhile find the leases expired.
+    /// Every task had registered, so the query reads all their rows once the
+    /// workers answer again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn leases_that_expire_after_every_task_registered_do_not_fail_the_stream() {
-        // A one-second lease renews every third of a second. The stall
-        // outlasts it but not the two-second renewal timeout, so a held
-        // renewal reaches its worker after the lease expired.
+        // A one-second lease renews every third of a second, and each worker
+        // drops it about a lease after its last renewal. The owner would fail
+        // the query only once a renewal that started a lease after the last
+        // successful one timed out too (after two seconds), well after that.
         let workers = Workers::build(2, 0, true, Duration::from_secs(1)).await;
         let admission = workers.admission("stalled");
         let mut active = admission.acquire().await.unwrap();
@@ -1762,10 +1811,23 @@ mod tests {
         for proxy in &workers.proxies {
             proxy.pause(true);
         }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while workers
+                .workers
+                .iter()
+                .any(|worker| worker.stats().reservations != 0)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the workers did not expire the leases");
         for proxy in &workers.proxies {
             proxy.pause(false);
         }
+        // Once every task registered, only a worker's answer that the lease
+        // ended stops renewing it without failing the query: the channel of
+        // the query's failures closes only once both workers answered so.
         let failure = tokio::time::timeout(Duration::from_secs(10), active.errors.recv())
             .await
             .expect("the renewals did not end");
@@ -1775,6 +1837,100 @@ mod tests {
             stats.running_tasks == 2 && stats.reservations == 0
         }));
 
+        let rows = read_through(active, &channels, &tasks, &plan)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![7; 4]);
+        drop(tasks);
+        workers.idle().await;
+    }
+
+    /// Every task registered, and then the owner loses its path to one of
+    /// the workers (whose tasks could go on streaming to other workers). No
+    /// renewal of that worker's lease succeeds any more, so the query fails
+    /// with the renewal's error within about a lease, while its output has
+    /// not ended and the worker still holds the tasks' slots: long before
+    /// HTTP/2 keep-alive would close the registrations' connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreachable_worker_after_every_task_registered_fails_the_stream_within_a_lease() {
+        // A three-second lease renews every second, and a renewal times out
+        // after two seconds. The renewal that starts a lease after the last
+        // successful one, at most three seconds after the stall began, fails
+        // two seconds later.
+        let lease = Duration::from_secs(3);
+        let workers = Workers::build(2, 0, true, lease).await;
+        let admission = workers.admission("partitioned");
+        let active = admission.acquire().await.unwrap();
+        let channels = admission.routes.channels(&workers.pool.channels());
+        let plan = one_row().await;
+        let tasks = register_all(&admission, &channels, &plan).await;
+        let lost = workers.index(&workers.pool.ready_workers()[0]);
+        assert_eq!(workers.workers[lost].stats().running_tasks, 2);
+
+        workers.proxies[lost].pause(true);
+        let stalled = Instant::now();
+        let mut stream = ReservedStream {
+            inner: Some(Box::pin(RecordBatchStreamAdapter::new(
+                plan.schema(),
+                futures::stream::pending(),
+            ))),
+            lease: active,
+        };
+        let error = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the unreachable worker did not fail the stream")
+            .unwrap()
+            .unwrap_err();
+        let elapsed = stalled.elapsed();
+        assert_eq!(workers.workers[lost].stats().running_tasks, 2);
+        assert!(
+            elapsed < lease + Duration::from_secs(4),
+            "the stream failed {elapsed:?} after the stall began"
+        );
+        let error = QueryError::from(error);
+        assert_eq!(error.code, ErrorCode::ExecutionFailed, "{error:?}");
+        assert!(
+            error.message.contains("worker capacity reservation")
+                && !error.message.contains("expired"),
+            "{error:?}"
+        );
+        assert!(stream.next().await.is_none());
+        workers.proxies[lost].pause(false);
+        drop(tasks);
+        workers.idle().await;
+    }
+
+    /// Every task registered, and then the owner cannot reach one of the
+    /// workers for less than a lease. Renewals time out meanwhile, but the
+    /// next one reaches the worker before a renewal that started a whole
+    /// lease after the last successful one could time out: the query goes on
+    /// and reads every row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_unreachable_for_less_than_a_lease_does_not_fail_the_stream() {
+        // A nine-second lease renews every three seconds, and a renewal times
+        // out after two seconds. The stall lasts six seconds. The first
+        // renewal in it starts within three seconds and times out before it
+        // ends. The last successful renewal started at most three seconds
+        // before the stall, so a renewal that starts a lease after that one
+        // cannot time out until about eight seconds into the stall.
+        let workers = Workers::build(2, 0, true, Duration::from_secs(9)).await;
+        let admission = workers.admission("short-stall");
+        let mut active = admission.acquire().await.unwrap();
+        let channels = admission.routes.channels(&workers.pool.channels());
+        let plan = one_row().await;
+        let tasks = register_all(&admission, &channels, &plan).await;
+        let lost = workers.index(&workers.pool.ready_workers()[0]);
+
+        workers.proxies[lost].pause(true);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        workers.proxies[lost].pause(false);
+        assert!(
+            matches!(
+                active.errors.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "the stall failed the query"
+        );
         let rows = read_through(active, &channels, &tasks, &plan)
             .await
             .unwrap();
