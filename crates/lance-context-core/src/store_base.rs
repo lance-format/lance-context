@@ -1994,6 +1994,7 @@ impl StorageBase {
             ID_INDEX_NAME,
             kind,
             &source.indices,
+            None,
         )
         .await?;
         Ok(PreparedKeyIndex { source, index })

@@ -10,7 +10,7 @@ use lance::dataset::{UpdateBuilder, WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::Dataset;
 use lance_context_core::{StorageBase, StorageBaseOptions};
-use lance_index::{scalar::ScalarIndexParams, IndexType};
+use lance_index::{optimize::OptimizeOptions, scalar::ScalarIndexParams, IndexType};
 use lance_table::feature_flags::frag_reuse_with_stable_row_ids_enabled;
 use tracing::{field, span, Event, Metadata, Subscriber};
 
@@ -179,6 +179,7 @@ async fn unreadable_index_fails_preparation(key_entrypoint: bool, capture: &Capt
         .name("id_idx".into())
         .await
         .unwrap();
+    let original_uuid = dataset.load_indices().await.unwrap()[0].uuid.to_string();
     write(uri, vec![30, 40], WriteMode::Append, false).await;
 
     // Hide only this fixture's index files. Fresh handles must really try to
@@ -201,19 +202,110 @@ async fn unreadable_index_fails_preparation(key_entrypoint: bool, capture: &Capt
             .map(|_| ())
     };
     let error = result.expect_err("unreadable planned BTree work must not report success");
-    assert!(
-        error
-            .to_string()
-            .contains("native BTree optimization produced no result"),
-        "{error}"
-    );
+    assert!(error.to_string().contains(&original_uuid), "{error}");
     assert_eq!(Dataset::open(uri).await.unwrap().version().version, before);
 
     // Once the index is readable again, retry uses the original sorted pages
     // and publishes complete coverage without a full rebuild.
+    if indices.exists() {
+        // The direct builder may have staged the new fragment before opening
+        // the missing old segment. Only this fixture's uncommitted files exist
+        // here; the original files remain in `unavailable`.
+        std::fs::remove_dir_all(&indices).unwrap();
+    }
     std::fs::rename(&unavailable, &indices).unwrap();
     let recovered = maintain(uri, key_entrypoint, capture, 2).await;
     assert_eq!(values(&recovered, true).await, vec![10, 20, 30, 40]);
+}
+
+async fn migrate_native_index(key_entrypoint: bool, stable_ids: bool, capture: &Capture) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write(uri, vec![10, 20], WriteMode::Create, stable_ids).await;
+    dataset
+        .create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+        .name("id_idx".into())
+        .await
+        .unwrap();
+    let original_version = dataset.load_indices().await.unwrap()[0].dataset_version;
+    write(uri, vec![30, 40], WriteMode::Append, stable_ids).await;
+    let mut dataset = write(uri, vec![50, 60], WriteMode::Append, stable_ids).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::merge(usize::MAX))
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.load_indices().await.unwrap()[0].dataset_version,
+        original_version,
+        "fixture must use the currently deployed native version semantics"
+    );
+    let native_snapshot = dataset.version().version;
+    let before = values(&dataset, true).await;
+
+    if !stable_ids || frag_reuse_with_stable_row_ids_enabled() {
+        let metrics = compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1000,
+                defer_index_remap: true,
+                excluded_fragment_ids: vec![0],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(metrics.fragments_removed, 2);
+        assert_eq!(metrics.fragments_added, 1);
+
+        // Compaction alone is still a no-op for a covered single BTree. Its
+        // old pages continue to need the mapping until an actual merge.
+        let compacted_version = dataset.version().version;
+        dataset = maintain(uri, key_entrypoint, capture, 0).await;
+        assert_eq!(dataset.version().version, compacted_version);
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert!(!dataset
+            .frag_reuse_index()
+            .await
+            .unwrap()
+            .unwrap()
+            .details
+            .versions
+            .is_empty());
+    }
+
+    write(uri, vec![70, 80], WriteMode::Append, stable_ids).await;
+    let read_version = Dataset::open(uri).await.unwrap().version().version;
+    let mut dataset = maintain(uri, key_entrypoint, capture, 2).await;
+    assert_eq!(
+        dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .find(|index| index.name == "id_idx")
+            .unwrap()
+            .dataset_version,
+        read_version
+    );
+    cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+    assert!(dataset
+        .frag_reuse_index()
+        .await
+        .unwrap()
+        .is_none_or(|fri| fri.details.versions.is_empty()));
+    let old = Dataset::open(uri)
+        .await
+        .unwrap()
+        .checkout_version(native_snapshot)
+        .await
+        .unwrap();
+    assert_eq!(values(&old, true).await, before);
+    assert_eq!(
+        values(&dataset, true).await,
+        vec![10, 20, 30, 40, 50, 60, 70, 80]
+    );
+    println!("key={key_entrypoint} stable_ids={stable_ids} native migration reused old pages");
 }
 
 #[tokio::test]
@@ -225,6 +317,7 @@ async fn native_reuse_survives_repeated_compaction_deletes_and_updates() {
     for key_entrypoint in [false, true] {
         unreadable_index_fails_preparation(key_entrypoint, &capture).await;
         for stable_ids in [false, true] {
+            migrate_native_index(key_entrypoint, stable_ids, &capture).await;
             let dir = tempfile::tempdir().unwrap();
             let uri = dir.path().to_str().unwrap();
             let mut dataset = write(uri, vec![10, 20], WriteMode::Create, stable_ids).await;
@@ -285,15 +378,12 @@ async fn native_reuse_survives_repeated_compaction_deletes_and_updates() {
                 dataset = maintain(uri, key_entrypoint, &capture, 2).await;
                 cleanup_frag_reuse_index(&mut dataset).await.unwrap();
                 assert!(
-                    !dataset
+                    dataset
                         .frag_reuse_index()
                         .await
                         .unwrap()
-                        .unwrap()
-                        .details
-                        .versions
-                        .is_empty(),
-                    "native source versions still require this remapping history"
+                        .is_none_or(|fri| fri.details.versions.is_empty()),
+                    "materialized BTree pages no longer need the old remapping history"
                 );
                 // Fresh sessions must still serve snapshots predating later
                 // appends, deletion masks, compactions, and cleanup attempts.

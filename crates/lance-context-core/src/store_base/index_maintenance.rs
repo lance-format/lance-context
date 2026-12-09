@@ -2,7 +2,10 @@
 
 use super::*;
 use chrono::SubsecRound;
-use lance::index::optimize::{commit_optimize_indices, plan_optimize_indices, IndexSegmentResult};
+use lance::index::optimize::{
+    commit_optimize_indices, plan_optimize_indices, IndexSegmentResult, OptimizeIndexTask,
+};
+use lance::index::DatasetIndexInternalExt;
 use lance_index::optimize::OptimizeOptions;
 use lance_table::format::{Fragment, IndexMetadata};
 
@@ -111,14 +114,16 @@ fn reusable_btree(dataset: &Dataset, fields: &[i32], segments: &[IndexMetadata])
         })
 }
 
-/// Prepare the key index with the same native optimizer as multi-index maintenance.
-/// Missing or incompatible indexes still need a replacement build.
+/// RocketKeep's key-index builder generalized to any named scalar index.
+/// Both the key wrapper and Lance's multi-index plan use this file builder;
+/// their existing publishers retain responsibility for validating and committing.
 pub(super) async fn prepare_scalar_index(
     dataset: &Dataset,
     column: &str,
     name: &str,
     kind: IndexType,
     existing: &[IndexMetadata],
+    planned_fragments: Option<&[u32]>,
 ) -> LanceResult<Option<IndexMetadata>> {
     let mut snapshot = dataset.clone();
     let field = snapshot
@@ -126,13 +131,53 @@ pub(super) async fn prepare_scalar_index(
         .field(column)
         .ok_or_else(|| LanceError::invalid_input("configured index column is missing"))?;
     if matches!(kind, IndexType::BTree) && reusable_btree(&snapshot, &[field.id], existing) {
-        let mut results = prepare_index_results(dataset, vec![name.to_owned()]).await?;
-        if results.len() > 1 {
-            return Err(LanceError::invalid_input(
-                "unbounded key-index optimization produced multiple segments",
-            ));
+        let fragments = match planned_fragments {
+            Some(fragments) => fragments.to_vec(),
+            None => snapshot
+                .unindexed_fragments(name)
+                .await?
+                .iter()
+                .map(|fragment| {
+                    u32::try_from(fragment.id).map_err(|_| {
+                        LanceError::invalid_input("index fragment id exceeds row-address range")
+                    })
+                })
+                .collect::<LanceResult<Vec<_>>>()?,
+        };
+        if fragments.is_empty() && existing.len() == 1 {
+            return Ok(None);
         }
-        return Ok(results.pop().map(|result| result.segment));
+        let mut segments = existing.to_vec();
+        if !fragments.is_empty() {
+            segments.push(
+                snapshot
+                    .create_index_builder(
+                        &[column],
+                        IndexType::BTree,
+                        &ScalarIndexParams::default(),
+                    )
+                    .name(name.to_owned())
+                    .replace(true)
+                    .fragments(fragments)
+                    .execute_uncommitted()
+                    .await?,
+            );
+        }
+        let index = snapshot.merge_existing_index_segments(segments).await?;
+        // Never publish partial reuse: index-only readers would omit rows.
+        let covered = snapshot.manifest().fragments.iter().all(|fragment| {
+            u32::try_from(fragment.id).ok().is_some_and(|id| {
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| bitmap.contains(id))
+            })
+        });
+        if covered {
+            return Ok(Some(index));
+        }
+        warn!(index = %name, version = snapshot.version().version,
+            "BTree segment reuse cannot cover the snapshot; rebuilding this index");
     }
     Ok(Some(
         snapshot
@@ -144,6 +189,32 @@ pub(super) async fn prepare_scalar_index(
     ))
 }
 
+async fn prepare_index_task(
+    dataset: &Dataset,
+    task: &OptimizeIndexTask,
+) -> LanceResult<Option<IndexSegmentResult>> {
+    if !reusable_btree(dataset, &task.reference.fields, &task.old_segments) {
+        return task.execute(dataset).await;
+    }
+    let column = dataset.schema().field_path(task.reference.fields[0])?;
+    let index = prepare_scalar_index(
+        dataset,
+        &column,
+        &task.reference.name,
+        IndexType::BTree,
+        &task.old_segments,
+        Some(&task.fragments),
+    )
+    .await?;
+    Ok(index.map(|segment| IndexSegmentResult {
+        plan_id: task.plan_id,
+        read_version: task.read_version,
+        group: task.group,
+        segment,
+        replaces: task.old_segments.iter().map(|index| index.uuid).collect(),
+    }))
+}
+
 async fn prepare_index_results(
     dataset: &Dataset,
     names: Vec<String>,
@@ -152,11 +223,9 @@ async fn prepare_index_results(
     let plan = plan_optimize_indices(dataset, &options).await?;
     let mut built = Vec::with_capacity(plan.tasks.len());
     for task in &plan.tasks {
-        // Keep the native incremental path: it merges sorted index pages with
-        // only the unindexed data, applying the reader's row-address remapping.
-        // Direct segment merge can instead withdraw appended coverage after a
-        // compaction when its merged segment retained an older build version.
-        let result = task.execute(dataset).await?;
+        // The key entrypoint and planned BTree work use one incremental builder.
+        // Other index types retain native execution.
+        let result = prepare_index_task(dataset, task).await?;
         // A steady-state BTree has no task. Native execution can also return
         // None after an index-open failure; that must not acknowledge pending
         // work as successful preparation.
@@ -168,7 +237,7 @@ async fn prepare_index_results(
                 .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
         {
             return Err(LanceError::io(format!(
-                "native BTree optimization produced no result for planned index '{}'; retry preparation",
+                "BTree optimization produced no result for planned index '{}'; retry preparation",
                 task.reference.name
             )));
         }
@@ -210,7 +279,7 @@ async fn prepare_index_results(
 }
 
 impl StorageBase {
-    /// Run Lance's native optimization plan/build/merge stages for every index.
+    /// Use Lance's plan and RocketKeep's shared reusable BTree builder.
     /// Leave manifest publication to the caller's existing commit protocol.
     /// Open this handle inside a preparation-only write scope.
     pub async fn prepare_index_optimization(
@@ -392,9 +461,9 @@ mod tests {
             .iter()
             .find(|index| index.name == ID_INDEX_NAME)
             .unwrap();
-        assert!(
-            index.dataset_version < before,
-            "reuse the existing sorted segment instead of rebuilding covered rows"
+        assert_eq!(
+            index.dataset_version, before,
+            "rewritten BTree pages must name the snapshot their coverage describes"
         );
         assert!(store
             .dataset()
