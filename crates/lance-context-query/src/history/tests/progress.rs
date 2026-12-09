@@ -43,7 +43,7 @@ async fn a_progress_burst_persists_the_latest_snapshot_in_one_waiting_slot() {
 }
 
 #[tokio::test]
-async fn one_querys_progress_burst_leaves_another_query_a_waiting_slot() {
+async fn progress_burst_of_one_query_leaves_another_query_a_waiting_slot() {
     let dir = tempfile::tempdir().unwrap();
     let history = History::open(progress_config(&dir, 2), NODE, 8).unwrap();
     let (first_id, first_rx) = pending_admission(&history).await;
