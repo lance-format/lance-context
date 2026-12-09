@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn final_records_carry_a_racing_querys_race() {
+    async fn final_records_carry_the_race_of_a_racing_query() {
         let race = json!({
             "primary": "single",
             "alternative": "streaming",
