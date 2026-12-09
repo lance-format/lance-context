@@ -67,6 +67,23 @@ pool is a quarter of the memory limit. A hash join's build side cannot spill:
 a query whose build sides together exceed the pool fails with
 `resources_exhausted`, while aggregations and sorts spill to `SQL_SPILL_DIR`.
 
+A sort can still fail with `resources_exhausted` instead of spilling. Before
+each spill, a sorting partition merges the runs it buffered, and that merge
+cannot spill: it holds a batch of every run along with that batch's sort keys.
+The runs give their memory back to the pool as the merge starts, and the merge
+reserves it again, along with 10 MiB the partition set aside for it. When the
+sort has several key columns, long strings among them, and little else in its
+rows, the keys take more memory in DataFusion's row format than the rows
+themselves, so the merge needs more than the runs held: with keys a fifth
+larger than the rows, a partition that buffered roughly 100 MiB before
+spilling fails even alone. Other spilling operators on the node, such as the
+query's other sorting partitions, can also take what a merge needs, or the
+10 MiB a partition sets aside again after spilling. The pool's equal shares
+among spilling operators limit how much one partition takes.
+`SQL_QUERY_MEMORY_LIMIT_BYTES` defaults to `0`, the whole pool; set below the
+pool, it has no shares of its own, so within it one sorting partition can take
+all that another's merge needs.
+
 On Linux, the effective limit is the smaller of physical memory and the
 process's cgroup memory limits. The engine resolves the process's cgroup
 from `/proc/self/cgroup` and its mounts, and includes enforced limits of
@@ -1568,6 +1585,12 @@ admissions until a successful restart. Cancellation still stops work
 immediately; its REST response acknowledges history or returns the recording
 error. Embedded synchronous `cancel`/`shutdown` users can await
 `flush_query_history`/`History::flush` for that acknowledgement.
+
+Keep `SQL_HISTORY_DIR` on a disk of its own, apart from `SQL_SPILL_DIR`, the
+node's intermediate storage and `SQL_RESULT_SPOOL_DIR`. Spills, staged outputs
+and spooled results can write gigabytes within seconds, and on a shared disk a
+history snapshot can wait behind them past the five-second bound; the node then
+refuses new SQL until it restarts.
 
 After a crash, unfinished execution is recorded as `owner_lost`. An already
 recorded execution success stays successful; if delivery was incomplete, its
