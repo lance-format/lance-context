@@ -192,53 +192,106 @@ fn ndjson_request(sql: &str, execution: ExecutionMode, timeout: Duration) -> Sub
     }
 }
 
+/// Bound on each step of reading a stream that would otherwise wait
+/// forever: generous, so that only a hang trips it.
+const STEP_LIMIT: Duration = Duration::from_secs(60);
+
+/// Run one step of reading `query_id`'s results, failing with the query's
+/// status as its owner's service reports it (not over HTTP, which may be
+/// what is stuck) if the step does not finish within [`STEP_LIMIT`].
+async fn bounded<T>(
+    service: &QueryService,
+    query_id: &str,
+    step: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    match tokio::time::timeout(STEP_LIMIT, work).await {
+        Ok(output) => output,
+        Err(_) => panic!(
+            "{step} of query {query_id} did not finish within {STEP_LIMIT:?}; the service \
+             reports {:?}",
+            service.status(query_id)
+        ),
+    }
+}
+
 /// An HTTP client that reads a query's NDJSON results only when told to.
 struct NdjsonReader {
+    /// The query's owner, which reports its status when a step hangs.
+    service: QueryService,
+    query_id: String,
     body: futures::stream::BoxStream<'static, reqwest::Result<Vec<u8>>>,
     pending: Vec<u8>,
+    /// Every record received, in order; rows records without their rows,
+    /// which `received` keeps as JSON text.
     records: Vec<Value>,
+    received: Vec<String>,
     ended: bool,
 }
 
 impl NdjsonReader {
+    /// Request the results of `query_id` from its owner `node`, on a client
+    /// of its own. A shared client could lend this stream's connection to
+    /// a later request while the stream is not read: hyper 1.10 can leave a
+    /// connection marked ready while a response is still arriving on it
+    /// (hyperium/hyper#4207), and the request would then be written only
+    /// once this response has been read. A connection of its own also gives
+    /// every stream the same buffers, which a reused connection's earlier
+    /// responses may have grown.
     async fn open(pool: &Pool, node: &str, query_id: &str) -> Self {
-        let response = pool
-            .client
-            .get(pool.url(
-                node,
-                &format!("/api/v1/queries/{query_id}/results?format=ndjson"),
-            ))
-            .send()
+        let service = pool.node(node).service.clone();
+        let url = pool.url(
+            node,
+            &format!("/api/v1/queries/{query_id}/results?format=ndjson"),
+        );
+        let request = reqwest::Client::new().get(url).send();
+        let response = bounded(&service, query_id, "the results request", request)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["content-type"], "application/x-ndjson");
         Self {
+            service,
+            query_id: query_id.to_string(),
             body: response
                 .bytes_stream()
                 .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
                 .boxed(),
             pending: Vec::new(),
             records: Vec::new(),
+            received: Vec::new(),
             ended: false,
         }
     }
 
     /// Read until `count` records arrived, or the body ended.
     async fn read_records(&mut self, count: usize) {
-        while self.records.len() < count && !self.ended {
-            match self.body.next().await {
-                Some(chunk) => {
-                    self.pending.extend_from_slice(&chunk.unwrap());
-                    while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-                        let line: Vec<u8> = self.pending.drain(..=end).collect();
-                        self.records
-                            .push(serde_json::from_slice(&line[..end]).unwrap());
+        let (service, query_id) = (self.service.clone(), self.query_id.clone());
+        bounded(&service, &query_id, "reading the results", async {
+            while self.records.len() < count && !self.ended {
+                match self.body.next().await {
+                    Some(chunk) => {
+                        self.pending.extend_from_slice(&chunk.unwrap());
+                        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+                            let line: Vec<u8> = self.pending.drain(..=end).collect();
+                            self.push(serde_json::from_slice(&line[..end]).unwrap());
+                        }
                     }
+                    None => self.ended = true,
                 }
-                None => self.ended = true,
             }
+        })
+        .await
+    }
+
+    fn push(&mut self, mut record: Value) {
+        if record["type"] == "rows" {
+            let Some(Value::Array(rows)) = record.as_object_mut().unwrap().remove("rows") else {
+                panic!("a rows record without rows: {record}");
+            };
+            self.received.extend(rows.iter().map(Value::to_string));
         }
+        self.records.push(record);
     }
 
     /// Read the rest of the body; every record ends with a newline.
@@ -249,13 +302,7 @@ impl NdjsonReader {
 
     /// The rows received so far, as JSON text, sorted.
     fn rows(&self) -> Vec<String> {
-        let mut rows: Vec<String> = self
-            .records
-            .iter()
-            .filter(|record| record["type"] == "rows")
-            .flat_map(|record| record["rows"].as_array().unwrap())
-            .map(Value::to_string)
-            .collect();
+        let mut rows = self.received.clone();
         rows.sort();
         rows
     }
@@ -269,12 +316,51 @@ impl NdjsonReader {
 const WIDE: &str = "SELECT a.id, b.id, a.s, b.s, a.\"Mixed Case\", b.\"Mixed Case\", a.d, b.d \
                     FROM t a JOIN t b ON a.\"order\" = b.\"order\"";
 
-/// How long a client stops reading before it reads on.
-const STALL: Duration = Duration::from_millis(500);
+/// How long the rows a query produced must stay unchanged, while its reader
+/// stalls, before the query counts as waiting for the reader.
+const WAITING: Duration = Duration::from_millis(500);
+
+/// How long a query whose reader stalls may go on producing rows before the
+/// test fails: the buffers between it and the reader hold about a fifth of
+/// [`WIDE`], which every mode filled within 1.2 s on a developer machine
+/// (within 3.5 s with four such queries at once).
+const FILL_LIMIT: Duration = Duration::from_secs(20);
 
 /// The deadline of queries whose readers stall past it: long enough for
 /// every mode to send its first rows.
 const STALL_DEADLINE: Duration = Duration::from_secs(8);
+
+/// Wait until `query_id`, whose reader stopped reading, has produced no rows
+/// for [`WAITING`]: its buffers are full, and it waits for the reader.
+/// Returns its status then.
+async fn waiting_for_reader(service: &QueryService, query_id: &str, context: &str) -> QueryInfo {
+    let start = Instant::now();
+    let mut status = service.status(query_id).unwrap();
+    // When the rows it produced last changed, and (ms, rows) at each change.
+    let mut changed = Instant::now();
+    let mut produced = vec![(0, status.stats.rows)];
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let next = service.status(query_id).unwrap();
+        if next.stats.rows != status.stats.rows {
+            changed = Instant::now();
+            produced.push((start.elapsed().as_millis(), next.stats.rows));
+        } else if changed.elapsed() >= WAITING {
+            eprintln!(
+                "{context}: waits for its reader {:?} after it stalled, having produced {} rows",
+                changed.duration_since(start),
+                next.stats.rows
+            );
+            return next;
+        }
+        assert!(
+            start.elapsed() < FILL_LIMIT,
+            "{context}: still producing rows {FILL_LIMIT:?} after its reader stalled \
+             (ms, rows): {produced:?}"
+        );
+        status = next;
+    }
+}
 
 /// Assert that `actual` and `expected` (sorted JSON rows) are the same
 /// multiset, describing the first differences otherwise.
@@ -305,10 +391,11 @@ fn assert_json_rows(context: &str, actual: &[String], expected: &[String]) {
 }
 
 /// NDJSON readers that stop reading hold their query back without failing
-/// it: after the schema and the first rows the client stalls, the query
-/// keeps running (its buffers are bounded, so it cannot finish meanwhile),
-/// and once the client reads on it receives every row exactly once and a
-/// final `complete` record that counts them, in every mode.
+/// it: after the schema and the first rows the client stalls until the
+/// query has filled the buffers between them and waits (it produces no more
+/// rows, and has not produced them all), and once the client reads on it
+/// receives every row exactly once and a final `complete` record that counts
+/// them, in every mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_ndjson_readers_that_read_on_get_every_row() {
     let intermediate = tempfile::tempdir().unwrap();
@@ -333,14 +420,16 @@ async fn stalled_ndjson_readers_that_read_on_get_every_row() {
         assert_eq!(reader.records[0]["type"], "schema", "{context}");
         assert_eq!(reader.records[1]["type"], "rows", "{context}");
 
-        tokio::time::sleep(STALL).await;
-        let stalled = owner.service.status(&info.query_id).unwrap();
+        let stalled = waiting_for_reader(&owner.service, &info.query_id, &context).await;
         assert_eq!(
             (stalled.state, stalled.results),
             (QueryState::Running, DeliveryState::Streaming),
             "{context}: the query must wait for its reader: {stalled:?}"
         );
-        assert!(stalled.stats.rows < expected.len() as u64, "{context}");
+        assert!(
+            stalled.stats.rows < expected.len() as u64,
+            "{context}: {stalled:?}"
+        );
 
         // The client reads on, a few records at a time.
         while !reader.ended {
@@ -388,9 +477,13 @@ async fn stalled_ndjson_readers_fail_at_the_deadline() {
     .await;
     let expected = json_rows(&reference(WIDE).await);
     let mut stalled = Vec::new();
+    // How long each query took from its submission to its second record,
+    // normally its first rows.
+    let mut first_rows = Vec::new();
     for (index, mode) in ALL_MODES.into_iter().enumerate() {
         let owner = &pool.nodes[index % pool.nodes.len()];
         let context = format!("{mode:?} on {}", owner.id);
+        let submitted = Instant::now();
         let info = owner
             .service
             .submit(ndjson_request(WIDE, mode, STALL_DEADLINE))
@@ -400,11 +493,14 @@ async fn stalled_ndjson_readers_fail_at_the_deadline() {
         assert_eq!(distributed(&info), backend != Backend::Single, "{context}");
         let mut reader = NdjsonReader::open(&pool, &owner.id, &info.query_id).await;
         reader.read_records(2).await;
+        first_rows.push((context.clone(), submitted.elapsed()));
         assert_eq!(reader.records[0]["type"], "schema", "{context}");
-        assert_eq!(
-            reader.records[1]["type"], "rows",
-            "{context}: no rows before the deadline: {:?}",
-            reader.records[1]
+        let first = reader.records.get(1);
+        assert!(
+            first.is_some_and(|record| record["type"] == "rows"),
+            "{context}: no rows before the deadline: {first:?}; time to the second record: \
+             {first_rows:?}; the service reports {:?}",
+            owner.service.status(&info.query_id)
         );
         stalled.push((context, owner.service.clone(), info, reader));
     }
@@ -462,23 +558,88 @@ async fn stalled_ndjson_readers_fail_at_the_deadline() {
     settled(&pool, intermediate.path(), &[]).await;
 }
 
-/// Queries for which staged execution adapts every way it can: a grouping
-/// whose final stage coalesces, a join on a hot key whose skewed task
-/// splits, a join whose inputs swap, and an aggregate over no rows whose
-/// stages run no tasks.
-const ADAPTED: &[&str] = &[
-    "SELECT k, avg(v), count(v), count(*) FROM t GROUP BY k",
-    SKEWED_JOINS[0],
-    SWAPPED_JOINS[0],
-    "SELECT k, count(*), max(v) FROM t WHERE id < 0 GROUP BY k",
+/// The coalescing targets (committed bytes per task) of the adaptive runs
+/// of [`adaptive_execution_changes_only_staged_tasks`]. With the first,
+/// every stage that can runs as one task, and a skewed task stays whole,
+/// since a task splits only when it reads more than the target. With the
+/// second, no stage of [`ADAPTED`] coalesces: each stage planned as two
+/// tasks reads 13 to 15 KB from the tasks below it, each of which writes an
+/// object of about 1 KB or more to every partition. The hot-key join's
+/// skewed task reads about 18 KB of its hot input, more than the target and
+/// three times the median task (3.6 KB), so it splits.
+const COALESCE_TARGETS: [u64; 2] = [u64::MAX, 8 << 10];
+
+/// Adaptive decisions or join selections of a staged query: (stage,
+/// decision), by stage.
+type Reported = &'static [(usize, &'static str)];
+
+/// Queries for which staged execution adapts every way it can, with what it
+/// reports for each with every adaptive rule on: the decisions (stage and
+/// decision, by stage) for each of [`COALESCE_TARGETS`], and the join
+/// selections. A grouping whose final stage coalesces; a join on a hot key
+/// whose join and final stages coalesce, or whose skewed task splits; a
+/// join whose inputs swap; and an aggregate over no rows whose final stage
+/// runs no tasks. Stages that scan split their sources.
+const ADAPTED: &[(&str, [Reported; 2], Reported)] = &[
+    (
+        "SELECT k, avg(v), count(v), count(*) FROM t GROUP BY k",
+        [
+            &[(1, "splits_sources"), (2, "coalesced")],
+            &[(1, "splits_sources"), (2, "inputs_at_target")],
+        ],
+        &[],
+    ),
+    (
+        SKEWED_JOINS[0],
+        [
+            &[
+                (1, "splits_sources"),
+                (2, "splits_sources"),
+                (3, "coalesced"),
+                (4, "coalesced"),
+            ],
+            &[
+                (1, "splits_sources"),
+                (2, "splits_sources"),
+                (3, "split_skewed"),
+                (4, "inputs_at_target"),
+            ],
+        ],
+        &[(3, "build_smaller")],
+    ),
+    (
+        SWAPPED_JOINS[0],
+        [
+            &[
+                (1, "splits_sources"),
+                (2, "splits_sources"),
+                (3, "coalesced"),
+            ],
+            &[
+                (1, "splits_sources"),
+                (2, "splits_sources"),
+                (3, "inputs_at_target"),
+            ],
+        ],
+        &[(3, "swapped")],
+    ),
+    (
+        "SELECT k, count(*), max(v) FROM t WHERE id < 0 GROUP BY k",
+        [
+            &[(1, "splits_sources"), (2, "empty_inputs")],
+            &[(1, "splits_sources"), (2, "empty_inputs")],
+        ],
+        &[],
+    ),
 ];
 
 /// Adaptive execution changes only how staged stages run: with every
 /// adaptive rule on, single and streaming queries keep the plans (and
-/// report no decisions) they have without it, auto keeps its selection and
-/// planned stages, and when it selects scales each query adapts a stage as
-/// its decisions report; every result stays the reference's. (Explicit
-/// scales with and without adaptive execution: `adaptive_*`, `skewed_*`,
+/// report no decisions) they have without it, auto keeps its selection
+/// (scales) and planned stages, and scales adapts each query's stages as
+/// [`ADAPTED`] lists for each coalescing target; every result stays the
+/// reference's. (Explicit scales with and without adaptive execution: the
+/// `adaptive_*` and `skewed_*` tests,
 /// `stages_whose_committed_inputs_are_empty_run_no_tasks`,
 /// `failed_adaptive_decisions_run_stages_as_planned` and
 /// `cross_stage_queries_match_the_reference_in_every_mode`.)
@@ -487,11 +648,13 @@ async fn adaptive_execution_changes_only_staged_tasks() {
     type Planned = (Backend, Option<DistributionInfo>);
     let mut without: std::collections::HashMap<(usize, ExecutionMode), Planned> =
         std::collections::HashMap::new();
-    for adaptive in [false, true] {
+    // Without adaptive execution, then with it at each coalescing target.
+    let settings = std::iter::once(None).chain(COALESCE_TARGETS.into_iter().enumerate().map(Some));
+    for adaptive in settings {
         let intermediate = tempfile::tempdir().unwrap();
         let mut config = scales_config(intermediate.path());
-        if adaptive {
-            config = adaptive_config(config, u64::MAX);
+        if let Some((_, target)) = adaptive {
+            config = adaptive_config(config, target);
         }
         let pool = Pool::start(PoolOptions {
             scales: Some(config),
@@ -504,47 +667,64 @@ async fn adaptive_execution_changes_only_staged_tasks() {
         })
         .await;
         let receiver = &pool.nodes[1];
-        for (index, sql) in ADAPTED.iter().enumerate() {
+        for (index, (sql, decisions, joins)) in ADAPTED.iter().enumerate() {
             let expected = common::row_multiset(&reference(sql).await);
             for mode in [
                 ExecutionMode::Single,
                 ExecutionMode::Streaming,
                 ExecutionMode::Auto,
             ] {
-                let context = format!("{mode:?} (adaptive: {adaptive}): {sql}");
+                let context = match adaptive {
+                    None => format!("{mode:?} (not adaptive): {sql}"),
+                    Some((_, target)) => format!("{mode:?} (coalescing to {target} B): {sql}"),
+                };
                 let (info, rows) = run(receiver, sql, mode)
                     .await
                     .unwrap_or_else(|error| panic!("{context}: {error:?}"));
                 assert_eq!(common::row_multiset(&rows), expected, "{context}");
                 let backend = checked_backend(&context, mode, &info);
+                if mode == ExecutionMode::Auto {
+                    assert_eq!(backend, Backend::Scales, "{context}: {:?}", info.execution);
+                }
                 let stats = &info.stats;
-                if adaptive && backend == Backend::Scales {
-                    assert_eq!(stats.task_retries, 0, "{context}: {stats:?}");
-                    let adapted = checked_decisions(&context, &info)
-                        .iter()
-                        .filter(|decision| {
-                            matches!(**decision, "coalesced" | "split_skewed" | "empty_inputs")
-                        })
-                        .count();
-                    let swapped = checked_join_selections(&context, &info);
-                    assert!(
-                        adapted + swapped > 0,
-                        "{context}: nothing adapted: {stats:?}"
-                    );
-                } else {
-                    assert!(
-                        stats.adaptive.is_empty() && stats.adaptive_joins.is_empty(),
-                        "{context}: {stats:?}"
-                    );
-                    match backend {
-                        Backend::Single => assert_ran_locally(&info),
-                        Backend::Streaming => assert_ran_distributed(&info),
-                        Backend::Scales => assert_ran_staged(&info),
+                match adaptive {
+                    Some((setting, _)) if backend == Backend::Scales => {
+                        assert_eq!(stats.task_retries, 0, "{context}: {stats:?}");
+                        checked_decisions(&context, &info);
+                        checked_join_selections(&context, &info);
+                        let mut decided: Vec<(usize, &str)> = stats
+                            .adaptive
+                            .iter()
+                            .map(|decision| (decision.stage, decision.decision))
+                            .collect();
+                        decided.sort_unstable();
+                        let mut selected: Vec<(usize, &str)> = stats
+                            .adaptive_joins
+                            .iter()
+                            .map(|join| (join.stage, join.decision))
+                            .collect();
+                        selected.sort_unstable();
+                        assert_eq!(
+                            (decided.as_slice(), selected.as_slice()),
+                            (decisions[setting], *joins),
+                            "{context}: {stats:?}"
+                        );
+                    }
+                    _ => {
+                        assert!(
+                            stats.adaptive.is_empty() && stats.adaptive_joins.is_empty(),
+                            "{context}: {stats:?}"
+                        );
+                        match backend {
+                            Backend::Single => assert_ran_locally(&info),
+                            Backend::Streaming => assert_ran_distributed(&info),
+                            Backend::Scales => assert_ran_staged(&info),
+                        }
                     }
                 }
                 let planned = (backend, info.execution.distribution.clone());
                 match without.get(&(index, mode)) {
-                    None => assert!(!adaptive, "{context}"),
+                    None => assert!(adaptive.is_none(), "{context}"),
                     Some(before) => assert_eq!(&planned, before, "{context}"),
                 }
                 without.insert((index, mode), planned);
@@ -564,8 +744,8 @@ const CACHED: &[&str] = &[
 
 /// The stage cache serves staged execution only: single and streaming
 /// queries neither build nor read entries, whether the cache is cold or
-/// holds every stage they could share; auto builds the entries when it
-/// selects scales and commits them the next time; every result is the
+/// holds every stage they could share; auto selects scales, which builds
+/// the entries and commits them the next time; every result is the
 /// reference's. (Explicit scales, cold and warm: the `stage_cache` tests.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_staged_queries_use_the_stage_cache() {
@@ -607,7 +787,11 @@ async fn only_staged_queries_use_the_stage_cache() {
                     .iter()
                     .map(|stage| stage.outcome)
                     .collect();
-                match checked_backend(&context, mode, &info) {
+                let backend = checked_backend(&context, mode, &info);
+                if mode == ExecutionMode::Auto {
+                    assert_eq!(backend, Backend::Scales, "{context}: {:?}", info.execution);
+                }
+                match backend {
                     Backend::Scales => {
                         let outcome = if warm { "hit" } else { "built" };
                         assert!(
@@ -644,10 +828,13 @@ async fn only_staged_queries_use_the_stage_cache() {
 }
 
 /// Skewed keys keep every mode exact: joins on a key that nine rows in ten
-/// share, planned as partitioned joins (one task of each join stage reads
-/// most of the rows), and a grouping whose one group holds nine rows in ten;
-/// staged execution here does not adapt. (Skew splits:
-/// `skewed_join_tasks_split_and_keep_cross_stage_results`.)
+/// share, planned as partitioned joins, so that the task of each join stage
+/// that the key hashes to reads most of that input; staged execution here
+/// does not adapt. The statistics do not count a task's input rows, so the
+/// skew is by construction. (Skew splits:
+/// `skewed_join_tasks_split_and_keep_cross_stage_results`. A hot group is
+/// not skewed in these plans: partial aggregation in the scan tasks reduces
+/// it to a row per task.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn skewed_keys_keep_every_mode_exact() {
     let intermediate = tempfile::tempdir().unwrap();
@@ -658,9 +845,7 @@ async fn skewed_keys_keep_every_mode_exact() {
     })
     .await;
     let receiver = &pool.nodes[1];
-    let skewed_group =
-        "SELECT CASE WHEN id % 10 = 0 THEN id ELSE -1 END AS g, count(*), sum(v) FROM t GROUP BY 1";
-    for sql in SKEWED_JOINS.iter().chain([&skewed_group]) {
+    for sql in SKEWED_JOINS {
         let expected = common::row_multiset(&reference(sql).await);
         for mode in ALL_MODES {
             let context = format!("{mode:?}: {sql}");
