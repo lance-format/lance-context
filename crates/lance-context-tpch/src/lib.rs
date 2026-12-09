@@ -14,10 +14,13 @@
 //! - [`client`] and [`run`]: timed runs over REST, samples and summaries.
 //! - [`calibrate`]: the routing cost model's reference node fitted to the
 //!   execution times runs measured.
+//! - [`compare`]: two runs compared query by query, with changes counted
+//!   only beyond the runs' noise.
 
 pub mod answers;
 pub mod calibrate;
 pub mod client;
+pub mod compare;
 pub mod fixture;
 pub mod generate;
 pub mod queries;
