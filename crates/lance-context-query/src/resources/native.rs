@@ -18,6 +18,23 @@ pub fn default_native_memory_limit() -> usize {
     default_memory_limit() / 2
 }
 
+/// Bytes one Lance scan stream reads ahead of decoding when no size is
+/// configured: an equal share of half of `native_limit` among the `partitions`
+/// streams of each of four scans running at once, between 8 MiB and 512 MiB,
+/// Lance's own default for local files (32 MiB for each of 16 I/O threads).
+///
+/// Lance reserves every read in the native pool before issuing it, and a
+/// refused reservation fails the query. A stream whose consumer falls behind
+/// keeps reading until its I/O buffer is full, so with Lance's default sixteen
+/// such streams alone can hold 8 GiB.
+pub fn default_scan_io_buffer_bytes(native_limit: usize, partitions: usize) -> u64 {
+    const CONCURRENT_SCANS: u64 = 4;
+    const MIN: u64 = 8 << 20;
+    const MAX: u64 = 512 << 20;
+    let streams = (partitions.max(1) as u64).saturating_mul(CONCURRENT_SCANS);
+    (native_limit as u64 / 2 / streams).clamp(MIN, MAX)
+}
+
 /// Node-wide, nonblocking admission for SQL's Lance session.
 ///
 /// Lance retains reservations with their backing buffers, including clones,
@@ -119,6 +136,16 @@ mod tests {
 
     use super::*;
     use crate::error::find_error;
+
+    #[test]
+    fn scan_streams_share_half_the_native_budget() {
+        const MIB: u64 = 1 << 20;
+        // 6 GiB for 16 partitions: 3 GiB over 64 streams.
+        assert_eq!(default_scan_io_buffer_bytes(6 << 30, 16), 48 * MIB);
+        assert_eq!(default_scan_io_buffer_bytes(64 << 30, 16), 512 * MIB);
+        assert_eq!(default_scan_io_buffer_bytes(1 << 30, 96), 8 * MIB);
+        assert_eq!(default_scan_io_buffer_bytes(0, 0), 8 * MIB);
+    }
 
     #[tokio::test]
     async fn read_decode_and_index_share_admission_without_waiting() {

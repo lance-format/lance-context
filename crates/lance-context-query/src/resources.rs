@@ -15,7 +15,9 @@ mod observed;
 mod registry;
 
 pub use limits::{default_memory_limit, effective_memory_bytes, DEFAULT_MEMORY_FRACTION};
-pub use native::{default_native_memory_limit, LanceNativeMemoryPool};
+pub use native::{
+    default_native_memory_limit, default_scan_io_buffer_bytes, LanceNativeMemoryPool,
+};
 pub(crate) use registry::QueryMemoryRegistry;
 
 use std::num::NonZeroUsize;

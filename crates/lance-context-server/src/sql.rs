@@ -45,7 +45,7 @@ use lance_context_query::service::{
     StreamingConfig,
 };
 use lance_context_query::source::{
-    DatasetOpenerConfig, LanceDatasetOpener, SampleConfig, ScanConfig,
+    DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, SampleConfig, ScanConfig,
 };
 use lance_context_query::worker::WorkerConfig;
 
@@ -122,6 +122,18 @@ pub struct SqlArgs {
         default_value_t = 0
     )]
     pub sql_native_memory_limit_bytes: usize,
+    /// Bytes each Lance scan stream reads ahead of decoding. Every read is
+    /// admitted against SQL_NATIVE_MEMORY_LIMIT_BYTES before it is issued, so
+    /// the streams scanning at once must fit that budget. 0: Lance's
+    /// LANCE_DEFAULT_IO_BUFFER_SIZE when set, otherwise each stream gets an
+    /// equal share of half of the budget for four concurrent scans of
+    /// SQL_TARGET_PARTITIONS streams, between 8 MiB and 512 MiB.
+    #[arg(
+        long = "sql-scan-io-buffer-bytes",
+        env = "SQL_SCAN_IO_BUFFER_BYTES",
+        default_value_t = 0
+    )]
+    pub sql_scan_io_buffer_bytes: u64,
     /// Directory for spill files; the OS temporary directory by default.
     #[arg(long = "sql-spill-dir", env = "SQL_SPILL_DIR")]
     pub sql_spill_dir: Option<String>,
@@ -791,8 +803,12 @@ pub fn start(
         native_memory_limit,
         index_cache_bytes: args.sql_index_cache_bytes,
         metadata_cache_bytes: args.sql_metadata_cache_bytes,
+        scan_io_buffer_bytes: (args.sql_scan_io_buffer_bytes > 0)
+            .then_some(args.sql_scan_io_buffer_bytes),
+        scan_partitions: engine_config.target_partitions,
         ..Default::default()
     });
+    let scan_io_buffer_bytes = opener.scan_io_buffer_bytes();
     let engine = QueryEngine::new(
         engine_config,
         Arc::new(directory),
@@ -869,6 +885,7 @@ pub fn start(
         threads,
         memory_limit = resources.memory_limit,
         native_memory_limit,
+        scan_io_buffer_bytes = ?scan_io_buffer_bytes,
         pool_members = members,
         "SQL query service enabled"
     );

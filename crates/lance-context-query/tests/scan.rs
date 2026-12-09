@@ -131,6 +131,111 @@ async fn dropping_a_scan_releases_its_native_allocations() {
     });
 }
 
+/// Four columns of 4 Mi distinct int64 values in one fragment: 128 MiB
+/// that encoding cannot shrink. A column's encoder writes a page once it
+/// holds more than 8 MiB, so the 8 MiB batches make two 16 MiB pages per
+/// column.
+async fn build_wide(uri: &str) {
+    const ROWS: i64 = 4 << 20;
+    const BATCH: i64 = 1 << 20;
+    let schema = Arc::new(arrow_schema::Schema::new(
+        ["a", "b", "c", "d"]
+            .map(|name| arrow_schema::Field::new(name, arrow_schema::DataType::Int64, false))
+            .to_vec(),
+    ));
+    let batches: Vec<_> = (0..ROWS / BATCH)
+        .map(|batch| {
+            let columns = (0..4u64)
+                .map(|column| {
+                    let values = (batch * BATCH..(batch + 1) * BATCH).map(|row| {
+                        (row as u64 ^ (column << 60)).wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64
+                    });
+                    Arc::new(Int64Array::from_iter_values(values)) as arrow_array::ArrayRef
+                })
+                .collect();
+            Ok(RecordBatch::try_new(Arc::clone(&schema), columns).unwrap())
+        })
+        .collect();
+    let params = WriteParams {
+        max_rows_per_file: ROWS as usize,
+        max_rows_per_group: ROWS as usize,
+        ..Default::default()
+    };
+    let reader = arrow_array::RecordBatchIterator::new(batches, schema);
+    Dataset::write(reader, uri, Some(params)).await.unwrap();
+}
+
+/// A scan whose consumer stops reads ahead until its I/O buffer is full, and
+/// holds what it read in the native budget: the opener's buffer bounds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_scan_reads_ahead_only_its_io_buffer() {
+    const MIB: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("wide.lance").to_str().unwrap().to_string();
+    build_wide(&uri).await;
+    // Native memory the scan holds after its first batch, waiting until it
+    // holds `until` or two seconds pass.
+    let stalled = |io_buffer: u64, until: usize| {
+        let uri = uri.clone();
+        async move {
+            let opener = Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig {
+                native_memory_limit: 1 << 30,
+                index_cache_bytes: 0,
+                metadata_cache_bytes: 0,
+                scan_io_buffer_bytes: Some(io_buffer),
+                ..Default::default()
+            }));
+            assert_eq!(opener.scan_io_buffer_bytes(), Some(io_buffer));
+            let pool = opener.native_memory().clone();
+            let bound = opener.bind(TABLE, &uri, None).await.unwrap();
+            // Small batches: what the scan decodes ahead stays within a page.
+            let config = SessionConfig::new()
+                .with_target_partitions(1)
+                .with_batch_size(1024);
+            let ctx = SessionContext::new_with_config(config);
+            let provider =
+                LanceSqlTableProvider::new("lance.test.t", bound, opener, ScanConfig::default());
+            ctx.register_table(TABLE, Arc::new(provider)).unwrap();
+            let mut stream = ctx
+                .sql("SELECT a, b, c, d FROM t")
+                .await
+                .unwrap()
+                .execute_stream()
+                .await
+                .unwrap();
+            let batch = stream.try_next().await.unwrap().unwrap();
+            assert!(batch.num_rows() > 0);
+            let start = std::time::Instant::now();
+            while pool.reserved() < until && start.elapsed() < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            pool.peak()
+        }
+    };
+    // Lance's own buffer for local files (512 MiB at 16 I/O threads) takes
+    // in all 128 MiB.
+    let unbounded = stalled(512 << 20, 120 * MIB).await;
+    assert!(unbounded >= 120 * MIB, "{unbounded} bytes");
+    // An 8 MiB buffer: the first page of every column, which the first
+    // batch needs whatever the buffer (64 MiB), and at most the buffer more.
+    let bounded = stalled(8 << 20, usize::MAX).await;
+    assert!(bounded <= 72 * MIB, "{bounded} bytes");
+}
+
+/// Without a configured size, the opener gives each scan stream its share of
+/// the native budget, unless Lance's LANCE_DEFAULT_IO_BUFFER_SIZE is set.
+#[tokio::test]
+async fn the_opener_sizes_scan_buffers_from_the_native_budget() {
+    let opener = LanceDatasetOpener::new(DatasetOpenerConfig {
+        native_memory_limit: 6 << 30,
+        scan_partitions: 16,
+        ..Default::default()
+    });
+    let expected = lance::dataset::scanner::get_default_io_buffer_size_override()
+        .map_or(Some(48 << 20), |_| None);
+    assert_eq!(opener.scan_io_buffer_bytes(), expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sql_over_bound_version_matches_in_memory_reference() {
     let dir = tempfile::tempdir().unwrap();
