@@ -200,6 +200,10 @@ fn restart_marks_unfinished_owners_without_rewriting_success() {
     let mut delivered = record();
     complete(&mut delivered);
     let delivered = disk.begin(delivered).unwrap();
+    let mut spooled = record();
+    complete(&mut spooled);
+    spooled.summary.delivery = "spooled".into();
+    let spooled = disk.begin(spooled).unwrap();
     drop(disk); // Simulate process loss without releasing the reservations.
     let mut disk = Disk::open(config, NODE).unwrap();
     let lost = disk.read(&running.summary.query_id).unwrap();
@@ -215,6 +219,11 @@ fn restart_marks_unfinished_owners_without_rewriting_success() {
     assert_eq!(delivered.summary.outcome, Outcome::Succeeded);
     assert_eq!(delivered.summary.delivery, "delivered");
     assert!(!delivered.summary.owner_lost);
+    // A result committed to the replayable spool finished its delivery.
+    let spooled = disk.read(&spooled.summary.query_id).unwrap();
+    assert_eq!(spooled.summary.outcome, Outcome::Succeeded);
+    assert_eq!(spooled.summary.delivery, "spooled");
+    assert!(!spooled.summary.owner_lost);
 }
 
 #[test]

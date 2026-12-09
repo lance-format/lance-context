@@ -4,8 +4,8 @@
 //! | --- | --- |
 //! | `POST /api/v1/sql` | Parse, bind, plan and submit one read-only statement; `202 Accepted` with the query id, schema, bound versions, execution mode and reason, and status/results URLs. |
 //! | `GET /api/v1/queries/{id}` | Status, structured error and statistics. |
-//! | `GET /api/v1/queries/{id}/results` | The results, once: bounded JSON by default, or NDJSON with `format=ndjson`. |
-//! | `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
+//! | `GET /api/v1/queries/{id}/results` | The results, once: bounded JSON by default, or NDJSON with `format=ndjson`. A replayable result is read again on every request, from row `offset`, in JSON pages of `limit` rows. |
+//! | `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results, or delete a replayable result. |
 //! | `GET /api/v1/sql/pool` | Diagnostics: this node and the state of every query pool member. |
 //! | `GET /api/v1/sql/ready` | Readiness: `200` while the node takes queries, `503` once it drains or has stopped. |
 //!
@@ -26,6 +26,12 @@
 //! `schema` record, `rows` records, and a final `complete` or `error` record.
 //! A stream without a final `complete` record is not a successful result,
 //! whatever its HTTP status.
+//!
+//! A query submitted with `"replayable": true` keeps its result in the node's
+//! result spool until `replay.expires_at` in its status. Each results request
+//! reads it from row `offset` (0 by default): an interrupted NDJSON stream is
+//! resumed from the rows it delivered, and JSON reads it in pages, each
+//! naming the `next_offset` while rows remain.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -45,7 +51,7 @@ use crate::pool::MemberStatus;
 use crate::result::{BufferRelease, EncodedBuffer, RowEncoder, SchemaInfo};
 use crate::service::{
     ErrorInfo, ExecutionMode, NodeState, Owner, QueryInfo, QueryService, ResultFormat,
-    ResultStream, StreamEvent, SubmitRequest,
+    ResultSpoolStatus, ResultStream, StreamEvent, SubmitRequest,
 };
 use crate::sql::QueryParams;
 use crate::worker::WorkerStats;
@@ -221,6 +227,9 @@ struct SqlRequest {
     default_schema: Option<String>,
     #[serde(default)]
     versions: Vec<VersionPin>,
+    /// Keep the result in the node's result spool to read it again.
+    #[serde(default)]
+    replayable: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -228,6 +237,12 @@ struct SqlRequest {
 struct ResultsParams {
     #[serde(default)]
     format: Option<ResultFormat>,
+    /// First row of a replayable result to read.
+    #[serde(default)]
+    offset: Option<u64>,
+    /// Rows of one JSON page of a replayable result.
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 /// An error response.
@@ -393,6 +408,7 @@ async fn submit(
         execution: request.execution,
         timeout: request.timeout_ms.map(Duration::from_millis),
         format: request.format,
+        replayable: request.replayable,
     };
     let info = service.submit(submit).await?;
     Ok(query_response(StatusCode::ACCEPTED, &info))
@@ -413,6 +429,9 @@ struct PoolResponse {
     /// This node's stage cache, when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     stage_cache: Option<crate::scales::StageCacheStatus>,
+    /// This node's result spool, when replayable results are enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_spool: Option<ResultSpoolStatus>,
 }
 
 async fn pool(State(Api { service, .. }): State<Api>) -> Response {
@@ -424,6 +443,7 @@ async fn pool(State(Api { service, .. }): State<Api>) -> Response {
         members: service.pool_status(),
         registration: service.pool().and_then(|pool| pool.registration_status()),
         stage_cache: service.stage_cache(),
+        result_spool: service.result_spool(),
     };
     json_response(StatusCode::OK, &body)
 }
@@ -626,7 +646,8 @@ async fn results(
     let service = api.service;
     let Query(params) = params.map_err(|error| {
         QueryError::invalid_request(format!(
-            "invalid query string: {}; use format=json or format=ndjson",
+            "invalid query string: {}; use format=json or format=ndjson, and offset and \
+             limit for replayable results",
             error.body_text()
         ))
     })?;
@@ -635,27 +656,54 @@ async fn results(
         None => service.results_format(&id)?,
     };
     match format {
-        ResultFormat::Json => json_results(service, id).await,
-        ResultFormat::Ndjson => ndjson_results(&service, &id),
+        ResultFormat::Json => json_results(service, id, params.offset, params.limit).await,
+        ResultFormat::Ndjson if params.limit.is_some() => Err(QueryError::invalid_request(
+            "limit pages JSON results; an NDJSON stream reads to the end",
+        )
+        .into()),
+        ResultFormat::Ndjson => ndjson_results(&service, &id, params.offset),
     }
 }
 
-/// The JSON document of a complete result, or an error if it exceeds the
-/// bounds; encoding runs on the query runtime.
-async fn json_results(service: QueryService, id: String) -> Result<Response, ApiError> {
-    let mut read = service.bounded_read(&id)?;
-    let memory = read.memory_pool();
+/// The JSON document of a complete result, or of one page of a replayable
+/// result, or an error if it exceeds the bounds; encoding runs on the query
+/// runtime.
+async fn json_results(
+    service: QueryService,
+    id: String,
+    offset: Option<u64>,
+    limit: Option<usize>,
+) -> Result<Response, ApiError> {
     let max_rows = service.config().json_max_rows;
     let max_bytes = service.config().json_max_bytes;
+    if let Some(limit) = limit {
+        if limit == 0 || limit > max_rows {
+            return Err(QueryError::invalid_request(format!(
+                "limit must be between 1 and this node's JSON row limit of {max_rows}"
+            ))
+            .into());
+        }
+    }
+    // Pages and offsets belong to replayable results; other results refuse
+    // them before they are read.
+    let mut read = service.bounded_read_from(&id, offset, limit.is_some())?;
+    let start = read.replayable().then(|| offset.unwrap_or(0));
+    let memory = read.memory_pool();
     let results_url = results_url(&id);
     let task = service.runtime().spawn_scoped(async move {
         let too_large = || {
+            let alternative = if start.is_some() {
+                format!(
+                    "read it in pages with limit, or as a stream: GET {results_url}?format=ndjson"
+                )
+            } else {
+                format!("it is still available as a stream: GET {results_url}?format=ndjson")
+            };
             QueryError::new(
                 ErrorCode::ResultTooLarge,
                 format!(
                     "the result exceeds the JSON limits of {max_rows} rows and {max_bytes} \
-                     bytes; it was not truncated and is still available as a stream: \
-                     GET {results_url}?format=ndjson"
+                     bytes; it was not truncated and {alternative}"
                 ),
             )
         };
@@ -669,9 +717,26 @@ async fn json_results(service: QueryService, id: String) -> Result<Response, Api
         let mut rows = EncodedBuffer::new(&memory, Some(max_bytes));
         rows.append(b"[").map_err(&classify)?;
         let mut row_count = 0usize;
-        while let Some(batch) = read.next().await? {
+        // Where the next page starts, when a full page has rows after it.
+        let mut next_offset = None;
+        'read: loop {
+            if let (Some(limit), Some(start)) = (limit, start) {
+                if row_count == limit {
+                    // The page ended with a batch: whether rows follow is
+                    // known without reading them.
+                    next_offset = read.continues_at(start + row_count as u64)?;
+                    break;
+                }
+            }
+            let Some(batch) = read.next().await? else {
+                break;
+            };
             let mut encoder = RowEncoder::try_new(&batch).map_err(encoding_error)?;
             for row in 0..batch.num_rows() {
+                if Some(row_count) == limit {
+                    next_offset = start.map(|start| start + row_count as u64);
+                    break 'read;
+                }
                 if row_count == max_rows {
                     return Err(too_large());
                 }
@@ -685,9 +750,9 @@ async fn json_results(service: QueryService, id: String) -> Result<Response, Api
         }
         rows.append(b"]").map_err(classify)?;
         let info = read.complete().await?;
-        Ok::<_, QueryError>((info, rows.into_bytes(), row_count))
+        Ok::<_, QueryError>((info, rows.into_bytes(), row_count, next_offset))
     });
-    let (info, rows, row_count) = task
+    let (info, rows, row_count, next_offset) = task
         .await
         .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))??;
 
@@ -695,11 +760,19 @@ async fn json_results(service: QueryService, id: String) -> Result<Response, Api
     struct Envelope<'a> {
         #[serde(flatten)]
         info: &'a QueryInfo,
+        /// First row of this read of a replayable result.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
         row_count: usize,
+        /// Where the next page starts, while rows remain.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u64>,
     }
     let mut body = serde_json::to_vec(&Envelope {
         info: &info,
+        offset: start,
         row_count,
+        next_offset,
     })
     .map_err(|error| QueryError::new(ErrorCode::Internal, error.to_string()))?;
     // Splice the pre-encoded rows in as the last member.
@@ -737,10 +810,15 @@ fn encoding_error(error: arrow_schema::ArrowError) -> QueryError {
     )
 }
 
-/// Stream the results as NDJSON. Errors before the stream starts are HTTP
-/// errors; after that, the final record reports the outcome.
-fn ndjson_results(service: &QueryService, id: &str) -> Result<Response, ApiError> {
-    let stream = service.result_stream(id)?;
+/// Stream the results as NDJSON, a replayable result from row `offset`.
+/// Errors before the stream starts are HTTP errors; after that, the final
+/// record reports the outcome.
+fn ndjson_results(
+    service: &QueryService,
+    id: &str,
+    offset: Option<u64>,
+) -> Result<Response, ApiError> {
+    let stream = service.result_stream_from(id, offset)?;
     let (tx, mut rx) = mpsc::channel::<Bytes>(4);
     let rows_per_record = service.config().ndjson_rows_per_record;
     service
@@ -772,6 +850,9 @@ enum Record<'a> {
     Schema {
         query_id: &'a str,
         schema: SchemaInfo,
+        /// First row of this read of a replayable result.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
     },
     Complete {
         query_id: &'a str,
@@ -872,6 +953,7 @@ async fn write_records(
     let schema = record(&Record::Schema {
         query_id,
         schema: SchemaInfo::new(&stream.schema()),
+        offset: stream.replay_offset(),
     });
     if let Err(stop) = send(tx, schema, deadline, &cancel).await {
         return Err((stream, stop, 0));

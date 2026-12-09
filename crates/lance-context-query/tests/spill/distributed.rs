@@ -150,6 +150,7 @@ impl SpillPool {
                 execution: mode,
                 format: ResultFormat::Ndjson,
                 timeout: Some(Duration::from_secs(60)),
+                ..Default::default()
             })
             .await
             .unwrap();
