@@ -247,6 +247,42 @@ impl Admission {
         grant
     }
 
+    /// Admit `demand` only if it may run at once: it never waits, and never
+    /// runs ahead of a query waiting in its class.
+    pub fn try_admit(self: &Arc<Self>, demand: Demand) -> Option<Grant> {
+        let demand = Demand {
+            memory_bytes: match self.config.memory_bytes {
+                Some(budget) => demand.memory_bytes.min(budget),
+                None => 0,
+            },
+            ..demand
+        };
+        let (sender, mut receiver) = oneshot::channel();
+        let mut state = self.lock();
+        if state.closed {
+            return None;
+        }
+        let id = state.next;
+        state.next += 1;
+        state.waiting.push_back(Waiter {
+            id,
+            demand,
+            grant: sender,
+        });
+        let mut refused = self.dispatch(&mut state);
+        let granted = receiver.try_recv().ok();
+        if granted.is_none() {
+            if let Some(position) = state.waiting.iter().position(|w| w.id == id) {
+                state.waiting.remove(position);
+            }
+            // Report the queue without it.
+            refused.extend(self.dispatch(&mut state));
+        }
+        drop(state);
+        drop(refused);
+        granted
+    }
+
     /// Queries waiting, per class.
     pub fn waiting(&self) -> [usize; 2] {
         let state = self.lock();
@@ -392,6 +428,36 @@ mod tests {
             .await
             .ok()
             .map(|grant| grant.expect("open"))
+    }
+
+    #[tokio::test]
+    async fn immediate_admission_never_waits_or_overtakes() {
+        let admission = Admission::new(config(2, 0, Some(100)));
+        let first = admission.try_admit(heavy(60)).expect("a free slot");
+        // The memory budget cannot take a second 60 bytes next to the first.
+        assert!(admission.try_admit(heavy(60)).is_none());
+        assert_eq!(admission.waiting(), [0, 0]);
+        let second = admission.try_admit(heavy(40)).expect("fits");
+        // No slot is left.
+        assert!(admission.try_admit(interactive(0)).is_none());
+        drop(second);
+        // A query waiting in a class keeps its place against immediate
+        // admission in that class.
+        let waiting = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move { admission.admit(heavy(60)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(admission.waiting(), [0, 1]);
+        assert!(admission.try_admit(heavy(0)).is_none());
+        assert_eq!(admission.waiting(), [0, 1]);
+        drop(first);
+        let third = waiting.await.unwrap().expect("open");
+        assert_eq!(admission.running(), ([0, 1], 60));
+        drop(third);
+        admission.close();
+        assert!(admission.try_admit(heavy(0)).is_none());
+        assert_eq!(admission.running(), ([0, 0], 0));
     }
 
     #[tokio::test]

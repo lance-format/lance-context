@@ -375,6 +375,9 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | At or above this, a query is a staged-execution (`scales`) candidate; below it (and at or above the single threshold), a streaming candidate. |
 | `SQL_AUTO_SCALES` | `false` | Whether `auto` runs `scales` candidates in `scales` mode (three-way routing). Otherwise they stream, and the routing reason says so. |
 | `SQL_ROUTING_UNCERTAINTY` | `expected` | Which end of an estimate's plausible range `auto` compares with the thresholds, the memory pool and the deadline: `expected`, `low` or `high`. |
+| `SQL_RACE` | `off` | Which `auto` queries also run in the other of `single` and `streaming` when their first mode has not finished after `SQL_RACE_DELAY_MS`: `off`, `uncertain` (queries whose plausible estimated range spans the single threshold) or `always`. See [Racing](#racing). |
+| `SQL_RACE_DELAY_MS` | `1000` | How long a racing query's first mode runs alone. |
+| `SQL_RACE_BUFFER_BYTES` | 64 MiB | Result bytes each attempt of a racing query may hold before one attempt's rows are published. |
 | `SQL_COST_PROFILE` | unset | A JSON file describing the reference node: `cores`, throughputs (`scan_bytes_per_second`, `operator_rows_per_second`, `spill_bytes_per_second`, `network_bytes_per_second`, `storage_bytes_per_second`, `output_bytes_per_second`), stage overheads (`streaming_stage_seconds`, `scales_stage_seconds`) and operator `weights`. Fields it leaves out keep their defaults. `lance-context-tpch calibrate` fits one to measured runs (see [Calibrating routing](sql-tpch.md#calibrating-routing)). |
 | `SQL_REFERENCE_SCAN_BYTES_PER_SECOND` / `SQL_REFERENCE_ROWS_PER_SECOND` | 1 GiB/s / 100 M rows/s | Throughputs of the reference node: stored bytes scanned, and rows probing a hash join (the unit of operator work). They override `SQL_COST_PROFILE`. |
 | `SQL_SCALES_STORAGE` | unset | Intermediate storage of staged (`scales`) execution: an object store URI (`s3://bucket/prefix`, ...) or a directory every member reads and writes, the same on every member and used by no other pool, opened with the member's storage credentials from its environment. Unset: `scales` is unavailable on this node. |
@@ -1151,6 +1154,48 @@ forwarded once to the owner, which answers (the response carries
 `x-lance-query-owner`); when the owner cannot be reached they fail with
 `owner_unreachable`, and when it restarted, with `owner_lost`.
 
+### Racing
+
+An uncertain estimate can put a query in the slower mode. With `SQL_RACE`
+on, an `auto` query that could run in both `single` and `streaming` (and,
+with `uncertain`, whose plausible range spans `SQL_SINGLE_MAX_ESTIMATED_SECONDS`)
+starts in the mode `auto` chose, the primary. If the primary has not
+finished after `SQL_RACE_DELAY_MS`, the other mode, the alternative, starts
+too, but only if the node can admit it at once: it never waits for a
+running slot or memory, and waits at most the delay, and at least a second,
+for its workers' reservations. Otherwise the primary runs alone. Requested
+modes, `EXPLAIN`, `EXPLAIN ANALYZE`, metadata statements and `scales` never
+race.
+
+Both attempts run the one planned query: the same table versions,
+parameters, session settings and deadline, and they share the query's
+memory limit. Neither publishes a row while the other may still win: each
+holds its batches in a buffer charged to the query's memory, up to
+`SQL_RACE_BUFFER_BYTES`. The first attempt to finish wins; its rows are
+published and the other attempt is cancelled, which stops its scans, tasks
+and exchanges and returns its slot, memory and worker reservations. An
+attempt whose buffer fills up wins at that moment and publishes the rest of
+its rows as they come, so a large result never waits for the race, and an
+NDJSON reader never sees rows from two attempts. An attempt that fails
+leaves the other to run alone; the query fails when that one fails too. A
+primary that fails before the alternative starts fails the query, as
+without racing. Racing delays the first rows of a query until the race is
+decided.
+
+The query's status reports the race in `race`:
+
+| Field | Meaning |
+| --- | --- |
+| `primary`, `alternative` | The modes, in the order they start. |
+| `delay_ms` | The delay before the alternative starts. |
+| `state` | `waiting` (the primary runs alone), `racing`, `decided` (one attempt's rows are published), or `ended` (the query ended before an attempt won). |
+| `alternative_started_ms` | When the alternative started, after the primary. |
+| `winner` | The attempt whose rows the query returns; `stats` count that attempt's tasks. |
+| `events` | Why the alternative did not start, which attempt failed, and how the race was decided. |
+
+The routing reason says when a query races. Racing is off by default: it
+spends a second attempt's CPU, memory and workers for a shorter tail.
+
 ## Tables
 
 Each store registry is a SQL schema, and each registered store is a table:
@@ -1267,9 +1312,10 @@ plan's stages, for example `"distribution": {"distributed": true,
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered`,
 `spooled` (a committed replayable result) or `discarded`. A replayable query
-also reports `replay` (see [Replayable results](#replayable-results)).
-`stats` reports planning, queueing, time to first batch and execution time in
-milliseconds, the rows produced and delivered, and where the query ran:
+also reports `replay` (see [Replayable results](#replayable-results)), and a
+racing query `race` (see [Racing](#racing)). `stats` reports planning,
+queueing, time to first batch and execution time in milliseconds, the rows
+produced and delivered, and where the query ran:
 
 | Field | Meaning |
 | --- | --- |

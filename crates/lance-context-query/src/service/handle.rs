@@ -21,7 +21,8 @@ use tokio::sync::{mpsc, OwnedMutexGuard, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use super::id::QueryId;
-use super::routing::RoutingDecision;
+use super::race::RaceInfo;
+use super::routing::{Backend, RoutingDecision};
 use super::spool::{ReplayInfo, Spool, SpoolReader};
 use crate::catalog::TableBinding;
 use crate::engine::WorkEstimate;
@@ -359,6 +360,9 @@ pub struct QueryInfo {
     /// A replayable query's spooled result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayInfo>,
+    /// The attempts of a query that races two modes (`SQL_RACE`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub race: Option<RaceInfo>,
 }
 
 /// Immutable facts about a submitted query.
@@ -400,6 +404,7 @@ struct Progress {
     /// The node's open-query slot, released as soon as the query no longer
     /// holds results.
     open_slot: Option<OwnedSemaphorePermit>,
+    race: Option<RaceInfo>,
 }
 
 impl Progress {
@@ -499,6 +504,7 @@ impl QueryHandle {
                 rows_delivered: 0,
                 counters,
                 open_slot: Some(open_slot),
+                race: None,
             }),
             results: Arc::new(tokio::sync::Mutex::new(Some(reader))),
             spool,
@@ -619,7 +625,25 @@ impl QueryHandle {
             stats,
             error: progress.error.as_ref().map(ErrorInfo::from),
             replay: self.spool.as_ref().map(|spool| spool.info()),
+            race: progress.race.clone(),
         }
+    }
+
+    /// Report a race between the query's attempts.
+    pub(crate) fn begin_race(&self, race: RaceInfo) {
+        self.progress().race = Some(race);
+    }
+
+    /// Update the report of the query's race, if it races.
+    pub(crate) fn update_race(&self, update: impl FnOnce(&mut RaceInfo)) {
+        if let Some(race) = self.progress().race.as_mut() {
+            update(race);
+        }
+    }
+
+    /// The attempt whose rows a racing query published.
+    pub(crate) fn race_winner(&self) -> Option<Backend> {
+        self.progress().race.as_ref().and_then(|race| race.winner)
     }
 
     /// Whether the handle can be dropped from the live set.

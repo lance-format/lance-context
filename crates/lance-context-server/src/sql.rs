@@ -41,8 +41,8 @@ use lance_context_query::resources::{
 };
 use lance_context_query::scales::{ObjectCompression, ScalesConfig, StageCacheConfig};
 use lance_context_query::service::{
-    validate_node_id, Compression, PoolSetup, QueryRuntime, QueryService, ResultSpoolConfig,
-    ServiceConfig, StreamingConfig,
+    validate_node_id, Compression, PoolSetup, QueryRuntime, QueryService, RaceConfig,
+    ResultSpoolConfig, ServiceConfig, StreamingConfig,
 };
 use lance_context_query::source::{
     DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, SampleConfig, ScanConfig,
@@ -306,6 +306,27 @@ pub struct SqlArgs {
         default_value_t = 1024
     )]
     pub sql_result_spool_max_results: usize,
+    /// Which `auto` queries also run in the other of single and streaming
+    /// when their first mode has not finished after SQL_RACE_DELAY_MS:
+    /// `off`, `uncertain` (those whose plausible estimated range spans the
+    /// single threshold) or `always`.
+    #[arg(long = "sql-race", env = "SQL_RACE", default_value = "off")]
+    pub sql_race: String,
+    /// How long a racing query's first mode runs alone.
+    #[arg(
+        long = "sql-race-delay-ms",
+        env = "SQL_RACE_DELAY_MS",
+        default_value_t = 1000
+    )]
+    pub sql_race_delay_ms: u64,
+    /// Result bytes each attempt of a racing query may hold before one is
+    /// published.
+    #[arg(
+        long = "sql-race-buffer-bytes",
+        env = "SQL_RACE_BUFFER_BYTES",
+        default_value_t = 64 * 1024 * 1024
+    )]
+    pub sql_race_buffer_bytes: usize,
     /// Tables one query may bind.
     #[arg(
         long = "sql-max-tables-per-query",
@@ -913,6 +934,7 @@ pub fn start(
         history
     });
     config.result_spool = result_spool_config(args);
+    config.race = race_config(args)?;
     config.routing.single_max_estimated_seconds = args.sql_single_max_estimated_seconds;
     config.routing.streaming_max_estimated_seconds = args.sql_streaming_max_estimated_seconds;
     config.routing.auto_scales = args.sql_auto_scales;
@@ -975,6 +997,18 @@ fn result_spool_config(args: &SqlArgs) -> Option<ResultSpoolConfig> {
         spool.ttl = Duration::from_secs(args.sql_result_spool_ttl_seconds);
         spool.max_results = args.sql_result_spool_max_results;
         spool
+    })
+}
+
+/// The racing settings.
+fn race_config(args: &SqlArgs) -> Result<RaceConfig, String> {
+    Ok(RaceConfig {
+        mode: args
+            .sql_race
+            .parse()
+            .map_err(|error: QueryError| format!("SQL_RACE: {}", error.message))?,
+        delay: Duration::from_millis(args.sql_race_delay_ms),
+        buffer_bytes: args.sql_race_buffer_bytes,
     })
 }
 
@@ -1151,6 +1185,8 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
+    use lance_context_query::service::RaceMode;
+
     use super::*;
     use crate::routes;
 
@@ -1294,6 +1330,26 @@ mod tests {
             limits(spool),
             (1_048_576, 4_096, Duration::from_secs(60), 8)
         );
+    }
+
+    #[test]
+    fn race_settings_reach_the_service() {
+        assert_eq!(race_config(&args(&[])).unwrap(), RaceConfig::default());
+        let race = race_config(&args(&[
+            "--sql-race",
+            "uncertain",
+            "--sql-race-delay-ms",
+            "250",
+            "--sql-race-buffer-bytes",
+            "4096",
+        ]))
+        .unwrap();
+        assert_eq!(
+            (race.mode, race.delay, race.buffer_bytes),
+            (RaceMode::Uncertain, Duration::from_millis(250), 4096)
+        );
+        let error = race_config(&args(&["--sql-race", "sometimes"])).unwrap_err();
+        assert!(error.contains("SQL_RACE"), "{error}");
     }
 
     async fn call(

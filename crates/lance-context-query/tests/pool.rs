@@ -53,7 +53,8 @@ use lance_context_query::scales::{
 };
 use lance_context_query::service::{
     new_instance_id, Backend, ExecutionMode, NodeState, PoolSetup, QueryId, QueryInfo,
-    QueryRuntime, QueryService, QueryState, ServiceConfig, StreamingConfig, SubmitRequest,
+    QueryRuntime, QueryService, QueryState, RaceConfig, RaceMode, RaceState, ServiceConfig,
+    StreamingConfig, SubmitRequest,
 };
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
@@ -237,6 +238,8 @@ struct PoolOptions {
     /// Node `i`'s session time zone; the engine's (UTC) for nodes past the
     /// end.
     time_zones: Vec<&'static str>,
+    /// Which `auto` queries race two modes (none by default).
+    race: RaceConfig,
 }
 
 impl Default for PoolOptions {
@@ -265,6 +268,7 @@ impl Default for PoolOptions {
             broadcast_joins: true,
             shuffle_batch_size: 0,
             time_zones: Vec::new(),
+            race: RaceConfig::default(),
         }
     }
 }
@@ -306,6 +310,7 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     config.routing.reference.scan_bytes_per_second = 1.0;
     config.routing.reference.operator_rows_per_second = 1.0;
     config.history.clone_from(&options.history);
+    config.race = options.race.clone();
     config
 }
 
@@ -973,6 +978,178 @@ async fn planner_options_keep_distributed_results_exact() {
         }
     }
     wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Racing every `auto` query at once, with no delay: each query returns
+/// exactly one attempt's rows, its status names the winner, and the loser
+/// leaves no task or reservation behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_auto_queries_publish_one_attempt() {
+    let pool = Pool::start(PoolOptions {
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            ..RaceConfig::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let check = |info: &QueryInfo, sql: &str| {
+        let race = info
+            .race
+            .as_ref()
+            .unwrap_or_else(|| panic!("no race: {sql}"));
+        assert_eq!(race.state, RaceState::Decided, "{sql}: {race:?}");
+        let modes = [race.primary, race.alternative];
+        assert!(modes.contains(&Backend::Single) && modes.contains(&Backend::Streaming));
+        assert!(modes.contains(&race.winner.expect("a winner")), "{race:?}");
+        assert!(
+            info.execution.reason.contains("it races"),
+            "{}",
+            info.execution.reason
+        );
+    };
+    for sql in common::UNORDERED.iter().chain(common::JOINS) {
+        let expected = common::row_multiset(&reference(sql).await);
+        let (info, rows) = run(receiver, sql, ExecutionMode::Auto)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(common::row_multiset(&rows), expected, "{sql}");
+        check(&info, sql);
+    }
+    for sql in common::ORDERED {
+        let expected = common::rendered_rows(&reference(sql).await);
+        let (info, rows) = run(receiver, sql, ExecutionMode::Auto).await.unwrap();
+        assert_eq!(common::rendered_rows(&rows), expected, "{sql}");
+        check(&info, sql);
+    }
+    pool.wait_until_idle().await;
+    // Requested modes, EXPLAIN and metadata statements never race.
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    for mode in [ExecutionMode::Single, ExecutionMode::Streaming] {
+        let (info, _) = run(receiver, sql, mode).await.unwrap();
+        assert_eq!(info.race, None, "{mode:?}");
+    }
+    let explain = format!("EXPLAIN {sql}");
+    let (info, _) = run(receiver, &explain, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(info.race, None);
+    let (info, _) = run(receiver, "SHOW TABLES", ExecutionMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(info.race, None);
+}
+
+/// A race ends when an attempt's result outgrows the race buffer, or when
+/// the node cannot admit the second attempt at once; either way the query
+/// returns one attempt's exact rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn races_end_early_at_the_buffer_bound_or_without_admission() {
+    let sql = "SELECT id, k, v FROM t ORDER BY id";
+    let expected = common::rendered_rows(&reference(sql).await);
+    // One byte of buffer: the first batch decides the race.
+    let pool = Pool::start(PoolOptions {
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            buffer_bytes: 1,
+        },
+        ..Default::default()
+    })
+    .await;
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(common::rendered_rows(&rows), expected);
+    let race = info.race.expect("raced");
+    assert_eq!(race.state, RaceState::Decided);
+    assert!(
+        race.events
+            .iter()
+            .any(|event| event.contains("filled the 1-byte race buffer first")),
+        "{race:?}"
+    );
+    pool.wait_until_idle().await;
+    drop(pool);
+    // One running query per node: the second attempt cannot be admitted
+    // next to the first, so the first runs alone.
+    let pool = Pool::start(PoolOptions {
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            ..RaceConfig::default()
+        },
+        max_running_queries: 1,
+        ..Default::default()
+    })
+    .await;
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Auto).await.unwrap();
+    assert_eq!(common::rendered_rows(&rows), expected);
+    let race = info.race.expect("raced");
+    assert_eq!(race.state, RaceState::Decided);
+    assert_eq!(race.winner, Some(race.primary));
+    assert_eq!(race.alternative_started_ms, None);
+    assert!(
+        race.events
+            .iter()
+            .any(|event| event.contains("could not admit it at once")),
+        "{race:?}"
+    );
+    pool.wait_until_idle().await;
+}
+
+/// Cancelling a query while both attempts run stops both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_race_stops_both_attempts() {
+    let pool = Pool::start(PoolOptions {
+        race: RaceConfig {
+            mode: RaceMode::Always,
+            delay: Duration::ZERO,
+            ..RaceConfig::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let node = &pool.nodes[0];
+    // Far too many rows to finish: both attempts run until cancelled.
+    let sql = "SELECT count(*) FROM t a, t b, t c, t d WHERE a.id + b.id + c.id + d.id < 0";
+    let info = node
+        .service
+        .submit(request(sql, ExecutionMode::Auto))
+        .await
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        let status = node.service.status(&info.query_id).unwrap();
+        let race = status.race.expect("raced");
+        if race.state == RaceState::Racing {
+            break;
+        }
+        assert_eq!(race.state, RaceState::Waiting, "{race:?}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{race:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Let both attempts' joins multiply rows for a while first: the race
+    // sees the cancellation only if their tasks yield.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    node.service.cancel(&info.query_id).unwrap();
+    // The race ends once its attempts saw the cancellation.
+    let start = Instant::now();
+    let status = loop {
+        let status = node.service.status(&info.query_id).unwrap();
+        let racing = status
+            .race
+            .as_ref()
+            .is_some_and(|race| race.state == RaceState::Racing);
+        if status.state.is_terminal() && !racing {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status.state, QueryState::Cancelled);
+    let race = status.race.expect("raced");
+    assert_eq!(race.state, RaceState::Ended);
+    assert_eq!(race.winner, None);
     pool.wait_until_idle().await;
 }
 
