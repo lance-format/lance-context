@@ -530,6 +530,8 @@ pub struct OwnerBatchObservation {
     pub lookups_per_minute: u64,
     /// Lookups that used at least one scalar index on a key column.
     pub indexed_lookups: u64,
+    /// Optional index base reads that deferred maintenance, preserving its job.
+    pub index_base_read_failures: u64,
     /// Fragments written by owner batch publication and their rows.
     pub fragments: u64,
     pub fragment_rows: u64,
@@ -576,6 +578,8 @@ pub struct OwnerBatchObservation {
     /// (transaction/manifest writes, descriptor reads) and select/confirm.
     pub commit_catalog_reads: u64,
     pub commit_catalog_read_us: u64,
+    /// Routed read deadlines retried within the original publication.
+    pub commit_catalog_read_timeouts: u64,
     pub commit_reserve_us: u64,
     /// Apply-side positions, backlog, rates, lookup and publish totals for
     /// this bucket owner. Filled at snapshot time; see `apply_progress`.

@@ -124,11 +124,31 @@ impl Publisher {
                 self.maintenance_deferred_for_pressure = true;
                 return Ok(false);
             }
-            let current = materializer::compaction::read_compaction_base(
+            let current = match materializer::compaction::read_compaction_base(
                 &self.catalog,
                 view.progress.minimum_read_version,
             )
-            .await?;
+            .await
+            {
+                Ok(current) => current,
+                Err(error) => {
+                    // No plan has been claimed. Retain the completed index job
+                    // and let data publication proceed; the next turn reopens
+                    // the current base before rebasing this preparation.
+                    self.service
+                        .shared
+                        .batch_metrics
+                        .lock()
+                        .unwrap()
+                        .observed
+                        .index_base_read_failures += 1;
+                    eprintln!(
+                        "background index base read failed; retaining preparation (kind={})",
+                        materializer::compaction::failure_kind(&error)
+                    );
+                    return Ok(false);
+                }
+            };
             let Some(descriptors) = self
                 .index_preparation
                 .take()
