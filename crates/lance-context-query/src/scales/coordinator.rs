@@ -836,6 +836,18 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(50u64.saturating_mul(1 << attempt.min(6))).min(Duration::from_secs(2))
 }
 
+/// Where a failed attempt ran, as its error says: " on <worker>", or
+/// nothing when `error` names the worker already. A failed call to the
+/// worker does: the worker's channel gave it the worker's node id and
+/// address ([`crate::pool::names_worker`]).
+fn attempt_place(worker: &Url, error: &DataFusionError) -> String {
+    if crate::pool::names_worker(error, worker) {
+        String::new()
+    } else {
+        format!(" on {worker}")
+    }
+}
+
 /// A failed attempt: where it ran, and why it failed.
 struct AttemptFailure {
     worker: Url,
@@ -1578,11 +1590,12 @@ impl Coordinator {
                 ));
             }
             tries += 1;
+            let place = attempt_place(&worker, &error);
             let describe = |what: &str| {
                 QueryError::new(
                     classified.code,
                     format!(
-                        "staged task {task} of stage {} {what} on {worker}: {}",
+                        "staged task {task} of stage {} {what}{place}: {}",
                         stage.num, classified.message
                     ),
                 )
@@ -2604,6 +2617,46 @@ mod tests {
                 expected,
                 "{sql}\n{}",
                 displayable(plan.as_ref()).indent(true)
+            );
+        }
+    }
+
+    /// A staged task's failure names the worker it ran on once: a failed
+    /// call to the worker by the name the worker's channel gave it (node id
+    /// and address), any other failure by the worker's URL.
+    #[test]
+    fn failed_attempts_name_their_worker_once() {
+        let worker = Url::parse("http://127.0.0.1:1/").unwrap();
+        // As a worker's channel names a failed call, and as DataFusion
+        // Distributed returns it.
+        let named = |name: &str| {
+            DataFusionError::Context(
+                format!("the call to query worker {name} failed"),
+                Box::new(DataFusionError::External(Box::new(
+                    tonic::Status::unavailable("tcp connect error"),
+                ))),
+            )
+        };
+        // By node id and address, or by address alone (a worker outside
+        // the membership).
+        for name in ["node-1 at 127.0.0.1:1", "at 127.0.0.1:1"] {
+            assert_eq!(attempt_place(&worker, &named(name)), "", "{name}");
+            let shared = DataFusionError::Shared(Arc::new(named(name)));
+            assert_eq!(attempt_place(&worker, &shared), "", "{name}");
+        }
+        // A task's own error, one it reports as text from a worker it
+        // called, and failed calls of the task to other workers, which
+        // DataFusion Distributed returns with their context.
+        for error in [
+            DataFusionError::Execution("division by zero".to_string()),
+            DataFusionError::Execution(named("node-1 at 127.0.0.1:1").to_string()),
+            named("node-2 at 127.0.0.1:12"),
+            named("at 127.0.0.11:1"),
+        ] {
+            assert_eq!(
+                attempt_place(&worker, &error),
+                " on http://127.0.0.1:1/",
+                "{error}"
             );
         }
     }

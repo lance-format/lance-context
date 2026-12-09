@@ -1163,7 +1163,10 @@ impl PoolChannels {
             .map_err(|_| {
                 QueryError::new(
                     ErrorCode::ExecutionFailed,
-                    "worker capacity reservation timed out",
+                    format!(
+                        "worker capacity reservation timed out on query worker {}",
+                        self.worker_name(url)
+                    ),
                 )
             })?;
         result.map_err(|status| {
@@ -1173,7 +1176,11 @@ impl PoolChannels {
                 } else {
                     ErrorCode::ExecutionFailed
                 },
-                format!("worker capacity reservation failed: {}", status.message()),
+                format!(
+                    "worker capacity reservation failed on query worker {}: {}",
+                    self.worker_name(url),
+                    status.message()
+                ),
             )
         })
     }
@@ -1339,7 +1346,10 @@ impl ChannelResolver for PoolChannels {
                     .ok_or_else(|| {
                         QueryError::new(
                             ErrorCode::ResourcesExhausted,
-                            "no live pipeline reservation for the selected worker",
+                            format!(
+                                "no live pipeline reservation for the selected query worker {}",
+                                self.worker_name(url)
+                            ),
                         )
                         .into_datafusion()
                     })
@@ -1347,38 +1357,72 @@ impl ChannelResolver for PoolChannels {
             .transpose()?;
         let inner = self.worker_client(self.transport(url, reservation, self.channel(url)?)?);
         Ok(Box::new(NamedWorkerChannel {
-            failure: Arc::from(format!(
-                "the call to query worker {} failed",
-                self.worker_name(url)
-            )),
+            failure: Arc::from(format!("{WORKER_CALL}{} failed", self.worker_name(url))),
             inner,
         }))
     }
 }
 
 impl PoolChannels {
-    /// How failures name the worker at `url`: by its node id and network
-    /// address, or by the address of a worker outside the membership.
+    /// How failures name the worker at `url`: by its network address and the
+    /// node id the current membership gives it, or else the membership the
+    /// query started with (a member that left since); a worker outside both
+    /// is named by its address alone. A member that took over a departed
+    /// member's address is named as itself.
     fn worker_name(&self, url: &Url) -> String {
         let address = split_worker_url(url).map_or_else(|_| url.clone(), |(address, _)| address);
         let host = &address[url::Position::BeforeHost..url::Position::AfterPort];
         let node = self
-            .retained
-            .as_ref()
-            .and_then(|allowed| allowed.get(&address).cloned())
+            .inner
+            .allowed
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&address)
+            .cloned()
             .or_else(|| {
-                self.inner
-                    .allowed
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&address)
-                    .cloned()
+                self.retained
+                    .as_ref()
+                    .and_then(|retained| retained.get(&address).cloned())
             });
         match node {
             Some(node) => format!("{node} at {host}"),
             None => format!("at {host}"),
         }
     }
+}
+
+/// The start of the context [`NamedWorkerChannel`] gives a failure: the
+/// worker's name ([`PoolChannels::worker_name`]) and "failed" follow.
+const WORKER_CALL: &str = "the call to query worker ";
+
+/// Whether `error`, or an error it wraps, is a failed call to the worker at
+/// `worker` that the worker's channel named ([`name_worker`]). A failed
+/// call that a task made to another worker, which DataFusion Distributed
+/// returns with its context, names that worker instead.
+pub(crate) fn names_worker(error: &DataFusionError, worker: &Url) -> bool {
+    let address = split_worker_url(worker).map_or_else(|_| worker.clone(), |(address, _)| address);
+    // The end of a context that names the worker at `worker`, by node id
+    // and address or by address alone ([`PoolChannels::worker_name`]).
+    let at = format!(
+        "at {} failed",
+        &address[url::Position::BeforeHost..url::Position::AfterPort]
+    );
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = current {
+        let name = match error.downcast_ref::<DataFusionError>() {
+            Some(DataFusionError::Context(context, _)) => context.strip_prefix(WORKER_CALL),
+            _ => None,
+        };
+        // The outermost name is that of the failed call nearest to this
+        // process.
+        if let Some(name) = name {
+            return name
+                .strip_suffix(at.as_str())
+                .is_some_and(|node| node.is_empty() || node.ends_with(' '));
+        }
+        current = error.source();
+    }
+    false
 }
 
 /// A worker's channel whose failed calls name the worker. A failure that
@@ -1643,6 +1687,22 @@ mod tests {
             QueryError::from_datafusion(&error).code,
             ErrorCode::ExecutionFailed
         );
+        // Staged execution, which names the worker of a failed attempt
+        // itself, sees that the failure names it already, also as
+        // DataFusion Distributed returns a failed call, and names no other
+        // worker.
+        assert!(names_worker(&error, &url), "{error}");
+        assert!(names_worker(&error, &b.worker_url), "{error}");
+        for other in ["http://127.0.0.1:7/", "http://127.0.0.1:11/"] {
+            assert!(
+                !names_worker(&error, &Url::parse(other).unwrap()),
+                "{other}"
+            );
+        }
+        assert!(names_worker(
+            &DataFusionError::Shared(Arc::new(error)),
+            &b.worker_url
+        ));
 
         let mut draining = tonic::Status::unavailable("draining");
         draining.metadata_mut().insert(
@@ -1670,6 +1730,7 @@ mod tests {
                     named.to_string(),
                     format!("{failure}\ncaused by\n{message}")
                 );
+                assert!(names_worker(&named, &b.worker_url), "{named}");
                 assert_eq!(QueryError::from_datafusion(&named).code, code, "{named}");
                 assert_eq!(
                     (is_unauthenticated(&named), is_draining(&named)),
@@ -1687,17 +1748,109 @@ mod tests {
             DataFusionError::External(Box::new(tonic::Status::unauthenticated("secret")))
         )));
 
-        // Errors of the task itself, decoded by DataFusion Distributed.
+        // Errors of the task itself, decoded by DataFusion Distributed, and
+        // one a task reports as text from a worker it called.
         for error in [
             DataFusionError::Execution("division by zero".to_string()),
             crate::error::wire_error(QueryError::new(
                 ErrorCode::IntermediateMissing,
                 "object p3 is gone",
             )),
+            DataFusionError::Execution(format!("{failure}\ncaused by\nstream reset")),
         ] {
             let message = error.to_string();
-            assert_eq!(name_worker(failure, error).to_string(), message);
+            let named = name_worker(failure, error);
+            assert!(!names_worker(&named, &b.worker_url), "{named}");
+            assert_eq!(named.to_string(), message);
         }
+    }
+
+    /// The pool's own calls that reserve a worker's capacity for a
+    /// streaming query, and a call to a worker the query holds no
+    /// reservation on, name the worker by node id and address when they
+    /// fail. Their codes are unchanged.
+    #[tokio::test]
+    async fn reservation_failures_name_the_worker() {
+        // Nothing listens on b's worker port; c's takes connections but
+        // never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let a = member("a=http://127.0.0.1:9,http://127.0.0.1:7");
+        let b = member("b=http://127.0.0.1:8,http://127.0.0.1:1");
+        let c = member(&format!("c=http://127.0.0.1:6,http://127.0.0.1:{port}"));
+        let mut config = PoolConfig::new(vec![a, b.clone(), c.clone()]);
+        config.connect_timeout = Duration::from_millis(200);
+        let pool = NodePool::new("a", "v", config).unwrap();
+        let channels = pool.channels();
+        let pinned =
+            |member: &PoolMember| pin_worker_url(member.worker_url.clone(), uuid::Uuid::new_v4());
+        let request = |operation: Operation| ReservationRequest {
+            operation: operation as i32,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            query_id: "a.q1".to_string(),
+            slots: 1,
+            token: uuid::Uuid::new_v4().to_string(),
+        };
+        for operation in [Operation::Reserve, Operation::Renew, Operation::Release] {
+            let error = channels
+                .reservation(&pinned(&b), request(operation))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ExecutionFailed, "{error:?}");
+            assert!(
+                error.message.starts_with(
+                    "worker capacity reservation failed on query worker b at 127.0.0.1:1: "
+                ),
+                "{error:?}"
+            );
+        }
+        // A renewal waits 2 s for its answer.
+        let error = channels
+            .reservation(&pinned(&c), request(Operation::Renew))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ExecutionFailed, "{error:?}");
+        assert_eq!(
+            error.message,
+            format!("worker capacity reservation timed out on query worker c at 127.0.0.1:{port}")
+        );
+        drop(silent);
+        // DataFusion Distributed asks for a worker the pipeline reserved
+        // nothing on.
+        let error = channels
+            .with_reservations(ReservationTokens::default())
+            .get_worker_client_for_url(&pinned(&b))
+            .await
+            .err()
+            .unwrap();
+        let classified = QueryError::from_datafusion(&error);
+        assert_eq!(classified.code, ErrorCode::ResourcesExhausted, "{error}");
+        assert_eq!(
+            classified.message,
+            "no live pipeline reservation for the selected query worker b at 127.0.0.1:1"
+        );
+    }
+
+    /// Failures name a worker after the node the current membership gives
+    /// its address, else after the node that had it when the query started,
+    /// else by the address alone.
+    #[test]
+    fn workers_are_named_after_the_current_membership_first() {
+        let a = member("a=http://127.0.0.1:9,http://127.0.0.1:7");
+        let b = member("b=http://127.0.0.1:8,http://127.0.0.1:1");
+        let pool = NodePool::new("a", "v", PoolConfig::new(vec![a.clone(), b.clone()])).unwrap();
+        let pinned =
+            |member: &PoolMember| pin_worker_url(member.worker_url.clone(), uuid::Uuid::new_v4());
+        // The channels of a query that starts now.
+        let started = pool.channels().snapshot();
+        assert_eq!(started.worker_name(&pinned(&b)), "b at 127.0.0.1:1");
+        // a and b leave; c joins at b's worker address.
+        pool.channels()
+            .replace_allowed(WorkerNames::from([(b.worker_url.clone(), "c".to_string())]));
+        assert_eq!(started.worker_name(&pinned(&b)), "c at 127.0.0.1:1");
+        assert_eq!(started.worker_name(&pinned(&a)), "a at 127.0.0.1:7");
+        let outside = Url::parse("http://127.0.0.1:5/").unwrap();
+        assert_eq!(started.worker_name(&outside), "at 127.0.0.1:5");
     }
 }
 
