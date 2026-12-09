@@ -3,3 +3,5 @@ nav:
   - Auto-dream: auto-dream.md
   - Using the datagen store: using-datagen-store.md
   - SQL query owner recovery: sql-owner-recovery.md
+  - SQL stage cache: sql-stage-cache.md
+  - SQL result spool: sql-result-spool.md

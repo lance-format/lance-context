@@ -41,8 +41,8 @@ use lance_context_query::resources::{
 };
 use lance_context_query::scales::{ObjectCompression, ScalesConfig, StageCacheConfig};
 use lance_context_query::service::{
-    validate_node_id, Compression, PoolSetup, QueryRuntime, QueryService, ServiceConfig,
-    StreamingConfig,
+    validate_node_id, Compression, PoolSetup, QueryRuntime, QueryService, ResultSpoolConfig,
+    ServiceConfig, StreamingConfig,
 };
 use lance_context_query::source::{
     DatasetOpenerConfig, LanceDatasetOpener, SampleConfig, ScanConfig,
@@ -259,6 +259,41 @@ pub struct SqlArgs {
         default_value_t = false
     )]
     pub sql_history_plan_details: bool,
+    /// Directory for replayable results, which queries submitted with
+    /// `"replayable": true` keep until they expire; unset disables them.
+    /// Each process uses `<dir>/<node id>/<process instance>` and removes
+    /// what earlier processes of its node left there when it starts.
+    #[arg(long = "sql-result-spool-dir", env = "SQL_RESULT_SPOOL_DIR")]
+    pub sql_result_spool_dir: Option<std::path::PathBuf>,
+    /// Bytes this node's replayable results may hold on disk.
+    #[arg(
+        long = "sql-result-spool-bytes",
+        env = "SQL_RESULT_SPOOL_BYTES",
+        default_value_t = 10 * 1024 * 1024 * 1024
+    )]
+    pub sql_result_spool_bytes: u64,
+    /// Bytes one replayable result may hold; 0 means a quarter of
+    /// SQL_RESULT_SPOOL_BYTES.
+    #[arg(
+        long = "sql-result-spool-query-bytes",
+        env = "SQL_RESULT_SPOOL_QUERY_BYTES",
+        default_value_t = 0
+    )]
+    pub sql_result_spool_query_bytes: u64,
+    /// Seconds a committed replayable result stays readable.
+    #[arg(
+        long = "sql-result-spool-ttl-seconds",
+        env = "SQL_RESULT_SPOOL_TTL_SECONDS",
+        default_value_t = 3600
+    )]
+    pub sql_result_spool_ttl_seconds: u64,
+    /// Replayable results this node keeps at once.
+    #[arg(
+        long = "sql-result-spool-max-results",
+        env = "SQL_RESULT_SPOOL_MAX_RESULTS",
+        default_value_t = 1024
+    )]
+    pub sql_result_spool_max_results: usize,
     /// Tables one query may bind.
     #[arg(
         long = "sql-max-tables-per-query",
@@ -824,6 +859,7 @@ pub fn start(
         history.capture_plan_details = args.sql_history_plan_details;
         history
     });
+    config.result_spool = result_spool_config(args);
     config.routing.single_max_estimated_seconds = args.sql_single_max_estimated_seconds;
     config.routing.streaming_max_estimated_seconds = args.sql_streaming_max_estimated_seconds;
     config.routing.auto_scales = args.sql_auto_scales;
@@ -873,6 +909,19 @@ pub fn start(
         "SQL query service enabled"
     );
     Ok(Some(service))
+}
+
+/// The result spool settings, when `SQL_RESULT_SPOOL_DIR` is set.
+fn result_spool_config(args: &SqlArgs) -> Option<ResultSpoolConfig> {
+    args.sql_result_spool_dir.as_ref().map(|directory| {
+        let mut spool = ResultSpoolConfig::new(directory, args.sql_result_spool_bytes);
+        if args.sql_result_spool_query_bytes > 0 {
+            spool.max_query_bytes = args.sql_result_spool_query_bytes;
+        }
+        spool.ttl = Duration::from_secs(args.sql_result_spool_ttl_seconds);
+        spool.max_results = args.sql_result_spool_max_results;
+        spool
+    })
 }
 
 /// The query pool settings, when `SQL_POOL` is set; binds the worker
@@ -1114,6 +1163,43 @@ mod tests {
                 "60",
             ]),
             (1_048_576, 4_096, Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn result_spool_settings_reach_the_service() {
+        assert_eq!(result_spool_config(&args(&[])), None);
+        let limits = |spool: ResultSpoolConfig| {
+            (
+                spool.max_bytes,
+                spool.max_query_bytes,
+                spool.ttl,
+                spool.max_results,
+            )
+        };
+        let spool = result_spool_config(&args(&["--sql-result-spool-dir", "/tmp/spool"])).unwrap();
+        assert_eq!(spool.dir, std::path::PathBuf::from("/tmp/spool"));
+        // A result may take a quarter of the spool unless set.
+        assert_eq!(
+            limits(spool),
+            (10 << 30, 10 << 28, Duration::from_secs(3600), 1024)
+        );
+        let spool = result_spool_config(&args(&[
+            "--sql-result-spool-dir",
+            "/tmp/spool",
+            "--sql-result-spool-bytes",
+            "1048576",
+            "--sql-result-spool-query-bytes",
+            "4096",
+            "--sql-result-spool-ttl-seconds",
+            "60",
+            "--sql-result-spool-max-results",
+            "8",
+        ]))
+        .unwrap();
+        assert_eq!(
+            limits(spool),
+            (1_048_576, 4_096, Duration::from_secs(60), 8)
         );
     }
 

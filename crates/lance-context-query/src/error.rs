@@ -144,7 +144,8 @@ pub enum ErrorCode {
     /// No query with this id is known to its owner.
     QueryNotFound,
     /// The query's handle was reclaimed: its results were not fetched in
-    /// time or its deadline passed after it finished.
+    /// time or its deadline passed after it finished; or its replayable
+    /// result expired or was deleted.
     QueryExpired,
     /// The query's results were already consumed (or are being streamed to
     /// another request); results are delivered once and never re-executed.

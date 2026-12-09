@@ -170,9 +170,7 @@ impl Disk {
             {
                 return Err(unavailable("history records have duplicate sequences"));
             }
-            if !record.summary.outcome.is_terminal()
-                || !matches!(record.summary.delivery.as_str(), "delivered" | "discarded")
-            {
+            if !record.summary.outcome.is_terminal() || !record.summary.delivery_finished() {
                 record.owner_lost();
                 let sequence = record
                     .events

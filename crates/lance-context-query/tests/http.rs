@@ -2,7 +2,7 @@
 //! client: submission, status, JSON and NDJSON results, single consumption,
 //! JSON bounds, error codes and HTTP statuses, owner checks, cancellation,
 //! client disconnects, deadlines, idle expiry, admission limits, readiness,
-//! draining and shutdown.
+//! draining and shutdown, and replayable results.
 
 mod common;
 
@@ -16,7 +16,9 @@ use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::history::HistoryConfig;
 use lance_context_query::result::RowEncoder;
-use lance_context_query::service::{NodeState, QueryRuntime, QueryService, ServiceConfig};
+use lance_context_query::service::{
+    NodeState, QueryRuntime, QueryService, ResultSpoolConfig, ServiceConfig,
+};
 use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -1341,5 +1343,410 @@ async fn heavy_queries_leave_slots_to_interactive_ones() {
     assert_eq!(server.service.queued_queries(), [0, 0]);
     for query in [&second, &quick] {
         server.delete(query["status_url"].as_str().unwrap()).await;
+    }
+}
+
+// ---------------------------------------------------------------- replayable results
+
+const ORDERED_IDS: &str = "SELECT id FROM t ORDER BY id";
+
+fn with_spool(directory: &TempDir, change: impl FnOnce(&mut ResultSpoolConfig)) -> ServiceConfig {
+    let mut config = config();
+    let mut spool = ResultSpoolConfig::new(directory.path(), 64 << 20);
+    change(&mut spool);
+    config.result_spool = Some(spool);
+    config
+}
+
+/// Files left in the spool directories of every process of `node-a`.
+fn spooled_files(directory: &TempDir) -> usize {
+    walk(&directory.path().join("node-a"))
+}
+
+fn walk(path: &std::path::Path) -> usize {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path)
+                } else {
+                    1
+                }
+            })
+            .sum(),
+        Err(_) => 0,
+    }
+}
+
+/// Wait until no spool file is left and the node holds no spooled bytes:
+/// a discarded result's files go once its query retired and its last
+/// reader stopped.
+async fn spool_emptied(server: &Server, directory: &TempDir) {
+    let start = Instant::now();
+    loop {
+        let held = server.service.result_spool().unwrap();
+        if spooled_files(directory) == 0 && held.bytes == 0 && held.results == 0 {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the spool still holds {held:?} and {} files",
+            spooled_files(directory)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait until the query's replayable result is committed.
+async fn committed(server: &Server, submitted: &Value) -> Value {
+    server
+        .wait_for(submitted, |s| s["replay"]["state"] == "committed")
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayable_results_are_read_again_from_any_row() {
+    let spool = tempfile::tempdir().unwrap();
+    let mut config = with_spool(&spool, |_| {});
+    // One open query at a time: a committed result holds no open slot.
+    config.max_open_queries = 1;
+    let server = Server::start(config).await;
+    let expected = reference_rows(ORDERED_IDS).await;
+    let total = expected.len();
+    let submitted = server
+        .submit(json!({"sql": ORDERED_IDS, "replayable": true}))
+        .await;
+    let status = committed(&server, &submitted).await;
+    assert_eq!(status["state"], "succeeded");
+    assert_eq!(status["results"], "spooled");
+    assert_eq!(status["replay"]["rows"], total);
+    assert!(status["replay"]["expires_at"].is_string(), "{status}");
+    assert_eq!(server.service.open_queries(), 0);
+    let other = server.submit(json!({"sql": "SELECT 1"})).await;
+    let (code, _) = server.get(other["results_url"].as_str().unwrap()).await;
+    assert_eq!(code, StatusCode::OK);
+
+    let results = submitted["results_url"].as_str().unwrap();
+    // JSON, as often as asked.
+    for _ in 0..2 {
+        let (code, body) = server.get(results).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["rows"].as_array().unwrap(), &expected);
+        assert_eq!(
+            (body["offset"].as_u64(), body["row_count"].as_u64()),
+            (Some(0), Some(total as u64))
+        );
+        assert!(body.get("next_offset").is_none(), "{body}");
+        assert_eq!(body["results"], "spooled");
+    }
+    // NDJSON from the start and from a row in the middle.
+    for offset in [0, 437] {
+        let records = server
+            .ndjson(&format!("{results}?format=ndjson&offset={offset}"))
+            .await;
+        assert_eq!(records[0]["type"], "schema");
+        assert_eq!(records[0]["offset"], offset);
+        let rows: Vec<Value> = records[1..records.len() - 1]
+            .iter()
+            .flat_map(|record| record["rows"].as_array().unwrap().clone())
+            .collect();
+        assert_eq!(rows, expected[offset..]);
+        let last = records.last().unwrap();
+        assert_eq!(last["type"], "complete", "{last}");
+        assert_eq!(last["row_count"], total - offset);
+    }
+    // JSON pages.
+    let mut paged = Vec::new();
+    let mut offset = 0;
+    let mut pages = 0;
+    loop {
+        let (code, page) = server
+            .get(&format!("{results}?offset={offset}&limit=100"))
+            .await;
+        assert_eq!(code, StatusCode::OK, "{page}");
+        assert_eq!(page["offset"], offset);
+        let rows = page["rows"].as_array().unwrap();
+        assert!(rows.len() <= 100);
+        paged.extend(rows.iter().cloned());
+        pages += 1;
+        match page["next_offset"].as_u64() {
+            Some(next) => {
+                assert_eq!(rows.len(), 100);
+                assert_eq!(next, offset + 100);
+                offset = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(paged, expected);
+    assert_eq!(pages, total.div_ceil(100));
+    // The end of the result is an empty read; past it is an error.
+    let (code, end) = server.get(&format!("{results}?offset={total}")).await;
+    assert_eq!(code, StatusCode::OK, "{end}");
+    assert_eq!(end["row_count"], 0);
+    let (code, past) = server.get(&format!("{results}?offset={}", total + 1)).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{past}");
+    assert_eq!(error_code(&past), "invalid_request");
+
+    let (_, pool) = server.get("/api/v1/sql/pool").await;
+    assert_eq!(pool["result_spool"]["results"], 1, "{pool}");
+    assert!(pool["result_spool"]["bytes"].as_u64() > Some(0), "{pool}");
+    assert!(spooled_files(&spool) >= 2);
+
+    // Deleting the result ends it, and the query keeps its success.
+    let (code, deleted) = server
+        .delete(submitted["status_url"].as_str().unwrap())
+        .await;
+    assert_eq!(code, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["state"], "succeeded");
+    assert_eq!(deleted["results"], "discarded");
+    assert_eq!(deleted["replay"]["state"], "discarded");
+    assert_eq!(
+        deleted["replay"]["error"]["code"], "query_expired",
+        "{deleted}"
+    );
+    let (code, gone) = server.get(results).await;
+    assert_eq!(code, StatusCode::GONE, "{gone}");
+    assert_eq!(error_code(&gone), "query_expired");
+    spool_emptied(&server, &spool).await;
+    // The retired query still says why its result is gone.
+    let status = server.status(&submitted).await;
+    assert_eq!(
+        (&status["state"], &status["results"]),
+        (&json!("succeeded"), &json!("discarded"))
+    );
+    let (code, gone) = server.get(results).await;
+    assert_eq!(code, StatusCode::GONE, "{gone}");
+    assert!(gone["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("deleted by request"));
+    let (code, _) = server
+        .delete(submitted["status_url"].as_str().unwrap())
+        .await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayable_result_over_the_json_bounds_is_read_in_pages() {
+    let spool = tempfile::tempdir().unwrap();
+    let mut config = with_spool(&spool, |_| {});
+    config.json_max_rows = 100;
+    let server = Server::start(config).await;
+    let expected = reference_rows(ORDERED_IDS).await;
+    assert!(expected.len() > 100);
+    let submitted = server
+        .submit(json!({"sql": ORDERED_IDS, "replayable": true}))
+        .await;
+    committed(&server, &submitted).await;
+    let results = submitted["results_url"].as_str().unwrap();
+    let (code, body) = server.get(results).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(error_code(&body), "result_too_large");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("in pages with limit"));
+    // Pages up to the JSON bound read the whole result, and a page past it
+    // is refused.
+    let mut rows = Vec::new();
+    let mut next = Some(0);
+    while let Some(offset) = next {
+        let (code, page) = server
+            .get(&format!("{results}?offset={offset}&limit=100"))
+            .await;
+        assert_eq!(code, StatusCode::OK, "{page}");
+        rows.extend(page["rows"].as_array().unwrap().iter().cloned());
+        next = page["next_offset"].as_u64();
+    }
+    assert_eq!(rows, expected);
+    let (code, body) = server.get(&format!("{results}?limit=101")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readers_follow_a_replayable_query_until_it_ends() {
+    // A thousand rows at once, then a sum that does not finish.
+    const STALLS: &str = "SELECT value FROM generate_series(1, 1000) \
+         UNION ALL SELECT sum(value) FROM generate_series(1, 1000000000000)";
+    let spool = tempfile::tempdir().unwrap();
+    // Room for the thousand rows, not for ENDLESS.
+    let server = Server::start(with_spool(&spool, |spool| {
+        spool.max_query_bytes = 256 << 10;
+    }))
+    .await;
+    let submitted = server
+        .submit(json!({"sql": STALLS, "replayable": true, "format": "ndjson"}))
+        .await;
+    let status = server
+        .wait_for(&submitted, |s| s["replay"]["rows"] == 1000)
+        .await;
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["replay"]["state"], "writing");
+    // Readers follow the result while it is written, from any row.
+    let results = submitted["results_url"].as_str().unwrap();
+    let mut readers = Vec::new();
+    for offset in [0u64, 600] {
+        let response = server
+            .client
+            .get(server.url(&format!("{results}?offset={offset}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        readers.push((
+            offset,
+            tokio::spawn(async move { response.text().await.unwrap() }),
+        ));
+    }
+    // Cancelling the query ends them once they read what was written.
+    let (code, cancelled) = server
+        .delete(submitted["status_url"].as_str().unwrap())
+        .await;
+    assert_eq!(code, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["results"], "discarded");
+    for (offset, reader) in readers {
+        let text = tokio::time::timeout(Duration::from_secs(30), reader)
+            .await
+            .expect("the read ends with the query")
+            .unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records[0]["type"], "schema");
+        assert_eq!(records[0]["offset"], offset);
+        let rows: usize = records[1..records.len() - 1]
+            .iter()
+            .map(|record| record["rows"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(rows as u64, 1000 - offset);
+        let last = records.last().unwrap();
+        assert_eq!(last["type"], "error", "{last}");
+        assert_eq!(last["error"]["code"], "cancelled", "{last}");
+        assert_eq!(last["row_count"], 1000 - offset);
+    }
+    let (code, body) = server.get(results).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert_eq!(error_code(&body), "cancelled");
+    spool_emptied(&server, &spool).await;
+
+    // A result that outgrows the query's share of the spool fails the query.
+    let submitted = server
+        .submit(json!({"sql": ENDLESS, "replayable": true}))
+        .await;
+    // The query fails before its spool does.
+    let status = server
+        .wait_for(&submitted, |s| {
+            s["state"] == "failed" && s["replay"]["state"] == "failed"
+        })
+        .await;
+    assert_eq!(status["results"], "discarded");
+    assert_eq!(status["error"]["code"], "resources_exhausted", "{status}");
+    assert!(status["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("SQL_RESULT_SPOOL_QUERY_BYTES"));
+    assert!(
+        status["replay"]["bytes"].as_u64() <= Some(256 << 10),
+        "{status}"
+    );
+    let (code, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(error_code(&body), "resources_exhausted");
+    spool_emptied(&server, &spool).await;
+    assert_eq!(server.service.open_queries(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayable_results_expire_and_go_with_the_node() {
+    let spool = tempfile::tempdir().unwrap();
+    let server = Server::start(with_spool(&spool, |spool| {
+        spool.ttl = Duration::from_millis(400);
+    }))
+    .await;
+    let submitted = server
+        .submit(json!({"sql": ORDERED_IDS, "replayable": true}))
+        .await;
+    // The result may be committed and expire between two polls.
+    let status = server
+        .wait_for(&submitted, |s| s["results"] == "discarded")
+        .await;
+    assert_eq!(status["state"], "succeeded");
+    assert_eq!(
+        status["replay"]["error"]["code"], "query_expired",
+        "{status}"
+    );
+    let (code, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(code, StatusCode::GONE, "{body}");
+    assert_eq!(error_code(&body), "query_expired");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("expired"));
+    spool_emptied(&server, &spool).await;
+    drop(server);
+
+    // A stopping node discards the results it holds.
+    let spool = tempfile::tempdir().unwrap();
+    let server = Server::start(with_spool(&spool, |_| {})).await;
+    let submitted = server
+        .submit(json!({"sql": ORDERED_IDS, "replayable": true}))
+        .await;
+    committed(&server, &submitted).await;
+    assert!(spooled_files(&spool) >= 2);
+    server.service.shutdown();
+    for _ in 0..2 {
+        let (code, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(error_code(&body), "shutting_down");
+        // Before and after the query retires.
+        spool_emptied(&server, &spool).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offsets_and_pages_need_replayable_results() {
+    // A node without a spool refuses replayable queries.
+    let server = Server::start(config()).await;
+    let (code, body) = server
+        .post(json!({"sql": "SELECT 1", "replayable": true}))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("SQL_RESULT_SPOOL_DIR"));
+    drop(server);
+
+    let spool = tempfile::tempdir().unwrap();
+    let server = Server::start(with_spool(&spool, |_| {})).await;
+    let submitted = server.submit(json!({"sql": ORDERED_IDS})).await;
+    let results = submitted["results_url"].as_str().unwrap();
+    for query in ["offset=1", "offset=0", "limit=10", "format=ndjson&offset=0"] {
+        let (code, body) = server.get(&format!("{results}?{query}")).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(error_code(&body), "invalid_request", "{query}");
+    }
+    // The refused requests left the results to read once.
+    let (code, body) = server.get(results).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(body.get("offset").is_none());
+
+    let submitted = server
+        .submit(json!({"sql": ORDERED_IDS, "replayable": true}))
+        .await;
+    committed(&server, &submitted).await;
+    let results = submitted["results_url"].as_str().unwrap();
+    for query in [
+        "limit=0",
+        "limit=100001",
+        "format=ndjson&limit=10",
+        "offset=-1",
+    ] {
+        let (code, body) = server.get(&format!("{results}?{query}")).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{query}: {body}");
     }
 }

@@ -120,6 +120,16 @@ pub struct HistorySummary {
 }
 
 impl HistorySummary {
+    /// Whether delivery ended: the results were delivered or discarded, or
+    /// a replayable query committed them to its spool (`spooled`), which a
+    /// restart of the owner does not make unfinished.
+    pub(crate) fn delivery_finished(&self) -> bool {
+        matches!(
+            self.delivery.as_str(),
+            "delivered" | "discarded" | "spooled"
+        )
+    }
+
     pub(crate) fn new(info: &QueryInfo) -> Self {
         Self {
             query_id: info.query_id.clone(),
@@ -145,6 +155,7 @@ fn delivery(state: DeliveryState) -> &'static str {
         DeliveryState::Streaming => "streaming",
         DeliveryState::Delivered => "delivered",
         DeliveryState::Discarded => "discarded",
+        DeliveryState::Spooled => "spooled",
     }
 }
 
@@ -262,7 +273,7 @@ impl HistoryRecord {
             self.summary.outcome = Outcome::OwnerLost;
             self.summary.error_code = Some(ErrorCode::OwnerLost);
         }
-        if !matches!(self.summary.delivery.as_str(), "delivered" | "discarded") {
+        if !self.summary.delivery_finished() {
             self.summary.delivery = "discarded".into();
         }
         self.summary.updated_unix_ms = now_ms();

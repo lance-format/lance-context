@@ -21,6 +21,12 @@
 //! A node stops in two steps ([`NodeState`]): `drain` takes no new queries but
 //! lets the open ones, and the tasks its worker runs for other members,
 //! finish until a deadline; `shutdown` cancels whatever is still open.
+//!
+//! Replayable results ([`spool`]): a query submitted as replayable writes its
+//! complete result to the node's result spool instead of a channel to one
+//! reader. It settles, releasing its open slot, once the result is committed;
+//! requests then read the result, from any row and any number of times, until
+//! it expires or is deleted. Results do not outlive the process.
 
 pub mod admission;
 mod explain;
@@ -30,6 +36,7 @@ mod pipeline;
 pub mod routing;
 pub mod runtime;
 mod scales;
+mod spool;
 pub mod streaming;
 
 use std::collections::{HashMap, HashSet};
@@ -57,6 +64,7 @@ pub use routing::{
 };
 pub use runtime::{AbortOnDrop, QueryRuntime};
 pub use scales::ScalesBackend;
+pub use spool::{ReplayInfo, ResultSpoolConfig, ResultSpoolStatus};
 pub use streaming::{Compression, StreamingBackend, StreamingConfig};
 
 use crate::codec::LanceQueryCodec;
@@ -71,6 +79,7 @@ use crate::sql::StatementKind;
 use crate::telemetry;
 use crate::worker::{NodeWorker, WorkerConfig, WorkerStats};
 use handle::{QueryHandle, QueryMeta, ResultReader};
+use spool::{ResultSpools, SpoolWriter};
 use streaming::PoolContext;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -125,6 +134,9 @@ pub struct ServiceConfig {
     /// Durable node-local diagnostics. Off by default; live handles and
     /// result delivery remain separate from this retained history.
     pub history: Option<HistoryConfig>,
+    /// Where replayable results are kept, and their bounds. Off by default:
+    /// requests for replayable results are refused.
+    pub result_spool: Option<ResultSpoolConfig>,
 }
 
 impl ServiceConfig {
@@ -152,6 +164,7 @@ impl ServiceConfig {
             interactive_max_estimated_seconds: 10.0,
             memory_admission: true,
             history: None,
+            result_spool: None,
         }
     }
 
@@ -168,6 +181,9 @@ impl ServiceConfig {
         validate_node_id(&self.node_id)?;
         if let Some(history) = &self.history {
             history.validate()?;
+        }
+        if let Some(spool) = &self.result_spool {
+            spool.validate()?;
         }
         let positive = [
             ("max_running_queries", self.max_running_queries),
@@ -263,6 +279,10 @@ pub struct SubmitRequest {
     pub timeout: Option<Duration>,
     /// Preferred result format.
     pub format: ResultFormat,
+    /// Keep the complete result in the node's result spool, where requests
+    /// read it from any row, any number of times, until it expires; otherwise
+    /// it is delivered once. Needs [`ServiceConfig::result_spool`].
+    pub replayable: bool,
 }
 
 struct Finished {
@@ -280,6 +300,8 @@ struct Inner {
     config: ServiceConfig,
     instance: String,
     history: Option<History>,
+    /// Replayable results, when configured.
+    spools: Option<Arc<ResultSpools>>,
     single: Arc<dyn ExecutionBackend>,
     distribution: Option<Distribution>,
     registry: Mutex<Registry>,
@@ -349,6 +371,11 @@ impl QueryService {
             .map(|history| History::open(history, &config.node_id, config.max_open_queries))
             .transpose()?;
         let instance = new_instance_id();
+        let spools = config
+            .result_spool
+            .clone()
+            .map(|spool| ResultSpools::open(spool, &config.node_id, &instance))
+            .transpose()?;
         let distribution = match setup {
             None => None,
             Some(setup) => Some(start_distribution(
@@ -373,6 +400,7 @@ impl QueryService {
             engine,
             instance,
             history,
+            spools,
             single: Arc::new(SingleBackend),
             distribution,
             registry: Mutex::new(Registry {
@@ -538,6 +566,12 @@ impl QueryService {
             }
             Some(timeout) => timeout,
         };
+        if request.replayable && inner.spools.is_none() {
+            return Err(QueryError::invalid_request(
+                "this node keeps no replayable results; its operator can enable them with \
+                 SQL_RESULT_SPOOL_DIR",
+            ));
+        }
         let submitted_at = SystemTime::now();
         let submitted = Instant::now();
         let deadline = tokio::time::Instant::from_std(submitted + timeout);
@@ -684,6 +718,14 @@ impl QueryService {
             })?;
 
         let (tx, rx) = mpsc::channel(config.result_buffer_batches);
+        // A replayable query writes to its spool; its channel stays empty.
+        let sink = match inner.spools.as_ref().filter(|_| request.replayable) {
+            Some(spools) => {
+                drop(tx);
+                ResultSink::Spool(spools.create(&id, prepared.schema())?)
+            }
+            None => ResultSink::Channel(tx),
+        };
         let meta = QueryMeta {
             id,
             kind: prepared.kind(),
@@ -698,10 +740,15 @@ impl QueryService {
             planning: planning_time,
             memory: Arc::clone(prepared.memory()),
         };
+        let spool = match &sink {
+            ResultSink::Spool(writer) => Some(Arc::clone(writer.spool())),
+            ResultSink::Channel(_) => None,
+        };
         let handle = Arc::new(QueryHandle::new(
             meta,
             submitted,
             ResultReader::new(rx),
+            spool,
             open,
         ));
         if let Some(history) = &inner.history {
@@ -729,7 +776,7 @@ impl QueryService {
             handle,
             prepared,
             planned,
-            tx,
+            sink,
             Arc::clone(&inner.queue),
             demand,
             admitted,
@@ -785,14 +832,19 @@ impl QueryService {
         }
     }
 
-    /// Cancel the query: stop execution and discard undelivered results. A
-    /// query that already ended is left unchanged.
+    /// Cancel the query: stop execution and discard undelivered results,
+    /// or delete a committed replayable result (reads under way end). A
+    /// query that already ended otherwise is left unchanged.
     pub fn cancel(&self, id: &str) -> Result<QueryInfo, QueryError> {
         match self.inner.find(id)? {
             Found::Live(handle) => {
                 handle.cancel(QueryError::new(
                     ErrorCode::Cancelled,
                     "the query was cancelled by request",
+                ));
+                handle.discard_spooled(QueryError::new(
+                    ErrorCode::QueryExpired,
+                    "the replayable result was deleted by request",
                 ));
                 Ok(handle.info())
             }
@@ -811,18 +863,62 @@ impl QueryService {
 
     /// Start a bounded read of the query's results.
     pub(crate) fn bounded_read(&self, id: &str) -> Result<BoundedRead, QueryError> {
+        self.bounded_read_from(id, None, false)
+    }
+
+    /// Start a bounded read; a replayable result is read from row `offset`
+    /// (the first when `None`). Other results refuse an offset, and pages
+    /// (`paged`), before anything is read.
+    pub(crate) fn bounded_read_from(
+        &self,
+        id: &str,
+        offset: Option<u64>,
+        paged: bool,
+    ) -> Result<BoundedRead, QueryError> {
         match self.inner.find(id)? {
-            Found::Live(handle) => BoundedRead::new(&handle),
+            Found::Live(handle) => match handle.spool() {
+                Some(spool) => {
+                    BoundedRead::replay(&handle, &Arc::clone(spool), offset.unwrap_or(0))
+                }
+                None if offset.is_some() => Err(not_replayable()),
+                None if paged => Err(QueryError::invalid_request(
+                    "limit pages replayable results only; submit the query with \
+                     \"replayable\": true",
+                )),
+                None => BoundedRead::new(&handle),
+            },
             Found::Finished(info) => Err(finished_results_error(&info)),
         }
     }
 
     /// Take the query's results as a stream.
     pub fn result_stream(&self, id: &str) -> Result<ResultStream, QueryError> {
+        self.result_stream_from(id, None)
+    }
+
+    /// Stream the query's results; a replayable result is read from row
+    /// `offset` (the first when `None`) and stays readable, while other
+    /// results are taken and refuse an offset.
+    pub fn result_stream_from(
+        &self,
+        id: &str,
+        offset: Option<u64>,
+    ) -> Result<ResultStream, QueryError> {
         match self.inner.find(id)? {
-            Found::Live(handle) => ResultStream::new(&handle),
+            Found::Live(handle) => match handle.spool() {
+                Some(spool) => {
+                    ResultStream::replay(&handle, &Arc::clone(spool), offset.unwrap_or(0))
+                }
+                None if offset.is_some() => Err(not_replayable()),
+                None => ResultStream::new(&handle),
+            },
             Found::Finished(info) => Err(finished_results_error(&info)),
         }
+    }
+
+    /// This node's result spool, when replayable results are enabled.
+    pub fn result_spool(&self) -> Option<ResultSpoolStatus> {
+        self.inner.spools.as_ref().map(|spools| spools.status())
     }
 
     /// Read the complete result into memory, failing with
@@ -972,6 +1068,10 @@ impl QueryService {
         };
         for handle in handles {
             handle.cancel(shutting_down());
+            handle.discard_spooled(shutting_down());
+        }
+        if let Some(spools) = &inner.spools {
+            spools.clear();
         }
         inner.queue.close();
         inner.planning.close();
@@ -1031,6 +1131,13 @@ fn admission_demand(
 
 fn shutting_down() -> QueryError {
     QueryError::new(ErrorCode::ShuttingDown, "the node is shutting down")
+}
+
+fn not_replayable() -> QueryError {
+    QueryError::invalid_request(
+        "an offset applies only to replayable results; submit the query with \
+         \"replayable\": true",
+    )
 }
 
 /// Whether a node takes queries.
@@ -1316,6 +1423,21 @@ fn finished_results_error(info: &QueryInfo) -> QueryError {
             ErrorCode::ResultsConsumed,
             "the query's results were already consumed; results are delivered once",
         ),
+        // A committed replayable result ended by expiry, deletion or
+        // shutdown reports why.
+        _ if info.replay.is_some() => info
+            .replay
+            .as_ref()
+            .and_then(|replay| replay.error.as_ref())
+            .map_or_else(
+                || {
+                    QueryError::new(
+                        ErrorCode::QueryExpired,
+                        "the query's replayable result is no longer available",
+                    )
+                },
+                |error| QueryError::new(error.code, error.message.clone()),
+            ),
         _ => QueryError::new(
             ErrorCode::QueryExpired,
             "the query's results are no longer available",
@@ -1390,10 +1512,12 @@ impl Inner {
             handle.maintain(now, self.config.result_idle_timeout);
         }
         let mut registry = self.registry();
+        // A replayable result keeps its settled query registered until it
+        // expires or is deleted.
         let settled: Vec<String> = registry
             .live
             .iter()
-            .filter(|(_, handle)| handle.settled())
+            .filter(|(_, handle)| handle.settled() && !handle.holds_replay())
             .map(|(token, _)| token.clone())
             .collect();
         for token in settled {
@@ -1426,17 +1550,25 @@ async fn maintain(inner: Weak<Inner>, interval: Duration) {
 /// before reporting its statistics without the exchanged bytes.
 const TASK_METRICS_WAIT: Duration = Duration::from_secs(2);
 
-/// Execute a query and feed its batches to the result channel.
+/// Where a query's batches go.
+enum ResultSink {
+    /// A channel to the one request that reads them.
+    Channel(mpsc::Sender<RecordBatch>),
+    /// The query's spool, for a replayable result.
+    Spool(SpoolWriter),
+}
+
+/// Execute a query and feed its batches to the result channel or spool.
 async fn produce(
     handle: Arc<QueryHandle>,
     prepared: PreparedQuery,
     planned: PlannedExecution,
-    tx: mpsc::Sender<RecordBatch>,
+    mut sink: ResultSink,
     queue: Arc<Admission>,
     demand: Demand,
     admitted: OwnedSemaphorePermit,
 ) {
-    let result = execute(&handle, &planned, &tx, queue, demand).await;
+    let result = execute(&handle, &planned, &mut sink, queue, demand).await;
     // The plan's stream is gone, which makes the workers report the tasks'
     // metrics. The statistics are final before the outcome is published.
     let counters = if result.is_ok() {
@@ -1451,15 +1583,25 @@ async fn produce(
     };
     let counters_for_metrics = counters.clone();
     handle.record_counters(counters);
-    // Record the outcome before closing the channel: a reader that sees the
-    // channel closed reads the outcome next.
     planned.record_history_profile();
-    handle.finish_execution(result);
-    if let Err(error) = handle.flush_completion_history().await {
-        // A terminal success cannot be promised when its configured history
-        // failed to sync. Existing cancellation/deadline errors remain primary.
-        handle.fail(error);
-    }
+    let tx = match sink {
+        ResultSink::Channel(tx) => {
+            // Record the outcome before closing the channel: a reader that
+            // sees the channel closed reads the outcome next.
+            handle.finish_execution(result);
+            if let Err(error) = handle.flush_completion_history().await {
+                // A terminal success cannot be promised when its configured
+                // history failed to sync. Existing cancellation/deadline
+                // errors remain primary.
+                handle.fail(error);
+            }
+            Some(tx)
+        }
+        ResultSink::Spool(writer) => {
+            finish_replayable(&handle, writer, result).await;
+            None
+        }
+    };
     telemetry::query_finished(
         handle.meta.routing.mode,
         handle.state(),
@@ -1472,10 +1614,44 @@ async fn produce(
     drop(admitted);
 }
 
+/// Commit a replayable query's spool and record its success, or end the
+/// spool with the error that ended the query. Readers following the spool
+/// see the result complete only once its success is recorded.
+async fn finish_replayable(
+    handle: &QueryHandle,
+    writer: SpoolWriter,
+    result: Result<(), QueryError>,
+) {
+    let committed = match result {
+        Ok(()) => writer.commit().await,
+        Err(error) => {
+            handle.finish_execution(Err(error));
+            if let Err(error) = handle.flush_completion_history().await {
+                handle.fail(error);
+            }
+            writer.abort(handle.terminal_error());
+            return;
+        }
+    };
+    match committed {
+        Ok(committed) => match handle.finish_spooled().await {
+            Ok(()) => committed.publish(),
+            Err(error) => committed.abort(error),
+        },
+        Err(error) => {
+            // The spool already failed with the error; so does the query.
+            handle.finish_execution(Err(error));
+            if let Err(error) = handle.flush_completion_history().await {
+                handle.fail(error);
+            }
+        }
+    }
+}
+
 async fn execute(
     handle: &QueryHandle,
     planned: &PlannedExecution,
-    tx: &mpsc::Sender<RecordBatch>,
+    sink: &mut ResultSink,
     queue: Arc<Admission>,
     demand: Demand,
 ) -> Result<(), QueryError> {
@@ -1515,18 +1691,26 @@ async fn execute(
             continue;
         }
         handle.record_batch(&batch);
-        tokio::select! {
-            biased;
-            _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
-            _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
-            sent = tx.send(batch) => {
-                if sent.is_err() {
-                    return Err(QueryError::new(
-                        ErrorCode::Cancelled,
-                        "the query's results were discarded",
-                    ));
+        match sink {
+            ResultSink::Channel(tx) => tokio::select! {
+                biased;
+                _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
+                _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
+                sent = tx.send(batch) => {
+                    if sent.is_err() {
+                        return Err(QueryError::new(
+                            ErrorCode::Cancelled,
+                            "the query's results were discarded",
+                        ));
+                    }
                 }
-            }
+            },
+            ResultSink::Spool(writer) => tokio::select! {
+                biased;
+                _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
+                _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
+                appended = writer.append(&batch) => appended?,
+            },
         }
     }
 }

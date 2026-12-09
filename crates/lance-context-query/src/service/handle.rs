@@ -6,7 +6,9 @@
 //! one results request at a time reads them. Results are delivered at most
 //! once; a bounded (JSON) read that does not finish keeps the batches it
 //! received, so a later request can still read the complete result, but a
-//! streaming read consumes them.
+//! streaming read consumes them. A replayable query writes its batches to the
+//! node's result spool instead, where any number of requests read them, from
+//! any row, until they expire.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::id::QueryId;
 use super::routing::RoutingDecision;
+use super::spool::{ReplayInfo, Spool, SpoolReader};
 use crate::catalog::TableBinding;
 use crate::engine::WorkEstimate;
 use crate::error::{ErrorCode, QueryError};
@@ -78,8 +81,12 @@ pub enum DeliveryState {
     Streaming,
     /// Every row and the final state were delivered.
     Delivered,
-    /// The results were dropped: the query failed, was cancelled or expired.
+    /// The results were dropped: the query failed, was cancelled or expired,
+    /// or its replayable result expired or was deleted.
     Discarded,
+    /// A replayable query's results are committed to the node's result
+    /// spool, where requests read them until `replay.expires_at`.
+    Spooled,
 }
 
 /// Timings and counters of one query. Durations are milliseconds.
@@ -349,6 +356,9 @@ pub struct QueryInfo {
     pub stats: QueryStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorInfo>,
+    /// A replayable query's spooled result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayInfo>,
 }
 
 /// Immutable facts about a submitted query.
@@ -399,7 +409,7 @@ impl Progress {
             && self.state.is_terminal()
             && matches!(
                 self.delivery,
-                DeliveryState::Delivered | DeliveryState::Discarded
+                DeliveryState::Delivered | DeliveryState::Discarded | DeliveryState::Spooled
             )
     }
 
@@ -436,6 +446,8 @@ pub(crate) struct QueryHandle {
     pub cancel: CancellationToken,
     progress: Mutex<Progress>,
     results: Arc<tokio::sync::Mutex<Option<ResultReader>>>,
+    /// A replayable query's result spool.
+    spool: Option<Arc<Spool>>,
     history: OnceLock<Arc<Recorder>>,
 }
 
@@ -452,6 +464,7 @@ impl QueryHandle {
         meta: QueryMeta,
         submitted: Instant,
         reader: ResultReader,
+        spool: Option<Arc<Spool>>,
         open_slot: OwnedSemaphorePermit,
     ) -> Self {
         let deadline = submitted + meta.timeout;
@@ -488,8 +501,20 @@ impl QueryHandle {
                 open_slot: Some(open_slot),
             }),
             results: Arc::new(tokio::sync::Mutex::new(Some(reader))),
+            spool,
             history: OnceLock::new(),
         }
+    }
+
+    /// A replayable query's result spool.
+    pub(crate) fn spool(&self) -> Option<&Arc<Spool>> {
+        self.spool.as_ref()
+    }
+
+    /// Whether the query's replayable result is being written or readable,
+    /// which keeps the handle registered after the query settled.
+    pub(crate) fn holds_replay(&self) -> bool {
+        self.spool.as_ref().is_some_and(|spool| spool.readable())
     }
 
     pub(crate) fn attach_history(&self, recorder: Arc<Recorder>) {
@@ -593,6 +618,7 @@ impl QueryHandle {
             estimate: self.meta.estimate.clone(),
             stats,
             error: progress.error.as_ref().map(ErrorInfo::from),
+            replay: self.spool.as_ref().map(|spool| spool.info()),
         }
     }
 
@@ -683,6 +709,65 @@ impl QueryHandle {
         self.record_history(EventKind::ExecutionFinished);
     }
 
+    /// Record the success of a replayable query whose spool is written and
+    /// durable: its results stay in the spool, so it settles without being
+    /// read. Fails, leaving the query failed, if its history does not sync.
+    pub async fn finish_spooled(&self) -> Result<(), QueryError> {
+        {
+            let mut progress = self.progress();
+            if progress.finished.is_none() {
+                progress.finished = Some(Instant::now());
+            }
+            if progress.state.is_terminal() {
+                drop(progress);
+                self.record_history(EventKind::ExecutionFinished);
+                return Err(self.terminal_error());
+            }
+            progress.state = QueryState::Succeeded;
+            progress.delivery = DeliveryState::Spooled;
+            progress.finalizing = self.history.get().is_some();
+            progress.release_if_settled();
+        }
+        let mut completion = DeliveryCompletion {
+            handle: self,
+            finished: false,
+        };
+        self.record_history(EventKind::ExecutionFinished);
+        if let Err(error) = self.flush_completion_history().await {
+            self.fail(error);
+        }
+        let mut progress = self.progress();
+        completion.finished = true;
+        if progress.state != QueryState::Succeeded || progress.delivery != DeliveryState::Spooled {
+            return Err(progress.error.clone().unwrap_or_else(|| {
+                QueryError::new(ErrorCode::Cancelled, "result completion was cancelled")
+            }));
+        }
+        progress.finalizing = false;
+        progress.release_if_settled();
+        drop(progress);
+        if let Some(history) = self.history.get() {
+            history.seal();
+        }
+        Ok(())
+    }
+
+    /// Discard a replayable query's committed results. Returns whether it
+    /// had committed results to discard.
+    pub(crate) fn discard_spooled(&self, error: QueryError) -> bool {
+        let Some(spool) = &self.spool else {
+            return false;
+        };
+        let mut progress = self.progress();
+        if progress.state != QueryState::Succeeded || progress.delivery != DeliveryState::Spooled {
+            return false;
+        }
+        progress.delivery = DeliveryState::Discarded;
+        drop(progress);
+        spool.discard(error);
+        true
+    }
+
     fn end(progress: &mut Progress, state: QueryState, error: QueryError) {
         progress.state = state;
         progress.error = Some(error);
@@ -703,7 +788,13 @@ impl QueryHandle {
         let done = matches!(
             progress.state,
             QueryState::Failed | QueryState::Cancelled | QueryState::Expired
-        ) || (progress.delivery == DeliveryState::Delivered && !progress.finalizing);
+        ) || (matches!(
+            progress.delivery,
+            DeliveryState::Delivered | DeliveryState::Spooled
+        ) && !progress.finalizing)
+            // A committed replayable result that expired or was deleted.
+            || (progress.state == QueryState::Succeeded
+                && progress.delivery == DeliveryState::Discarded);
         if done {
             return false;
         }
@@ -730,13 +821,19 @@ impl QueryHandle {
         self.terminate(QueryState::Expired, error)
     }
 
-    /// Enforce the deadline and the result idle timeout.
+    /// Enforce the deadline and the result idle timeout, and discard a
+    /// replayable result that expired.
     pub fn maintain(&self, now: Instant, idle_timeout: Duration) {
+        if let Some(spool) = self.spool.as_ref().filter(|spool| spool.expired(now)) {
+            self.discard_spooled(spool.expired_error());
+        }
         if now >= self.deadline {
             self.fail(self.deadline_error());
             return;
         }
-        let idle = {
+        // A replayable query writes its results to the spool, not to a
+        // reader, so it holds nothing an absent reader must release.
+        let idle = self.spool.is_none() && {
             let progress = self.progress();
             progress.delivery == DeliveryState::Pending
                 && !progress.settled()
@@ -772,6 +869,10 @@ impl QueryHandle {
             (_, DeliveryState::Discarded) => Some(QueryError::new(
                 ErrorCode::QueryExpired,
                 "the query's results were discarded",
+            )),
+            (_, DeliveryState::Spooled) => Some(QueryError::new(
+                ErrorCode::Internal,
+                "a replayable result is read from its spool",
             )),
             (_, DeliveryState::Pending) => None,
         }
@@ -924,71 +1025,141 @@ async fn receive(
 
 /// A bounded read of a query's results. Batches it receives stay buffered in
 /// the handle until the read completes, so an interrupted or rejected read
-/// (for example one over the JSON limits) loses nothing.
+/// (for example one over the JSON limits) loses nothing. A read of a
+/// replayable result reads the spool and changes nothing.
 pub(crate) struct BoundedRead {
-    handle: Arc<QueryHandle>,
-    guard: OwnedMutexGuard<Option<ResultReader>>,
-    cursor: usize,
+    source: ReadSource,
     completed: bool,
+}
+
+enum ReadSource {
+    Live {
+        handle: Arc<QueryHandle>,
+        guard: OwnedMutexGuard<Option<ResultReader>>,
+        cursor: usize,
+    },
+    Replay {
+        handle: Arc<QueryHandle>,
+        reader: SpoolReader,
+    },
 }
 
 impl BoundedRead {
     pub fn new(handle: &Arc<QueryHandle>) -> Result<Self, QueryError> {
         let guard = handle.claim(false)?;
         Ok(Self {
-            handle: Arc::clone(handle),
-            guard,
-            cursor: 0,
+            source: ReadSource::Live {
+                handle: Arc::clone(handle),
+                guard,
+                cursor: 0,
+            },
             completed: false,
         })
     }
 
+    /// Read a replayable result from row `offset`.
+    pub(crate) fn replay(
+        handle: &Arc<QueryHandle>,
+        spool: &Arc<Spool>,
+        offset: u64,
+    ) -> Result<Self, QueryError> {
+        handle.touch();
+        Ok(Self {
+            source: ReadSource::Replay {
+                handle: Arc::clone(handle),
+                reader: spool.reader(offset)?,
+            },
+            completed: false,
+        })
+    }
+
+    /// Whether this reads a replayable result, which can be read again.
+    pub(crate) fn replayable(&self) -> bool {
+        matches!(self.source, ReadSource::Replay { .. })
+    }
+
+    /// For a page of a replayable result that ends before row `next`, where
+    /// the next page starts, if rows follow or may still be written; decided
+    /// without reading them, so a page that ends where a running query has
+    /// written so far does not wait for more.
+    pub(crate) fn continues_at(&self, next: u64) -> Result<Option<u64>, QueryError> {
+        match &self.source {
+            ReadSource::Replay { reader, .. } => reader.spool().continues_at(next),
+            ReadSource::Live { .. } => Ok(None),
+        }
+    }
+
     pub(crate) fn memory_pool(&self) -> Arc<dyn MemoryPool> {
-        self.handle.meta.memory.clone()
+        match &self.source {
+            ReadSource::Live { handle, .. } | ReadSource::Replay { handle, .. } => {
+                handle.meta.memory.clone()
+            }
+        }
     }
 
     /// The next batch, or `None` once the producer finished.
     pub async fn next(&mut self) -> Result<Option<RecordBatch>, QueryError> {
-        if self.handle.cancel.is_cancelled() {
-            return Err(self.handle.terminal_error());
+        let (handle, guard, cursor) = match &mut self.source {
+            ReadSource::Replay { reader, .. } => return reader.next().await,
+            ReadSource::Live {
+                handle,
+                guard,
+                cursor,
+            } => (handle, guard, cursor),
+        };
+        if handle.cancel.is_cancelled() {
+            return Err(handle.terminal_error());
         }
-        let Some(reader) = self.guard.as_mut() else {
+        let Some(reader) = guard.as_mut() else {
             return Err(QueryError::new(
                 ErrorCode::ResultsConsumed,
                 "the query's results were already consumed",
             ));
         };
-        if let Some(batch) = reader.buffered.get(self.cursor) {
-            self.cursor += 1;
+        if let Some(batch) = reader.buffered.get(*cursor) {
+            *cursor += 1;
             return Ok(Some(batch.clone()));
         }
-        match receive(&self.handle, reader).await? {
+        match receive(handle, reader).await? {
             Some(batch) => {
                 reader.buffered.push_back(batch.clone());
-                self.cursor += 1;
+                *cursor += 1;
                 Ok(Some(batch))
             }
             None => Ok(None),
         }
     }
 
-    /// Finish after `next` returned `None`: the results count as delivered
-    /// and their buffers are released.
+    /// Finish after `next` returned `None` (or, for a replayable result,
+    /// whenever the read stops): the results of a live read count as
+    /// delivered and their buffers are released.
     pub async fn complete(mut self) -> Result<QueryInfo, QueryError> {
-        let rows = self.guard.as_ref().map_or(0, |reader| {
-            reader.buffered.iter().map(|b| b.num_rows()).sum()
-        });
-        let info = self.handle.complete_delivery(rows).await?;
-        *self.guard = None;
         self.completed = true;
-        Ok(info)
+        match &mut self.source {
+            ReadSource::Replay { handle, .. } => Ok(handle.info()),
+            ReadSource::Live { handle, guard, .. } => {
+                let rows = guard.as_ref().map_or(0, |reader| {
+                    reader.buffered.iter().map(|b| b.num_rows()).sum()
+                });
+                match handle.complete_delivery(rows).await {
+                    Ok(info) => {
+                        **guard = None;
+                        Ok(info)
+                    }
+                    Err(error) => {
+                        self.completed = false;
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 }
 
 impl Drop for BoundedRead {
     fn drop(&mut self) {
-        if !self.completed {
-            self.handle.release_read();
+        if let (false, ReadSource::Live { handle, .. }) = (self.completed, &self.source) {
+            handle.release_read();
         }
     }
 }
@@ -1005,12 +1176,31 @@ pub enum StreamEvent {
 }
 
 /// A streaming read that takes a query's results. Dropping it before it
-/// yields a terminal event cancels the query.
+/// yields a terminal event cancels the query. A stream of a replayable result
+/// reads the spool from a row offset instead; stopping it changes nothing.
 #[derive(Debug)]
 pub struct ResultStream {
-    handle: Arc<QueryHandle>,
-    reader: ResultReader,
+    source: StreamSource,
     done: bool,
+}
+
+#[derive(Debug)]
+enum StreamSource {
+    Live {
+        handle: Arc<QueryHandle>,
+        reader: ResultReader,
+    },
+    Replay {
+        handle: Arc<QueryHandle>,
+        reader: SpoolReader,
+        /// The first row read.
+        offset: u64,
+        /// When the result stops being readable, or the latest it can.
+        deadline: Instant,
+        /// The spool's: cancelled when the result is discarded, so a read
+        /// waiting on a slow client stops too.
+        cancel: CancellationToken,
+    },
 }
 
 impl ResultStream {
@@ -1023,31 +1213,82 @@ impl ResultStream {
             )
         })?;
         Ok(Self {
-            handle: Arc::clone(handle),
-            reader,
+            source: StreamSource::Live {
+                handle: Arc::clone(handle),
+                reader,
+            },
             done: false,
         })
     }
 
+    /// Stream a replayable result from row `offset`.
+    pub(crate) fn replay(
+        handle: &Arc<QueryHandle>,
+        spool: &Arc<Spool>,
+        offset: u64,
+    ) -> Result<Self, QueryError> {
+        handle.touch();
+        let reader = spool.reader(offset)?;
+        Ok(Self {
+            source: StreamSource::Replay {
+                handle: Arc::clone(handle),
+                reader,
+                offset,
+                deadline: spool.read_deadline(handle.deadline),
+                cancel: spool.stopped(),
+            },
+            done: false,
+        })
+    }
+
+    fn handle(&self) -> &Arc<QueryHandle> {
+        match &self.source {
+            StreamSource::Live { handle, .. } | StreamSource::Replay { handle, .. } => handle,
+        }
+    }
+
     pub fn query_id(&self) -> String {
-        self.handle.meta.id.to_string()
+        self.handle().meta.id.to_string()
+    }
+
+    /// The first row this stream reads of a replayable result.
+    pub fn replay_offset(&self) -> Option<u64> {
+        match &self.source {
+            StreamSource::Live { .. } => None,
+            StreamSource::Replay { offset, .. } => Some(*offset),
+        }
     }
 
     pub fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.handle.meta.schema)
+        Arc::clone(&self.handle().meta.schema)
     }
 
     pub(crate) fn memory_pool(&self) -> Arc<dyn MemoryPool> {
-        self.handle.meta.memory.clone()
+        self.handle().meta.memory.clone()
     }
 
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
-        self.handle.cancel.clone()
+        match &self.source {
+            StreamSource::Live { handle, .. } => handle.cancel.clone(),
+            StreamSource::Replay { cancel, .. } => cancel.clone(),
+        }
     }
 
-    /// The query's end-to-end deadline.
+    /// The query's end-to-end deadline; for a replayable result, when it
+    /// stops being readable.
     pub fn deadline(&self) -> Instant {
-        self.handle.deadline
+        match &self.source {
+            StreamSource::Live { handle, .. } => handle.deadline,
+            StreamSource::Replay { deadline, .. } => *deadline,
+        }
+    }
+
+    #[cfg(test)]
+    fn live_channel_closed(&self) -> bool {
+        match &self.source {
+            StreamSource::Live { reader, .. } => reader.rx.is_closed(),
+            StreamSource::Replay { .. } => true,
+        }
     }
 
     /// The next event; `None` after a terminal event.
@@ -1055,20 +1296,36 @@ impl ResultStream {
         if self.done {
             return None;
         }
-        let next = if self.handle.cancel.is_cancelled() {
-            Err(self.handle.terminal_error())
-        } else if let Some(batch) = self.reader.buffered.pop_front() {
+        let (handle, reader) = match &mut self.source {
+            StreamSource::Replay { handle, reader, .. } => {
+                return Some(match reader.next().await {
+                    Ok(Some(batch)) => StreamEvent::Batch(batch),
+                    Ok(None) => {
+                        self.done = true;
+                        StreamEvent::Complete(Box::new(handle.info()))
+                    }
+                    Err(error) => {
+                        self.done = true;
+                        StreamEvent::Failed(error)
+                    }
+                });
+            }
+            StreamSource::Live { handle, reader } => (handle, reader),
+        };
+        let next = if handle.cancel.is_cancelled() {
+            Err(handle.terminal_error())
+        } else if let Some(batch) = reader.buffered.pop_front() {
             Ok(Some(batch))
         } else {
-            receive(&self.handle, &mut self.reader).await
+            receive(handle, reader).await
         };
         Some(match next {
             Ok(Some(batch)) => {
-                self.handle.record_delivered(batch.num_rows());
+                handle.record_delivered(batch.num_rows());
                 StreamEvent::Batch(batch)
             }
             Ok(None) => {
-                let completion = self.handle.complete_delivery(0).await;
+                let completion = handle.complete_delivery(0).await;
                 self.done = true;
                 match completion {
                     Ok(info) => StreamEvent::Complete(Box::new(info)),
@@ -1082,25 +1339,42 @@ impl ResultStream {
         })
     }
 
-    /// Stop reading and cancel the query with `error`.
+    /// Stop reading and cancel the query with `error`; a replayed read just
+    /// stops.
     pub fn abandon(mut self, error: QueryError) {
         self.done = true;
-        self.handle.cancel(error);
+        if let StreamSource::Live { handle, .. } = &self.source {
+            handle.cancel(error);
+        }
     }
 
     /// Stop reading and fail the query with `error`, unless it already
-    /// ended. Returns the error the query ended with.
+    /// ended. Returns the error the query ended with. A replayed read leaves
+    /// the query unchanged and returns the reason this read stopped: the
+    /// result's failure, deletion or expiry when it has one.
     pub fn fail(mut self, error: QueryError) -> QueryError {
         self.done = true;
-        self.handle.fail(error);
-        self.handle.terminal_error()
+        match &self.source {
+            StreamSource::Live { handle, .. } => {
+                handle.fail(error);
+                handle.terminal_error()
+            }
+            StreamSource::Replay { reader, .. } => match reader.spool().error() {
+                Some(error) => error,
+                None if error.code == ErrorCode::DeadlineExceeded => QueryError::new(
+                    ErrorCode::QueryExpired,
+                    "the replayable result expired before this read finished",
+                ),
+                None => error,
+            },
+        }
     }
 }
 
 impl Drop for ResultStream {
     fn drop(&mut self) {
-        if !self.done {
-            self.handle.cancel(QueryError::new(
+        if let (false, StreamSource::Live { handle, .. }) = (self.done, &self.source) {
+            handle.cancel(QueryError::new(
                 ErrorCode::Cancelled,
                 "the result stream was closed before the query completed",
             ));
@@ -1166,6 +1440,7 @@ mod history_tests {
             },
             Instant::now(),
             ResultReader::new(rx),
+            None,
             open,
         );
         let recorder = history
@@ -1258,7 +1533,7 @@ mod history_tests {
         // Wait for execution's acknowledged snapshot and channel closure, so
         // the pause targets delivery, not producer completion.
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !read.reader.rx.is_closed() {
+            while !read.live_channel_closed() {
                 tokio::task::yield_now().await;
             }
         })

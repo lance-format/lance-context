@@ -108,7 +108,7 @@ async fn expired_deadline_refuses_a_ready_body_channel() {
 async fn json_encoding_obeys_the_query_memory_limit() {
     let (service, pool) = fixture(64 * 1024);
     let id = submit(&service, "SELECT repeat('x', 262144) AS value").await;
-    let outcome = json_results(service.clone(), id.clone()).await;
+    let outcome = json_results(service.clone(), id.clone(), None, None).await;
     let error = match outcome {
         Ok(_) => panic!("256 KiB encoded value bypassed a 64 KiB query memory limit"),
         Err(error) => error.0,
@@ -127,7 +127,7 @@ async fn json_encoding_obeys_the_shared_node_memory_limit() {
     let other = MemoryConsumer::new("other-query").register(&pool);
     other.try_grow(1024 * 1024 - 16 * 1024).unwrap();
     let id = submit(&service, "SELECT repeat('x', 32768) AS value").await;
-    let error = json_results(service.clone(), id.clone())
+    let error = json_results(service.clone(), id.clone(), None, None)
         .await
         .err()
         .unwrap()
@@ -144,7 +144,8 @@ async fn json_encoding_obeys_the_shared_node_memory_limit() {
 async fn ndjson_memory_exhaustion_has_an_error_terminal() {
     let (service, pool) = fixture(64 * 1024);
     let id = submit(&service, "SELECT repeat('x', 262144) AS value").await;
-    let response = ndjson_results(&service, &id).unwrap_or_else(|error| panic!("{}", error.0));
+    let response =
+        ndjson_results(&service, &id, None).unwrap_or_else(|error| panic!("{}", error.0));
     let mut body = response.into_body().into_data_stream();
     let mut records = Vec::new();
     while let Some(bytes) = body.next().await {
@@ -170,7 +171,7 @@ async fn ndjson_memory_exhaustion_has_an_error_terminal() {
 async fn json_body_slices_retain_their_memory_charge() {
     let (service, pool) = fixture(1024 * 1024);
     let id = submit(&service, "SELECT repeat('x', 32768) AS value").await;
-    let response = json_results(service.clone(), id.clone())
+    let response = json_results(service.clone(), id.clone(), None, None)
         .await
         .unwrap_or_else(|error| panic!("{}", error.0));
     assert!(
@@ -214,7 +215,8 @@ async fn ndjson_body_retains_admission_through_disconnect() {
         "SELECT value, repeat('x', 32768) AS text FROM generate_series(1, 128)",
     )
     .await;
-    let response = ndjson_results(&service, &id).unwrap_or_else(|error| panic!("{}", error.0));
+    let response =
+        ndjson_results(&service, &id, None).unwrap_or_else(|error| panic!("{}", error.0));
     let mut body = response.into_body().into_data_stream();
     let schema = body.next().await.unwrap().unwrap();
     assert_eq!(
@@ -257,7 +259,7 @@ async fn json_byte_limit_includes_array_delimiters_and_preserves_retry() {
         let length = serde_json::to_vec(&expected).unwrap().len();
         let (service, pool) = fixture_with(64 * 1024, |config| config.json_max_bytes = length);
         let id = submit(&service, sql).await;
-        let response = json_results(service.clone(), id)
+        let response = json_results(service.clone(), id, None, None)
             .await
             .unwrap_or_else(|error| panic!("{}", error.0));
         let content_length: usize = response.headers()[header::CONTENT_LENGTH]
@@ -278,14 +280,15 @@ async fn json_byte_limit_includes_array_delimiters_and_preserves_retry() {
 
         let (service, pool) = fixture_with(64 * 1024, |config| config.json_max_bytes = length - 1);
         let id = submit(&service, sql).await;
-        let error = json_results(service.clone(), id.clone())
+        let error = json_results(service.clone(), id.clone(), None, None)
             .await
             .err()
             .unwrap()
             .0;
         assert_eq!(error.code, ErrorCode::ResultTooLarge);
         assert_eq!(service.status(&id).unwrap().results, DeliveryState::Pending);
-        let response = ndjson_results(&service, &id).unwrap_or_else(|error| panic!("{}", error.0));
+        let response =
+            ndjson_results(&service, &id, None).unwrap_or_else(|error| panic!("{}", error.0));
         let mut body = response.into_body().into_data_stream();
         let mut rows = Vec::new();
         let mut complete = false;
@@ -315,7 +318,7 @@ async fn json_caps_escaped_and_binary_rows_before_large_buffer_growth() {
     ] {
         let (service, pool) = fixture_with(64 * 1024, |config| config.json_max_bytes = 128);
         let id = submit(&service, sql).await;
-        let error = json_results(service.clone(), id.clone())
+        let error = json_results(service.clone(), id.clone(), None, None)
             .await
             .err()
             .unwrap()
@@ -337,7 +340,8 @@ async fn ndjson_many_rows_progress_in_a_small_pool() {
         "SELECT value, repeat('x', 173) AS text FROM generate_series(1, 2000)",
     )
     .await;
-    let response = ndjson_results(&service, &id).unwrap_or_else(|error| panic!("{}", error.0));
+    let response =
+        ndjson_results(&service, &id, None).unwrap_or_else(|error| panic!("{}", error.0));
     let mut body = response.into_body().into_data_stream();
     let mut next = 1u64;
     let mut completed = false;
@@ -380,7 +384,8 @@ async fn ndjson_large_rows_wait_for_live_body_backing_then_progress() {
         "SELECT value, repeat('x', 262144) AS text FROM generate_series(1, 3)",
     )
     .await;
-    let response = ndjson_results(&service, &id).unwrap_or_else(|error| panic!("{}", error.0));
+    let response =
+        ndjson_results(&service, &id, None).unwrap_or_else(|error| panic!("{}", error.0));
     let mut body = response.into_body().into_data_stream();
     let schema = body.next().await.unwrap().unwrap();
     assert_eq!(
@@ -438,7 +443,8 @@ async fn ndjson_last_body_release_during_refusal_keeps_progress() {
         &format!("SELECT repeat('x', {length}) FROM generate_series(1, 2)"),
     )
     .await;
-    let response = ndjson_results(&service, &id).unwrap_or_else(|error| panic!("{}", error.0));
+    let response =
+        ndjson_results(&service, &id, None).unwrap_or_else(|error| panic!("{}", error.0));
     let mut body = response.into_body().into_data_stream();
     let schema = body.next().await.unwrap().unwrap();
     assert_eq!(

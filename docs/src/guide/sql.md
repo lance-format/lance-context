@@ -38,7 +38,10 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_DEFAULT_TIMEOUT_MS` / `SQL_MAX_TIMEOUT_MS` | 5 min / 6 h | Deadline of requests without `timeout_ms`, and the largest allowed. |
 | `SQL_RESULT_IDLE_TIMEOUT_MS` | 5 min | A query whose results nobody reads or polls for this long expires. |
 | `SQL_DRAIN_TIMEOUT_MS` | 20 s | On SIGTERM or Ctrl+C, how long open queries, and the tasks this node runs for other members' queries, may finish before they are cancelled (see [Draining](#draining)). |
-| `SQL_JSON_MAX_ROWS` / `SQL_JSON_MAX_BYTES` | 100 000 / 64 MiB | Bounds of JSON results. |
+| `SQL_JSON_MAX_ROWS` / `SQL_JSON_MAX_BYTES` | 100 000 / 64 MiB | Bounds of JSON results, and of one page of a replayable result. |
+| `SQL_RESULT_SPOOL_DIR` | unset | Opt in to replayable results, kept in this local directory (see [Replayable results](#replayable-results)). |
+| `SQL_RESULT_SPOOL_BYTES` / `SQL_RESULT_SPOOL_QUERY_BYTES` | 10 GiB / `0` (a quarter of it) | Bytes this node's replayable results, and one of them, may hold on disk. |
+| `SQL_RESULT_SPOOL_TTL_SECONDS` / `SQL_RESULT_SPOOL_MAX_RESULTS` | 3600 / 1 024 | How long a committed replayable result stays readable (at most 30 days), and how many results a node keeps at once. |
 | `SQL_HISTORY_DIR` | unset | Opt in to persistent, node-local query diagnostics (see [Durable history](#durable-history)). |
 | `SQL_HISTORY_RETENTION_SECONDS` / `SQL_HISTORY_MAX_RECORDS` | 86400 / 10 000 | Age and count limits for retained history. |
 | `SQL_HISTORY_MAX_BYTES` / `SQL_HISTORY_RECORD_BYTES` | 512 MiB / 256 KiB | Retained/reserved payload bytes and maximum bytes per record. |
@@ -1139,8 +1142,8 @@ its version 54 returns such an `array_agg` or `string_agg` out of order.
 | --- | --- |
 | `POST /api/v1/sql` | Parse, bind, plan and submit. Returns `202 Accepted` with the query's id, schema, bound versions, execution mode and URLs. Planning errors are returned directly and create no query. |
 | `GET /api/v1/queries/{id}` | Status, error and statistics. |
-| `GET /api/v1/queries/{id}/results` | The results, once: JSON by default, NDJSON with `?format=ndjson`. |
-| `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
+| `GET /api/v1/queries/{id}/results` | The results, once: JSON by default, NDJSON with `?format=ndjson`. A [replayable result](#replayable-results) is read as often as asked, from any row. |
+| `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. Deletes a committed replayable result. |
 | `GET /api/v1/sql/ready` | Readiness: `200` while the node takes queries, `503` when registration is unavailable, once it drains or after it stops (see [Draining](#draining)). |
 | `GET /api/v1/sql/pool` | This node's state and the state of every query pool member (see [Query pools](#query-pools)). |
 | `GET /api/v1/sql/cache` | This node's stage cache: bounds, entries, bytes and counters (see [Stage cache](#stage-cache)); `400` with `unsupported_mode` when the node has none. |
@@ -1163,6 +1166,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `sql` | The statement. |
 | `parameters` | Typed values for `$1, $2, ...` (an array) or `$name` (an object), each `{"type": ..., "value": ...}`. Types are SQL names (`BIGINT`, `DOUBLE`, `VARCHAR`, `DATE`, `TIMESTAMP`, `DECIMAL(p, s)`, `BOOLEAN`, `BYTEA`) or the Arrow type names results report. Values convert exactly or fail: 64-bit integers may be strings, decimals and temporal values are strings, binary values are base64, `null` is a typed NULL. |
 | `format` | `json` (default) or `ndjson`: the results format when the results request does not choose. |
+| `replayable` | `true` keeps the complete result on the node's disk, readable again from any row until it expires (see [Replayable results](#replayable-results)). Needs `SQL_RESULT_SPOOL_DIR`; default `false`. |
 | `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#query-pools)); `auto` chooses one of them ([routing](#query-pools)). A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements) fails with `unsupported_mode`; it is never replaced by another mode. |
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
@@ -1206,10 +1210,11 @@ plan's stages, for example `"distribution": {"distributed": true,
 "tasks": 2}]}`.
 
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
-`expired`; `results` is `pending`, `reading`, `streaming`, `delivered` or
-`discarded`. `stats` reports planning, queueing, time to first batch and
-execution time in milliseconds, the rows produced and delivered, and where
-the query ran:
+`expired`; `results` is `pending`, `reading`, `streaming`, `delivered`,
+`spooled` (a committed replayable result) or `discarded`. A replayable query
+also reports `replay` (see [Replayable results](#replayable-results)).
+`stats` reports planning, queueing, time to first batch and execution time in
+milliseconds, the rows produced and delivered, and where the query ran:
 
 | Field | Meaning |
 | --- | --- |
@@ -1232,7 +1237,8 @@ included, and a retried task avoids the members it failed on.
 
 ### Results
 
-Results are delivered once. A second results request gets `409
+Results are delivered once, unless the query is
+[replayable](#replayable-results). A second results request gets `409
 results_consumed`; the query is never re-executed. Rows are arrays in schema
 order.
 
@@ -1279,6 +1285,68 @@ cannot fit reports an error terminal. These reservations cover encoded row
 buffers; schema/status envelopes, encoder metadata, HTTP transport allocations
 and total process RSS need separate accounting.
 
+### Replayable results
+
+A query submitted with `"replayable": true` writes its result to this node's
+result spool (`SQL_RESULT_SPOOL_DIR`) instead of holding it for one reader.
+Any number of requests can then read it, from any row, until it expires,
+which suits clients that page through a large result, resume a read that
+broke, or read the same result twice:
+
+| Request | Returns |
+| --- | --- |
+| `GET .../results?offset=N` | The JSON document of rows `N` onwards (all of them when `offset` is absent), within the JSON bounds, with `"offset": N`. |
+| `GET .../results?offset=N&limit=L` | One page of at most `L` rows (`1 ≤ L ≤ SQL_JSON_MAX_ROWS`), with `"offset"` and, while rows remain, `"next_offset"`, where the next page starts. |
+| `GET .../results?format=ndjson&offset=N` | An NDJSON stream from row `N`; its `schema` record has `"offset": N`, and `row_count` in the final record counts the rows of this read. |
+| `DELETE /api/v1/queries/{id}` | Before the query ends, cancels it; once its result is committed, deletes the result. The query keeps its success. |
+
+Readers do not wait for the query to finish: a read started while the query
+runs follows the result as it is written, and ends with the query's outcome.
+A result is complete only when its read ends with `complete` (NDJSON) or a
+JSON document without `next_offset`. An offset past the end of a committed
+result is `400 invalid_request`; an offset at its end reads no rows. `offset`
+and `limit` on a query that is not replayable are `400 invalid_request`, as
+is `limit` with NDJSON. Rows come in the order of the query's final plan, so a
+query that needs a stable order across reads and pages must say `ORDER BY`.
+
+The query's status reports the spool as `replay`:
+
+```json
+"results": "spooled",
+"replay": {"state": "committed", "rows": 1000000, "bytes": 48318102,
+           "expires_at": "2026-12-09T09:00:00.000Z"}
+```
+
+`state` is `writing` (the query runs; reads follow it), `committed` (complete
+and readable until `expires_at`), `failed` (the query did not succeed; neither
+does any read, and `error` says why), or `discarded` (it expired, was deleted,
+or its node is stopping, with the reason in `error`). A result is committed
+only after its data and a manifest that describes it are synced to disk and
+the query's success is recorded, so a result that reads as committed is
+complete.
+
+Bounds: each batch is charged to `SQL_RESULT_SPOOL_BYTES` and the query's
+`SQL_RESULT_SPOOL_QUERY_BYTES` before it is written, and a batch that does not
+fit fails the query with `resources_exhausted`; nothing is truncated. A node
+keeps at most `SQL_RESULT_SPOOL_MAX_RESULTS` results, written or committed;
+past that, replayable submissions get `503 overloaded`. A committed result
+holds no open-query slot (`SQL_MAX_OPEN_QUERIES`) and is not subject to
+`SQL_RESULT_IDLE_TIMEOUT_MS`. It stays readable for
+`SQL_RESULT_SPOOL_TTL_SECONDS` from when its status first reads `committed`;
+a read under way when it expires or is deleted ends with `410 query_expired`
+(in NDJSON, an `error` record, also when the read was waiting on a slow
+client), and its files go once the last read stopped. Later requests get
+`410 query_expired`, or `503 shutting_down` once the node stopped. `GET
+/api/v1/sql/pool` reports the node's spool as `result_spool`: its bounds, the
+results it holds and their bytes.
+
+The spool is local to the node that owns the query, like the query itself:
+pool members forward result requests to the owner, and when the owner process
+restarts its replayable results go with it (`owner_lost`; a new process
+removes what earlier processes of its node left in the directory). See the
+[design](../design/sql-result-spool.md) for the files, the commit and the
+lifetime rules.
+
 ### Value encodings
 
 Values are encoded so that clients recover them exactly, including clients
@@ -1321,7 +1389,7 @@ Errors are `{"error": {"code": "...", "message": "..."}}`:
 | `results_consumed`, `results_busy` | 409 | The results were already read, or another request is reading them. |
 | `cancelled` | 409 | The query was cancelled. |
 | `source_unavailable` | 409 | A bound dataset version or file cannot be read. The query never falls back to another version. |
-| `query_expired` | 410 | The results were not fetched in time. |
+| `query_expired` | 410 | The results were not fetched in time, or a replayable result expired or was deleted. |
 | `owner_lost` | 410 | The process that owned the query restarted; its state is gone. |
 | `result_too_large` | 422 | The result exceeds the JSON bounds; read it as NDJSON. |
 | `owner_unreachable` | 502 | The query's owner node cannot be reached. |
@@ -1350,7 +1418,9 @@ cancelled, passes its deadline, or its results go unread for
 so an unread query holds no more than a few batches. Cancelling, a client that
 disconnects from an NDJSON stream, and node shutdown all stop the query's scans
 and release its resources. Finished queries keep their final status for an
-hour (up to 10 000 queries) so clients can still read it.
+hour (up to 10 000 queries) so clients can still read it. A replayable query's
+committed result outlives the query until it expires or is deleted (see
+[Replayable results](#replayable-results)).
 
 ### Durable history
 
@@ -1463,7 +1533,9 @@ error. Embedded synchronous `cancel`/`shutdown` users can await
 
 After a crash, unfinished execution is recorded as `owner_lost`. An already
 recorded execution success stays successful; if delivery was incomplete, its
-results become `discarded` and `owner_lost` is true. History does not rerun
+results become `discarded` and `owner_lost` is true. A replayable result
+committed to the spool (`spooled`) counts as delivered, although the spool
+itself does not survive the restart. History does not rerun
 queries, retain/replay result rows, or recover an owner. Old live
 status/results/cancel handles continue to return `owner_lost`. Availability
 depends on the node's retained directory; this is not replicated history or
