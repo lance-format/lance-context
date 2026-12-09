@@ -44,7 +44,10 @@ pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
 pub use indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
 pub(crate) use manifest_decode::ManifestInput;
 pub use quota::StorageBudgetRef;
-pub use range::{choose_splitters, splitters_schema, RangeRouteExec};
+pub use range::{
+    choose_splitters, range_window, splitters_schema, Fixup, RangeConcatExec, RangeRouteExec,
+    RangeWindow,
+};
 pub(crate) use retention::RetentionSweep;
 pub use storage::{
     AttemptId, CommittedTask, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
