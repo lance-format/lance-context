@@ -492,6 +492,9 @@ impl Node {
             prepared.loaded.state.applied <= g.state.applied,
             "checkpoint exceeds applied state"
         );
+        // The image permit excludes another checkpoint; draining this owner
+        // only persists appends and cannot move the native prefix boundary.
+        let protected_first = g.checkpoint_recovery_first(&snapshot, retained_bytes)?;
         #[cfg(feature = "runtime")]
         if let Err(error) = g.quiesce(prepared.group, &self.limits) {
             self.failed = true;
@@ -500,7 +503,7 @@ impl Node {
         if let Err(error) = g
             .raw
             .store()
-            .checkpoint_retaining(&snapshot, retained_bytes)
+            .checkpoint_retaining_from(&snapshot, retained_bytes, protected_first)
             .and_then(|_| self.images.installed(&prepared.loaded.image))
         {
             self.failed = true;
@@ -539,9 +542,9 @@ impl Node {
             prepared.loaded.state.applied <= g.state.applied,
             "checkpoint exceeds applied state"
         );
-        if let Err(error) =
-            g.start_checkpoint_write(prepared.loaded.image.snapshot()?, retained_bytes)
-        {
+        let snapshot = prepared.loaded.image.snapshot()?;
+        let protected_first = g.checkpoint_recovery_first(&snapshot, retained_bytes)?;
+        if let Err(error) = g.start_checkpoint_write(snapshot, retained_bytes, protected_first) {
             // A staged view or an accepted task must never be discarded as if
             // the original I/O had not happened. Shutdown joins the same writer.
             self.failed = true;

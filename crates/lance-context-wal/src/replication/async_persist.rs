@@ -287,6 +287,7 @@ impl Group {
         &mut self,
         snapshot: raft_proto::eraftpb::Snapshot,
         retained_bytes: u64,
+        protected_first: Option<u64>,
     ) -> Result<()> {
         ensure!(self.persistence_idle(), "checkpoint writer is not drained");
         let persistence = self
@@ -297,7 +298,7 @@ impl Group {
             .raw
             .mut_store()
             .buffered(persistence.window)?
-            .stage_checkpoint(snapshot, retained_bytes)?;
+            .stage_checkpoint(snapshot, retained_bytes, protected_first)?;
         persistence
             .tx
             .as_ref()

@@ -927,16 +927,19 @@ struct PendingWrite {
     append: Option<AppendTiming>,
 }
 impl Worker {
-    fn report_unreachable(&mut self, to: u64) {
+    fn report_unreachable(&mut self, to: u64, attempt: Option<u64>) {
         // Only this group's owner thread mutates its Raft progress. Local
         // admission failure means the last send did not reach this peer.
-        self.node
-            .groups
-            .get_mut(&self.group)
-            .expect("worker group")
-            .raw
-            .report_unreachable(to);
+        let group = self.node.groups.get_mut(&self.group).expect("worker group");
+        if !group.snapshot_catchup_unreachable(to, attempt) {
+            group.raw.report_unreachable(to);
+        }
     }
+    fn report_current_unreachable(&mut self, to: u64) {
+        let attempt = self.node.groups[&self.group].snapshot_catchup_attempt(to);
+        self.report_unreachable(to, attempt);
+    }
+
     fn track_write(&mut self, token: u64, pending: PendingWrite, result: Result<()>) {
         match result {
             Ok(()) => {
@@ -1238,6 +1241,14 @@ impl Worker {
                     let outbox = &self.outbox;
                     let feedback = &self.snapshot_feedback;
                     let wake = thread::current();
+                    // Capture attempt identities before borrowing Node for poll;
+                    // delayed failures must not clear a replacement recovery.
+                    let recoveries: BTreeMap<_, _> = self.node.groups[&self.group]
+                        .snapshot_recoveries
+                        .iter()
+                        .filter(|(_, r)| r.delivered)
+                        .map(|(peer, r)| (*peer, r.attempt))
+                        .collect();
                     self.node.poll_with_early_messages(|packet| {
                         // Move the packet, including shared payload buffers,
                         // through the same node-wide outbound credits. A full
@@ -1250,6 +1261,7 @@ impl Worker {
                                 feedback.clone(),
                                 wake.clone(),
                                 shared.clone(),
+                                recoveries.get(&destination).copied(),
                             ));
                             if outbox
                                 .try_send(Outbound {
@@ -1265,7 +1277,8 @@ impl Worker {
                             }
                         }
                         shared.dropped_outgoing.fetch_add(1, Ordering::Relaxed);
-                        early_unreachable.push(destination);
+                        early_unreachable
+                            .push((destination, recoveries.get(&destination).copied()));
                     })
                 } else {
                     self.node.poll()
@@ -1279,8 +1292,8 @@ impl Worker {
                 let events = events?;
                 // The early callback borrows Node through poll. Report failed
                 // ordinary sends after that borrow ends, on the same thread.
-                for destination in early_unreachable {
-                    self.report_unreachable(destination);
+                for (destination, attempt) in early_unreachable {
+                    self.report_unreachable(destination, attempt);
                 }
                 for done in events.completions {
                     let pending = self
@@ -1321,14 +1334,21 @@ impl Worker {
                             if snapshot {
                                 self.node.report_snapshot(self.group, destination, false)?;
                             } else {
-                                self.report_unreachable(destination);
+                                self.report_current_unreachable(destination);
                             }
                             self.shared.dropped_outgoing.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                     };
                     let snapshot_feedback = if snapshot {
-                        Some(self.snapshot_feedback(&packet)?)
+                        match self.snapshot_feedback(&packet) {
+                            Ok(feedback) => Some(feedback),
+                            Err(_) => {
+                                self.node.report_snapshot(self.group, destination, false)?;
+                                self.shared.dropped_outgoing.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
                     } else {
                         None
                     };
@@ -1338,6 +1358,7 @@ impl Worker {
                             self.snapshot_feedback.clone(),
                             thread::current(),
                             self.shared.clone(),
+                            self.node.groups[&self.group].snapshot_catchup_attempt(destination),
                         )
                     });
                     // A rejected snapshot owner reports failure via its reserved
@@ -1354,7 +1375,7 @@ impl Worker {
                         .is_err()
                     {
                         if !snapshot {
-                            self.report_unreachable(destination);
+                            self.report_current_unreachable(destination);
                         }
                         self.shared.dropped_outgoing.fetch_add(1, Ordering::Relaxed);
                     }

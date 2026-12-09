@@ -123,11 +123,22 @@ impl GroupLog {
     /// binaries cannot open a directory with a tail preceding its checkpoint;
     /// checkpoint with a zero allowance before downgrading.
     pub fn checkpoint_retaining(&self, snapshot: &Snapshot, retained_bytes: u64) -> Result<()> {
+        self.checkpoint_retaining_from(snapshot, retained_bytes, None)
+    }
+
+    /// Keep a recovery suffix in addition to the ordinary byte-bounded tail.
+    /// The caller captures this boundary on the Raft owner before staging I/O.
+    pub(crate) fn checkpoint_retaining_from(
+        &self,
+        snapshot: &Snapshot,
+        retained_bytes: u64,
+        protected_first: Option<u64>,
+    ) -> Result<()> {
         let mut state = self
             .state
             .write()
             .map_err(|_| anyhow::anyhow!("group state lock poisoned"))?;
-        let next = self.checkpoint_state(&state, snapshot, retained_bytes)?;
+        let next = self.checkpoint_state(&state, snapshot, retained_bytes, protected_first)?;
         if next.snapshot == state.snapshot && next.truncated == state.truncated {
             return self.node.check();
         }
@@ -158,9 +169,22 @@ impl GroupLog {
         &self,
         snapshot: &Snapshot,
         retained_bytes: u64,
+        protected_first: Option<u64>,
     ) -> Result<GroupState> {
         let state = self.read()?;
-        self.checkpoint_state(&state, snapshot, retained_bytes)
+        self.checkpoint_state(&state, snapshot, retained_bytes, protected_first)
+    }
+
+    pub(crate) fn checkpoint_first_retained(
+        &self,
+        snapshot: &Snapshot,
+        retained_bytes: u64,
+    ) -> Result<u64> {
+        let state = self.read()?;
+        Ok(self
+            .checkpoint_state(&state, snapshot, retained_bytes, None)?
+            .boundary()
+            + 1)
     }
 
     fn checkpoint_state(
@@ -168,6 +192,7 @@ impl GroupLog {
         state: &GroupState,
         snapshot: &Snapshot,
         retained_bytes: u64,
+        protected_first: Option<u64>,
     ) -> Result<GroupState> {
         ensure!(
             retained_bytes <= 32 << 30,
@@ -200,6 +225,15 @@ impl GroupLog {
                 .retained_entries_start(self.group, metadata.index, retained_bytes, 1 << 20)
                 .context("checkpoint tail is missing from engine index")?
                 .max(state.boundary() + 1)
+        };
+        let first = if let Some(protected) = protected_first {
+            ensure!(
+                protected > state.boundary(),
+                "snapshot recovery suffix already compacted"
+            );
+            first.min(protected)
+        } else {
+            first
         };
         let truncated = (
             first - 1,

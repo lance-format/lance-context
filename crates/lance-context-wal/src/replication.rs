@@ -18,6 +18,7 @@
 pub mod checkpoint;
 mod images;
 mod log_view;
+mod snapshot_recovery;
 use log_view::LogView;
 #[cfg(feature = "runtime")]
 mod async_persist;
@@ -415,6 +416,9 @@ struct Group {
     // Reuse only: this image never supplies application state or Raft progress.
     candidate: Option<(u64, Arc<checkpoint::Image>)>,
     incoming: Option<PreparedCheckpoint>,
+    snapshot_recoveries: BTreeMap<u64, snapshot_recovery::Recovery>,
+    // Actual refused Data bytes, never the anticipatory maintenance threshold.
+    snapshot_disk_refusal: Option<(u64, usize)>,
 }
 
 impl Group {
@@ -450,6 +454,7 @@ impl Group {
 
     fn record_leadership_acquired(&mut self, before: (StateRole, u64)) {
         let after = self.raft_role_and_term();
+        self.prune_snapshot_recoveries();
         if after.0 == StateRole::Leader && before != after {
             self.elections.leadership_acquisitions += 1;
             self.elections.last_leadership_acquired_unix_ms = election_timestamp();
@@ -666,6 +671,8 @@ impl Node {
                     image,
                     candidate,
                     incoming: None,
+                    snapshot_recoveries: BTreeMap::new(),
+                    snapshot_disk_refusal: None,
                 },
             );
         }
@@ -1199,19 +1206,28 @@ impl Node {
         let index = g.raw.raft.raft_log.last_index() + 1;
         let term = g.raw.raft.term;
         *phase = "disk_reservation";
-        let reservation = g
+        let bytes = batch
+            .body
+            .len()
+            .checked_add(PROPOSAL_DISK_OVERHEAD)
+            .context("proposal disk reservation overflow")?;
+        let is_data = batch.meta.kind == crate::record::RecordKind::Data;
+        let reserved = g
             .raw
             .store()
             .disk_budget()
-            .map(|budget| {
-                let bytes = batch
-                    .body
-                    .len()
-                    .checked_add(PROPOSAL_DISK_OVERHEAD)
-                    .context("proposal disk reservation overflow")?;
-                budget.reserve(bytes, batch.meta.kind == crate::record::RecordKind::Data)
-            })
-            .transpose()?;
+            .map(|budget| budget.reserve(bytes, is_data))
+            .transpose();
+        if is_data {
+            match &reserved {
+                Err(error) if error.is::<crate::admission::DiskBudgetExhausted>() => {
+                    g.snapshot_disk_refusal = Some((term, bytes));
+                }
+                Ok(_) => g.snapshot_disk_refusal = None,
+                _ => {}
+            }
+        }
+        let reservation = reserved?;
         // RawNode::propose accepts Vec and would copy the opaque Bytes. This is
         // the equivalent raft-rs proposal path with shared entry.data ownership.
         *phase = "metadata_encoding";
@@ -1360,8 +1376,15 @@ impl Node {
             state::validate_entry(&self.layout, packet.group, &self.limits, entry, true)?;
         }
         let before = group.raft_role_and_term();
+        let append_ack = (message.get_msg_type() == MessageType::MsgAppendResponse
+            && !message.reject
+            && message.term == before.1)
+            .then_some((message.from, message.index));
         group.raw.step(message)?;
         group.record_leadership_acquired(before);
+        if let Some((peer, index)) = append_ack {
+            group.advance_snapshot_recovery(peer, index);
+        }
         if let Some(reservation) = reservation {
             // Keep queued entries charged across sibling-group admission until
             // poll persists them or Raft discards them. No peer ACK precedes it.

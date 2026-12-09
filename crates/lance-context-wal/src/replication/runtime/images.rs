@@ -45,6 +45,7 @@ pub(super) enum SendResult {
     Unreachable {
         to: u64,
         term: u64,
+        recovery_attempt: Option<u64>,
         credit: Credit,
     },
 }
@@ -60,6 +61,7 @@ impl SendResult {
 pub(super) struct SendFeedback {
     to: u64,
     term: u64,
+    recovery_attempt: Option<u64>,
     send: mpsc::SyncSender<SendResult>,
     wake: Thread,
     shared: Arc<Shared>,
@@ -71,10 +73,12 @@ impl SendFeedback {
         send: mpsc::SyncSender<SendResult>,
         wake: Thread,
         shared: Arc<Shared>,
+        recovery_attempt: Option<u64>,
     ) -> Self {
         Self {
             to: packet.message.to,
             term: packet.message.term,
+            recovery_attempt,
             send,
             wake,
             shared,
@@ -87,6 +91,7 @@ impl SendFeedback {
             .try_send(SendResult::Unreachable {
                 to: self.to,
                 term: self.term,
+                recovery_attempt: self.recovery_attempt,
                 credit,
             })
             .is_err()
@@ -185,10 +190,15 @@ impl Worker {
     pub(super) fn send_result(&mut self, result: &SendResult) -> Result<()> {
         match result {
             SendResult::Snapshot(result) => self.snapshot_result(result),
-            SendResult::Unreachable { to, term, .. } => {
-                // A delayed failure must not reset a later term's progress.
+            SendResult::Unreachable {
+                to,
+                term,
+                recovery_attempt,
+                ..
+            } => {
+                // A delayed failure must not reset a later term or attempt.
                 if self.node.groups[&self.group].raw.raft.term == *term {
-                    self.report_unreachable(*to);
+                    self.report_unreachable(*to, *recovery_attempt);
                 }
                 Ok(())
             }
@@ -277,6 +287,8 @@ impl Worker {
             .snapshot_attempt
             .checked_add(1)
             .context("snapshot attempt identities exhausted")?;
+        self.node
+            .register_snapshot_recovery(packet, self.snapshot_attempt)?;
         self.snapshot_attempts
             .insert(packet.message.to, self.snapshot_attempt);
         Ok(SnapshotFeedback {
@@ -295,6 +307,15 @@ impl Worker {
             return Ok(());
         }
         self.snapshot_attempts.remove(&result.to);
+        if !self
+            .node
+            .groups
+            .get_mut(&self.group)
+            .unwrap()
+            .snapshot_transfer_result(result.to, result.term, result.attempt, result.delivered)
+        {
+            return Ok(());
+        }
         let raft = &self.node.groups[&self.group].raw.raft;
         if raft.term == result.term
             && raft
