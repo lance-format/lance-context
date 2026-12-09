@@ -67,6 +67,22 @@ pool is a quarter of the memory limit. A hash join's build side cannot spill:
 a query whose build sides together exceed the pool fails with
 `resources_exhausted`, while aggregations and sorts spill to `SQL_SPILL_DIR`.
 
+A sort can still fail with `resources_exhausted` instead of spilling. Before
+each spill, a sorting partition merges the runs it buffered, and that merge
+cannot spill: it holds a batch of every run along with that batch's sort keys.
+The runs give their memory back to the pool as the merge starts, and the merge
+reserves it again, along with 10 MiB the partition set aside for it. When the
+sort has several key columns, long strings among them, and little else in its
+rows, the keys take more memory in DataFusion's row format than the rows
+themselves, so the merge needs more than the runs held: with keys a fifth
+larger than the rows, a partition that buffered roughly 100 MiB before
+spilling fails even alone. Other spilling operators on the node, such as the
+query's other sorting partitions, can also take what a merge needs, or the
+10 MiB a partition sets aside again after spilling. The pool's equal shares
+among spilling operators limit how much one partition takes; a
+`SQL_QUERY_MEMORY_LIMIT_BYTES` below the pool has no shares of its own, so
+within it one sorting partition can take all that another's merge needs.
+
 On Linux, the effective limit is the smaller of physical memory and the
 process's cgroup memory limits. The engine resolves the process's cgroup
 from `/proc/self/cgroup` and its mounts, and includes enforced limits of

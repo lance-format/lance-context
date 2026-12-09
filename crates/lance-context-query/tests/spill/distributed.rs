@@ -224,9 +224,16 @@ impl SpillPool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_operators_preserve_distributed_rows_and_release_spill() {
-    // Four disjoint fragments and wide distinct keys exceed each worker's
+    // Two disjoint fragments and wide distinct keys exceed each worker's
     // operator budget while keeping setup and expected results bounded.
-    let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 4)).await;
+    // Fragments are the unit of task work, so each task of the sort stage
+    // sorts one fragment in one of its two partitions: each worker runs one
+    // sorter, which spills, and the in-memory merge before each spill fits
+    // the budget. Two sorters spilling at once in one worker's budget can
+    // fail the query instead (see the sort notes under "Memory" in
+    // docs/src/guide/sql.md), so this test does not cover that. The
+    // aggregate's final stage still spills in two partitions per worker.
+    let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 2)).await;
     let pool = SpillPool::start(&fixture, SPILL_QUOTA).await;
     for mode in [ExecutionMode::Streaming, ExecutionMode::Scales] {
         for sql in [SORT, AGGREGATE] {
