@@ -2,7 +2,7 @@
 use super::*;
 
 impl Publisher {
-    pub(crate) async fn record_plan(&self, plan: p::Plan) -> Result<()> {
+    pub(crate) async fn record_plan(&self, plan: p::Plan) -> Result<Arc<p::PendingPlan>> {
         let request = p::PlanRequest {
             authority: self.authority.clone(),
             plan,
@@ -15,8 +15,8 @@ impl Publisher {
                 .await;
             let (error, uncertain) = match response.map(|r| r.reply) {
                 Ok(Reply::Commit(Outcome::Committed(Applied::Publisher(p::Reply::Planned {
-                    ..
-                })))) => return Ok(()),
+                    index,
+                })))) => return Ok(Arc::new(p::PendingPlan { index, plan: request.plan })),
                 Ok(reply @ (Reply::Unknown | Reply::Commit(Outcome::Unknown))) => (
                     anyhow::anyhow!("publication plan outcome unknown: {reply:?}"),
                     true,
@@ -24,7 +24,7 @@ impl Publisher {
                 Ok(reply) => bail!("publication selection rejected: {reply:?}"),
                 Err(error) => (error, false),
             };
-            let observed: Result<bool> = async {
+            let observed: Result<Option<Arc<p::PendingPlan>>> = async {
                 // This quorum observation also checks owner, table binding and
                 // incarnation. A matching UUID alone does not confirm the plan.
                 let view = self.state().await?;
@@ -33,16 +33,16 @@ impl Publisher {
                         pending.plan == request.plan,
                         "different publication plan selected"
                     );
-                    return Ok(true);
+                    return Ok(Some(pending.clone()));
                 }
                 ensure!(uncertain, "original publication plan not observed");
                 validate_predecessor(&request.plan, &view)?;
-                Ok(false)
+                Ok(None)
             }
             .await;
             match observed {
-                Ok(true) => return Ok(()),
-                Ok(false) => {
+                Ok(Some(pending)) => return Ok(pending),
+                Ok(None) => {
                     // Catalog::plan checks authority before accepting an exact
                     // duplicate and returns its original index. Retain the same
                     // request even if the first attempt commits after our read.
