@@ -79,7 +79,15 @@ fn only_stages_reading_shuffled_outputs_can_run_as_fewer_tasks() {
 fn boundaries(bytes: &[u64], target: u64) -> Vec<usize> {
     let metadata = budget();
     let mut memory = metadata.allocation();
-    group(bytes, target, &mut memory).unwrap()
+    group(bytes, Some(target), &vec![None; bytes.len()], &mut memory).unwrap()
+}
+
+/// Coalescing settings: no skew splits.
+fn coalescing(target: u64) -> TaskSettings {
+    TaskSettings {
+        coalesce_target: Some(target),
+        skew: None,
+    }
 }
 
 #[test]
@@ -93,6 +101,30 @@ fn consecutive_planned_tasks_are_grouped_up_to_the_target() {
     assert_eq!(boundaries(&[0, 0, 0], 0), vec![0, 3]);
     // Byte counts that overflow are over any target.
     assert_eq!(boundaries(&[u64::MAX, u64::MAX], u64::MAX), vec![0, 1, 2]);
+
+    // A split task runs on its own; without a target nothing is grouped.
+    let skewed = Split {
+        split: SkewSplit {
+            planned_task: 1,
+            input: 3,
+            parts: 2,
+            input_bytes: 10,
+            median_bytes: 1,
+            max_part_bytes: 5,
+        },
+        ranges: vec![0..1, 1..2],
+    };
+    let split = [None, Some(&skewed), None, None];
+    let metadata = budget();
+    let mut memory = metadata.allocation();
+    assert_eq!(
+        group(&[1, 10, 1, 1], Some(40), &split, &mut memory).unwrap(),
+        vec![0, 1, 2, 4]
+    );
+    assert_eq!(
+        group(&[0, 0, 0], None, &[None; 3], &mut memory).unwrap(),
+        vec![0, 1, 2, 3]
+    );
 }
 
 /// A committed shuffle of `producers` tasks for a consumer planned as
@@ -141,8 +173,17 @@ fn committed_shuffle_bytes_decide_the_groups() {
     let metadata = budget();
     let mut memory = metadata.allocation();
     assert_eq!(
-        planned_input_bytes(&readers, 4, &mut memory).unwrap(),
+        planned_input_bytes(&readers, 4, None, &mut memory).unwrap(),
         vec![6, 14, 22, 30]
+    );
+    // The same bytes, from the one input stage they come from.
+    assert_eq!(
+        planned_input_bytes(&readers, 4, Some(3), &mut memory).unwrap(),
+        vec![6, 14, 22, 30]
+    );
+    assert_eq!(
+        planned_input_bytes(&readers, 4, Some(2), &mut memory).unwrap(),
+        vec![0; 4]
     );
 
     let (decision, adaptation) = decide(
@@ -150,7 +191,7 @@ fn committed_shuffle_bytes_decide_the_groups() {
         &shuffle(2),
         || Ok(Arc::clone(&readers)),
         4,
-        40,
+        coalescing(40),
         &metadata,
     )
     .unwrap();
@@ -163,13 +204,21 @@ fn committed_shuffle_bytes_decide_the_groups() {
             tasks: 3,
             input_bytes: Some(72),
             max_task_input_bytes: Some(30),
+            splits: Vec::new(),
         }
     );
     assert_eq!(adaptation.unwrap().groups.boundaries(), &[0, 2, 3, 4]);
 
     // Every planned task already reads the target: the plan stands.
-    let (decision, adaptation) =
-        decide(5, &shuffle(2), || Ok(Arc::clone(&readers)), 4, 6, &metadata).unwrap();
+    let (decision, adaptation) = decide(
+        5,
+        &shuffle(2),
+        || Ok(Arc::clone(&readers)),
+        4,
+        coalescing(6),
+        &metadata,
+    )
+    .unwrap();
     assert_eq!(decision.reason, AdaptiveReason::InputsAtTarget);
     assert_eq!(decision.tasks, 4);
     assert_eq!(decision.max_task_input_bytes, Some(30));
@@ -181,7 +230,7 @@ fn committed_shuffle_bytes_decide_the_groups() {
         &coalesce(2),
         || panic!("an ineligible stage reads no statistics"),
         4,
-        40,
+        coalescing(40),
         &metadata,
     )
     .unwrap();
@@ -195,7 +244,7 @@ fn a_damaged_committed_shuffle_fails_the_decision() {
     // The producers wrote fewer partitions than four planned consumer tasks
     // of two partitions read.
     let readers = shuffled(2, 3, 2);
-    let error = decide(5, &shuffle(2), || Ok(readers), 4, 40, &budget()).unwrap_err();
+    let error = decide(5, &shuffle(2), || Ok(readers), 4, coalescing(40), &budget()).unwrap_err();
     assert_eq!(error.code, ErrorCode::Internal);
     assert!(error.message.contains("wrote 6 partitions"), "{error:?}");
 }
@@ -206,12 +255,14 @@ fn adaptive_metadata_is_admitted_and_released() {
     let metadata = MetadataBudget::new(&pool).unwrap();
     let baseline = pool.reserved();
     let readers = shuffled(2, 64, 1);
-    let (_, adaptation) = decide(5, &shuffle(2), || Ok(readers), 64, u64::MAX, &metadata).unwrap();
+    let target = coalescing(u64::MAX);
+    let (_, adaptation) = decide(5, &shuffle(2), || Ok(readers), 64, target, &metadata).unwrap();
     let adaptation = adaptation.unwrap();
     assert_eq!(adaptation.groups.boundaries(), &[0, 64]);
     // Only the groups stay charged once the per-task bytes are released:
-    // two boundaries and the two reference counts of their shared slice.
-    assert_eq!(pool.reserved() - baseline, 4 * std::mem::size_of::<usize>());
+    // two boundaries and the two reference counts of their shared slice,
+    // and the two of the empty slice of group starts (no group splits).
+    assert_eq!(pool.reserved() - baseline, 6 * std::mem::size_of::<usize>());
     drop(adaptation);
     assert_eq!(pool.reserved(), baseline);
 
@@ -219,6 +270,6 @@ fn adaptive_metadata_is_admitted_and_released() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(baseline + 64));
     let metadata = MetadataBudget::new(&pool).unwrap();
     let readers = shuffled(2, 64, 1);
-    let error = decide(5, &shuffle(2), || Ok(readers), 64, u64::MAX, &metadata).unwrap_err();
+    let error = decide(5, &shuffle(2), || Ok(readers), 64, target, &metadata).unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourcesExhausted);
 }

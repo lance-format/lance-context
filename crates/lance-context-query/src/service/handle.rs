@@ -160,21 +160,44 @@ pub struct StageStats {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AdaptiveStats {
     pub stage: usize,
-    /// `coalesced` (it runs as fewer tasks), `inputs_at_target` (its planned
-    /// tasks already read about the target each), `splits_sources` (its
-    /// tasks split a scan), `task_dependent` (it reads an input coalesced by
-    /// task or runs per-task plans), `no_shuffle_input` or `empty_inputs`
-    /// (its committed inputs prove it produces no rows, so it ran no tasks;
-    /// any stage, not only those planned as several tasks).
+    /// `coalesced` (it runs as fewer tasks), `split_skewed` (it split
+    /// skewed tasks and grouped none), `inputs_at_target` (its planned tasks
+    /// already read about the target each, and none was skewed),
+    /// `not_skewed` (coalescing is off and none was skewed),
+    /// `splits_sources` (its tasks split a scan), `task_dependent` (it reads
+    /// an input coalesced by task or runs per-task plans),
+    /// `no_shuffle_input` or `empty_inputs` (its committed inputs prove it
+    /// produces no rows, so it ran no tasks; any stage, not only those
+    /// planned as several tasks).
     pub decision: &'static str,
     pub planned_tasks: usize,
     pub tasks: usize,
     /// Committed encoded bytes its shuffle reads select, in total and for
-    /// the task that reads the most (stages that could be coalesced).
+    /// the task that reads the most (stages that could be adapted).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_task_input_bytes: Option<u64>,
+    /// The skewed planned tasks it split.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<AdaptiveSplitStats>,
+}
+
+/// One skewed planned task that adaptive staged execution ran as several
+/// tasks.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AdaptiveSplitStats {
+    pub planned_task: usize,
+    /// The input stage whose producers its tasks divide, and how many tasks
+    /// it runs as.
+    pub input_stage: usize,
+    pub parts: usize,
+    /// Committed encoded bytes the planned task reads from that input, the
+    /// median over the stage's planned tasks, and the most one of its tasks
+    /// reads from that input.
+    pub input_bytes: u64,
+    pub median_bytes: u64,
+    pub max_part_bytes: u64,
 }
 
 /// How adaptive staged execution selected one partitioned hash join.

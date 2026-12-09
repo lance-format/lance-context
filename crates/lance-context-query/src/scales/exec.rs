@@ -60,7 +60,7 @@ mod worker_report;
 
 pub use input_statistics::CommittedInputStatistics;
 use object_selection::{Adaptation, SelectedObject, SelectedObjects};
-pub use task_groups::TaskGroups;
+pub use task_groups::{ProducerRanges, TaskGroups};
 use worker_report::written_batch;
 
 /// What a node needs to run staged plans: its own storage options for the
@@ -282,6 +282,9 @@ pub struct MaterializedReadExec {
     /// The producer stage's planned task count, when adaptive execution ran
     /// it as fewer tasks (a coalescing read lays partitions out by it).
     planned_input_tasks: Option<usize>,
+    /// The producers each executing task reads, when split task groups of
+    /// the consumer split this input.
+    producer_ranges: Option<ProducerRanges>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -293,6 +296,7 @@ impl fmt::Debug for MaterializedReadExec {
             .field("input_tasks", &self.input.tasks.len())
             .field("task_groups", &self.task_groups)
             .field("planned_input_tasks", &self.planned_input_tasks)
+            .field("producer_ranges", &self.producer_ranges)
             .finish_non_exhaustive()
     }
 }
@@ -324,6 +328,7 @@ impl MaterializedReadExec {
             runtime,
             task_groups: None,
             planned_input_tasks: None,
+            producer_ranges: None,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -351,11 +356,47 @@ impl MaterializedReadExec {
         self.planned_input_tasks
     }
 
+    /// This shuffle reader for a consumer whose split task groups split this
+    /// input: each part of a split group reads a range of its producers.
+    pub fn with_producer_ranges(mut self, ranges: Option<ProducerRanges>) -> Self {
+        self.producer_ranges = ranges;
+        self
+    }
+
+    pub fn producer_ranges(&self) -> Option<&ProducerRanges> {
+        self.producer_ranges.as_ref()
+    }
+
     fn adaptation(&self) -> Adaptation<'_> {
         Adaptation {
             groups: self.task_groups.as_ref(),
             planned_producers: self.planned_input_tasks,
+            producers: self.producer_ranges.as_ref(),
         }
+    }
+
+    /// The committed encoded bytes each producer wrote for one consumer
+    /// partition, as this reader selects them, indexed by producer.
+    pub fn committed_producer_bytes(
+        &self,
+        task: usize,
+        tasks: usize,
+        partition: usize,
+    ) -> Result<Vec<u64>, QueryError> {
+        let selected = SelectedObjects::adapted(
+            self.kind,
+            self.input.clone(),
+            self.properties.partitioning.partition_count(),
+            task,
+            tasks,
+            partition,
+            self.adaptation(),
+        )?;
+        let mut bytes = vec![0u64; self.input.tasks.len()];
+        for (producer, written) in selected.producer_bytes() {
+            bytes[producer] = bytes[producer].saturating_add(written);
+        }
+        Ok(bytes)
     }
 
     /// A node decoded on another member: the boundary's schema and
@@ -456,6 +497,14 @@ impl DisplayAs for MaterializedReadExec {
         }
         if let Some(planned) = self.planned_input_tasks {
             write!(f, ", planned_input_tasks={planned}")?;
+        }
+        if let Some(ranges) = &self.producer_ranges {
+            let split = ranges
+                .ranges()
+                .iter()
+                .filter(|range| range.is_some())
+                .count();
+            write!(f, ", split_reads={split}")?;
         }
         Ok(())
     }

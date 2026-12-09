@@ -33,8 +33,8 @@ use prost::Message;
 
 use crate::error::{wire_error, ErrorCode, QueryError};
 use crate::scales::{
-    ExchangeKind, ManifestInput, MaterializeExec, MaterializedReadExec, ScalesRuntime, TaskGroups,
-    TaskOutputSpec, TaskVariantsExec,
+    ExchangeKind, ManifestInput, MaterializeExec, MaterializedReadExec, ProducerRanges,
+    ScalesRuntime, TaskGroups, TaskOutputSpec, TaskVariantsExec,
 };
 use crate::source::{DatasetOpener, LanceScanExec, LanceScanSpec, ScanOptions, VersionRef};
 
@@ -117,6 +117,15 @@ pub struct MaterializedReadProto {
     /// 0 when it ran its planned tasks.
     #[prost(uint64, tag = "7")]
     pub planned_input_tasks: u64,
+    /// Executing tasks of each task group, when a group runs as several
+    /// (a split skewed planned task); empty when every group runs as one.
+    #[prost(uint64, repeated, tag = "8")]
+    pub task_group_parts: Vec<u64>,
+    /// Start and end of the producers each executing task reads, as pairs
+    /// (`0, 0` for every producer), when split groups split this input;
+    /// empty otherwise.
+    #[prost(uint64, repeated, tag = "9")]
+    pub producer_ranges: Vec<u64>,
 }
 
 /// Wire form of [`LanceScanSpec`].
@@ -333,20 +342,56 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                         "MaterializedReadExec is missing its partitioning".into(),
                     )
                 })?;
+                let sizes = |values: &[u64], what: &str| {
+                    values
+                        .iter()
+                        .map(|value| usize::try_from(*value))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| {
+                            DataFusionError::Internal(format!(
+                                "MaterializedReadExec {what} overflow"
+                            ))
+                        })
+                };
                 let task_groups = if read.task_groups.is_empty() {
                     None
                 } else {
-                    let boundaries = read
-                        .task_groups
-                        .iter()
-                        .map(|boundary| usize::try_from(*boundary))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|_| {
-                            DataFusionError::Internal(
-                                "MaterializedReadExec task groups overflow".into(),
-                            )
-                        })?;
-                    Some(TaskGroups::new(boundaries).map_err(wire_error)?)
+                    let boundaries = sizes(&read.task_groups, "task groups")?;
+                    let parts = sizes(&read.task_group_parts, "task group parts")?;
+                    Some(
+                        if parts.is_empty() {
+                            TaskGroups::new(boundaries)
+                        } else {
+                            TaskGroups::with_parts(boundaries, &parts)
+                        }
+                        .map_err(wire_error)?,
+                    )
+                };
+                let producer_ranges = match (&task_groups, read.producer_ranges.is_empty()) {
+                    (_, true) => None,
+                    (None, false) => {
+                        return Err(DataFusionError::Internal(
+                            "MaterializedReadExec producer ranges without task groups".into(),
+                        ));
+                    }
+                    (Some(groups), false) => {
+                        let bounds = sizes(&read.producer_ranges, "producer ranges")?;
+                        let (pairs, rest) = bounds.as_chunks::<2>();
+                        if !rest.is_empty() {
+                            return Err(DataFusionError::Internal(
+                                "MaterializedReadExec producer ranges must be pairs".into(),
+                            ));
+                        }
+                        // A range is never empty, so `0, 0` marks a task
+                        // that reads every producer.
+                        let ranges = pairs
+                            .iter()
+                            .map(|&[start, end]| (start, end) != (0, 0))
+                            .zip(pairs)
+                            .map(|(some, &[start, end])| some.then_some(start..end))
+                            .collect();
+                        Some(ProducerRanges::new(groups, ranges).map_err(wire_error)?)
+                    }
                 };
                 let planned_input_tasks = match read.planned_input_tasks {
                     0 => None,
@@ -366,7 +411,8 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                         self.scales_runtime()?,
                     )
                     .with_task_groups(task_groups)
-                    .with_planned_input_tasks(planned_input_tasks),
+                    .with_planned_input_tasks(planned_input_tasks)
+                    .with_producer_ranges(producer_ranges),
                 ))
             }
             Some(query_plan_node_proto::Node::TaskVariants(variants)) => {
@@ -426,6 +472,24 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                     })
                     .unwrap_or_default(),
                 planned_input_tasks: read.planned_input_tasks().unwrap_or(0) as u64,
+                task_group_parts: read
+                    .task_groups()
+                    .filter(|groups| groups.splits())
+                    .map(|groups| groups.parts().map(|parts| parts as u64).collect())
+                    .unwrap_or_default(),
+                producer_ranges: read
+                    .producer_ranges()
+                    .map(|ranges| {
+                        ranges
+                            .ranges()
+                            .iter()
+                            .flat_map(|range| match range {
+                                Some(range) => [range.start as u64, range.end as u64],
+                                None => [0, 0],
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })
         } else {
             return Err(DataFusionError::NotImplemented(format!(

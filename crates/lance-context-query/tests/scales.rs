@@ -38,8 +38,8 @@ use lance_context_query::codec::LanceQueryCodec;
 use lance_context_query::error::{ErrorCode, QueryError};
 use lance_context_query::scales::{
     specialize_for_task, written_objects, AttemptId, CommittedTask, ExchangeKind, MaterializeExec,
-    MaterializedReadExec, ObjectCompression, PartitionObject, ScalesRuntime, StageManifest,
-    TaskGroups, TaskOutputSpec, TaskVariantsExec,
+    MaterializedReadExec, ObjectCompression, PartitionObject, ProducerRanges, ScalesRuntime,
+    StageManifest, TaskGroups, TaskOutputSpec, TaskVariantsExec,
 };
 use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
 
@@ -664,6 +664,38 @@ async fn codec_round_trips_the_staged_nodes() {
     let decoded = decoded.downcast_ref::<MaterializedReadExec>().unwrap();
     assert_eq!(decoded.task_groups(), Some(&groups));
     assert_eq!(decoded.planned_input_tasks(), Some(7));
+    assert_eq!(decoded.producer_ranges(), None);
+
+    // So do the parts of a split group and the producer ranges they read.
+    let groups = TaskGroups::with_parts(vec![0, 2, 3, 5], &[1, 3, 1]).unwrap();
+    let ranges = ProducerRanges::new(
+        &groups,
+        vec![None, Some(0..2), Some(2..3), Some(3..4), None],
+    )
+    .unwrap();
+    let split = MaterializedReadExec::decoded(
+        ExchangeKind::Shuffle,
+        "s3://bucket/scales".into(),
+        Arc::new(StageManifest {
+            query: QUERY.into(),
+            stage: 4,
+            generation: 0,
+            tasks: Vec::new(),
+        }),
+        schema(),
+        Partitioning::UnknownPartitioning(3),
+        Arc::clone(&runtime),
+    )
+    .with_task_groups(Some(groups.clone()))
+    .with_producer_ranges(Some(ranges.clone()));
+    let mut buf = Vec::new();
+    codec.try_encode(Arc::new(split), &mut buf).unwrap();
+    let decoded = codec.try_decode(&buf, &[], &context).unwrap();
+    let decoded = decoded.downcast_ref::<MaterializedReadExec>().unwrap();
+    assert_eq!(decoded.task_groups(), Some(&groups));
+    assert_eq!(decoded.task_groups().unwrap().tasks(), 5);
+    assert_eq!(decoded.producer_ranges(), Some(&ranges));
+    assert_eq!(decoded.planned_input_tasks(), None);
 
     let spec = TaskOutputSpec {
         retention: std::time::Duration::from_secs(7200),

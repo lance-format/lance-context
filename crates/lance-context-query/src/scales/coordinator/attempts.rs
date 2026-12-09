@@ -19,7 +19,7 @@ pub(super) struct AttemptCounters {
     stages: Vec<StageExtent>,
     counters: Vec<u32>,
     // Drop both allocations before releasing their reservation.
-    _memory: MemoryReservation,
+    memory: MemoryReservation,
 }
 
 fn exhausted(message: impl Into<String>) -> QueryError {
@@ -81,8 +81,63 @@ impl AttemptCounters {
         Ok(Self {
             stages: extents,
             counters,
-            _memory: memory,
+            memory,
         })
+    }
+
+    /// Give `stage` counters for `tasks` tasks when adaptive execution runs
+    /// it as more tasks than planned. Its counters so far, and every other
+    /// stage's, keep their attempts.
+    pub(super) fn extend(&mut self, stage: usize, tasks: usize) -> Result<(), QueryError> {
+        let index = self
+            .stages
+            .binary_search_by_key(&stage, |extent| extent.stage)
+            .map_err(|_| {
+                QueryError::new(
+                    ErrorCode::Internal,
+                    format!("stage {stage} has no attempt counters"),
+                )
+            })?;
+        let extent = &self.stages[index];
+        let Some(added) = tasks.checked_sub(extent.tasks).filter(|added| *added > 0) else {
+            return Ok(());
+        };
+        let end = extent.start + extent.tasks;
+        let task_count = self
+            .counters
+            .len()
+            .checked_add(added)
+            .ok_or_else(|| exhausted("staged attempt count overflow"))?;
+        // Both buffers exist while the counters move: admit the new one
+        // first, then release the old one.
+        let required = task_count
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| exhausted("staged attempt counter size overflow"))?;
+        self.memory.try_grow(required).map_err(QueryError::from)?;
+        let mut counters = Vec::new();
+        if let Err(error) = counters.try_reserve_exact(task_count) {
+            self.memory.shrink(required);
+            return Err(exhausted(format!(
+                "cannot allocate staged attempt counters: {error}"
+            )));
+        }
+        let surplus = (counters.capacity() - task_count) * size_of::<u32>();
+        if let Err(error) = self.memory.try_grow(surplus) {
+            self.memory.shrink(required);
+            return Err(error.into());
+        }
+        counters.extend_from_slice(&self.counters[..end]);
+        counters.resize(end + added, 0);
+        counters.extend_from_slice(&self.counters[end..]);
+        let previous = std::mem::replace(&mut self.counters, counters);
+        let released = previous.capacity() * size_of::<u32>();
+        drop(previous);
+        self.memory.shrink(released);
+        self.stages[index].tasks = tasks;
+        for later in &mut self.stages[index + 1..] {
+            later.start += added;
+        }
+        Ok(())
     }
 
     pub(super) fn next(&mut self, stage: usize, task: usize) -> Result<u32, QueryError> {
@@ -206,6 +261,43 @@ mod tests {
         let empty = AttemptCounters::new([].into_iter(), &pool).unwrap();
         assert_eq!(empty.issued_tasks(), 0);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn extended_stages_keep_every_issued_attempt() {
+        let shared = pool(1024);
+        let mut attempts =
+            AttemptCounters::new([(2, 2), (4, 1), (19, 2)].into_iter(), &shared).unwrap();
+        assert_eq!(attempts.next(2, 1).unwrap(), 0);
+        assert_eq!(attempts.next(4, 0).unwrap(), 0);
+        assert_eq!(attempts.next(19, 1).unwrap(), 0);
+        let reserved = shared.reserved();
+        attempts.extend(4, 3).unwrap();
+        assert_eq!(
+            shared.reserved(),
+            reserved + 2 * size_of::<u32>(),
+            "the new counters are admitted and the old buffer released"
+        );
+        // Earlier attempts are never issued again; the new tasks start at 0.
+        assert_eq!(attempts.next(2, 1).unwrap(), 1);
+        assert_eq!(attempts.next(4, 0).unwrap(), 1);
+        assert_eq!(attempts.next(4, 2).unwrap(), 0);
+        assert_eq!(attempts.next(19, 1).unwrap(), 1);
+        assert_eq!(attempts.next(4, 3).unwrap_err().code, ErrorCode::Internal);
+        // Fewer tasks than counted change nothing; unknown stages fail.
+        attempts.extend(4, 2).unwrap();
+        assert_eq!(attempts.next(4, 2).unwrap(), 1);
+        assert_eq!(attempts.extend(3, 5).unwrap_err().code, ErrorCode::Internal);
+        // A pool without room for the larger buffer keeps the counters.
+        let tight = pool(required_bytes(3, 5).unwrap());
+        let mut attempts =
+            AttemptCounters::new([(2, 2), (4, 1), (19, 2)].into_iter(), &tight).unwrap();
+        let error = attempts.extend(4, 64).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourcesExhausted);
+        assert_eq!(tight.reserved(), required_bytes(3, 5).unwrap());
+        assert_eq!(attempts.next(4, 0).unwrap(), 0);
+        drop(attempts);
+        assert_eq!(tight.reserved(), 0);
     }
 
     #[tokio::test]

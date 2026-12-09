@@ -2608,6 +2608,195 @@ async fn stages_whose_committed_inputs_are_empty_run_no_tasks() {
     }
 }
 
+/// Joins on a hot key: `hk` is 1 for nine rows of `t` in ten, so the planned
+/// task of each join stage that the key hashes to reads most of that input.
+/// The other input is small, and every query groups the joined rows, so a
+/// shuffle reads the join stage.
+const SKEWED_JOINS: &[&str] = &[
+    "SELECT b.s, count(*), sum(a.v) FROM (SELECT CASE WHEN id % 10 = 0 THEN id ELSE 1 END AS hk, v FROM t) a JOIN (SELECT id, s FROM t WHERE id < 300) b ON a.hk = b.id GROUP BY b.s",
+    "SELECT a.hk % 5, count(b.id), sum(a.v) FROM (SELECT CASE WHEN id % 10 = 0 THEN id ELSE 1 END AS hk, v FROM t) a LEFT JOIN (SELECT id FROM t WHERE id < 300) b ON a.hk = b.id GROUP BY a.hk % 5",
+    "SELECT a.r, count(*), sum(a.v) FROM (SELECT CASE WHEN id % 10 = 0 THEN id ELSE 1 END AS hk, id % 5 AS r, v FROM t) a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = a.hk AND b.id < 300) GROUP BY a.r",
+    "SELECT a.r, count(*), sum(a.v) FROM (SELECT CASE WHEN id % 10 = 0 THEN id ELSE 1 END AS hk, id % 5 AS r, v FROM t) a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.id = a.hk AND b.id < 300) GROUP BY a.r",
+];
+
+/// Staged execution that splits skewed tasks of partitioned hash joins.
+fn skew_config(mut config: ScalesConfig) -> ScalesConfig {
+    config.adaptive.skew_threshold_bytes = 1;
+    config.adaptive.skew_factor = 3;
+    config
+}
+
+/// The one split decision of a staged query of [`SKEWED_JOINS`], checked
+/// against the stage it split and the query's other decisions.
+fn checked_split(context: &str, info: &QueryInfo) -> (usize, usize) {
+    let stats = &info.stats;
+    let split: Vec<_> = stats
+        .adaptive
+        .iter()
+        .filter(|decision| decision.decision == "split_skewed")
+        .collect();
+    assert_eq!(split.len(), 1, "{context}: {stats:?}");
+    let decision = split[0];
+    let [skewed] = decision.splits.as_slice() else {
+        panic!("{context}: one task splits: {decision:?}");
+    };
+    assert!(skewed.parts >= 2, "{context}: {decision:?}");
+    assert_eq!(
+        decision.tasks,
+        decision.planned_tasks + skewed.parts - 1,
+        "{context}: {decision:?}"
+    );
+    assert!(skewed.planned_task < decision.planned_tasks, "{context}");
+    assert!(
+        skewed.input_bytes > skewed.median_bytes.saturating_mul(3),
+        "{context}: {decision:?}"
+    );
+    assert!(
+        skewed.max_part_bytes < skewed.input_bytes,
+        "{context}: {decision:?}"
+    );
+    let committed = stats
+        .stages
+        .iter()
+        .find(|stage| stage.stage == decision.stage)
+        .unwrap_or_else(|| panic!("{context}: {decision:?} was not committed"));
+    assert_eq!(committed.tasks, decision.tasks, "{context}: {committed:?}");
+    assert_eq!(
+        committed.planned_tasks,
+        Some(decision.planned_tasks),
+        "{context}: {committed:?}"
+    );
+    assert!(
+        stats
+            .stages
+            .iter()
+            .any(|stage| stage.stage == skewed.input_stage),
+        "{context}: {stats:?}"
+    );
+    for other in stats
+        .adaptive
+        .iter()
+        .filter(|other| other.stage != decision.stage)
+    {
+        assert!(
+            matches!(
+                other.decision,
+                "splits_sources" | "not_skewed" | "task_dependent" | "no_shuffle_input"
+            ),
+            "{context}: {other:?}"
+        );
+        assert!(other.splits.is_empty(), "{context}: {other:?}");
+    }
+    (decision.stage, skewed.parts)
+}
+
+/// Skew splits: the planned task of each join stage that reads most of the
+/// hot input runs as parts that each read a range of that input's
+/// producers, results stay those of the reference, the stage commits as the
+/// tasks it ran as, and every split is reported in `stats.adaptive` and by
+/// EXPLAIN ANALYZE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skewed_join_tasks_split_and_keep_cross_stage_results() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(skew_config(scales_config(intermediate.path()))),
+        partition_joins: true,
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    for sql in SKEWED_JOINS {
+        let context = format!("skew splits: {sql}");
+        let (info, rows) = run(receiver, sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&reference(sql).await),
+            "{context}"
+        );
+        let stats = &info.stats;
+        eprintln!("{context}: {:?} {:?}", stats.adaptive, stats.stages);
+        checked_split(&context, &info);
+        // Every task the stages ran as ran once.
+        let ran: usize = stats.stages.iter().map(|stage| stage.tasks).sum();
+        assert_eq!(stats.task_retries, 0, "{context}: {stats:?}");
+        assert_eq!(stats.recomputed_tasks, 0, "{context}: {stats:?}");
+        assert_eq!(stats.execution_tasks, ran as u64, "{context}: {stats:?}");
+    }
+    let (info, batches) = run(
+        receiver,
+        &format!("EXPLAIN ANALYZE {}", SKEWED_JOINS[0]),
+        ExecutionMode::Scales,
+    )
+    .await
+    .unwrap();
+    let (stage, parts) = checked_split("EXPLAIN ANALYZE", &info);
+    let analyzed = explain_rows(&batches)
+        .into_iter()
+        .map(|(_, plan)| plan)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        analyzed.contains(&format!("adaptive stage {stage}=[split_skewed, ")),
+        "{analyzed}"
+    );
+    assert!(
+        analyzed.contains(&format!(", parts={parts}, ")),
+        "{analyzed}"
+    );
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Committed outputs of a stage that split a skewed task, and of the stages
+/// it reads, are recomputed after they are lost: the stage reruns with the
+/// same parts and producer ranges, each task it ran as (each part of the
+/// split task) runs again exactly once, and the results stay complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_outputs_of_split_stages_are_recomputed_with_their_parts() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let faults = Arc::new(SeededFaults::new(
+        5,
+        FaultRates {
+            lose: 1.0,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let pool = Pool::start(PoolOptions {
+        scales: Some(skew_config(faulty_scales_config(
+            intermediate.path(),
+            &faults,
+        ))),
+        partition_joins: true,
+        ..Default::default()
+    })
+    .await;
+    for sql in &SKEWED_JOINS[..2] {
+        let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&reference(sql).await),
+            "{sql}"
+        );
+        checked_split(sql, &info);
+        let stats = &info.stats;
+        let ran: u64 = stats.stages.iter().map(|stage| stage.tasks as u64).sum();
+        assert_eq!(stats.recomputed_tasks, ran, "{sql}: {stats:?}");
+        assert_eq!(
+            stats.execution_tasks,
+            ran + stats.task_retries + stats.recomputed_tasks,
+            "{sql}: {stats:?}"
+        );
+    }
+    assert!(faults.injected().lost > 0, "{:?}", faults.injected());
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_routes_three_ways_when_it_selects_scales() {
     // dim's one small fragment estimates below the single threshold; t's
