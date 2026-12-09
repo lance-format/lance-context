@@ -17,7 +17,8 @@
 //! replication bandwidth and durable-ack latency; monitor queueing, memory,
 //! refusals and ACK tails as well as throughput.
 use super::{
-    producer, publication as p, query, source, source_read, Node, Outcome, Packet, Status,
+    producer, proposal::RetainedBatch, publication as p, query, source, source_read, Node, Outcome,
+    Packet, Status,
 };
 use crate::record::{Batch, RecordKind};
 use anyhow::{ensure, Context, Result};
@@ -323,7 +324,7 @@ impl<T> Completion<T> {
 }
 enum Work {
     // Keep the data lane inline; only larger control metadata needs boxing.
-    Append(u64, Batch, Instant, Completion<Outcome>),
+    Append(u64, RetainedBatch, Instant, Completion<Outcome>),
     Commit(u64, Box<Command>, Completion<Outcome>),
     Query(u64, query::Query, Completion<query::Outcome>),
     ReadSource(source_read::Request, Completion<source_read::Observation>),
@@ -547,7 +548,9 @@ impl Handle {
         };
         let token = self.token()?;
         let work = match command {
-            Command::Append { batch, .. } => Work::Append(token, batch, Instant::now(), completion),
+            Command::Append { batch, .. } => {
+                Work::Append(token, RetainedBatch::new(batch), Instant::now(), completion)
+            }
             control => Work::Commit(token, Box::new(control), completion),
         };
         self.enqueue(route, work, data)?;
@@ -963,15 +966,16 @@ impl Worker {
     fn append(
         &mut self,
         token: u64,
-        batch: Batch,
+        mut batch: RetainedBatch,
         queued: Instant,
         reply: Completion<Outcome>,
         was_deferred: bool,
     ) {
         let dequeued = Instant::now();
         // The body is shared Bytes. Retain ownership only if this exact proposal
-        // was refused before insertion; no payload copy or second credit.
-        let result = self.node.propose(self.group, token, batch.clone());
+        // was refused before insertion; no payload copy or second credit. Keep
+        // its successful payload validation with that same retained request.
+        let result = self.node.propose_retained(self.group, token, &mut batch);
         if let Err(error) = &result {
             if let Some(failure) = error.downcast_ref::<super::ProposalFailure>().filter(|f| {
                 f.phase == "raft_step"
@@ -1017,7 +1021,7 @@ impl Worker {
         let raft = &self.node.groups[&self.group].raw.raft;
         let leadership_changed = raft.term != *term || raft.state != raft::StateRole::Leader;
         let capacity_available = raft.uncommitted_size() == 0
-            || (raft.uncommitted_size() as u64).saturating_add(batch.body.len() as u64)
+            || (raft.uncommitted_size() as u64).saturating_add(batch.body_len() as u64)
                 <= self.node.limits.max_uncommitted_bytes;
         // Non-cap refusals must escape normally, not wait behind a cap predicate.
         let no_longer_eligible = raft.prs().get(self.node.id).is_none()

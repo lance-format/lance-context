@@ -22,6 +22,7 @@ use log_view::LogView;
 #[cfg(feature = "runtime")]
 mod async_persist;
 pub use images::{ImageCollection, ImageCollectionProgress};
+mod proposal;
 pub mod producer;
 pub mod publication;
 pub mod query;
@@ -983,7 +984,16 @@ impl Node {
     /// Ok means queued locally, NOT durable or committed. A token may have only
     /// one unresolved request on this node. No retry result bypasses consensus.
     pub fn propose(&mut self, group: u64, request: u64, batch: Batch) -> Result<()> {
-        let entry_body_bytes = batch.body.len();
+        self.propose_retained(group, request, &mut proposal::RetainedBatch::new(batch))
+    }
+
+    fn propose_retained(
+        &mut self,
+        group: u64,
+        request: u64,
+        batch: &mut proposal::RetainedBatch,
+    ) -> Result<()> {
+        let entry_body_bytes = batch.body_len();
         let mut phase = "health";
         self.propose_inner(group, request, batch, &mut phase)
             .map_err(|error| {
@@ -1069,7 +1079,7 @@ impl Node {
         &mut self,
         group: u64,
         request: u64,
-        batch: Batch,
+        batch: &mut proposal::RetainedBatch,
         phase: &mut &'static str,
     ) -> Result<()> {
         self.healthy()?;
@@ -1079,14 +1089,7 @@ impl Node {
             "request token already pending"
         );
         *phase = "record_validation";
-        state::validate_meta(
-            &self.layout,
-            group,
-            &self.limits,
-            &batch.meta,
-            &batch.body,
-            true,
-        )?;
+        let batch = batch.validate(&self.layout, group, &self.limits, request)?;
         *phase = "group";
         let g = self.groups.get_mut(&group).context("unhosted group")?;
         *phase = "leadership";
