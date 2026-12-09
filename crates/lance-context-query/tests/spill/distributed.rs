@@ -44,6 +44,16 @@ impl SpillPool {
     }
 
     async fn start_with_query_memory(fixture: &Fixture, quota: u64, query_memory: usize) -> Self {
+        Self::start_with(fixture, quota, query_memory, 2).await
+    }
+
+    /// `staged_tasks`: tasks of a staged query that run at once.
+    async fn start_with(
+        fixture: &Fixture,
+        quota: u64,
+        query_memory: usize,
+        staged_tasks: usize,
+    ) -> Self {
         let state = tempfile::tempdir().unwrap();
         let intermediate = state.path().join("intermediate");
         std::fs::create_dir(&intermediate).unwrap();
@@ -96,7 +106,7 @@ impl SpillPool {
             let mut streaming = StreamingConfig::default();
             streaming.scan.bytes_per_task = 1;
             let mut scales = ScalesConfig::new(intermediate.to_str().unwrap());
-            scales.max_running_tasks = 2;
+            scales.max_running_tasks = staged_tasks;
             scales.max_query_output_bytes = 512 * MIB as u64;
             scales.shuffle.max_task_output_bytes = 256 * MIB as u64;
             scales.shuffle.max_fetches = 2;
@@ -265,9 +275,21 @@ async fn external_operators_preserve_distributed_rows_and_release_spill() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disk_refusal_releases_distributed_work_and_allows_next_query() {
-    let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 4)).await;
+    // Each node must meet the spill-file refusal before any memory refusal.
+    // Before a sorter opens its first spill file, it frees memory and then
+    // merges its sorted runs in a reservation that cannot spill. All of the
+    // query's tasks on a node share one QUERY_MEMORY there, so another sorter
+    // or another staged attempt's shuffle upload buffers could take the freed
+    // memory first and fail the query with a memory error. So each node runs
+    // exactly one sorter that receives rows: the sort stage runs one task per
+    // member, and with two fragments each task sorts one fragment in one of
+    // its two partitions (four fragments gave each task two sorters). Staged
+    // tasks run one at a time, so each attempt, including a retry, runs alone
+    // on its node. A fragment (about 47 MiB) needs about twice its size to
+    // sort in memory, more than QUERY_MEMORY, so every sorter still spills.
+    let fixture = Fixture::with_groups(POOL_GROUPS, Some(POOL_ROWS / 2)).await;
     for quota in [0, 1] {
-        let pool = SpillPool::start(&fixture, quota).await;
+        let pool = SpillPool::start_with(&fixture, quota, QUERY_MEMORY, 1).await;
         for mode in [ExecutionMode::Streaming, ExecutionMode::Scales] {
             let info = pool.submit(DISK_REFUSAL_SORT, mode).await;
             let error = pool.collect(&info).await.unwrap_err();
