@@ -2,15 +2,23 @@
 //! work around defects of the DataFusion version the engine runs.
 //!
 //! [`replacements`] are `array_agg` and `string_agg`, never run in reverse
-//! ([`Unreversed`]). Coordinators and workers both use them: a task plan
+//! ([`Unreversed`]); [`scalar_replacements`] are the `to_timestamp`
+//! functions, whose results always carry the session time zone they promise
+//! ([`SessionZoned`]). Coordinators and workers both use them: a task plan
 //! names its functions, and both sides resolve a name to the same behavior.
 
 use std::sync::Arc;
 
+use arrow_array::{make_array, Array, ArrayRef};
 use arrow_schema::{DataType, FieldRef};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::{ExprSchema, Result, ScalarValue};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::FunctionRegistry;
+use datafusion::functions::datetime::{
+    to_timestamp, to_timestamp_micros, to_timestamp_millis, to_timestamp_nanos,
+    to_timestamp_seconds,
+};
 use datafusion::functions_aggregate::array_agg::array_agg_udaf;
 use datafusion::functions_aggregate::string_agg::string_agg_udaf;
 use datafusion::logical_expr::expr::{
@@ -19,10 +27,16 @@ use datafusion::logical_expr::expr::{
 use datafusion::logical_expr::function::{
     AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs,
 };
+use datafusion::logical_expr::interval_arithmetic::Interval;
+use datafusion::logical_expr::preimage::PreimageResult;
+use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, Expr, GroupsAccumulator, Operator,
-    ReversedUDAF, SetMonotonicity, Signature, StatisticsArgs,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Documentation, Expr,
+    ExpressionPlacement, GroupsAccumulator, Operator, ReturnFieldArgs, ReversedUDAF,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, SetMonotonicity, Signature, StatisticsArgs,
+    StructFieldMapping,
 };
 
 /// The engine's replacements for DataFusion functions, under the same names.
@@ -33,16 +47,40 @@ pub fn replacements() -> Vec<Arc<AggregateUDF>> {
         .collect()
 }
 
-/// Add [`replacements`] to the aggregate functions of `builder`, after
-/// DataFusion's, which they replace when the session is built.
+/// The engine's replacements for DataFusion scalar functions, under the
+/// same names: the `to_timestamp` functions. They take a session's time
+/// zone when the session is built, as DataFusion's own do.
+pub fn scalar_replacements() -> Vec<Arc<ScalarUDF>> {
+    let config = ConfigOptions::default();
+    [
+        to_timestamp(&config),
+        to_timestamp_seconds(&config),
+        to_timestamp_millis(&config),
+        to_timestamp_micros(&config),
+        to_timestamp_nanos(&config),
+    ]
+    .iter()
+    .map(|function| Arc::new(SessionZoned::of(function)))
+    .collect()
+}
+
+/// Add [`replacements`] and [`scalar_replacements`] to the functions of
+/// `builder`, after DataFusion's, which they replace when the session is
+/// built.
 pub fn replace_in(builder: &mut SessionStateBuilder) {
     builder
         .aggregate_functions()
         .get_or_insert_with(Vec::new)
         .extend(replacements());
+    builder
+        .scalar_functions()
+        .get_or_insert_with(Vec::new)
+        .extend(scalar_replacements());
 }
 
-/// Register [`replacements`] in `registry`, replacing DataFusion's.
+/// Register [`replacements`] in `registry`, replacing DataFusion's. The
+/// [`scalar_replacements`] take the time zone of the session being built,
+/// so only [`replace_in`] adds them.
 pub fn register(registry: &mut dyn FunctionRegistry) -> Result<()> {
     for function in replacements() {
         registry.register_udaf(function)?;
@@ -218,10 +256,203 @@ impl AggregateUDFImpl for Unreversed {
     }
 }
 
+/// A scalar function whose array results carry the time zone its return
+/// type promises, as its scalar results do; otherwise the function it
+/// wraps.
+///
+/// DataFusion 54's `to_timestamp` functions return `Timestamp(unit, zone)`
+/// in the session's time zone, which the engine always sets, and read
+/// strings without an offset in that zone. For a column of strings they
+/// return the right instants but without the zone (the array branches of
+/// DataFusion's `datetime::common::handle` ignore the promised type), so
+/// queries fail: debug builds with "Function 'to_timestamp' returned value
+/// of type 'Timestamp(ns)' while the following type was promised at
+/// planning time and expected: 'Timestamp(ns, "+00:00")'", and a projection
+/// with "column types must match schema types". Such a result is given the
+/// promised zone; the instants stay as they are.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct SessionZoned {
+    inner: ScalarUDF,
+}
+
+impl SessionZoned {
+    /// `function`, with the promised time zone on its array results.
+    pub fn of(function: &ScalarUDF) -> ScalarUDF {
+        ScalarUDF::new_from_impl(Self {
+            inner: function.clone(),
+        })
+    }
+
+    fn inner(&self) -> &Arc<dyn ScalarUDFImpl> {
+        self.inner.inner()
+    }
+}
+
+/// Whether the arguments are a string value and formats, all scalars, where
+/// the value is NULL or every format is: the result is NULL. DataFusion 54's
+/// array branch returns NULL for such a row, and a NULL format is skipped,
+/// but its scalar branch fails with an internal error ("a should not be
+/// None", or "ret should not be None" when no format remains).
+fn null_from_scalars(args: &[ColumnarValue]) -> bool {
+    let null_string = |arg: &ColumnarValue| match arg {
+        ColumnarValue::Scalar(scalar) => matches!(scalar.try_as_str(), Some(None)),
+        ColumnarValue::Array(_) => false,
+    };
+    let string = |arg: &ColumnarValue| match arg {
+        ColumnarValue::Scalar(scalar) => scalar.try_as_str().is_some(),
+        ColumnarValue::Array(_) => false,
+    };
+    match args {
+        [value, formats @ ..] if !formats.is_empty() => {
+            args.iter().all(string) && (null_string(value) || formats.iter().all(null_string))
+        }
+        _ => false,
+    }
+}
+
+/// `array` with the type `promised`, when `array` holds timestamps of the
+/// promised unit without a time zone and `promised` has one. Timestamps
+/// count from the epoch whatever their zone, so only the type changes.
+fn with_promised_zone(array: ArrayRef, promised: &DataType) -> Result<ArrayRef> {
+    match (array.data_type(), promised) {
+        (DataType::Timestamp(unit, None), DataType::Timestamp(promised_unit, Some(_)))
+            if unit == promised_unit =>
+        {
+            let data = array
+                .to_data()
+                .into_builder()
+                .data_type(promised.clone())
+                .build()?;
+            Ok(make_array(data))
+        }
+        _ => Ok(array),
+    }
+}
+
+impl ScalarUDFImpl for SessionZoned {
+    fn name(&self) -> &str {
+        self.inner().name()
+    }
+
+    fn display_name(&self, args: &[Expr]) -> Result<String> {
+        #[allow(deprecated)]
+        self.inner().display_name(args)
+    }
+
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        self.inner().schema_name(args)
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner().signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.inner().return_type(arg_types)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        self.inner().return_field_from_args(args)
+    }
+
+    fn is_nullable(&self, args: &[Expr], schema: &dyn ExprSchema) -> bool {
+        #[allow(deprecated)]
+        self.inner().is_nullable(args, schema)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let promised = args.return_field.data_type().clone();
+        if null_from_scalars(&args.args) {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_from(&promised)?));
+        }
+        match self.inner().invoke_with_args(args)? {
+            ColumnarValue::Array(array) => {
+                Ok(ColumnarValue::Array(with_promised_zone(array, &promised)?))
+            }
+            scalar => Ok(scalar),
+        }
+    }
+
+    /// The wrapped function as configured for the session, wrapped again:
+    /// this is how a session gives the function its time zone.
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        self.inner()
+            .with_updated_config(config)
+            .map(|function| Self::of(&function))
+    }
+
+    fn aliases(&self) -> &[String] {
+        self.inner().aliases()
+    }
+
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        self.inner().simplify(args, info)
+    }
+
+    fn preimage(
+        &self,
+        args: &[Expr],
+        lit_expr: &Expr,
+        info: &SimplifyContext,
+    ) -> Result<PreimageResult> {
+        self.inner().preimage(args, lit_expr, info)
+    }
+
+    fn conditional_arguments<'a>(
+        &self,
+        args: &'a [Expr],
+    ) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
+        self.inner().conditional_arguments(args)
+    }
+
+    fn short_circuits(&self) -> bool {
+        self.inner().short_circuits()
+    }
+
+    fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {
+        self.inner().evaluate_bounds(input)
+    }
+
+    fn propagate_constraints(
+        &self,
+        interval: &Interval,
+        inputs: &[&Interval],
+    ) -> Result<Option<Vec<Interval>>> {
+        self.inner().propagate_constraints(interval, inputs)
+    }
+
+    fn struct_field_mapping(
+        &self,
+        literal_args: &[Option<ScalarValue>],
+    ) -> Option<StructFieldMapping> {
+        self.inner().struct_field_mapping(literal_args)
+    }
+
+    fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
+        self.inner().output_ordering(inputs)
+    }
+
+    fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> Result<bool> {
+        self.inner().preserves_lex_ordering(inputs)
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        self.inner().coerce_types(arg_types)
+    }
+
+    fn documentation(&self) -> Option<&Documentation> {
+        self.inner().documentation()
+    }
+
+    fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
+        self.inner().placement(args)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::{Int64Array, RecordBatch, StringArray};
-    use arrow_schema::{Field, Schema};
+    use arrow_schema::{Field, Schema, TimeUnit};
     use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
     use datafusion::datasource::MemTable;
     use datafusion::prelude::{SessionConfig, SessionContext};
@@ -280,9 +511,16 @@ mod tests {
 
     async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
         let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
-        let options = FormatOptions::default();
+        let mut rows = render(&batches);
+        rows.sort();
+        rows
+    }
+
+    /// The rows of `batches`, in order, as `|`-separated cells.
+    fn render(batches: &[RecordBatch]) -> Vec<String> {
+        let options = FormatOptions::default().with_null("NULL");
         let mut rows = Vec::new();
-        for batch in &batches {
+        for batch in batches {
             let formatters: Vec<_> = batch
                 .columns()
                 .iter()
@@ -296,7 +534,6 @@ mod tests {
                 rows.push(cells.join("|"));
             }
         }
-        rows.sort();
         rows
     }
 
@@ -346,6 +583,155 @@ mod tests {
                 rows(&context(false), sql).await,
                 "{sql}"
             );
+        }
+    }
+
+    /// Strings without an offset, `n` in order: whole and fractional
+    /// seconds, a NULL, and an instant before the epoch.
+    const TIMES: [(i64, Option<&str>); 4] = [
+        (0, Some("2024-03-10T10:00:00")),
+        (1, Some("2024-03-10T23:30:15.123456789")),
+        (2, None),
+        (3, Some("1969-12-31T23:59:59.5")),
+    ];
+
+    /// A session as the engine builds one, in time zone `zone`, with the
+    /// engine's replacements or DataFusion's own functions, and the table
+    /// `times` of [`TIMES`] in two partitions.
+    fn zoned(zone: &str, replaced: bool) -> SessionContext {
+        let mut config = SessionConfig::new().with_target_partitions(2);
+        config.options_mut().execution.time_zone = Some(zone.to_string());
+        let mut builder = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features();
+        if replaced {
+            replace_in(&mut builder);
+        }
+        let ctx = SessionContext::new_with_state(builder.build());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let batch = |times: &[(i64, Option<&str>)]| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(times.iter().map(|(n, _)| *n))),
+                    Arc::new(StringArray::from_iter(times.iter().map(|(_, s)| *s))),
+                ],
+            )
+            .unwrap()
+        };
+        let partitions = vec![vec![batch(&TIMES[..2])], vec![batch(&TIMES[2..])]];
+        ctx.register_table(
+            "times",
+            Arc::new(MemTable::try_new(schema, partitions).unwrap()),
+        )
+        .unwrap();
+        ctx
+    }
+
+    /// The type of `sql`'s column `t`, and its rows in order.
+    async fn typed_rows(ctx: &SessionContext, sql: &str) -> Result<(DataType, Vec<String>)> {
+        let frame = ctx.sql(sql).await?;
+        let data_type = frame
+            .schema()
+            .field_with_unqualified_name("t")?
+            .data_type()
+            .clone();
+        Ok((data_type, render(&frame.collect().await?)))
+    }
+
+    /// The `to_timestamp` functions read a column of strings, with or
+    /// without formats, in the session's time zone and return timestamps in
+    /// that zone: row for row what the row's string returns as a literal,
+    /// and NULL for a NULL. DataFusion's own functions fail on the column;
+    /// literals and other arguments are unchanged.
+    #[tokio::test]
+    async fn timestamps_from_string_columns_carry_the_session_time_zone() {
+        let functions = [
+            ("to_timestamp", TimeUnit::Nanosecond),
+            ("to_timestamp_seconds", TimeUnit::Second),
+            ("to_timestamp_millis", TimeUnit::Millisecond),
+            ("to_timestamp_micros", TimeUnit::Microsecond),
+            ("to_timestamp_nanos", TimeUnit::Nanosecond),
+        ];
+        // A zone east of UTC, and the engine's default.
+        for zone in ["+08:00", "+00:00"] {
+            let replaced = zoned(zone, true);
+            let own = zoned(zone, false);
+            for (function, unit) in functions {
+                let promised = DataType::Timestamp(unit, Some(zone.into()));
+                for formats in ["", ", '%Y-%m-%dT%H:%M:%S%.f'"] {
+                    let context = format!("{zone}: {function}(s{formats})");
+                    let column =
+                        format!("SELECT n, {function}(s{formats}) AS t FROM times ORDER BY n");
+                    let (data_type, rows) = typed_rows(&replaced, &column)
+                        .await
+                        .unwrap_or_else(|error| panic!("{context}: {error}"));
+                    assert_eq!(data_type, promised, "{context}");
+                    let mut literals = Vec::new();
+                    for (n, time) in TIMES {
+                        // A NULL string is a NULL timestamp (literals below).
+                        let Some(time) = time else {
+                            literals.push(format!("{n}|NULL"));
+                            continue;
+                        };
+                        let literal =
+                            format!("SELECT {n} AS n, {function}('{time}'{formats}) AS t");
+                        let typed = typed_rows(&replaced, &literal)
+                            .await
+                            .unwrap_or_else(|error| panic!("{literal}: {error}"));
+                        assert_eq!(typed.0, promised, "{literal}");
+                        assert_eq!(
+                            typed,
+                            typed_rows(&own, &literal).await.unwrap(),
+                            "{literal}"
+                        );
+                        literals.extend(typed.1);
+                    }
+                    assert_eq!(rows, literals, "{context}");
+                    // DataFusion's own functions return the column's
+                    // timestamps without the zone, and the query fails.
+                    // Once they no longer do, the replacements can go.
+                    assert!(typed_rows(&own, &column).await.is_err(), "{context}");
+                }
+                // A NULL string with formats, or a string whose formats are
+                // all NULL, is a NULL timestamp. DataFusion's own functions
+                // fail on both with an internal error; a NULL format next to
+                // a valid one is skipped by both.
+                let null = "CAST(NULL AS VARCHAR)";
+                for arguments in [
+                    format!("{null}, '%Y-%m-%dT%H:%M:%S%.f'"),
+                    format!("'2024-02-03T04:05:06', {null}"),
+                    format!("{null}, {null}, {null}"),
+                ] {
+                    let literal = format!("SELECT 1 AS n, {function}({arguments}) AS t");
+                    let typed = typed_rows(&replaced, &literal)
+                        .await
+                        .unwrap_or_else(|error| panic!("{zone}: {literal}: {error}"));
+                    assert_eq!(typed, (promised.clone(), vec!["1|NULL".to_string()]));
+                    assert!(
+                        typed_rows(&own, &literal).await.is_err(),
+                        "{zone}: {literal}"
+                    );
+                }
+                let skipped = format!(
+                    "SELECT {function}('2024-02-03T04:05:06', {null}, '%Y-%m-%dT%H:%M:%S%.f') AS t"
+                );
+                assert_eq!(
+                    typed_rows(&replaced, &skipped).await.unwrap(),
+                    typed_rows(&own, &skipped).await.unwrap(),
+                    "{zone}: {skipped}"
+                );
+                // Other arguments (seconds since the epoch) are unchanged.
+                let seconds = format!("SELECT n, {function}(n * 1000) AS t FROM times ORDER BY n");
+                assert_eq!(
+                    typed_rows(&replaced, &seconds).await.unwrap(),
+                    typed_rows(&own, &seconds).await.unwrap(),
+                    "{zone}: {seconds}"
+                );
+            }
         }
     }
 }
