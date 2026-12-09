@@ -37,8 +37,9 @@ enum Kind {
     ExecutionOther,
     Cancelled,
     UnexpectedReply,
+    ProposalDropped,
 }
-const LABELS: [&str; 19] = [
+const LABELS: [&str; 20] = [
     "started",
     "accepted",
     "redirect",
@@ -58,12 +59,14 @@ const LABELS: [&str; 19] = [
     "execution_other",
     "cancelled",
     "unexpected_reply",
+    "proposal_dropped",
 ];
 
 #[derive(Default)]
 pub(in crate::replication::runtime) struct Counters {
     outcomes: [AtomicU64; LABELS.len()],
     last_disk_refusal: Mutex<Option<DiskBudgetExhausted>>,
+    last_proposal_failure: Mutex<Option<crate::replication::ProposalFailure>>,
     pub(super) execution: super::timing::Counter,
     pub(super) receive_admission: super::timing::Counter,
     pub(super) receive_body: super::timing::Counter,
@@ -89,6 +92,9 @@ impl Counters {
     pub(super) fn last_disk_refusal(&self) -> Option<DiskBudgetExhausted> {
         self.last_disk_refusal.lock().unwrap().clone()
     }
+    pub(super) fn last_proposal_failure(&self) -> Option<crate::replication::ProposalFailure> {
+        self.last_proposal_failure.lock().unwrap().clone()
+    }
 }
 pub(super) struct Guard<'a> {
     counters: &'a Counters,
@@ -108,6 +114,9 @@ impl Guard<'_> {
             },
             Ok(_) => Kind::UnexpectedReply,
             Err(error) => {
+                if let Some(failure) = error.downcast_ref::<crate::replication::ProposalFailure>() {
+                    *self.counters.last_proposal_failure.lock().unwrap() = Some(failure.clone());
+                }
                 if let Some(decision) = error.downcast_ref::<DiskBudgetExhausted>() {
                     // Copy the failed decision before its wire reply discards
                     // the byte values. Successful appends never take this lock.
@@ -144,6 +153,11 @@ fn classify(error: &anyhow::Error) -> Kind {
             ProposalRejection::RetainedPayload => Kind::RetainedPayload,
             ProposalRejection::RetainedRecords => Kind::RetainedRecords,
         }
+    } else if matches!(
+        error.downcast_ref::<raft::Error>(),
+        Some(raft::Error::ProposalDropped)
+    ) {
+        Kind::ProposalDropped
     } else {
         Kind::ExecutionOther
     }

@@ -312,6 +312,31 @@ impl std::fmt::Display for ProposalRejection {
 }
 impl std::error::Error for ProposalRejection {}
 
+/// Decision-time diagnostics for one failed proposal; never a durable receipt.
+/// Contains fixed labels and numeric state only, with the original error retained.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProposalFailure {
+    pub node: u64,
+    pub group: u64,
+    pub request: u64,
+    pub unix_ms: u64,
+    pub phase: &'static str,
+    pub class: &'static str,
+    pub role: Option<&'static str>,
+    pub term: Option<u64>,
+    pub node_is_member: Option<bool>,
+    pub lead_transferee: Option<u64>,
+    pub uncommitted_bytes: Option<usize>,
+    pub max_uncommitted_bytes: u64,
+    pub entry_body_bytes: usize,
+}
+impl std::fmt::Display for ProposalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("proposal failure diagnostic context")
+    }
+}
+impl std::error::Error for ProposalFailure {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Completion {
     pub group: u64,
@@ -958,11 +983,102 @@ impl Node {
     /// Ok means queued locally, NOT durable or committed. A token may have only
     /// one unresolved request on this node. No retry result bypasses consensus.
     pub fn propose(&mut self, group: u64, request: u64, batch: Batch) -> Result<()> {
+        let entry_body_bytes = batch.body.len();
+        let mut phase = "health";
+        self.propose_inner(group, request, batch, &mut phase)
+            .map_err(|error| {
+                // No await or other Raft owner intervenes between the failed
+                // operation and this observation. Failed cap admission leaves
+                // uncommitted_size unchanged in raft-rs 0.7.
+                let raft = self.groups.get(&group).map(|g| &g.raw.raft);
+                let node_is_member = raft.map(|r| r.prs().get(self.id).is_some());
+                let lead_transferee = raft.and_then(|r| r.lead_transferee);
+                let uncommitted_bytes = raft.map(|r| r.uncommitted_size());
+                let class = if phase == "raft_step"
+                    && matches!(
+                        error.downcast_ref::<raft::Error>(),
+                        Some(raft::Error::ProposalDropped)
+                    ) {
+                    // Match step_leader's branch order, not an error string.
+                    if node_is_member == Some(false) {
+                        "proposal_dropped_nonmember"
+                    } else if lead_transferee.is_some() {
+                        "proposal_dropped_transfer"
+                    } else if uncommitted_bytes.is_some_and(|bytes| {
+                        bytes != 0
+                            && (bytes as u64).saturating_add(entry_body_bytes as u64)
+                                > self.limits.max_uncommitted_bytes
+                    }) {
+                        "proposal_dropped_uncommitted_capacity"
+                    } else {
+                        "proposal_dropped_unclassified"
+                    }
+                } else if let Some(validation) =
+                    error.downcast_ref::<crate::record::ValidationError>()
+                {
+                    match validation {
+                        crate::record::ValidationError::EmptyBody => "empty_body",
+                        crate::record::ValidationError::ZeroSequence => "zero_sequence",
+                        crate::record::ValidationError::BodyTooLarge { .. } => "body_too_large",
+                        crate::record::ValidationError::LengthMismatch { .. } => "length_mismatch",
+                        crate::record::ValidationError::DigestMismatch => "digest_mismatch",
+                    }
+                } else if error.is::<crate::admission::DiskBudgetExhausted>() {
+                    "disk_budget"
+                } else if let Some(rejection) = error.downcast_ref::<ProposalRejection>() {
+                    match rejection {
+                        ProposalRejection::NotLeader => "not_leader",
+                        ProposalRejection::PendingCapacity => "pending_capacity",
+                        ProposalRejection::RetainedPayload => "retained_payload",
+                        ProposalRejection::RetainedRecords => "retained_records",
+                    }
+                } else if error.is::<raft::Error>() {
+                    "raft_other"
+                } else {
+                    "unclassified"
+                };
+                let failure = ProposalFailure {
+                    node: self.id,
+                    group,
+                    request,
+                    unix_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                    phase,
+                    class,
+                    role: raft.map(|r| match r.state {
+                        StateRole::Follower => "follower",
+                        StateRole::Candidate => "candidate",
+                        StateRole::PreCandidate => "pre_candidate",
+                        StateRole::Leader => "leader",
+                    }),
+                    term: raft.map(|r| r.term),
+                    node_is_member,
+                    lead_transferee,
+                    uncommitted_bytes,
+                    max_uncommitted_bytes: self.limits.max_uncommitted_bytes,
+                    entry_body_bytes,
+                };
+                error.context(failure)
+            })
+    }
+
+    fn propose_inner(
+        &mut self,
+        group: u64,
+        request: u64,
+        batch: Batch,
+        phase: &mut &'static str,
+    ) -> Result<()> {
         self.healthy()?;
+        *phase = "request_token";
         ensure!(
             !self.request_pending(request),
             "request token already pending"
         );
+        *phase = "record_validation";
         state::validate_meta(
             &self.layout,
             group,
@@ -971,11 +1087,14 @@ impl Node {
             &batch.body,
             true,
         )?;
+        *phase = "group";
         let g = self.groups.get_mut(&group).context("unhosted group")?;
+        *phase = "leadership";
         ensure!(
             g.raw.raft.state == StateRole::Leader,
             ProposalRejection::NotLeader
         );
+        *phase = "pending_capacity";
         ensure!(
             g.pending.len() + g.reads.len() < self.limits.max_pending as usize,
             ProposalRejection::PendingCapacity
@@ -999,6 +1118,7 @@ impl Node {
                 .producers
                 .get(&(batch.meta.stream, batch.meta.bucket, batch.meta.producer))
                 .is_some_and(|(old, _)| *old == batch.meta);
+            *phase = "retained_records";
             if !duplicate
                 && (g.state.accepted.len() as u64).saturating_add(inflight_records)
                     >= self.limits.max_records
@@ -1006,6 +1126,7 @@ impl Node {
                 retire_metrics::refused_records(group, batch.meta.stream);
                 return Err(ProposalRejection::RetainedRecords.into());
             }
+            *phase = "retained_payload";
             if let Some(limit) = self.limits.retained_payload_limit() {
                 // Applied unretired payload plus proposals not yet applied.
                 let inflight = g
@@ -1025,6 +1146,7 @@ impl Node {
         }
         let index = g.raw.raft.raft_log.last_index() + 1;
         let term = g.raw.raft.term;
+        *phase = "disk_reservation";
         let reservation = g
             .raw
             .store()
@@ -1040,6 +1162,7 @@ impl Node {
             .transpose()?;
         // RawNode::propose accepts Vec and would copy the opaque Bytes. This is
         // the equivalent raft-rs proposal path with shared entry.data ownership.
+        *phase = "metadata_encoding";
         let entry = Entry {
             index,
             term,
@@ -1047,6 +1170,7 @@ impl Node {
             data: batch.body,
             ..Default::default()
         };
+        *phase = "async_capacity";
         #[cfg(feature = "runtime")]
         ensure!(
             g.accepts_async(std::slice::from_ref(&entry))?,
@@ -1056,7 +1180,9 @@ impl Node {
         message.set_msg_type(MessageType::MsgPropose);
         message.from = self.id;
         message.set_entries(vec![entry].into());
+        *phase = "raft_step";
         g.raw.raft.step(message)?;
+        *phase = "queued_index";
         ensure!(
             g.raw.raft.raft_log.last_index() == index,
             "proposal was not queued"
