@@ -165,6 +165,33 @@ impl TaskOutputs {
     }
 }
 
+/// Generation 0 of `stage` of `query` with the committed tasks of a stage
+/// cache entry: their objects stay in the entry's directory, and tasks this
+/// query recomputes replace them in its later generations. The copy is
+/// charged to `pool`.
+pub(in crate::scales) fn cached_manifest(
+    query: &str,
+    stage: usize,
+    tasks: &[CommittedTask],
+    pool: &std::sync::Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> Result<ManifestInput, QueryError> {
+    let mut memory = MetadataBudget::new(pool)?.allocation();
+    let query = memory.string(query)?;
+    let mut copied = memory.vector(tasks.len())?;
+    for task in tasks {
+        copied.push(clone_task(task, &mut memory)?);
+    }
+    ManifestInput::constructed(
+        StageManifest {
+            query,
+            stage,
+            generation: 0,
+            tasks: copied,
+        },
+        memory,
+    )
+}
+
 fn clone_task(task: &CommittedTask, memory: &mut Allocation) -> Result<CommittedTask, QueryError> {
     let worker = memory.string(&task.worker)?;
     let mut partitions = memory.vector(task.partitions.len())?;

@@ -22,6 +22,9 @@ mod multipartition;
 #[path = "pool_retention/mod.rs"]
 mod retention;
 
+#[path = "pool_stage_cache/mod.rs"]
+mod stage_cache;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

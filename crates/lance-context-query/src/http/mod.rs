@@ -73,6 +73,10 @@ where
     Router::new()
         .route("/api/v1/sql", post(submit))
         .route("/api/v1/sql/pool", get(pool))
+        .route(
+            "/api/v1/sql/cache",
+            get(stage_cache).delete(clear_stage_cache),
+        )
         .route("/api/v1/sql/ready", get(ready))
         .route("/api/v1/sql/history", get(history_list))
         .route("/api/v1/queries/{id}", get(status).delete(cancel))
@@ -341,6 +345,28 @@ fn is_json(headers: &HeaderMap) -> bool {
     mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
 }
 
+/// Who a request acts for: a digest of its `Authorization` headers, so that
+/// staged queries share stage cache entries only between requests that
+/// present the same credentials. The credentials themselves are not kept.
+fn authorization_scope(headers: &HeaderMap) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut values = headers.get_all(header::AUTHORIZATION).iter().peekable();
+    values.peek()?;
+    let mut digest = Sha256::new();
+    digest.update(b"lance-context authorization scope v1\0");
+    for value in values {
+        digest.update((value.len() as u64).to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    Some(
+        digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
 async fn submit(
     State(Api { service, .. }): State<Api>,
     headers: HeaderMap,
@@ -362,6 +388,7 @@ async fn submit(
             default_catalog: request.default_catalog,
             default_schema: request.default_schema,
             versions: request.versions,
+            authorization_scope: authorization_scope(&headers),
         },
         execution: request.execution,
         timeout: request.timeout_ms.map(Duration::from_millis),
@@ -383,6 +410,9 @@ struct PoolResponse {
     members: Vec<MemberStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     registration: Option<crate::pool_registration::RegistrationStatus>,
+    /// This node's stage cache, when enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_cache: Option<crate::scales::StageCacheStatus>,
 }
 
 async fn pool(State(Api { service, .. }): State<Api>) -> Response {
@@ -393,8 +423,40 @@ async fn pool(State(Api { service, .. }): State<Api>) -> Response {
         worker: service.worker_stats().unwrap_or_default(),
         members: service.pool_status(),
         registration: service.pool().and_then(|pool| pool.registration_status()),
+        stage_cache: service.stage_cache(),
     };
     json_response(StatusCode::OK, &body)
+}
+
+fn stage_cache_disabled() -> ApiError {
+    QueryError::new(
+        ErrorCode::UnsupportedMode,
+        "this node has no stage cache: it is disabled, or the node runs no staged queries",
+    )
+    .into()
+}
+
+/// `GET /api/v1/sql/cache`: this node's stage cache.
+async fn stage_cache(State(Api { service, .. }): State<Api>) -> Result<Response, ApiError> {
+    let status = service.stage_cache().ok_or_else(stage_cache_disabled)?;
+    Ok(json_response(StatusCode::OK, &status))
+}
+
+/// `DELETE /api/v1/sql/cache` response.
+#[derive(serde::Serialize)]
+struct ClearedResponse {
+    /// Published entries no query reads any more; their outputs go once the
+    /// queries reading them end.
+    cleared: usize,
+}
+
+/// `DELETE /api/v1/sql/cache`: stop serving every entry of this node's
+/// stage cache.
+async fn clear_stage_cache(State(Api { service, .. }): State<Api>) -> Result<Response, ApiError> {
+    let cleared = service
+        .clear_stage_cache()
+        .ok_or_else(stage_cache_disabled)?;
+    Ok(json_response(StatusCode::OK, &ClearedResponse { cleared }))
 }
 
 /// `GET /api/v1/sql/ready` response.

@@ -115,3 +115,38 @@ async fn ending_a_query_rejects_late_writes_and_fences_reused_query_names() {
     drop(second);
     assert!(registry.entries.lock().unwrap().is_empty());
 }
+
+/// Attempts of a stage cache entry a query builds write under the entry's
+/// name and charge the query's budget, until the query ends; the name cannot
+/// be taken by another query meanwhile.
+#[tokio::test]
+async fn aliases_charge_their_query_until_it_ends() {
+    let registry = Arc::new(StorageBudgets::default());
+    let owner = Url::parse("http://127.0.0.1:1234").unwrap();
+    let registration = registry.register("query", 20).unwrap();
+    registration.alias("entry").unwrap();
+    registration.alias("entry").unwrap();
+    let writer = OutputCharge::Local {
+        registry: Arc::clone(&registry),
+        reference: registration.reference_for(owner.clone(), "entry"),
+    };
+    writer.debit(10).await.unwrap();
+    assert_eq!(registration.budget().charged(), 10);
+    let other = registry.register("other", 20).unwrap();
+    assert_eq!(
+        other.alias("entry").unwrap_err().code,
+        ErrorCode::Internal,
+        "an entry is built by one query"
+    );
+    assert!(registry.register("entry", 20).is_err());
+
+    registration.finish().unwrap();
+    assert!(
+        writer.debit(1).await.is_err(),
+        "the alias ends with its query"
+    );
+    assert_eq!(registration.budget().charged(), 10);
+    other.alias("entry").unwrap();
+    drop((registration, other));
+    assert!(registry.entries.lock().unwrap().is_empty());
+}

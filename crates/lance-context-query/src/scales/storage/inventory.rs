@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use futures::TryStreamExt;
+use object_store::path::Path;
 
 use super::{PartitionObject, ScalesStorage, StageManifest};
 use crate::error::{ErrorCode, QueryError};
@@ -92,19 +93,43 @@ impl ScalesStorage {
             entries,
             _memory: memory,
         };
-        let prefix = self.stage_prefix(query, stage);
-        let mut objects = self.store.list(Some(prefix.clone()));
-        while let Some(meta) = objects.try_next().await.map_err(|error| {
-            QueryError::new(
-                ErrorCode::IntermediateUnavailable,
-                format!("cannot list intermediate objects under {prefix}: {error}"),
-            )
-        })? {
-            if let Ok(index) = inventory
-                .entries
-                .binary_search_by(|entry| entry.0.cmp(meta.location.as_ref()))
-            {
-                inventory.entries[index].1 = Some(meta.size);
+        // The stage's own prefix, and the prefix of every other stage
+        // directory its objects live in: a stage read from the stage cache
+        // names the objects of the cache entry's directory.
+        let own = self.stage_prefix(query, stage);
+        let mut prefixes = vec![own];
+        for (path, _) in &inventory.entries {
+            let path = Path::from(*path);
+            if prefixes.iter().any(|prefix| path.prefix_matches(prefix)) {
+                continue;
+            }
+            let Some(parts) = path.prefix_match(&self.root) else {
+                continue;
+            };
+            let parts: Vec<_> = parts.take(2).collect();
+            if parts.len() == 2 {
+                prefixes.push(
+                    self.root
+                        .clone()
+                        .join(parts[0].as_ref())
+                        .join(parts[1].as_ref()),
+                );
+            }
+        }
+        for prefix in prefixes {
+            let mut objects = self.store.list(Some(prefix.clone()));
+            while let Some(meta) = objects.try_next().await.map_err(|error| {
+                QueryError::new(
+                    ErrorCode::IntermediateUnavailable,
+                    format!("cannot list intermediate objects under {prefix}: {error}"),
+                )
+            })? {
+                if let Ok(index) = inventory
+                    .entries
+                    .binary_search_by(|entry| entry.0.cmp(meta.location.as_ref()))
+                {
+                    inventory.entries[index].1 = Some(meta.size);
+                }
             }
         }
         Ok(inventory)

@@ -127,7 +127,8 @@ fn stage_plan(plan: &Arc<dyn ExecutionPlan>, num: usize) -> Arc<dyn ExecutionPla
 fn reuse(head: &Arc<dyn ExecutionPlan>) -> (Arc<dyn ExecutionPlan>, Vec<(usize, usize)>) {
     let runtime = runtime();
     let pool = pool();
-    let (head, reused) = reuse_exchanges(head, &config(&runtime), &runtime, &pool).unwrap();
+    let ReusedPlan { head, reused, .. } =
+        reuse_exchanges(head, &config(&runtime), &runtime, &pool).unwrap();
     assert_eq!(pool.reserved(), 0);
     let reused = reused
         .iter()
@@ -268,4 +269,44 @@ fn encoding_stages_is_bounded_by_the_query_pool() {
         "{error}"
     );
     assert_eq!(pool.reserved(), 0);
+}
+
+fn keys(head: &Arc<dyn ExecutionPlan>) -> HashMap<usize, [u8; 32]> {
+    let runtime = runtime();
+    let pool = pool();
+    reuse_exchanges(head, &config(&runtime), &runtime, &pool)
+        .unwrap()
+        .keys
+}
+
+/// A stage's key names what it computes, not its number: equal stages of two
+/// queries have equal keys (what the stage cache looks them up by), and a
+/// stage over a different input has a different key.
+#[test]
+fn keys_name_what_stages_compute_in_any_query() {
+    let query = |input: usize, output: usize, min: i64| {
+        coalesced(above(shuffled(above(scan(), min), input), 5), output, 2)
+    };
+    let first = keys(&query(1, 2, 1));
+    let second = keys(&query(7, 9, 1));
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[&1], second[&7]);
+    assert_eq!(first[&2], second[&9]);
+    let other = keys(&query(1, 2, 3));
+    assert_ne!(first[&1], other[&1]);
+    assert_ne!(first[&2], other[&2], "the stage above reads another input");
+
+    // Nondeterminate stages have no key, nor have the stages above them.
+    let limited = keys(&coalesced(
+        above(
+            shuffled(
+                Arc::new(GlobalLimitExec::new(above(scan(), 1), 0, Some(3))),
+                1,
+            ),
+            5,
+        ),
+        2,
+        2,
+    ));
+    assert!(limited.is_empty(), "{limited:?}");
 }

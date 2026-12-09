@@ -45,9 +45,9 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub use admission::{Admission, AdmissionConfig, Admitted, Demand, QueryClass};
 pub use handle::{
-    AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, BindingInfo, DeliveryState, ErrorInfo,
-    OwnerInfo, QueryInfo, QueryState, QueryStats, ResultFormat, ResultStream, ReusedStageStats,
-    StageStats, StreamEvent,
+    AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, BindingInfo, CachedStageStats,
+    DeliveryState, ErrorInfo, OwnerInfo, QueryInfo, QueryState, QueryStats, ResultFormat,
+    ResultStream, ReusedStageStats, StageStats, StreamEvent,
 };
 pub use id::{new_instance_id, validate_node_id, QueryId};
 pub use routing::{
@@ -64,7 +64,9 @@ use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
 use crate::history::{History, HistoryConfig, HistoryPage, HistoryRecord};
 use crate::pool::{MemberStatus, NodePool};
-use crate::scales::{RetentionSweep, ScalesConfig, ScalesRuntime};
+use crate::scales::{
+    RemoveEntries, RetentionSweep, ScalesConfig, ScalesRuntime, StageCache, StageCacheStatus,
+};
 use crate::sql::StatementKind;
 use crate::telemetry;
 use crate::worker::{NodeWorker, WorkerConfig, WorkerStats};
@@ -247,6 +249,8 @@ struct Staged {
     backend: Arc<dyn ExecutionBackend>,
     runtime: Arc<ScalesRuntime>,
     config: ScalesConfig,
+    /// The stage cache, when enabled.
+    cache: Option<Arc<StageCache>>,
 }
 
 /// A query to submit.
@@ -344,9 +348,12 @@ impl QueryService {
             .clone()
             .map(|history| History::open(history, &config.node_id, config.max_open_queries))
             .transpose()?;
+        let instance = new_instance_id();
         let distribution = match setup {
             None => None,
-            Some(setup) => Some(start_distribution(&engine, &runtime, &config, setup)?),
+            Some(setup) => Some(start_distribution(
+                &engine, &runtime, &config, &instance, setup,
+            )?),
         };
         let finished = lru::LruCache::new(
             NonZeroUsize::new(config.finished_capacity).unwrap_or(NonZeroUsize::MIN),
@@ -364,7 +371,7 @@ impl QueryService {
         });
         let inner = Arc::new(Inner {
             engine,
-            instance: new_instance_id(),
+            instance,
             history,
             single: Arc::new(SingleBackend),
             distribution,
@@ -392,6 +399,11 @@ impl QueryService {
                 Arc::clone(&staged.runtime),
                 staged.config.clone(),
             ));
+            if let Some(cache) = &staged.cache {
+                inner
+                    .runtime
+                    .spawn(expire_stage_cache(Arc::downgrade(cache)));
+            }
         }
         Ok(Self { inner })
     }
@@ -425,6 +437,26 @@ impl QueryService {
     /// Every pool member's last probe; empty without a pool.
     pub fn pool_status(&self) -> Vec<MemberStatus> {
         self.pool().map(|pool| pool.status()).unwrap_or_default()
+    }
+
+    fn stage_cache_handle(&self) -> Option<&Arc<StageCache>> {
+        self.inner
+            .distribution
+            .as_ref()
+            .and_then(|d| d.scales.as_ref())
+            .and_then(|staged| staged.cache.as_ref())
+    }
+
+    /// The bounds and counters of this node's stage cache, when enabled.
+    pub fn stage_cache(&self) -> Option<StageCacheStatus> {
+        self.stage_cache_handle().map(|cache| cache.status())
+    }
+
+    /// Stop serving every published entry of this node's stage cache; each
+    /// goes once no query reads it. Returns how many, or `None` without a
+    /// stage cache.
+    pub fn clear_stage_cache(&self) -> Option<usize> {
+        self.stage_cache_handle().map(|cache| cache.clear())
     }
 
     /// Distributed tasks this node is running for any member's queries.
@@ -1028,8 +1060,10 @@ fn start_distribution(
     engine: &QueryEngine,
     runtime: &QueryRuntime,
     config: &ServiceConfig,
+    instance: &str,
     setup: PoolSetup,
 ) -> Result<Distribution, QueryError> {
+    let handle = runtime.handle().clone();
     let PoolSetup {
         pool,
         worker,
@@ -1055,6 +1089,26 @@ fn start_distribution(
                      query deadline ({} s), or live queries could lose them",
                     scales.retention.as_secs(),
                     config.max_timeout.as_secs()
+                )));
+            }
+            // A cache entry is built by a query that runs up to the longest
+            // deadline, read for its time to live, and then still read by
+            // queries that started before it expired. Other members remove
+            // outputs they do not know live once retention passed.
+            let cache = &scales.stage_cache;
+            if cache.enabled()
+                && cache
+                    .ttl
+                    .saturating_add(config.max_timeout.saturating_mul(2))
+                    >= scales.retention
+            {
+                return Err(QueryError::invalid_request(format!(
+                    "the stage cache's time to live ({} s) plus twice the longest query deadline \
+                     ({} s) must be less than the retention of intermediate outputs ({} s), or \
+                     other members could remove the outputs of entries in use",
+                    cache.ttl.as_secs(),
+                    config.max_timeout.as_secs(),
+                    scales.retention.as_secs()
                 )));
             }
             // Intermediate storage is opened with this node's own options,
@@ -1126,14 +1180,34 @@ fn start_distribution(
         codec,
         config: streaming,
     };
-    let scales = scales.map(|(config, runtime)| Staged {
-        backend: Arc::new(ScalesBackend::new(
-            context.clone(),
-            config.clone(),
-            Arc::clone(&runtime),
-        )),
-        runtime,
-        config,
+    let node_id = config.node_id.clone();
+    let instance = instance.to_owned();
+    let scales = scales.map(|(config, runtime)| {
+        // Entries are named as this process's queries are, so that the
+        // retention sweep of every member knows their directories.
+        let cache = config.stage_cache.enabled().then(|| {
+            StageCache::new(
+                config.stage_cache,
+                Box::new(move || QueryId::new(&node_id, &instance).to_string()),
+                Arc::new(RemoveEntries::new(
+                    Arc::clone(&runtime),
+                    config.storage_uri.clone(),
+                    config.retention,
+                    handle,
+                )),
+            )
+        });
+        Staged {
+            backend: Arc::new(ScalesBackend::new(
+                context.clone(),
+                config.clone(),
+                Arc::clone(&runtime),
+                cache.clone(),
+            )),
+            runtime,
+            config,
+            cache,
+        }
     });
     let streaming = Arc::new(StreamingBackend::from_context(context));
     Ok(Distribution {
@@ -1160,12 +1234,25 @@ async fn sweep_intermediate(inner: Weak<Inner>, runtime: Arc<ScalesRuntime>, con
         interval.tick().await;
         let live: HashSet<String> = match inner.upgrade() {
             None => return,
-            Some(inner) => inner
-                .registry()
-                .live
-                .values()
-                .map(|handle| handle.meta.id.to_string())
-                .collect(),
+            Some(inner) => {
+                let mut live: HashSet<String> = inner
+                    .registry()
+                    .live
+                    .values()
+                    .map(|handle| handle.meta.id.to_string())
+                    .collect();
+                // The directories of stage cache entries, built, read or
+                // being built, are kept as those of running queries are.
+                let cache = inner
+                    .distribution
+                    .as_ref()
+                    .and_then(|d| d.scales.as_ref())
+                    .and_then(|staged| staged.cache.as_ref());
+                if let Some(cache) = cache {
+                    live.extend(cache.live());
+                }
+                live
+            }
         };
         let swept = tokio::time::timeout(Duration::from_secs(30), async {
             if sweep.is_none() {
@@ -1196,6 +1283,26 @@ async fn sweep_intermediate(inner: Weak<Inner>, runtime: Arc<ScalesRuntime>, con
                 "cannot sweep the intermediate storage of staged queries"
             ),
         }
+    }
+}
+
+/// Take expired entries out of the stage cache as they expire, so that their
+/// outputs go once no query reads them, even when no query looks them up.
+async fn expire_stage_cache(cache: Weak<StageCache>) {
+    let every = match cache.upgrade() {
+        Some(cache) => {
+            (cache.config().ttl / 4).clamp(Duration::from_secs(1), Duration::from_secs(60))
+        }
+        None => return,
+    };
+    let mut interval = tokio::time::interval(every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let Some(cache) = cache.upgrade() else {
+            return;
+        };
+        cache.expire();
     }
 }
 

@@ -95,6 +95,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 use uuid::Uuid;
 
+use super::cache::{EntryRemover, StageCache, StageCacheConfig};
 use super::exec::{
     producer_tasks_read, written_output_with_memory, ExchangeKind, MaterializeExec,
     MaterializedReadExec, ScalesRuntime, TaskGroups, TaskOutputSpec,
@@ -110,6 +111,7 @@ use crate::source::LanceScanExec;
 
 mod adaptive;
 mod attempts;
+mod cached;
 mod manifests;
 mod recovery_errors;
 mod recovery_future;
@@ -132,6 +134,8 @@ pub use adaptive::{
 };
 use adaptive::{Decided, Grouping, SkewSettings, StageAdaptation, TaskSettings};
 use attempts::AttemptCounters;
+use cached::StageCaching;
+pub use cached::{CacheOutcome, CachedStage};
 use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
 use recovery_future::AdmittedFuture;
@@ -171,6 +175,11 @@ pub struct ScalesConfig {
     /// query once, for the consumers of both (see
     /// [`ScalesExec::with_exchange_reuse`]).
     pub reuse_exchanges: bool,
+    /// Bounds of this node's stage cache, which keeps committed outputs of
+    /// reproducible stages for later queries of this owner (see
+    /// [`ScalesExec::with_stage_cache`]); disabled by default. Enabling it
+    /// keys stages as exchange reuse does, so it reuses exchanges too.
+    pub stage_cache: StageCacheConfig,
     /// Faults to inject into staged execution on this node (tests and fault
     /// drills; see [`FaultInjector`]).
     pub faults: Option<Arc<dyn FaultInjector>>,
@@ -189,6 +198,7 @@ impl fmt::Debug for ScalesConfig {
             .field("retention", &self.retention)
             .field("adaptive", &self.adaptive)
             .field("reuse_exchanges", &self.reuse_exchanges)
+            .field("stage_cache", &self.stage_cache)
             .field("faults", &self.faults)
             .finish()
     }
@@ -207,6 +217,7 @@ impl ScalesConfig {
             retention: Duration::from_secs(24 * 60 * 60),
             adaptive: AdaptiveConfig::default(),
             reuse_exchanges: false,
+            stage_cache: StageCacheConfig::disabled(),
             faults: None,
         }
     }
@@ -233,7 +244,7 @@ impl ScalesConfig {
                 "the retention of intermediate outputs must be positive",
             ));
         }
-        Ok(())
+        self.stage_cache.validate()
     }
 }
 
@@ -291,6 +302,9 @@ pub struct ProgressSnapshot {
     /// rows as another stage, by stage number (when exchange reuse is
     /// enabled).
     pub reused: Vec<ReusedStage>,
+    /// How the stage cache served each stage it may keep, by stage number
+    /// (when the cache is enabled).
+    pub cached: Vec<CachedStage>,
 }
 
 /// Progress of one staged query, shared with its handle.
@@ -372,6 +386,13 @@ impl ScalesProgress {
 
     fn reused(&self, reused: &[ReusedStage]) {
         self.lock().reused = reused.to_vec();
+    }
+
+    fn cached(&self, cached: CachedStage) {
+        let mut progress = self.lock();
+        progress.cached.retain(|known| known.stage != cached.stage);
+        progress.cached.push(cached);
+        progress.cached.sort_by_key(|cached| cached.stage);
     }
 
     fn decided(&self, decision: AdaptiveDecision) {
@@ -849,6 +870,9 @@ struct Coordinator {
     /// Repairs of lost outputs run one at a time.
     repairing: tokio::sync::Mutex<()>,
     output_budget: BudgetRegistration,
+    /// The owner's stage cache, when enabled and the query has stages it
+    /// may keep.
+    caching: Option<StageCaching>,
 }
 
 impl Coordinator {
@@ -922,7 +946,7 @@ impl Coordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .next(stage, task)?;
         Ok(AttemptId {
-            query: self.query.clone(),
+            query: self.output_query(stage),
             stage,
             task,
             attempt,
@@ -956,9 +980,13 @@ impl Coordinator {
         async move {
             let stage = self.stage(num)?;
             self.adapt(stage, context)?;
+            if self.read_cached(stage, context).await? {
+                return Ok(());
+            }
             let all = TaskSet::all(stage.tasks(), context.memory_pool())?;
             let (tasks, _) = self.run_tasks(stage, all, false, context, storage).await?;
-            let manifest = tasks.fresh(&self.query, num)?;
+            // A stage that builds a stage cache entry commits into it.
+            let manifest = tasks.fresh(&self.output_query(num), num)?;
             self.commit(manifest, storage, context).await
         }
         .boxed()
@@ -1159,12 +1187,13 @@ impl Coordinator {
             manifest
         } else {
             // Committed before: the first commit stands.
+            let query = manifest.query.clone();
             let stage = manifest.stage;
             let generation = manifest.generation;
             drop(manifest);
             storage
                 .read_manifest_with_memory(
-                    &self.query,
+                    &query,
                     stage,
                     generation,
                     context.memory_pool(),
@@ -1182,6 +1211,7 @@ impl Coordinator {
         };
         self.progress
             .committed(&manifest, self.stage(manifest.stage)?.planned_tasks);
+        self.publish_cached(&manifest);
         if let Some(faults) = self.runtime.faults() {
             for path in faults.lost_after_commit(&manifest) {
                 tracing::info!(
@@ -1296,7 +1326,7 @@ impl Coordinator {
                 if let Some(output) = done.remove(task) {
                     discarded += 1;
                     self.remove_attempt(AttemptId {
-                        query: self.query.clone(),
+                        query: self.output_query(stage.num),
                         stage: stage.num,
                         task,
                         attempt: output.attempt,
@@ -1385,6 +1415,8 @@ impl Coordinator {
             let mut changed = TaskSet::empty(consumer_tasks, context.memory_pool())?;
             for (input, tasks) in lost {
                 let producer = self.stage(input)?;
+                // Later queries do not read what was lost from the cache.
+                self.invalidate_cached(input);
                 tracing::warn!(
                     query = %self.query,
                     stage = input,
@@ -1439,12 +1471,23 @@ impl Coordinator {
                         format!("stage {} has no task {task} to recompute", stage.num),
                     )
                 })?;
-            self.remove_attempt(AttemptId {
-                query: self.query.clone(),
+            // Only an attempt of this query's, in the directory it wrote
+            // into: the objects of a stage read from the cache are its
+            // entry's, removed once no query reads it.
+            let attempt = AttemptId {
+                query: self.output_query(stage.num),
                 stage: stage.num,
                 task,
                 attempt: replaced.attempt,
-            });
+            };
+            let prefix = format!("{}/", storage.attempt_prefix(&attempt));
+            if replaced
+                .partitions
+                .iter()
+                .all(|object| object.path.starts_with(&prefix))
+            {
+                self.remove_attempt(attempt);
+            }
         }
         self.commit(manifest, storage, context).await?;
         Ok(ran)
@@ -1590,7 +1633,10 @@ impl Coordinator {
             attempt: attempt.clone(),
             task_count: stage.tasks(),
             compression: self.config.compression,
-            output_budget: Some(self.output_budget.reference(self.placement.owner().clone())),
+            output_budget: Some(
+                self.output_budget
+                    .reference_for(self.placement.owner().clone(), &attempt.query),
+            ),
         };
         let mut prepared = false;
         let result = async {
@@ -1818,6 +1864,46 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+/// Removes the directories of stage cache entries no query uses any more,
+/// as a staged query's outputs are removed when it ends: twice, the second
+/// time after [`LATE_WRITE_GRACE`].
+pub struct RemoveEntries {
+    runtime: Arc<ScalesRuntime>,
+    uri: String,
+    retention: Duration,
+    handle: tokio::runtime::Handle,
+}
+
+impl RemoveEntries {
+    /// Removal of the entries `runtime` writes under `uri` with `retention`,
+    /// run on `handle`.
+    pub fn new(
+        runtime: Arc<ScalesRuntime>,
+        uri: impl Into<String>,
+        retention: Duration,
+        handle: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            runtime,
+            uri: uri.into(),
+            retention,
+            handle,
+        }
+    }
+}
+
+impl EntryRemover for RemoveEntries {
+    fn remove(&self, query: String) {
+        let _runtime = self.handle.enter();
+        drop(RemoveOnDrop {
+            runtime: Arc::clone(&self.runtime),
+            uri: self.uri.clone(),
+            query,
+            retention: self.retention,
+        });
+    }
+}
+
 /// Executes a distributed plan in stages (see the module documentation).
 /// Its child is the distributed plan's head stage, with the network
 /// boundaries of the stages below.
@@ -1827,6 +1913,11 @@ pub struct ScalesExec {
     executed: Arc<OnceLock<Arc<dyn ExecutionPlan>>>,
     /// The planned stages whose consumers read another stage's outputs.
     reused: Vec<ReusedStage>,
+    /// The key of every stage that may be cached, by stage (see
+    /// [`Self::with_exchange_reuse`]).
+    keys: HashMap<usize, [u8; 32]>,
+    /// The owner's stage cache and the digest of the query's scope.
+    cache: Option<(Arc<StageCache>, [u8; 32])>,
     query: String,
     config: ScalesConfig,
     runtime: Arc<ScalesRuntime>,
@@ -1868,6 +1959,8 @@ impl ScalesExec {
             head: Arc::clone(head),
             executed: Arc::default(),
             reused: Vec::new(),
+            keys: HashMap::new(),
+            cache: None,
             query: query.into(),
             config,
             runtime,
@@ -1892,11 +1985,25 @@ impl ScalesExec {
         config: &SessionConfig,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<Self> {
-        let (head, reused) = reuse::reuse_exchanges(&self.head, config, &self.runtime, pool)?;
+        let reuse::ReusedPlan { head, reused, keys } =
+            reuse::reuse_exchanges(&self.head, config, &self.runtime, pool)?;
         self.head = head;
         self.progress.reused(&reused);
         self.reused = reused;
+        self.keys = keys;
         Ok(self)
+    }
+
+    /// This staged plan reading and building entries of `cache`, the
+    /// owner's stage cache, for the stages exchange reuse keyed (so only
+    /// after [`Self::with_exchange_reuse`]). `scope` is the digest of what
+    /// else decides their rows and layout: the query's session, functions,
+    /// staged execution settings and authorization.
+    pub fn with_stage_cache(mut self, cache: Arc<StageCache>, scope: [u8; 32]) -> Self {
+        if cache.config().enabled() {
+            self.cache = Some((cache, scope));
+        }
+        self
     }
 
     /// The planned stages whose consumers read another stage's committed
@@ -1934,6 +2041,15 @@ impl DisplayAs for ScalesExec {
         }
         // After execution (EXPLAIN ANALYZE), what the stages did.
         let progress = self.progress.snapshot();
+        for cached in &progress.cached {
+            write!(
+                f,
+                ", cached stage {}=[{}{}]",
+                cached.stage,
+                cached.outcome.as_str(),
+                if cached.waited { ", waited" } else { "" }
+            )?;
+        }
         if progress.attempts > 0 {
             write!(
                 f,
@@ -2039,6 +2155,8 @@ impl ExecutionPlan for ScalesExec {
             head: children.remove(0),
             executed: Arc::default(),
             reused: self.reused.clone(),
+            keys: self.keys.clone(),
+            cache: self.cache.clone(),
             query: self.query.clone(),
             config: self.config.clone(),
             runtime: Arc::clone(&self.runtime),
@@ -2084,6 +2202,12 @@ impl ExecutionPlan for ScalesExec {
             .output_budget
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(output_budget.budget()));
+        // The owner's stage cache, for the stages exchange reuse keyed.
+        let caching = self
+            .cache
+            .as_ref()
+            .filter(|_| !self.keys.is_empty())
+            .map(|(cache, scope)| StageCaching::new(Arc::clone(cache), *scope, self.keys.clone()));
         let coordinator = Arc::new(Coordinator {
             query: self.query.clone(),
             // Resolve automatic capacity once for both the attempt semaphore
@@ -2102,7 +2226,14 @@ impl ExecutionPlan for ScalesExec {
             next_attempts: Mutex::new(next_attempts),
             repairing: tokio::sync::Mutex::new(()),
             output_budget,
+            caching,
         });
+        // The entries the query reads or builds stay leased until its head
+        // stops reading them.
+        let held = coordinator
+            .caching
+            .as_ref()
+            .map(|caching| Arc::clone(&caching.held));
         let cleanup = RemoveOnDrop {
             runtime: Arc::clone(&self.runtime),
             uri: self.config.storage_uri.clone(),
@@ -2198,7 +2329,7 @@ impl ExecutionPlan for ScalesExec {
         .try_flatten()
         // The intermediate outputs go once the head stage stops reading.
         .map(move |batch| {
-            let _ = &cleanup;
+            let _ = (&cleanup, &held);
             batch
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(

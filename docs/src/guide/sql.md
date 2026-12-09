@@ -332,6 +332,9 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_SKEW_THRESHOLD_BYTES` | `0` | Skew splits (see [Skew splits](#skew-splits)): a planned task of a staged join stage that reads more than this many committed (encoded) bytes from a splittable join input, and more than `SQL_SCALES_SKEW_FACTOR` times that input's median task, runs as several tasks, each reading a range of the input's producers. `0` never splits. |
 | `SQL_SCALES_SKEW_FACTOR` | `5` | How many times its input's median task a skewed task reads, at least (see `SQL_SCALES_SKEW_THRESHOLD_BYTES`); 1 or more. |
 | `SQL_SCALES_REUSE_EXCHANGES` | `false` | Exchange reuse (see [Exchange reuse](#exchange-reuse)): a stage of a staged query that computes the same rows as another of its stages runs once, for the consumers of both. |
+| `SQL_SCALES_STAGE_CACHE_BYTES` | `0` | Stage cache (see [Stage cache](#stage-cache)): committed bytes of stage outputs this node keeps for later staged queries it owns that run an equal stage; `0` disables it. Enabling it also reuses exchanges within queries. |
+| `SQL_SCALES_STAGE_CACHE_ENTRY_BYTES` | `0` | The most committed bytes of one cached stage; `0` means a quarter of `SQL_SCALES_STAGE_CACHE_BYTES`. Larger stages run without the cache. |
+| `SQL_SCALES_STAGE_CACHE_TTL_SECONDS` | `3600` | Cached stages are not read once this old. Plus twice `SQL_MAX_TIMEOUT_MS`, it must be less than `SQL_SCALES_RETENTION_SECONDS`. |
 | `SQL_SCALES_RETENTION_SECONDS` | `86400` | Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed `SQL_MAX_TIMEOUT_MS`. |
 | `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted), `duplicate` (a second attempt races the first) and `adapt` (an adaptive stage decision fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
@@ -948,6 +951,66 @@ lists only the stages that run. Streaming (`streaming`) queries do not
 reuse exchanges: their stages hand rows to their consumers as they go,
 without committing them.
 
+#### Stage cache
+
+With `SQL_SCALES_STAGE_CACHE_BYTES` above 0, a node keeps the committed
+outputs of reproducible stages of the staged queries it owns, and a later
+query it owns that runs an equal stage commits that stage from the cache
+instead of running its tasks. Stages are keyed as exchange reuse compares
+them (so enabling the cache reuses exchanges too): by their task plan, which
+names every table with the version the query bound, and by the keys of the
+stages below. Each key also holds the query's scope: its session options,
+the functions it can call, the staged execution settings and whom it acts
+for. The HTTP API takes the last from a digest of the request's
+`Authorization` header (requests without one share an anonymous scope), so
+requests with other credentials, as an authenticating proxy forwards them,
+never read each other's stages. A query that reads a newer table version
+runs new stages; nothing has to be invalidated when tables change.
+
+Only stages exchange reuse may reuse are cached, and only when they run as
+planned: a stage adaptive execution changed (coalesced, split, with swapped
+joins or skipped as empty) runs without the cache, while the stages it reads
+can still come from it. Before a stage first runs, its owner looks it up:
+
+- a published entry younger than `SQL_SCALES_STAGE_CACHE_TTL_SECONDS` is
+  read: the stage commits from it and runs no task;
+- an entry another query is building is waited for, then read (or, when
+  that query failed before the stage committed, built anew);
+- otherwise the query builds the entry: the stage's tasks write into the
+  entry's own directory, charged to the query's output budget, and the entry
+  is published when the stage commits, if it fits. Publishing evicts the
+  least recently used entries no query reads; a stage larger than
+  `SQL_SCALES_STAGE_CACHE_ENTRY_BYTES`, or one that still does not fit, is
+  not cached, and its outputs go with the query. At most 1,024 entries are
+  built or published at once; past that, stages run without the cache.
+
+Every query that reads or builds an entry holds it until its results are
+read, and an entry in use is never removed: eviction, expiry and clearing
+only stop later queries from reading it. A query that finds objects of an
+entry lost stops the entry from being read again and recomputes the lost
+tasks into its own outputs, from the table versions it bound (the versions
+the entry was built from), as it repairs any committed stage; when those
+versions are gone the query fails. Entry directories are named like query
+directories and carry the owner's retention: the owner's cleaner keeps them
+while they are cached. A stopping node removes them itself when it can;
+after a restart (the cache starts empty) every member's cleaner removes what
+is left after the retention.
+
+The query's `stats.cached_stages` lists how the cache served each stage it
+may keep: `hit`, `built`, `not_cached` (it did not fit), `adapted` or
+`uncached` (the cache was full of builds), and whether the query `waited`
+for another query's build. The `ScalesExec` line of `EXPLAIN ANALYZE` shows
+them as `cached stage <stage>=[<outcome>]`. `GET /api/v1/sql/cache` reports
+the node's cache: its bounds, entries, bytes, entries removed once no query
+reads them, and its hits, builds, waits, evictions, expiries and
+invalidations (`GET /api/v1/sql/pool` includes the same as `stage_cache`).
+`DELETE /api/v1/sql/cache` stops every published entry from being read and
+returns how many were `cleared`. See the
+[design](../design/sql-stage-cache.md) for the key, lease and lifetime
+rules.
+
+#### Intermediate outputs
+
 Recovery consumes stage listings incrementally and retains presence and size
 information only for physical objects named by the selected committed
 manifest. Shared data/index files are tracked once, and abandoned attempts do
@@ -1080,6 +1143,8 @@ its version 54 returns such an `array_agg` or `string_agg` out of order.
 | `DELETE /api/v1/queries/{id}` | Cancel: stop execution and discard undelivered results. |
 | `GET /api/v1/sql/ready` | Readiness: `200` while the node takes queries, `503` when registration is unavailable, once it drains or after it stops (see [Draining](#draining)). |
 | `GET /api/v1/sql/pool` | This node's state and the state of every query pool member (see [Query pools](#query-pools)). |
+| `GET /api/v1/sql/cache` | This node's stage cache: bounds, entries, bytes and counters (see [Stage cache](#stage-cache)); `400` with `unsupported_mode` when the node has none. |
+| `DELETE /api/v1/sql/cache` | Stop every entry of this node's stage cache from being read; each goes once no query reads it. Returns `{"cleared": <entries>}`. |
 
 ### Submitting
 
@@ -1158,6 +1223,7 @@ the query ran:
 | `adaptive` | For a staged query with adaptive coalescing or empty-stage elimination enabled, per stage planned as several tasks and per stage run as no tasks: `stage`, `decision`, `planned_tasks`, `tasks` and, for stages that qualified, `input_bytes` and `max_task_input_bytes` (see [Adaptive coalescing](#adaptive-coalescing)). Absent otherwise. |
 | `adaptive_joins` | For a staged query with adaptive join selection enabled, per partitioned hash join: `stage`, `join`, `join_type`, `decision` and, when known, `build_bytes` and `probe_bytes` (see [Adaptive join selection](#adaptive-join-selection)). Absent otherwise. |
 | `reused_stages` | For a staged query with exchange reuse enabled, each planned stage that ran no tasks because it computes the same rows as another stage: `stage` and the stage it `reuses`. Absent when none. |
+| `cached_stages` | For a staged query on a node with a stage cache, each stage the cache may keep: `stage`, how the cache served it (`outcome`: `hit`, `built`, `not_cached`, `adapted` or `uncached`) and whether the query `waited` for another query's build (see [Stage cache](#stage-cache)). Absent otherwise. |
 
 A streaming stage of one task runs on the owner. A larger stage places its
 tasks round-robin over the ready members, starting one member further for each
