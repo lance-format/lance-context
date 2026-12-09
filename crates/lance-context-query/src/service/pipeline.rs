@@ -8,24 +8,41 @@
 //! lease), is left out, and so is a worker that did not answer the release
 //! of its share; the graph is placed again on the others, which include the
 //! new process of a replaced member once a probe found it ready.
+//!
+//! A worker accepts a registered task only once the task claimed one of the
+//! slots reserved there, and the task keeps that slot until its coordinator
+//! stream ends; an expired or released lease returns only unclaimed slots. A
+//! failed renewal therefore fails the query only until the owner has seen
+//! every task placed on that worker accepted. After that, a failed renewal
+//! (after an owner stall longer than the lease, for example) is logged and
+//! the query goes on: a worker that loses those tasks fails the query
+//! through them.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
+use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
-use datafusion_distributed::{NetworkBoundaryExt, RouteTasksEventResponse};
+use datafusion_distributed::{
+    ChannelResolver, CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest,
+    GetWorkerInfoResponse, NetworkBoundaryExt, RouteTasksEventResponse, WorkerChannel,
+    WorkerToCoordinatorMsg,
+};
+use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tonic::codegen::http::HeaderValue;
+use tonic::codegen::http::{HeaderMap, HeaderValue};
 use url::Url;
 use uuid::Uuid;
 
@@ -42,11 +59,36 @@ use crate::worker_reservations::{Operation, ReservationReply, ReservationRequest
 pub(crate) struct PipelineRoutes {
     routes: Mutex<VecDeque<Vec<Url>>>,
     tokens: ReservationTokens,
+    /// For each worker, the slots of the pipeline's share there that no
+    /// task registration the worker accepted has claimed yet.
+    unclaimed: Mutex<HashMap<Url, Arc<AtomicU32>>>,
 }
 
 impl PipelineRoutes {
-    pub fn channels(&self, channels: &PoolChannels) -> PoolChannels {
-        channels.with_reservations(Arc::clone(&self.tokens))
+    /// The channels the pipeline's tasks are registered and read through:
+    /// each call carries the reservation token of the worker it goes to.
+    pub fn channels(self: &Arc<Self>, channels: &PoolChannels) -> PipelineChannels {
+        PipelineChannels {
+            channels: channels.with_reservations(Arc::clone(&self.tokens)),
+            routes: Arc::clone(self),
+        }
+    }
+
+    /// Count a task registration the worker at `url` accepted. The worker
+    /// accepts a pipeline's task only once the task claimed one of the
+    /// slots reserved there, and refuses it otherwise (see
+    /// [`crate::worker_reservations::WorkerReservations::claim`]).
+    fn claimed(&self, url: &Url) {
+        if let Some(unclaimed) = self
+            .unclaimed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(url)
+        {
+            let _ = unclaimed.try_update(Ordering::AcqRel, Ordering::Acquire, |slots| {
+                slots.checked_sub(1)
+            });
+        }
     }
 
     /// DFD 3.0 prepares static stages in postorder. The plan traversal below
@@ -65,6 +107,71 @@ impl PipelineRoutes {
             )
             .into_datafusion()),
         }
+    }
+}
+
+/// The channel resolver of a streaming pipeline's coordinator. Its calls
+/// carry the reservation token of the worker they go to, and it counts the
+/// task registrations each worker accepted against that worker's share.
+pub(crate) struct PipelineChannels {
+    channels: PoolChannels,
+    routes: Arc<PipelineRoutes>,
+}
+
+#[async_trait]
+impl ChannelResolver for PipelineChannels {
+    async fn get_worker_client_for_url(
+        &self,
+        url: &Url,
+    ) -> Result<Box<dyn WorkerChannel>, DataFusionError> {
+        Ok(Box::new(ClaimingChannel {
+            inner: self.channels.get_worker_client_for_url(url).await?,
+            url: url.clone(),
+            routes: Arc::clone(&self.routes),
+        }))
+    }
+}
+
+/// A worker client that counts each task registration (coordinator channel)
+/// the worker accepted.
+struct ClaimingChannel {
+    inner: Box<dyn WorkerChannel>,
+    url: Url,
+    routes: Arc<PipelineRoutes>,
+}
+
+#[async_trait]
+impl WorkerChannel for ClaimingChannel {
+    async fn coordinator_channel(
+        &mut self,
+        headers: HeaderMap,
+        c2w_stream: BoxStream<'static, CoordinatorToWorkerMsg>,
+    ) -> datafusion::common::Result<
+        BoxStream<'static, datafusion::common::Result<WorkerToCoordinatorMsg>>,
+    > {
+        let replies = self.inner.coordinator_channel(headers, c2w_stream).await?;
+        self.routes.claimed(&self.url);
+        Ok(replies)
+    }
+
+    async fn execute_task(
+        &mut self,
+        headers: HeaderMap,
+        request: ExecuteTaskRequest,
+        metrics: ExecutionPlanMetricsSet,
+        task_ctx: &Arc<TaskContext>,
+    ) -> datafusion::common::Result<Vec<BoxStream<'static, datafusion::common::Result<RecordBatch>>>>
+    {
+        self.inner
+            .execute_task(headers, request, metrics, task_ctx)
+            .await
+    }
+
+    async fn get_worker_info(
+        &mut self,
+        request: GetWorkerInfoRequest,
+    ) -> datafusion::common::Result<GetWorkerInfoResponse> {
+        self.inner.get_worker_info(request).await
     }
 }
 
@@ -231,7 +338,7 @@ impl PipelineAdmission {
         let (errors_tx, errors) = mpsc::channel(1);
         let mut active = ActivePipeline {
             cancel: CancellationToken::new(),
-            tokens: Arc::clone(&self.routes.tokens),
+            routes: Arc::clone(&self.routes),
             errors,
         };
         let channels = self.pool.channels();
@@ -303,10 +410,18 @@ impl PipelineAdmission {
             let mut value = HeaderValue::try_from(token.as_str()).map_err(|_| invalid_reply())?;
             value.set_sensitive(true);
             active
+                .routes
                 .tokens
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(url.clone(), value);
+            let unclaimed = Arc::new(AtomicU32::new(slots));
+            active
+                .routes
+                .unclaimed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(url.clone(), Arc::clone(&unclaimed));
             // Renewal starts as soon as each worker grants capacity, even
             // while subsequent workers are still being contacted.
             let task = maintain(
@@ -318,6 +433,7 @@ impl PipelineAdmission {
                 // newly received token immediately; later renewals use the
                 // worker's returned interval as before.
                 Instant::now(),
+                unclaimed,
                 active.cancel.clone(),
                 errors_tx.clone(),
             );
@@ -432,12 +548,22 @@ fn invalid_reply() -> QueryError {
 /// task ends once the release was answered or failed, with whether the
 /// worker answered it: until then, or its lease expires, the worker may still
 /// hold the slots.
+///
+/// A failed renewal ends the renewals. While some of the share's slots are
+/// `unclaimed`, it fails the query through `errors`: the worker refuses a
+/// task that registers after the lease expired or was released. Once every
+/// slot was claimed, the registered tasks hold their slots themselves, and
+/// neither expiry nor release takes them away, so the failure is only
+/// logged; a worker that lost those tasks (its process died, say) fails the
+/// query through them.
+#[allow(clippy::too_many_arguments)]
 fn maintain(
     channels: PoolChannels,
     url: Url,
     query_id: String,
     token: String,
     first_renewal: Instant,
+    unclaimed: Arc<AtomicU32>,
     cancel: CancellationToken,
     errors: mpsc::Sender<QueryError>,
 ) -> tokio::task::JoinHandle<bool> {
@@ -467,6 +593,16 @@ fn maintain(
             });
             match renewed {
                 Ok(lease) => renewal = started + lease / 3,
+                Err(error) if unclaimed.load(Ordering::Acquire) == 0 => {
+                    tracing::warn!(
+                        query = %query_id,
+                        worker = %url,
+                        code = %error.code.as_str(),
+                        error = %error.message,
+                        "could not renew a streaming pipeline's reservation after all its tasks on the worker registered; they keep their own slots, so the query goes on"
+                    );
+                    break;
+                }
                 Err(error) => {
                     let _ = errors.try_send(error);
                     break;
@@ -492,7 +628,7 @@ fn maintain(
 
 pub(super) struct ActivePipeline {
     cancel: CancellationToken,
-    tokens: ReservationTokens,
+    routes: Arc<PipelineRoutes>,
     errors: mpsc::Receiver<QueryError>,
 }
 
@@ -514,7 +650,13 @@ impl ActivePipeline {
     }
 
     fn close(&self) {
-        self.tokens
+        self.routes
+            .tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.routes
+            .unclaimed
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
@@ -562,14 +704,23 @@ impl Stream for ReservedStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     use crate::catalog::StaticDirectory;
     use crate::engine::{EngineConfig, QueryEngine};
     use crate::pool::{MemberState, PoolConfig, PoolMember, PROTOCOL_VERSION};
     use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
     use crate::worker::{NodeWorker, WorkerConfig};
+    use crate::worker_reservations::QUERY_ID_HEADER;
+    use arrow_array::Int64Array;
     use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion_distributed::{
+        DistributedConfig, DistributedExt, ProducerHeadSpec, SetPlanRequest, TaskKey,
+    };
+    use datafusion_proto::physical_plan::{AsExecutionPlan, DefaultPhysicalExtensionCodec};
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+    use prost::Message;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
 
     struct Workers {
         pool: Arc<NodePool>,
@@ -730,6 +881,43 @@ mod tests {
             })
             .await
             .expect("pipeline did not release its unused reservations");
+        }
+
+        /// End the lease of `active`'s share on `url` as its expiry would
+        /// (both refuse renewals as "expired or was released"), as after an
+        /// owner stall longer than the lease.
+        async fn end_lease(&self, active: &ActivePipeline, url: &Url, query: &str) {
+            let token = active.routes.tokens.lock().unwrap()[url]
+                .to_str()
+                .unwrap()
+                .to_string();
+            self.pool
+                .channels()
+                .reservation(
+                    url,
+                    ReservationRequest {
+                        operation: Operation::Release as i32,
+                        query_id: query.to_string(),
+                        token,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        /// Wait until no task holds a slot and no lease is left.
+        async fn idle(&self) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.workers.iter().any(|worker| {
+                    let stats = worker.stats();
+                    stats.running_tasks != 0 || stats.reservations != 0
+                }) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the pipeline's tasks or leases were not released");
         }
     }
 
@@ -1309,7 +1497,7 @@ mod tests {
         let admission = workers.admission("live-query");
         let active = admission.acquire().await.unwrap();
         let url = workers.pool.ready_workers()[1].clone();
-        let token = active.tokens.lock().unwrap()[&url]
+        let token = active.routes.tokens.lock().unwrap()[&url]
             .to_str()
             .unwrap()
             .to_string();
@@ -1343,6 +1531,322 @@ mod tests {
         assert_eq!(QueryError::from(error).code, ErrorCode::ExecutionFailed);
         assert!(stream.next().await.is_none());
         workers.released(&[0, 1]).await;
+    }
+
+    /// A pipeline task registered as DFD registers one. It holds the slot it
+    /// claimed until it is dropped, which ends its coordinator stream.
+    struct Registered {
+        url: Url,
+        key: TaskKey,
+        _plans: mpsc::UnboundedSender<CoordinatorToWorkerMsg>,
+        _replies: BoxStream<'static, datafusion::common::Result<WorkerToCoordinatorMsg>>,
+    }
+
+    /// A plan producing the one row `7`.
+    async fn one_row() -> Arc<dyn ExecutionPlan> {
+        datafusion::prelude::SessionContext::new()
+            .sql("SELECT 7::BIGINT AS value")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap()
+    }
+
+    /// Register a task of `query` running `plan` on `url`, through the
+    /// pipeline's `channels`.
+    async fn register(
+        channels: &PipelineChannels,
+        url: &Url,
+        query: &str,
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> datafusion::common::Result<Registered> {
+        let key = TaskKey {
+            query_id: Uuid::new_v4(),
+            stage_id: 0,
+            task_number: 0,
+        };
+        let plan_proto = PhysicalPlanNode::try_from_physical_plan(
+            Arc::clone(plan),
+            &DefaultPhysicalExtensionCodec {},
+        )?
+        .encode_to_vec();
+        let request = CoordinatorToWorkerMsg::SetPlanRequest(SetPlanRequest {
+            task_key: key,
+            task_count: 1,
+            plan_proto,
+            work_unit_feed_declarations: vec![],
+            target_worker_url: url.clone(),
+            query_start_time_ns: 0,
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(QUERY_ID_HEADER, HeaderValue::try_from(query).unwrap());
+        let (plans, later) = mpsc::unbounded_channel();
+        let requests = futures::stream::once(async { request })
+            .chain(UnboundedReceiverStream::new(later))
+            .boxed();
+        let replies = channels
+            .get_worker_client_for_url(url)
+            .await?
+            .coordinator_channel(headers, requests)
+            .await?;
+        Ok(Registered {
+            url: url.clone(),
+            key,
+            _plans: plans,
+            _replies: replies,
+        })
+    }
+
+    /// Register every task `admission` placed, each running `plan`.
+    async fn register_all(
+        admission: &PipelineAdmission,
+        channels: &PipelineChannels,
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Vec<Registered> {
+        let placed: Vec<Url> = admission
+            .routes
+            .routes
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let mut tasks = Vec::new();
+        for url in &placed {
+            tasks.push(
+                register(channels, url, &admission.query_id, plan)
+                    .await
+                    .unwrap(),
+            );
+        }
+        tasks
+    }
+
+    /// Read the rows of the registered `tasks` through `active`'s stream.
+    async fn read_through(
+        active: ActivePipeline,
+        channels: &PipelineChannels,
+        tasks: &[Registered],
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> datafusion::common::Result<Vec<i64>> {
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_distributed_option_extension(DistributedConfig::default())
+            .build();
+        let mut outputs = Vec::new();
+        for task in tasks {
+            outputs.extend(
+                channels
+                    .get_worker_client_for_url(&task.url)
+                    .await?
+                    .execute_task(
+                        HeaderMap::new(),
+                        ExecuteTaskRequest {
+                            task_key: task.key,
+                            target_partition_start: 0,
+                            target_partition_end: 1,
+                            producer_head_spec: ProducerHeadSpec::None,
+                        },
+                        ExecutionPlanMetricsSet::new(),
+                        &state.task_ctx(),
+                    )
+                    .await?,
+            );
+        }
+        let stream = ReservedStream {
+            inner: Some(Box::pin(RecordBatchStreamAdapter::new(
+                plan.schema(),
+                futures::stream::iter(outputs).flatten(),
+            ))),
+            lease: active,
+        };
+        let batches: Vec<RecordBatch> = stream.try_collect().await?;
+        Ok(batches
+            .iter()
+            .flat_map(|batch| {
+                let values = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                values.unwrap().values().to_vec()
+            })
+            .collect())
+    }
+
+    /// Every task of the pipeline registered, holding the slot it claimed,
+    /// before the leases end as after an owner stall longer than the lease
+    /// (which used to fail a healthy query). The failed renewals stop
+    /// renewing without failing the query, and the stream reads every task's
+    /// rows to its end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_renewals_after_every_task_registered_do_not_fail_the_stream() {
+        let workers = Workers::start().await;
+        let admission = workers.admission("registered");
+        let mut active = admission.acquire().await.unwrap();
+        let channels = admission.routes.channels(&workers.pool.channels());
+        let plan = one_row().await;
+        let tasks = register_all(&admission, &channels, &plan).await;
+        assert_eq!(tasks.len(), 4);
+        for worker in &workers.workers {
+            let stats = worker.stats();
+            assert_eq!(
+                (stats.running_tasks, stats.reserved_tasks),
+                (2, 0),
+                "{stats:?}"
+            );
+        }
+
+        let urls = workers.pool.ready_workers();
+        for url in &urls {
+            workers.end_lease(&active, url, "registered").await;
+        }
+        // Each worker's next renewal fails and ends its renewals: once both
+        // ended, the channel of the query's failures closes.
+        let failure = tokio::time::timeout(Duration::from_secs(10), active.errors.recv())
+            .await
+            .expect("the renewals did not end");
+        assert!(failure.is_none(), "{failure:?}");
+        // The tasks keep their slots; no other pipeline can take them.
+        for worker in &workers.workers {
+            let stats = worker.stats();
+            assert_eq!(
+                (stats.running_tasks, stats.reservations),
+                (2, 0),
+                "{stats:?}"
+            );
+        }
+        let other = workers
+            .pool
+            .channels()
+            .reservation(
+                &urls[0],
+                ReservationRequest {
+                    operation: Operation::Reserve as i32,
+                    request_id: Uuid::new_v4().to_string(),
+                    query_id: "other-owner".to_string(),
+                    slots: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(other.code, ErrorCode::ResourcesExhausted, "{other:?}");
+
+        let rows = read_through(active, &channels, &tasks, &plan)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![7; 4]);
+        drop(tasks);
+        workers.idle().await;
+    }
+
+    /// The stall itself: the owner cannot reach the workers for longer than
+    /// their lease (here their connections stall rather than the owner), and
+    /// its next renewals find the leases expired. Every task had registered,
+    /// so the query reads all their rows once the workers answer again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leases_that_expire_after_every_task_registered_do_not_fail_the_stream() {
+        // A one-second lease renews every third of a second. The stall
+        // outlasts it but not the two-second renewal timeout, so a held
+        // renewal reaches its worker after the lease expired.
+        let workers = Workers::build(2, 0, true, Duration::from_secs(1)).await;
+        let admission = workers.admission("stalled");
+        let mut active = admission.acquire().await.unwrap();
+        let channels = admission.routes.channels(&workers.pool.channels());
+        let plan = one_row().await;
+        let tasks = register_all(&admission, &channels, &plan).await;
+        assert!(workers
+            .workers
+            .iter()
+            .all(|worker| worker.stats().reserved_tasks == 0));
+
+        for proxy in &workers.proxies {
+            proxy.pause(true);
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for proxy in &workers.proxies {
+            proxy.pause(false);
+        }
+        let failure = tokio::time::timeout(Duration::from_secs(10), active.errors.recv())
+            .await
+            .expect("the renewals did not end");
+        assert!(failure.is_none(), "{failure:?}");
+        assert!(workers.workers.iter().all(|worker| {
+            let stats = worker.stats();
+            stats.running_tasks == 2 && stats.reservations == 0
+        }));
+
+        let rows = read_through(active, &channels, &tasks, &plan)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![7; 4]);
+        drop(tasks);
+        workers.idle().await;
+    }
+
+    /// One of the two tasks placed on a worker has not registered when that
+    /// worker's lease ends. The worker would refuse it, so the stream fails
+    /// as it always did, although every task on the other worker registered.
+    /// A registration the worker refused (for another query, here) claimed
+    /// nothing and does not count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_renewal_before_every_task_registered_fails_the_stream() {
+        let workers = Workers::start().await;
+        let admission = workers.admission("partly-registered");
+        let active = admission.acquire().await.unwrap();
+        let channels = admission.routes.channels(&workers.pool.channels());
+        let plan = one_row().await;
+        let urls = workers.pool.ready_workers();
+        let mut tasks = Vec::new();
+        for url in [&urls[0], &urls[0], &urls[1]] {
+            tasks.push(
+                register(&channels, url, "partly-registered", &plan)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let refused = register(&channels, &urls[1], "another-query", &plan)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            refused.to_string().contains("pipeline reservation"),
+            "{refused}"
+        );
+        let partly = workers.workers[workers.index(&urls[1])].stats();
+        assert_eq!(
+            (
+                partly.running_tasks,
+                partly.reserved_tasks,
+                partly.tasks_rejected
+            ),
+            (1, 1, 1),
+            "{partly:?}"
+        );
+
+        workers
+            .end_lease(&active, &urls[1], "partly-registered")
+            .await;
+        let mut stream = ReservedStream {
+            inner: Some(Box::pin(RecordBatchStreamAdapter::new(
+                plan.schema(),
+                futures::stream::pending(),
+            ))),
+            lease: active,
+        };
+        let error = tokio::time::timeout(Duration::from_secs(6), stream.next())
+            .await
+            .expect("the failed renewal did not fail the stream")
+            .unwrap()
+            .unwrap_err();
+        let error = QueryError::from(error);
+        assert_eq!(error.code, ErrorCode::ExecutionFailed, "{error:?}");
+        assert!(
+            error.message.contains("expired or was released"),
+            "{error:?}"
+        );
+        assert!(stream.next().await.is_none());
+        drop(tasks);
+        workers.idle().await;
     }
 
     #[test]

@@ -465,8 +465,14 @@ without renewal, using a monotonic clock and an independent worker reaper;
 this bounds abandoned admission state after owner loss. Registered tasks
 keep their own slots until their coordinator streams end. Cancellation,
 completion and acquisition failure release unused reservations. A failed
-renewal fails a live streaming query explicitly. Draining rejects queued and
-new work while existing leases may still renew and register their tasks.
+renewal fails a live streaming query explicitly while a task placed on that
+worker has not registered there yet, since the worker would refuse it. Once
+the owner has seen every task of a worker's share registered, the lease
+holds no slot the query still needs: a failed renewal of it, for example
+after the owner stalled for longer than the lease, is logged as a warning
+and ends only that lease's renewals. The tasks keep their slots, and a
+worker that loses them fails the query through them. Draining rejects queued
+and new work while existing leases may still renew and register their tasks.
 Cancellation and disconnection remove pending queue positions; pending
 reservation retries share one allocation and the number of duplicate RPC
 observers is also bounded. The worker wait limit applies independently of
