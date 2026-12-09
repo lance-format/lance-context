@@ -34,7 +34,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_buffer::{bit_util, BooleanBuffer, Buffer, NullBuffer};
 use arrow_ipc::reader::StreamDecoder;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_ipc::CompressionType;
@@ -728,56 +728,51 @@ where
 /// `batch`, with buffers that hold only its own bytes.
 ///
 /// The IPC decoder returns a buffer stored without compression (every one
-/// with `none`, and with lz4 those it would not shrink) as a slice of the
-/// chunk the object was read in. Memory accounting charges a batch for the
-/// whole allocation behind each of its buffers, so such a batch was charged
-/// the whole chunk, up to [`READ_CHUNK_BYTES`] for a batch of a few
-/// kilobytes, and operators that keep their input, like the build side of a
-/// hash join, ran out of memory they did not use; the slice also kept the
-/// chunk alive. Each buffer in an allocation of more than twice the batch's
-/// bytes is copied; buffers the decoder decompressed have allocations of
-/// their own and stay as they are.
+/// with `none`, and with lz4 or zstd those it would not shrink) as a slice
+/// of the message or chunk it was read in. Memory accounting charges a
+/// batch for the whole allocation behind each of its buffers, so such a
+/// batch was charged that allocation once for each such buffer: the whole
+/// chunk, up to [`READ_CHUNK_BYTES`], for a batch of a few kilobytes, and a
+/// frame of many columns many times its size, more than its reader allows
+/// for decoding it, so the frame was taken to be damaged. Operators that
+/// keep their input, like the build side of a hash join, ran out of memory
+/// they did not use, and the slice also kept the chunk alive. Each buffer
+/// in an allocation larger than its own bytes need is copied; buffers the
+/// decoder decompressed have allocations of their own and stay as they
+/// are.
 pub(super) fn own_buffers(batch: RecordBatch) -> Result<RecordBatch, ArrowError> {
     let data: Vec<ArrayData> = batch.columns().iter().map(|c| c.to_data()).collect();
-    let limit = data.iter().map(data_bytes).sum::<usize>().saturating_mul(2);
-    if !data.iter().any(|data| borrows(data, limit)) {
+    if !data.iter().any(borrows) {
         return Ok(batch);
     }
     let columns = data
         .into_iter()
-        .map(|data| Ok(make_array(owned(data, limit)?)))
+        .map(|data| Ok(make_array(owned(data)?)))
         .collect::<Result<Vec<_>, ArrowError>>()?;
     let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
     RecordBatch::try_new_with_options(batch.schema(), columns, &options)
 }
 
-/// The bytes of the buffers of `data` and of its children.
-fn data_bytes(data: &ArrayData) -> usize {
-    data.buffers().iter().map(Buffer::len).sum::<usize>()
-        + data.nulls().map_or(0, |nulls| nulls.buffer().len())
-        + data.child_data().iter().map(data_bytes).sum::<usize>()
+/// Whether `buffer` lies in an allocation larger than its bytes need: a
+/// slice of a larger buffer.
+fn borrowed(buffer: &Buffer) -> bool {
+    buffer.capacity() > bit_util::round_upto_multiple_of_64(buffer.len())
 }
 
-/// Whether a buffer of `data` or of its children lies in an allocation of
-/// more than `limit` bytes.
-fn borrows(data: &ArrayData, limit: usize) -> bool {
-    data.buffers()
-        .iter()
-        .any(|buffer| buffer.capacity() > limit)
-        || data
-            .nulls()
-            .is_some_and(|nulls| nulls.buffer().capacity() > limit)
-        || data.child_data().iter().any(|child| borrows(child, limit))
+/// Whether a buffer of `data` or of its children is [`borrowed`].
+fn borrows(data: &ArrayData) -> bool {
+    data.buffers().iter().any(borrowed)
+        || data.nulls().is_some_and(|nulls| borrowed(nulls.buffer()))
+        || data.child_data().iter().any(borrows)
 }
 
-/// `data` with a copy of each buffer that lies in an allocation of more
-/// than `limit` bytes.
-fn owned(data: ArrayData, limit: usize) -> Result<ArrayData, ArrowError> {
-    if !borrows(&data, limit) {
+/// `data` with a copy of each [`borrowed`] buffer.
+fn owned(data: ArrayData) -> Result<ArrayData, ArrowError> {
+    if !borrows(&data) {
         return Ok(data);
     }
     let copy = |buffer: &Buffer| {
-        if buffer.capacity() > limit {
+        if borrowed(buffer) {
             Buffer::from_slice_ref(buffer.as_slice())
         } else {
             buffer.clone()
@@ -794,7 +789,7 @@ fn owned(data: ArrayData, limit: usize) -> Result<ArrayData, ArrowError> {
     let children = data
         .child_data()
         .iter()
-        .map(|child| owned(child.clone(), limit))
+        .map(|child| owned(child.clone()))
         .collect::<Result<Vec<_>, _>>()?;
     data.into_builder()
         .buffers(buffers)

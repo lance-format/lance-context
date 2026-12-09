@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, DictionaryArray, Int32Array, ListArray, StringArray,
+    Array, ArrayRef, DictionaryArray, Float64Array, Int32Array, ListArray, StringArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -759,4 +759,112 @@ async fn unrelated_partition_sequence_damage_is_detected_before_the_first_batch(
     );
     drop(read);
     assert_eq!(memory.reserved(), 0);
+}
+
+/// The decoder returns a buffer stored without compression (every one with
+/// none, and with lz4 or zstd those the codec would not shrink) as a slice
+/// of the frame's message, which each such buffer counted whole: a frame of
+/// many columns counted many times its size, and past its reader's
+/// allowance for decoding it, the frame was taken to be damaged.
+#[tokio::test]
+async fn frames_of_many_columns_are_charged_for_their_own_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    // Random values, a third of them null, in 19 columns: no codec shrinks
+    // their validity.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let fields: Vec<Field> = (0..19)
+        .map(|column| Field::new(format!("c{column}"), DataType::Float64, true))
+        .collect();
+    let schema = Arc::new(Schema::new(fields));
+    let columns: Vec<ArrayRef> = (0..19)
+        .map(|_| {
+            let values = (0..100).map(|_| {
+                let bits = random();
+                (bits % 3 != 0).then(|| f64::from_bits(bits >> 2))
+            });
+            Arc::new(Float64Array::from_iter(values)) as ArrayRef
+        })
+        .collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+    let own = batch.get_array_memory_size();
+    for compression in [
+        ObjectCompression::None,
+        ObjectCompression::Lz4,
+        ObjectCompression::Zstd,
+    ] {
+        let objects = write(
+            &storage,
+            Arc::clone(&schema),
+            vec![vec![batch.clone()]],
+            compression,
+            pool(64 * 1024 * 1024),
+        )
+        .await;
+        let memory = pool(64 * 1024 * 1024);
+        let read = collect(storage.read_partition_with_memory(
+            &objects[0],
+            Arc::clone(&schema),
+            Arc::clone(&memory),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("{compression:?}: {error}"));
+        assert_eq!(read, std::slice::from_ref(&batch), "{compression:?}");
+        // The reader charges the batch it returned until it is dropped.
+        let charged = memory.reserved();
+        assert!(
+            charged <= own + 1024,
+            "{compression:?}: a batch of {own} bytes was charged {charged}"
+        );
+    }
+}
+
+/// Without compression every buffer is stored as it is, so a frame of more
+/// than eight buffers (five nullable columns here) counted more than eight
+/// times its size once decoded, past its reader's allowance, and a frame of
+/// a full batch could not be read.
+#[tokio::test]
+async fn uncompressed_frames_of_many_columns_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let fields: Vec<Field> = (0..5)
+        .map(|column| Field::new(format!("c{column}"), DataType::Int32, true))
+        .collect();
+    let schema = Arc::new(Schema::new(fields));
+    let columns: Vec<ArrayRef> = (0..5)
+        .map(|column| {
+            let values = (0..8192).map(|row| (row % 5 != column).then_some(row));
+            Arc::new(Int32Array::from_iter(values)) as ArrayRef
+        })
+        .collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+    let objects = write(
+        &storage,
+        Arc::clone(&schema),
+        vec![vec![batch.clone()]],
+        ObjectCompression::None,
+        pool(64 * 1024 * 1024),
+    )
+    .await;
+    let memory = pool(64 * 1024 * 1024);
+    let read = collect(storage.read_partition_with_memory(
+        &objects[0],
+        Arc::clone(&schema),
+        Arc::clone(&memory),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(read, std::slice::from_ref(&batch));
+    let own = batch.get_array_memory_size();
+    let charged = memory.reserved();
+    assert!(
+        charged <= own + 1024,
+        "a batch of {own} bytes was charged {charged}"
+    );
 }
