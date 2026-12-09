@@ -125,9 +125,13 @@ pub struct QueryStats {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageStats>,
     /// What adaptive staged execution decided for the stages planned as
-    /// several tasks, when it is enabled.
+    /// several tasks, and for stages it ran as no tasks, when it is enabled.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub adaptive: Vec<AdaptiveStats>,
+    /// How adaptive staged execution selected each partitioned hash join,
+    /// when join selection is enabled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adaptive_joins: Vec<AdaptiveJoinStats>,
     /// The most memory the query's operators held at once in this node's
     /// pool (for a distributed query, its part on the owner).
     pub peak_memory_bytes: u64,
@@ -159,7 +163,9 @@ pub struct AdaptiveStats {
     /// `coalesced` (it runs as fewer tasks), `inputs_at_target` (its planned
     /// tasks already read about the target each), `splits_sources` (its
     /// tasks split a scan), `task_dependent` (it reads an input coalesced by
-    /// task or runs per-task plans) or `no_shuffle_input`.
+    /// task or runs per-task plans), `no_shuffle_input` or `empty_inputs`
+    /// (its committed inputs prove it produces no rows, so it ran no tasks;
+    /// any stage, not only those planned as several tasks).
     pub decision: &'static str,
     pub planned_tasks: usize,
     pub tasks: usize,
@@ -169,6 +175,28 @@ pub struct AdaptiveStats {
     pub input_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_task_input_bytes: Option<u64>,
+}
+
+/// How adaptive staged execution selected one partitioned hash join.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AdaptiveJoinStats {
+    pub stage: usize,
+    /// The join's position among its stage's partitioned hash joins,
+    /// inputs before the joins that read them.
+    pub join: usize,
+    /// The join type as planned, such as `Inner` or `LeftAnti`.
+    pub join_type: String,
+    /// `swapped` (its planned build input committed more bytes, so the
+    /// other input builds its table), `build_smaller`, `unknown_sizes` (an
+    /// input scans, reads a broadcast, or filters or joins first) or
+    /// `unswappable` (a null-aware anti join, a type without a mirror, or
+    /// an output order the plan keeps).
+    pub decision: &'static str,
+    /// Committed encoded bytes of its planned build and probe inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_bytes: Option<u64>,
 }
 
 /// Where a query's tasks ran and what they exchanged.
@@ -182,6 +210,7 @@ pub struct ExecutionCounters {
     pub charged_output_bytes: Option<u64>,
     pub stages: Vec<StageStats>,
     pub adaptive: Vec<AdaptiveStats>,
+    pub adaptive_joins: Vec<AdaptiveJoinStats>,
 }
 
 impl ExecutionCounters {
@@ -482,6 +511,7 @@ impl QueryHandle {
             charged_output_bytes: progress.counters.charged_output_bytes,
             stages: progress.counters.stages.clone(),
             adaptive: progress.counters.adaptive.clone(),
+            adaptive_joins: progress.counters.adaptive_joins.clone(),
             peak_memory_bytes: self.meta.memory.peak() as u64,
         };
         QueryInfo {

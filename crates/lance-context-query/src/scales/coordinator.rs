@@ -43,9 +43,11 @@
 //! are bounded by `task_attempts` and never extend the deadline.
 //!
 //! With [`AdaptiveConfig`], a stage that reads shuffled outputs can run as
-//! fewer tasks than planned, decided once from the committed outputs it
-//! reads before it first runs (see the `adaptive` module); every decision is
-//! reported in [`ProgressSnapshot::decisions`].
+//! fewer tasks than planned, and its partitioned hash joins can build from
+//! their smaller input, decided once from the committed outputs it reads
+//! before it first runs (see the `adaptive` module); every decision is
+//! reported in [`ProgressSnapshot::decisions`] and
+//! [`ProgressSnapshot::joins`].
 //!
 //! When the query ends, however it ends, its intermediate objects are
 //! removed, and once more after
@@ -123,7 +125,7 @@ mod task_set;
 mod task_queue_tests;
 
 use adaptive::StageAdaptation;
-pub use adaptive::{AdaptiveConfig, AdaptiveDecision, AdaptiveReason};
+pub use adaptive::{AdaptiveConfig, AdaptiveDecision, AdaptiveReason, JoinDecision, JoinReason};
 use attempts::AttemptCounters;
 use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
@@ -270,6 +272,9 @@ pub struct ProgressSnapshot {
     /// Adaptive decisions, by stage number, for stages planned as several
     /// tasks (when adaptive execution is enabled).
     pub decisions: Vec<AdaptiveDecision>,
+    /// How each partitioned hash join was selected, by stage and join (when
+    /// adaptive join selection is enabled).
+    pub joins: Vec<JoinDecision>,
 }
 
 /// Progress of one staged query, shared with its handle.
@@ -358,6 +363,15 @@ impl ScalesProgress {
         progress.decisions.sort_by_key(|decision| decision.stage);
     }
 
+    fn joins_selected(&self, stage: usize, joins: Vec<JoinDecision>) {
+        let mut progress = self.lock();
+        progress.joins.retain(|known| known.stage != stage);
+        progress.joins.extend(joins);
+        progress
+            .joins
+            .sort_by_key(|decision| (decision.stage, decision.join));
+    }
+
     fn committed(&self, manifest: &StageManifest, planned_tasks: usize) {
         let rows: Vec<u64> = manifest
             .tasks
@@ -396,9 +410,9 @@ struct StagePlan {
     num: usize,
     /// Tasks the distributed planner planned.
     planned_tasks: usize,
-    /// Set once, before the stage first runs, when adaptive execution runs
-    /// it as fewer tasks; every later run of it (retries, recomputation)
-    /// keeps the same groups, so its manifests and lineage stay consistent.
+    /// Set once, before the stage first runs, when adaptive execution is
+    /// enabled: every later run of it (retries, recomputation) keeps the same
+    /// groups and plan, so its manifests and lineage stay consistent.
     adapted: OnceLock<StageAdaptation>,
     plan: Arc<dyn ExecutionPlan>,
     /// How the stage's consumer reads it.
@@ -431,15 +445,30 @@ impl StagePlan {
         }
     }
 
-    /// The tasks the stage runs as.
+    /// The tasks the stage runs as: none when its committed inputs proved
+    /// it empty.
     fn tasks(&self) -> usize {
+        if self.adapted.get().is_some_and(|adapted| adapted.empty) {
+            return 0;
+        }
         self.groups().map_or(self.planned_tasks, TaskGroups::tasks)
     }
 
     /// The planned tasks each of its tasks covers, when it runs as fewer
     /// tasks than planned.
     fn groups(&self) -> Option<&TaskGroups> {
-        self.adapted.get().map(|adapted| &adapted.groups)
+        self.adapted
+            .get()
+            .and_then(|adapted| adapted.grouping.as_ref())
+            .map(|grouping| &grouping.groups)
+    }
+
+    /// The plan its tasks run: as planned, or with swapped joins.
+    fn plan(&self) -> &Arc<dyn ExecutionPlan> {
+        self.adapted
+            .get()
+            .and_then(|adapted| adapted.plan.as_ref())
+            .unwrap_or(&self.plan)
     }
 }
 
@@ -644,11 +673,12 @@ fn with_readers(
             };
             let kind = exchange_kind(&node)?;
             // A coalescing read lays partitions out by the producer's planned
-            // tasks; only shuffle reads change for a coalesced consumer.
+            // tasks, however many it ran as (fewer, or none); only shuffle
+            // reads change for a coalesced consumer.
             let planned_input_tasks = match kind {
                 ExchangeKind::Coalesce => stages
                     .get(&stage)
-                    .filter(|producer| producer.groups().is_some())
+                    .filter(|producer| producer.tasks() != producer.planned_tasks)
                     .map(|producer| producer.planned_tasks),
                 ExchangeKind::Shuffle | ExchangeKind::Broadcast => None,
             };
@@ -884,43 +914,82 @@ impl Coordinator {
         .boxed()
     }
 
-    /// Decide, once and before it first runs, whether `stage` runs as fewer
-    /// tasks than planned (see [`AdaptiveConfig`]), from the committed
+    /// Decide, once and before it first runs, whether `stage` runs at all,
+    /// as fewer tasks than planned, and which input each of its partitioned
+    /// hash joins builds from (see [`AdaptiveConfig`]), from the committed
     /// outputs of the stages it reads; all of them have committed.
     fn adapt(&self, stage: &StagePlan, context: &Arc<TaskContext>) -> Result<(), QueryError> {
-        let target = self.config.adaptive.coalesce_target_bytes;
-        if target == 0 || stage.planned_tasks < 2 || stage.adapted.get().is_some() {
+        let config = self.config.adaptive;
+        let coalesce = config.coalesce_target_bytes > 0 && stage.planned_tasks >= 2;
+        if !(coalesce || config.swap_join_inputs || config.skip_empty_stages)
+            || stage.adapted.get().is_some()
+        {
             return Ok(());
         }
-        let metadata = MetadataBudget::new(context.memory_pool())?;
-        let (decision, adaptation) = adaptive::decide(
-            stage.num,
-            &stage.plan,
-            || self.read_plan(&stage.plan, None),
-            stage.planned_tasks,
-            target,
-            &metadata,
-        )?;
-        if let Some(adaptation) = adaptation {
-            if stage.adapted.set(adaptation).is_err() {
-                return Err(QueryError::new(
-                    ErrorCode::Internal,
-                    format!("stage {} was adapted twice", stage.num),
-                ));
+        let mut adaptation = StageAdaptation::default();
+        if config.skip_empty_stages
+            && adaptive::produces_no_rows(&stage.plan, &|input| Ok(self.manifest(input)?.rows()))?
+        {
+            tracing::debug!(
+                query = %self.query,
+                stage = stage.num,
+                planned_tasks = stage.planned_tasks,
+                "adaptive stage decision: empty inputs, no tasks"
+            );
+            self.progress
+                .decided(AdaptiveDecision::empty(stage.num, stage.planned_tasks));
+            adaptation.empty = true;
+        } else if config.swap_join_inputs {
+            let (plan, joins) = adaptive::select_joins(stage.num, &stage.plan, &|input| {
+                Ok(self.manifest(input)?.bytes())
+            })?;
+            for join in &joins {
+                tracing::debug!(
+                    query = %self.query,
+                    stage = stage.num,
+                    join = join.join,
+                    join_type = %join.join_type,
+                    reason = join.reason.as_str(),
+                    build_bytes = ?join.build_bytes,
+                    probe_bytes = ?join.probe_bytes,
+                    "adaptive join selection"
+                );
             }
+            self.progress.joins_selected(stage.num, joins);
+            adaptation.plan = plan;
         }
-        tracing::debug!(
-            query = %self.query,
-            stage = stage.num,
-            reason = decision.reason.as_str(),
-            planned_tasks = decision.planned_tasks,
-            tasks = decision.tasks,
-            input_bytes = ?decision.input_bytes,
-            max_task_input_bytes = ?decision.max_task_input_bytes,
-            target,
-            "adaptive stage decision"
-        );
-        self.progress.decided(decision);
+        if coalesce && !adaptation.empty {
+            let target = config.coalesce_target_bytes;
+            let plan = adaptation.plan.as_ref().unwrap_or(&stage.plan);
+            let metadata = MetadataBudget::new(context.memory_pool())?;
+            let (decision, grouping) = adaptive::decide(
+                stage.num,
+                plan,
+                || self.read_plan(plan, None),
+                stage.planned_tasks,
+                target,
+                &metadata,
+            )?;
+            tracing::debug!(
+                query = %self.query,
+                stage = stage.num,
+                reason = decision.reason.as_str(),
+                planned_tasks = decision.planned_tasks,
+                tasks = decision.tasks,
+                input_bytes = ?decision.input_bytes,
+                max_task_input_bytes = ?decision.max_task_input_bytes,
+                target,
+                "adaptive stage decision"
+            );
+            self.progress.decided(decision);
+            adaptation.grouping = grouping;
+        }
+        if stage.adapted.set(adaptation).is_err() {
+            return Err(QueryError::new(
+                ErrorCode::Internal,
+                format!("stage {} was adapted twice", stage.num),
+            ));
+        }
         Ok(())
     }
 
@@ -987,7 +1056,7 @@ impl Coordinator {
     /// The plan the tasks of `stage` run: its network boundaries read the
     /// current generations of the stages below.
     fn stage_plan(&self, stage: &StagePlan) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
-        let plan = self.read_plan(&stage.plan, stage.groups())?;
+        let plan = self.read_plan(stage.plan(), stage.groups())?;
         Ok(match stage.kind {
             ExchangeKind::Broadcast => without_broadcast_head(plan),
             ExchangeKind::Shuffle | ExchangeKind::Coalesce => plan,
@@ -1706,6 +1775,23 @@ impl DisplayAs for ScalesExec {
                 }
                 if let Some(bytes) = decision.max_task_input_bytes {
                     write!(f, ", max_task_input_bytes={bytes}")?;
+                }
+                write!(f, "]")?;
+            }
+            for join in &progress.joins {
+                write!(
+                    f,
+                    ", adaptive join stage {}#{}=[{}, {}",
+                    join.stage,
+                    join.join,
+                    join.reason.as_str(),
+                    join.join_type
+                )?;
+                if let Some(bytes) = join.build_bytes {
+                    write!(f, ", build_bytes={bytes}")?;
+                }
+                if let Some(bytes) = join.probe_bytes {
+                    write!(f, ", probe_bytes={bytes}")?;
                 }
                 write!(f, "]")?;
             }

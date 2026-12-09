@@ -14,6 +14,11 @@
 //! A stage whose tasks depend on which or how many tasks run is never
 //! coalesced: it splits a source by task (scans), reads an input coalesced
 //! by task, or runs a task-isolated union or per-task plan variants.
+//!
+//! The same decision point selects the build input of each partitioned hash
+//! join from the bytes its inputs committed (see the `joins` module), and
+//! runs no tasks for a stage its committed inputs prove empty (see the
+//! `empty` module).
 
 use std::mem::size_of;
 use std::sync::Arc;
@@ -27,6 +32,13 @@ use super::super::metadata::{Allocation, MetadataBudget};
 use super::exchange_kind;
 use crate::error::{ErrorCode, QueryError};
 
+mod empty;
+mod joins;
+
+pub(super) use empty::produces_no_rows;
+pub(super) use joins::select as select_joins;
+pub use joins::{JoinDecision, JoinReason};
+
 /// Settings of adaptive staged execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdaptiveConfig {
@@ -35,6 +47,13 @@ pub struct AdaptiveConfig {
     /// this many committed (encoded) bytes; a planned task that alone reads
     /// more runs on its own. 0 never coalesces.
     pub coalesce_target_bytes: u64,
+    /// Build each partitioned hash join's table from whichever input
+    /// committed fewer bytes, swapping its inputs when the planned build
+    /// input committed more.
+    pub swap_join_inputs: bool,
+    /// Run no tasks for a stage whose committed inputs prove that it
+    /// produces no rows, and commit it as empty.
+    pub skip_empty_stages: bool,
 }
 
 /// Why a stage runs as the tasks it does.
@@ -52,6 +71,8 @@ pub enum AdaptiveReason {
     TaskDependent,
     /// It reads no shuffled input.
     NoShuffleInput,
+    /// Its committed inputs prove it produces no rows: it runs no tasks.
+    EmptyInputs,
 }
 
 impl AdaptiveReason {
@@ -62,12 +83,13 @@ impl AdaptiveReason {
             Self::SplitsSources => "splits_sources",
             Self::TaskDependent => "task_dependent",
             Self::NoShuffleInput => "no_shuffle_input",
+            Self::EmptyInputs => "empty_inputs",
         }
     }
 }
 
-/// What adaptive execution decided for one stage of several planned tasks,
-/// and why.
+/// What adaptive execution decided for one stage planned as several tasks,
+/// or for any stage it ran as no tasks, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdaptiveDecision {
     pub stage: usize,
@@ -83,6 +105,18 @@ pub struct AdaptiveDecision {
 }
 
 impl AdaptiveDecision {
+    /// A stage that runs no tasks: its committed inputs prove it empty.
+    pub(super) fn empty(stage: usize, planned_tasks: usize) -> Self {
+        Self {
+            stage,
+            reason: AdaptiveReason::EmptyInputs,
+            planned_tasks,
+            tasks: 0,
+            input_bytes: None,
+            max_task_input_bytes: None,
+        }
+    }
+
     fn kept(stage: usize, reason: AdaptiveReason, planned_tasks: usize) -> Self {
         Self {
             stage,
@@ -97,9 +131,21 @@ impl AdaptiveDecision {
 
 /// The groups a stage runs as, with the memory charged for them.
 #[derive(Debug)]
-pub(super) struct StageAdaptation {
+pub(super) struct Grouping {
     pub(super) groups: TaskGroups,
     _memory: Allocation,
+}
+
+/// What adaptive execution changed in a stage, decided once before it
+/// first runs: whether it runs at all, the planned tasks each of its tasks
+/// covers, and its plan with swapped joins. All stay for every later run of
+/// the stage.
+#[derive(Debug, Default)]
+pub(super) struct StageAdaptation {
+    /// It runs no tasks and commits as empty.
+    pub(super) empty: bool,
+    pub(super) grouping: Option<Grouping>,
+    pub(super) plan: Option<Arc<dyn ExecutionPlan>>,
 }
 
 /// Why a stage with this plan cannot run as fewer tasks than planned, if
@@ -145,7 +191,7 @@ pub(super) fn decide(
     planned_tasks: usize,
     target: u64,
     metadata: &MetadataBudget,
-) -> Result<(AdaptiveDecision, Option<StageAdaptation>), QueryError> {
+) -> Result<(AdaptiveDecision, Option<Grouping>), QueryError> {
     if let Some(reason) = ineligible(plan) {
         return Ok((AdaptiveDecision::kept(stage, reason, planned_tasks), None));
     }
@@ -185,7 +231,7 @@ pub(super) fn decide(
     let groups = TaskGroups::new(boundaries)?;
     Ok((
         decision,
-        Some(StageAdaptation {
+        Some(Grouping {
             groups,
             _memory: memory,
         }),
