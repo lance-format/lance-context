@@ -1333,6 +1333,8 @@ async fn a_lost_worker_fails_queries_that_need_it() {
     }
 
     // node-1's process stops without a graceful shutdown.
+    let worker = &pool.members[1].worker_url;
+    let address = format!("{}:{}", worker.host_str().unwrap(), worker.port().unwrap());
     let lost = pool.nodes.remove(1);
     drop(lost);
 
@@ -1350,6 +1352,13 @@ async fn a_lost_worker_fails_queries_that_need_it() {
     );
     assert!(
         matches!(error.code, ErrorCode::ExecutionFailed | ErrorCode::Internal),
+        "{error:?}"
+    );
+    // The failure names the lost member.
+    assert!(
+        error.message.contains(&format!(
+            "the call to query worker node-1 at {address} failed"
+        )),
         "{error:?}"
     );
     let status = pool.nodes[0].service.status(&info.query_id).unwrap();
