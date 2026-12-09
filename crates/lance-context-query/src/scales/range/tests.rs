@@ -10,8 +10,10 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::PhysicalSortExpr;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{collect_partitioned, ExecutionPlan};
 use datafusion::prelude::SessionConfig;
+use futures::TryStreamExt;
 
 use super::*;
 
@@ -333,6 +335,75 @@ async fn floats_route_in_total_order() {
             .map(|batch| vec![batch])
             .collect::<Vec<_>>(),
     );
+}
+
+/// An input partition that returns its batch, and then panics or ends.
+#[derive(Debug)]
+struct Partition {
+    batch: RecordBatch,
+    panics: bool,
+}
+
+impl PartitionStream for Partition {
+    fn schema(&self) -> &SchemaRef {
+        self.batch.schema_ref()
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let batch = futures::stream::iter([Ok(self.batch.clone())]);
+        let stream = if self.panics {
+            batch
+                .chain(futures::stream::once(async {
+                    panic!("the input panicked")
+                }))
+                .boxed()
+        } else {
+            batch.boxed()
+        };
+        Box::pin(RecordBatchStreamAdapter::new(self.batch.schema(), stream))
+    }
+}
+
+#[tokio::test]
+async fn every_range_fails_when_a_producer_panics() {
+    let schema = schema();
+    let keys = vec![key("k", &schema, false, false)];
+    let (first, second) = (rows(0, 100), rows(100, 100));
+    let splitters = choose_splitters(&keys, &schema, &[first.clone(), second.clone()], 2).unwrap();
+    // The first producer routes its batch, then panics; the second ends.
+    let partitions: Vec<Arc<dyn PartitionStream>> = vec![
+        Arc::new(Partition {
+            batch: first,
+            panics: true,
+        }),
+        Arc::new(Partition {
+            batch: second,
+            panics: false,
+        }),
+    ];
+    let input = StreamingTableExec::try_new(Arc::clone(&schema), partitions, None, [], false, None)
+        .unwrap();
+    let plan = RangeRouteExec::try_new(Arc::new(input), keys, splitters, 2).unwrap();
+    let context = context(8192);
+    let ranges = (0..2)
+        .map(|range| {
+            let stream = plan.execute(range, Arc::clone(&context)).unwrap();
+            stream.try_collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // No range ends as if it held all its rows.
+    let ranges = futures::future::join_all(ranges).await;
+    for (range, result) in ranges.into_iter().enumerate() {
+        let error = result
+            .map(|batches| batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("routed only 1 of its 2 input partitions to their end"),
+            "range {range}: {error}"
+        );
+    }
 }
 
 #[test]

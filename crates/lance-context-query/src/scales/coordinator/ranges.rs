@@ -15,22 +15,26 @@
 //!
 //! The split points are chosen once, before R first runs, from a sample of
 //! S's committed outputs, and kept in R's plan, so that retries and
-//! recomputation route every row alike. When they cannot be chosen (S's
-//! outputs cannot be read, or the sample does not fit the query's memory),
-//! R routes every row to the first range: still exact, only not parallel,
-//! and reported as a failed decision. Neither R (an operator the
-//! reproducibility rules do not know) nor W (a window) is ever reproducible,
-//! so neither is keyed, reused or cached.
+//! recomputation route every row alike. Outputs that cannot be read (lost
+//! ones, until lineage repair restores them for R) are left out of the
+//! sample: split points chosen from the others' keys keep the result exact
+//! and only make the ranges less even. When they cannot be chosen (none of
+//! the sampled outputs can be read, or the sample does not fit the query's
+//! memory), R routes every row to the first range: still exact, only not
+//! parallel, and reported as a failed decision. Neither R (an operator the
+//! reproducibility rules do not know) nor W (a window) is ever
+//! reproducible, so neither is keyed, reused or cached.
 //!
 //! The head holds the first batch of every range that has rows before it
 //! returns a row (so that a range that cannot start fails while the head
-//! can still start again), and reads all the ranges at once: ranges must
-//! be polled together (see [`RangeConcatExec`]), and reads of committed
-//! outputs share the node's fetch limit anyway. So that those batches fit,
-//! the decision lets only as many ranges receive rows as the head can hold
-//! the first batches of in half the query's memory limit, estimated from
-//! the sampled rows' decoded size at the session's batch size; the other
-//! ranges stay empty.
+//! can still start again), and so reads all the ranges at once; reads of
+//! committed outputs share the node's fetch limit anyway. So that those
+//! reads fit, the decision lets only as many ranges receive rows as the
+//! head can read the first batches of at once in half the query's memory
+//! limit, estimated from the sampled rows' decoded size at the session's
+//! batch size and from what a reader reserves to read and decode a frame
+//! (up to about eleven times its batch, plus the codec's workspace); the
+//! other ranges stay empty.
 //!
 //! A window stays in the head, as planned, unless the result stays exact
 //! and the plan reads no more than it must: no LIMIT or other fetch above
@@ -68,6 +72,7 @@ use uuid::Uuid;
 
 use super::{Coordinator, StagePlan};
 use crate::error::{ErrorCode, QueryError};
+use crate::scales::indexed::frame_read_bytes;
 use crate::scales::{
     choose_splitters, range_window, splitters_schema, PartitionObject, RangeConcatExec,
     RangeRouteExec, RangeWindow, ScalesStorage, StageManifest, OBJECT_READ_ATTEMPTS,
@@ -84,15 +89,11 @@ const SAMPLE_ROWS_PER_RANGE: usize = 128;
 /// Committed objects sampled at once.
 const SAMPLE_READS: usize = 8;
 
-/// The part of the query's memory limit (one in this many) that the first
-/// batches of the ranges the head holds may take.
-const FIRST_BATCHES_SHARE: u128 = 2;
-
-/// Times its decoded size that a range's first batch is charged to the
-/// query's memory, about, while the head reads it (its encoded frame, the
-/// buffers that frame is read in, and the decoded batch) and then holds it
-/// (charged by its reader and by [`RangeConcatExec`]).
-const FIRST_BATCH_CHARGES: u128 = 4;
+/// The part of the query's memory limit (one in this many) that the head
+/// may take to read the first batches of the ranges that have rows at once.
+/// The rest covers the window's columns, which widen the sampled rows, and
+/// the rest of the head.
+const FIRST_BATCHES_SHARE: usize = 2;
 
 /// Where a stage that routes the rows of a window to ranges of its sort key
 /// splits them, chosen before it first runs.
@@ -102,9 +103,9 @@ pub struct RangeDecision {
     /// The ranges, each computed by one task of the stage that reads it.
     pub ranges: usize,
     /// The split points chosen: `ranges - 1`, or fewer when the sampled
-    /// keys repeat or are few, or when the head could not hold the first
-    /// batches of that many ranges in its memory (some ranges are then
-    /// empty); none when the decision failed.
+    /// keys repeat or are few, or when the head could not read the first
+    /// batches of that many ranges at once in its memory (some ranges are
+    /// then empty); none when the decision failed.
     pub split_points: usize,
     /// Committed rows whose keys were sampled.
     pub sampled_rows: u64,
@@ -256,9 +257,10 @@ fn filters_rows(window: &BoundedWindowAggExec) -> bool {
 impl Coordinator {
     /// Choose, once and before it first runs, where the ranges `stage`
     /// routes rows to split, when it routes rows to ranges: from a sample of
-    /// the committed outputs of the stage it reads, which has committed. A
-    /// decision that fails because those cannot be read or the sample
-    /// cannot be charged routes every row to the first range.
+    /// the committed outputs of the stage it reads, which has committed,
+    /// leaving out those that cannot be read. A decision that fails because
+    /// none of them can be read or the sample cannot be charged routes every
+    /// row to the first range.
     pub(super) async fn route(
         &self,
         stage: &StagePlan,
@@ -278,7 +280,7 @@ impl Coordinator {
                     match self
                         .runtime
                         .faults()
-                        .and_then(|faults| faults.while_adapting(&self.query, stage.num))
+                        .and_then(|faults| faults.while_routing(&self.query, stage.num))
                     {
                         Some(error) => Err(error),
                         None => Ok(decided),
@@ -357,6 +359,14 @@ impl Coordinator {
             pool: context.memory_pool(),
         };
         let sampled = sample.keys(&manifest, route.ranges()).await?;
+        if sampled.unreadable > 0 {
+            tracing::debug!(
+                query = %self.query,
+                stage = stage.num,
+                unreadable = sampled.unreadable,
+                "outputs that cannot be read are left out of the sample of a range stage"
+            );
+        }
         // The sampled keys are the columns of their own batches.
         let keys: Vec<PhysicalSortExpr> = route
             .keys()
@@ -367,12 +377,14 @@ impl Coordinator {
                 PhysicalSortExpr::new(Arc::new(column), key.options)
             })
             .collect();
+        let compression = self.config.compression;
         let ranges = affordable_ranges(
             route.ranges(),
             context.memory_pool().memory_limit(),
             manifest.rows(),
             sampled.row_bytes(),
             context.session_config().batch_size(),
+            |bytes| frame_read_bytes(bytes, &sample.schema, compression),
         );
         if ranges < route.ranges() {
             tracing::debug!(
@@ -380,8 +392,8 @@ impl Coordinator {
                 stage = stage.num,
                 ranges = route.ranges(),
                 affordable = ranges,
-                "the head can hold the first batches of fewer ranges than planned: \
-                 the others stay empty"
+                "the head can read the first batches of fewer ranges than planned \
+                 at once: the others stay empty"
             );
         }
         let splitters = choose_splitters(&keys, &keys_schema, &sampled.keys, ranges)?;
@@ -407,34 +419,38 @@ impl Coordinator {
 }
 
 /// The ranges, of `ranges`, that may receive rows: as many as the head can
-/// hold the first batches of in its share of the query's memory `limit`
-/// ([`FIRST_BATCHES_SHARE`]), each of `batch_size` rows of `row_bytes`
-/// decoded bytes charged [`FIRST_BATCH_CHARGES`] times. The rows are the
-/// routed stage's, sampled; the window's columns widen them a little. Every
-/// range may when the query has no limit, or when all its `rows` fit.
+/// read the first batches of at once in its share of the query's memory
+/// `limit` ([`FIRST_BATCHES_SHARE`]). A first batch holds up to
+/// `batch_size` of the `rows`, of `row_bytes` decoded bytes each, and
+/// `frame` charges reading a batch by its decoded bytes: what its reader
+/// reserves to read and decode it, which grows by the same for every byte
+/// and covers what the reader and [`RangeConcatExec`] hold once it is
+/// decoded. The rows are the routed stage's, sampled; the window's columns
+/// widen them. Every range may when the query has no limit, or when the
+/// first batches fit however the rows fall into the ranges.
 fn affordable_ranges(
     ranges: usize,
     limit: MemoryLimit,
     rows: u64,
     row_bytes: usize,
     batch_size: usize,
+    frame: impl Fn(usize) -> usize,
 ) -> usize {
     let MemoryLimit::Finite(limit) = limit else {
         return ranges;
     };
-    let share = limit as u128 / FIRST_BATCHES_SHARE;
-    let charge = |rows: u128| {
-        rows.saturating_mul(row_bytes as u128)
-            .saturating_mul(FIRST_BATCH_CHARGES)
-    };
-    // The first batches together hold no more than every row.
-    if charge(u128::from(rows)) <= share {
+    let share = limit / FIRST_BATCHES_SHARE;
+    let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+    // The first batches hold every row at most, and at most one range per
+    // row has any: a frame of every row, and an empty one for each of the
+    // others.
+    let others = ranges.min(rows).saturating_sub(1);
+    let every_row =
+        frame(rows.saturating_mul(row_bytes)).saturating_add(frame(0).saturating_mul(others));
+    if rows == 0 || every_row <= share {
         return ranges;
     }
-    let affordable = share / charge(batch_size as u128).max(1);
-    usize::try_from(affordable)
-        .unwrap_or(usize::MAX)
-        .clamp(1, ranges)
+    (share / frame(batch_size.saturating_mul(row_bytes)).max(1)).clamp(1, ranges)
 }
 
 /// Keys sampled from a stage's committed outputs.
@@ -447,6 +463,8 @@ struct Sampled {
     frame_bytes: usize,
     /// The keys' charge, which covers their row format too.
     memory: Vec<MemoryReservation>,
+    /// Outputs to sample that could not be read.
+    unreadable: usize,
 }
 
 impl Sampled {
@@ -474,7 +492,9 @@ impl Sample<'_> {
     /// The keys of about `ranges` * [`SAMPLE_ROWS_PER_RANGE`] rows spread
     /// over all the rows `manifest` committed: those of the frames holding
     /// up to [`SAMPLE_FRAMES`] evenly spaced rows, each frame thinned to
-    /// evenly spaced rows.
+    /// evenly spaced rows. Outputs that cannot be read, lost ones included,
+    /// are left out unless none can be read: split points chosen from any
+    /// of the keys keep the result exact, only the ranges less even.
     async fn keys(&self, manifest: &StageManifest, ranges: usize) -> Result<Sampled, QueryError> {
         let mut sampled = Sampled::default();
         let total = manifest.rows();
@@ -508,14 +528,32 @@ impl Sample<'_> {
             }
         }
         let mut reads = futures::stream::iter(reads).buffer_unordered(SAMPLE_READS);
+        let (mut read_any, mut unreadable) = (false, None);
         while let Some(read) = reads.next().await {
-            let read = read?;
+            let read = match read {
+                Ok(read) => read,
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::IntermediateUnavailable | ErrorCode::IntermediateMissing
+                    ) =>
+                {
+                    sampled.unreadable += 1;
+                    unreadable.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            read_any = true;
             sampled.keys.extend(read.keys);
             sampled.frame_rows += read.frame_rows;
             sampled.frame_bytes += read.frame_bytes;
             sampled.memory.extend(read.memory);
         }
-        Ok(sampled)
+        match unreadable {
+            Some(error) if !read_any => Err(error),
+            _ => Ok(sampled),
+        }
     }
 
     /// The thinned keys of the frames of `object` holding its rows at

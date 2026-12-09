@@ -393,7 +393,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_SKEW_THRESHOLD_BYTES` | `0` | Skew splits (see [Skew splits](#skew-splits)): a planned task of a staged join stage that reads more than this many committed (encoded) bytes from a splittable join input, and more than `SQL_SCALES_SKEW_FACTOR` times that input's median task, runs as several tasks, each reading a range of the input's producers. `0` never splits. |
 | `SQL_SCALES_SKEW_FACTOR` | `5` | How many times its input's median task a skewed task reads, at least (see `SQL_SCALES_SKEW_THRESHOLD_BYTES`); 1 or more. |
 | `SQL_SCALES_REUSE_EXCHANGES` | `false` | Exchange reuse (see [Exchange reuse](#exchange-reuse)): a stage of a staged query that computes the same rows as another of its stages runs once, for the consumers of both. |
-| `SQL_SCALES_RANGE_WINDOW_TASKS` | `0` | Range windows (see [Range windows](#range-windows)): a window without `PARTITION BY` that a staged query computes last runs as this many tasks, each over one range of its sort key, when its functions and frames allow; at most 4096. `0` or `1` computes such windows on the owner. |
+| `SQL_SCALES_RANGE_WINDOW_TASKS` | `0` | Range windows (see [Range windows](#range-windows)): a window without `PARTITION BY` that a staged query computes in its last stage runs as this many tasks, each over one range of its sort key, when its functions and frames allow; at most 4096. The new stages write the window's rows twice more, charged to `SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES`; keep it modest. `0` or `1` computes such windows on the owner. |
 | `SQL_SCALES_STAGE_CACHE_BYTES` | `0` | Stage cache (see [Stage cache](#stage-cache)): committed bytes of stage outputs this node keeps for later staged queries it owns that run an equal stage; `0` disables it. Enabling it also reuses exchanges within queries. |
 | `SQL_SCALES_STAGE_CACHE_ENTRY_BYTES` | `0` | The most committed bytes of one cached stage; `0` means a quarter of `SQL_SCALES_STAGE_CACHE_BYTES`. Larger stages run without the cache. |
 | `SQL_SCALES_STAGE_CACHE_TTL_SECONDS` | `3600` | Cached stages are not read once this old. Plus twice `SQL_MAX_TIMEOUT_MS`, it must be less than `SQL_SCALES_RETENTION_SECONDS`. |
@@ -1120,23 +1120,43 @@ reads the ranges in order and adds what the earlier ranges contribute: their
 rows to `row_number` and `rank`, their last value to `dense_rank`, `count`
 and `sum`, and the lesser or greater of the two for `min` and `max`. Rows
 with equal keys always share a range, so the results are the one-task
-window's, ties included.
+window's, peers included: exactly so for `rank`, `dense_rank` and `RANGE` or
+`GROUPS` frames. Rows tied on every `ORDER BY` key may be numbered in
+another order by `row_number` and `ROWS` frames, an order SQL leaves open in
+one task too.
 
 The split points between the ranges are chosen once, before the routing
 stage first runs, from a sample of the rows the sorted stage committed (at
 most 64 frames, about 128 keys per range), and kept for retries and
-recomputation. Repeated keys give fewer split points, and some ranges stay
-empty. The owner holds the first batch of every range that has rows before
-it returns the first row, so that a range that cannot start fails while
-the query can still start its last stage again; only as many ranges
-receive rows as fit those batches in half the query's memory limit
-(estimated from the sampled rows' size at the session's batch size), and
-the others stay empty too. When the sample cannot be read or charged to
-the query's memory, every row goes to the first range: the result is the
-same, computed by one task, the decision is reported as failed and the
-server logs a warning. Adaptive coalescing can run the window stage as
-fewer tasks, each over consecutive ranges. Neither new stage is
-reproducible, so neither is reused or cached.
+recomputation. Committed outputs that cannot be read (lost ones, before
+they are recomputed) are left out of the sample, which only makes the
+ranges less even. Repeated keys give fewer split points, and some ranges
+stay empty. The owner holds the first batch of every range that has rows
+before it returns the first row, so that a range that cannot start fails
+while the query can still start its last stage again; only as many ranges
+receive rows as the owner can read those batches of at once in half the
+query's memory limit, and the others stay empty too. Reading a batch
+reserves up to about eleven times its size, estimated from the sampled
+rows at the session's batch size, plus the codec's workspace (64 KiB, or
+16 MiB with `zstd` compression). When none of the sample can be read, or
+it cannot be charged to the query's memory, every row goes to the first
+range: the result is the same, computed by one task, the decision is
+reported as failed and the server logs a warning. Adaptive coalescing can
+run the window stage as fewer tasks, each over consecutive ranges.
+Neither new stage is reproducible, so neither is reused or cached.
+
+Range windows help when the sort key has many distinct values. All the rows
+of a key share a range, so a key with few distinct values, or a value
+repeated in many rows, leaves few ranges with rows, and their few tasks
+sort what the sorted stage's tasks sorted before; after a failed decision,
+one task sorts every row. The routing and window stages also write the
+window's rows twice more than the planned query, all charged to
+`SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES`, and each window task writes all the
+rows of its range (all of a repeated key's) against
+`SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES`. The window stage runs a task per
+configured range even when fewer ranges receive rows, unless adaptive
+coalescing merges them, and the owner opens every range at once: keep the
+setting modest, such as one to a few ranges per pool member.
 
 A window qualifies when its functions are `row_number`, `rank`,
 `dense_rank`, and `count`, `sum` of integers or decimals, `min` and `max`
@@ -1149,8 +1169,8 @@ early (`LIMIT`, top-k sorts). Other windows run as planned. `EXPLAIN` shows
 the new stages with `RangeRouteExec` and `RangeConcatExec` (split points are
 chosen when the query runs), and `stats.range_stages` and the `ScalesExec`
 line of `EXPLAIN ANALYZE` (`range stage <stage>=[ranges=<n>,
-split_points=<n>, sampled_rows=<n>]`) report each decision. Streaming
-queries compute such windows on one task, as planned.
+split_points=<n>, sampled_rows=<n>[, failed]]`) report each decision.
+Streaming queries compute such windows on one task, as planned.
 
 #### Intermediate outputs
 

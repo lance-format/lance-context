@@ -3,6 +3,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::physical_plan::displayable;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{DistributedCodec, DistributedExt};
 use datafusion_proto::physical_plan::AsExecutionPlan;
@@ -13,7 +14,9 @@ use prost::Message;
 use super::super::stage_graph;
 use super::*;
 use crate::codec::LanceQueryCodec;
-use crate::scales::{ExchangeKind, MaterializedReadExec, ScalesRuntime};
+use crate::scales::{
+    AttemptId, CommittedTask, ExchangeKind, MaterializedReadExec, ObjectCompression, ScalesRuntime,
+};
 use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
 
 /// The physical plan of `sql` over `t(k, v, f)` in two partitions, with the
@@ -289,19 +292,27 @@ async fn windows_above_a_routed_window_stay_in_the_head() {
 }
 
 #[test]
-fn only_ranges_whose_first_batches_the_head_can_hold_receive_rows() {
-    // Batches of 1000 rows of 100 bytes, each charged 4 times: 400 kB.
-    let ranges = |limit: MemoryLimit, rows: u64| affordable_ranges(64, limit, rows, 100, 1000);
+fn only_ranges_whose_first_batches_the_head_can_read_at_once_receive_rows() {
+    // Reading a batch charges 4 times its bytes plus 100 kB: 500 kB for a
+    // batch of 1000 rows of 100 bytes.
+    let frame = |bytes: usize| bytes.saturating_mul(4).saturating_add(100_000);
+    let ranges =
+        |limit: MemoryLimit, rows: u64| affordable_ranges(64, limit, rows, 100, 1000, frame);
     // Without a limit, every range.
     assert_eq!(ranges(MemoryLimit::Infinite, u64::MAX), 64);
     assert_eq!(ranges(MemoryLimit::Unknown, u64::MAX), 64);
-    // Every range when all the rows fit in half the limit.
-    assert_eq!(ranges(MemoryLimit::Finite(800_000), 1000), 64);
-    // Otherwise as many as half the limit holds the first batches of.
-    assert_eq!(ranges(MemoryLimit::Finite(800_000), 1001), 1);
-    assert_eq!(ranges(MemoryLimit::Finite(8_000_000), 1_000_000), 10);
-    assert_eq!(ranges(MemoryLimit::Finite(8_799_999), u64::MAX), 10);
-    assert_eq!(ranges(MemoryLimit::Finite(8_800_000), u64::MAX), 11);
+    // Every range when the first batches fit in half the limit however the
+    // rows fall: 1000 rows in one batch (500 kB) and an empty batch for
+    // each of the other 63 ranges (6.3 MB).
+    assert_eq!(ranges(MemoryLimit::Finite(13_600_000), 1000), 64);
+    // Otherwise as many as half the limit reads full first batches of.
+    assert_eq!(ranges(MemoryLimit::Finite(13_599_999), 1000), 13);
+    // Ten rows reach ten ranges at most (104 kB and 900 kB).
+    assert_eq!(ranges(MemoryLimit::Finite(2_008_000), 10), 64);
+    assert_eq!(ranges(MemoryLimit::Finite(2_007_999), 10), 2);
+    assert_eq!(ranges(MemoryLimit::Finite(8_000_000), 1_000_000), 8);
+    assert_eq!(ranges(MemoryLimit::Finite(8_999_999), u64::MAX), 8);
+    assert_eq!(ranges(MemoryLimit::Finite(9_000_000), u64::MAX), 9);
     // At least one range, at most all of them.
     assert_eq!(ranges(MemoryLimit::Finite(1), u64::MAX), 1);
     assert_eq!(ranges(MemoryLimit::Finite(usize::MAX), u64::MAX), 64);
@@ -312,11 +323,12 @@ fn only_ranges_whose_first_batches_the_head_can_hold_receive_rows() {
         u64::MAX,
         usize::MAX,
         8192,
+        frame,
     );
     assert_eq!(huge, 1);
     // Nothing sampled (no rows): every range.
     assert_eq!(
-        affordable_ranges(64, MemoryLimit::Finite(1), 0, 0, 1000),
+        affordable_ranges(64, MemoryLimit::Finite(1), 0, 0, 1000, frame),
         64
     );
 }
@@ -403,4 +415,111 @@ async fn routed_stages_keep_their_plans_once_encoded() {
             assert_eq!(route.splitters(), split_points.as_slice());
         }
     }
+}
+
+/// Stage 1 of query `q`, committed in `storage` by a task per range of
+/// `tasks`, each writing the range's keys as its one indexed output.
+async fn committed(
+    storage: &ScalesStorage,
+    schema: &SchemaRef,
+    pool: &Arc<dyn MemoryPool>,
+    tasks: &[std::ops::Range<i64>],
+) -> StageManifest {
+    let mut committed = Vec::new();
+    for (task, keys) in tasks.iter().enumerate() {
+        let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(keys.clone()));
+        let batch = RecordBatch::try_new(Arc::clone(schema), vec![keys]).unwrap();
+        let output =
+            RecordBatchStreamAdapter::new(Arc::clone(schema), futures::stream::iter([Ok(batch)]));
+        let attempt = AttemptId {
+            query: "q".into(),
+            stage: 1,
+            task,
+            attempt: 0,
+        };
+        let partitions = storage
+            .write_indexed(
+                &attempt,
+                Arc::clone(schema),
+                vec![Box::pin(output)],
+                ObjectCompression::None,
+                Arc::clone(pool),
+            )
+            .await
+            .unwrap();
+        committed.push(CommittedTask {
+            task,
+            attempt: 0,
+            worker: "w".into(),
+            partitions,
+        });
+    }
+    StageManifest {
+        query: "q".into(),
+        stage: 1,
+        generation: 0,
+        tasks: committed,
+    }
+}
+
+#[tokio::test]
+async fn outputs_that_cannot_be_read_are_left_out_of_the_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = ScalesStorage::open(
+        Arc::new(ObjectStoreRegistry::default()),
+        dir.path().to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    // Task `i` commits the keys from 100 * i.
+    let manifest = committed(&storage, &schema, &pool, &[0..100, 100..200, 200..300]).await;
+    let keys = [PhysicalSortExpr::new_default(Arc::new(Column::new("k", 0)))];
+    let sample = Sample {
+        storage: &storage,
+        schema: Arc::clone(&schema),
+        keys: &keys,
+        keys_schema: splitters_schema(&keys, &schema).unwrap(),
+        pool: &pool,
+    };
+    // The tasks whose keys were sampled.
+    let tasks = |sampled: &Sampled| -> Vec<i64> {
+        let mut tasks: Vec<i64> = sampled
+            .keys
+            .iter()
+            .flat_map(|batch| {
+                let keys = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                keys.unwrap()
+                    .values()
+                    .iter()
+                    .map(|key| key / 100)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        tasks.sort_unstable();
+        tasks.dedup();
+        tasks
+    };
+    let all = sample.keys(&manifest, 2).await.unwrap();
+    assert_eq!((tasks(&all), all.unreadable), (vec![0, 1, 2], 0));
+    // Task 1's output is lost: the other tasks' keys are sampled.
+    let path = |task: usize| manifest.tasks[task].partitions[0].path.clone();
+    storage.remove_object(&path(1)).await.unwrap();
+    let rest = sample.keys(&manifest, 2).await.unwrap();
+    assert_eq!((tasks(&rest), rest.unreadable), (vec![0, 2], 1));
+    // No output can be read: choosing the split points fails.
+    for task in [0, 2] {
+        storage.remove_object(&path(task)).await.unwrap();
+    }
+    let error = sample.keys(&manifest, 2).await.err().unwrap();
+    assert_eq!(
+        error.code,
+        ErrorCode::IntermediateMissing,
+        "{}",
+        error.message
+    );
+    drop((all, rest));
+    assert_eq!(pool.reserved(), 0);
 }

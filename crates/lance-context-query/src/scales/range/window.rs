@@ -15,7 +15,10 @@
 //! RANGE or GROUPS units, covers all of the earlier ranges plus exactly
 //! what the same frame covers within the row's range alone. The last
 //! output of the earlier ranges is thus the function over all their rows,
-//! which the fix-ups combine with each range's own output.
+//! which the fix-ups combine with each range's own output. Only the order
+//! among peers, which SQL leaves open, can differ from one partition's:
+//! `row_number` and ROWS frames, which tell peers apart, count them in the
+//! order the range's sort leaves them.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -291,16 +294,18 @@ fn fixup(expr: &dyn WindowExpr) -> Option<Fixup> {
 /// other order of its input, so a sort above is never pushed into the
 /// ranges, where it would sort each range alone.
 ///
-/// Before emitting anything, the output polls every range together until
-/// its first rows (its first batch that has any) or its end, and holds
-/// those batches in its memory reservation, so that a range that cannot
-/// start fails the output before its first row; then it streams the ranges
-/// one after another. The ranges are polled together, not a few at a time,
-/// because ranges that one [`RangeRouteExec`](super::RangeRouteExec) feeds
-/// must be read together. The memory held thus grows with the ranges that
-/// have rows, one batch each; whoever chooses the ranges keeps them few
-/// enough for that (staged queries cap the ranges that receive rows by the
-/// query's memory limit when they choose the split points).
+/// Before emitting anything, the output polls every range until its first
+/// rows (its first batch that has any) or its end, and holds those batches
+/// in its memory reservation, so that a range that cannot start fails the
+/// output before its first row: a staged query's head, which reads the
+/// ranges' committed outputs, can then still start again. The ranges are
+/// polled together, so that they all start at once (ranges that one
+/// [`RangeRouteExec`](super::RangeRouteExec) feeds directly must be, or it
+/// stalls); then the output streams them one after another. The memory
+/// held thus grows with the ranges that have rows, one batch each; whoever
+/// chooses the ranges keeps them few enough for that (staged queries cap
+/// the ranges that receive rows by the query's memory limit when they
+/// choose the split points).
 #[derive(Debug)]
 pub struct RangeConcatExec {
     input: Arc<dyn ExecutionPlan>,
