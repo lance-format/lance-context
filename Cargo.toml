@@ -28,9 +28,9 @@ license = "Apache-2.0"
 [patch.crates-io]
 # DataFusion 54.1 spill accounting recovery; see vendor/datafusion-execution/BACKPORT.md.
 datafusion-execution = { path = "vendor/datafusion-execution" }
-# DFD 3 receive admission, abandoned receiver cleanup and configurable client caps.
+# DFD 3 receive admission, task/receiver cleanup and configurable client caps.
 # Preserves DataFusion 54 / Arrow 58; provenance and scope are in this pin's BACKPORT.md.
-datafusion-distributed = { git = "https://github.com/jja725/datafusion-distributed", rev = "e6491062e5016775bf8b8ecee67aa919414bc23c" }
+datafusion-distributed = { git = "https://github.com/jja725/datafusion-distributed", rev = "0885279beabebce3cecc6bcc0d93fbf17362a3ae" }
 # Arrow 58.3: allow equal dictionary offsets for legal empty object keys.
 # Pinned one-line validation fix; dependencies remain the released Arrow crates.
 parquet-variant = { git = "https://github.com/beinan/arrow-rs", rev = "3b82666c986414727c20b05d1cbb1c63a71a5877" }
