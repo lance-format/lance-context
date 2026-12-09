@@ -1173,21 +1173,35 @@ impl Worker {
                         }
                     }
                 }
-                if let Ok(peer) = self.peers.try_recv() {
-                    let from = peer.packet.message.from;
-                    let kind = peer.packet.message.get_msg_type();
-                    if let Err(error) = self.node.step(peer.packet) {
-                        self.shared
-                            .peer_rejections
-                            .lock()
-                            .unwrap()
-                            .record(self.group, from, kind, &error);
-                        self.shared
-                            .rejected_incoming
-                            .fetch_add(1, Ordering::Relaxed);
+                if round == 0 {
+                    // Drain a bounded ready prefix before expensive local proposals.
+                    // Otherwise each queued ACK can wait behind another payload
+                    // validation even when the preceding ACK frees Raft capacity.
+                    // Give peers their own time bound after the control prefix;
+                    // control and data still run on every outer batch.
+                    let peer_started = Instant::now();
+                    for _ in 0..self.options.batch_requests {
+                        let Ok(peer) = self.peers.try_recv() else {
+                            break;
+                        };
+                        let from = peer.packet.message.from;
+                        let kind = peer.packet.message.get_msg_type();
+                        if let Err(error) = self.node.step(peer.packet) {
+                            self.shared
+                                .peer_rejections
+                                .lock()
+                                .unwrap()
+                                .record(self.group, from, kind, &error);
+                            self.shared
+                                .rejected_incoming
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        peer_credits.push(peer.credit);
+                        any = true;
+                        if peer_started.elapsed() >= self.options.batch_time {
+                            break;
+                        }
                     }
-                    peer_credits.push(peer.credit);
-                    any = true;
                 }
                 // Keep admitted writes in their bounded lane until the old
                 // persistence window drains. Dequeuing them here would turn
