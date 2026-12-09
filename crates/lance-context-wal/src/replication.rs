@@ -51,6 +51,10 @@ use crate::{
     raft_log::{GroupLog, LogMaintenance, LogOptions, PhysicalLog},
     record::{Batch, BatchMeta},
 };
+#[cfg(feature = "service")]
+pub(crate) use images::CheckpointBuild;
+#[cfg(feature = "service")]
+pub use images::CheckpointYield;
 pub use images::{CheckpointTask, PreparedCheckpoint, SnapshotReceiver};
 use state::State;
 

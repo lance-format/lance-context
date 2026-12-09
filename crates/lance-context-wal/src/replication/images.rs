@@ -22,6 +22,7 @@ pub(super) struct Owner {
     slot: Arc<Semaphore>,
     groups: BTreeSet<u64>,
     registry: Mutex<Registry>,
+    snapshot_waiters: Mutex<BTreeMap<(u64, u64), usize>>,
     // Images keep this owner alive. Its engine lock excludes a new incarnation
     // until readers and transfers from the old incarnation have released them.
     store: GroupLog,
@@ -63,6 +64,7 @@ impl Owner {
             slot: Arc::new(Semaphore::new(1)),
             groups,
             registry: Mutex::new(Registry::default()),
+            snapshot_waiters: Mutex::new(BTreeMap::new()),
             store,
         }))
     }
@@ -177,6 +179,32 @@ impl Owner {
         }
     }
 
+    #[cfg(feature = "peer-transport")]
+    pub(super) fn snapshot_waiter(
+        self: &Arc<Self>,
+        group: u64,
+        index: u64,
+    ) -> Result<SnapshotWaiter> {
+        let mut waiters = self
+            .snapshot_waiters
+            .lock()
+            .map_err(|_| anyhow::anyhow!("snapshot waiters poisoned"))?;
+        *waiters.entry((group, index)).or_default() += 1;
+        Ok(SnapshotWaiter(self.clone(), (group, index)))
+    }
+
+    fn newer_snapshot(&self, group: u64, index: u64) -> Result<Option<u64>> {
+        let waiters = self
+            .snapshot_waiters
+            .lock()
+            .map_err(|_| anyhow::anyhow!("snapshot waiters poisoned"))?;
+        Ok(waiters
+            .range((group, index)..=(group, u64::MAX))
+            .next_back()
+            .map(|(&(_, incoming), _)| incoming)
+            .filter(|&incoming| incoming > index))
+    }
+
     // Used by admitted snapshot connections and the single maintenance task.
     // Waiting owns no control credit, file worker or disk charge.
     #[cfg(feature = "peer-transport")]
@@ -190,6 +218,42 @@ impl Owner {
         Ok(Permit(self.clone(), slot))
     }
 }
+
+/// Advisory only: this validated incoming header has not been installed by Raft.
+#[cfg(feature = "peer-transport")]
+pub(super) struct SnapshotWaiter(Arc<Owner>, (u64, u64));
+#[cfg(feature = "peer-transport")]
+impl Drop for SnapshotWaiter {
+    fn drop(&mut self) {
+        // Remove only this connection's registration, including on timeout.
+        let mut waiters = self
+            .0
+            .snapshot_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = waiters
+            .get_mut(&self.1)
+            .expect("registered snapshot waiter");
+        *count -= 1;
+        if *count == 0 {
+            waiters.remove(&self.1);
+        }
+    }
+}
+
+/// A local, uninstalled build yielded to a waiting snapshot; no install is implied.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct CheckpointYield {
+    pub group: u64,
+    pub index: u64,
+    pub incoming_index: u64,
+}
+
+pub(crate) enum CheckpointBuild {
+    Prepared(PreparedCheckpoint),
+    Superseded(CheckpointYield),
+}
+
 pub(super) struct Permit(
     Arc<Owner>,
     #[cfg(feature = "runtime")]
@@ -229,6 +293,18 @@ impl CheckpointTask {
     }
 
     pub fn run(self) -> Result<PreparedCheckpoint> {
+        match self.run_inner(false)? {
+            CheckpointBuild::Prepared(prepared) => Ok(prepared),
+            CheckpointBuild::Superseded(_) => unreachable!("uninterruptible checkpoint"),
+        }
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn run_yielding(self) -> Result<CheckpointBuild> {
+        self.run_inner(true)
+    }
+
+    fn run_inner(self, allow_yield: bool) -> Result<CheckpointBuild> {
         let Self {
             permit,
             store,
@@ -240,7 +316,17 @@ impl CheckpointTask {
             checksum,
         } = self;
         let group = cut.group;
-        let _disk = permit
+        let index = cut.index;
+        if allow_yield {
+            if let Some(incoming_index) = permit.0.newer_snapshot(group, index)? {
+                return Ok(CheckpointBuild::Superseded(CheckpointYield {
+                    group,
+                    index,
+                    incoming_index,
+                }));
+            }
+        }
+        let disk = permit
             .0
             .store
             .disk_budget()
@@ -254,7 +340,8 @@ impl CheckpointTask {
                 )?)
             })
             .transpose()?;
-        let loaded = checkpoint::build_incremental(
+        let mut incoming_index = None;
+        let built = checkpoint::build_incremental_yielding(
             &permit.0.directory,
             &layout,
             &limits,
@@ -271,14 +358,54 @@ impl CheckpointTask {
                     limits.max_record_bytes as usize,
                 )
             },
+            || {
+                incoming_index = if allow_yield {
+                    permit.0.newer_snapshot(group, index)?
+                } else {
+                    None
+                };
+                Ok(incoming_index.is_some())
+            },
         )?;
+        let loaded = match built {
+            checkpoint::Build::Prepared(loaded) => loaded,
+            checkpoint::Build::Superseded(paths) => {
+                // All writers have closed. Keep image admission until the new
+                // files are removed and their reservation is reconciled. The
+                // previous image and every referenced pack remain untouched.
+                let _files = store.image_collection_guard()?;
+                let mut cleanup = Ok(());
+                for path in paths {
+                    if let Err(error) = std::fs::remove_file(&path) {
+                        if cleanup.is_ok() {
+                            cleanup = Err(anyhow::Error::from(error).context(format!(
+                                "remove superseded checkpoint {}",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+                let sync = std::fs::File::open(&permit.0.directory)
+                    .and_then(|directory| directory.sync_all());
+                drop(disk);
+                let refresh = store.refresh_disk_exclusive();
+                cleanup?;
+                sync.context("sync superseded checkpoint cleanup")?;
+                refresh?;
+                return Ok(CheckpointBuild::Superseded(CheckpointYield {
+                    group,
+                    index,
+                    incoming_index: incoming_index.expect("superseding snapshot cut"),
+                }));
+            }
+        };
         permit.0.track(&loaded.image)?;
-        Ok(PreparedCheckpoint {
+        Ok(CheckpointBuild::Prepared(PreparedCheckpoint {
             permit,
             group,
             loaded,
             received: None,
-        })
+        }))
     }
 }
 

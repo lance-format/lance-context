@@ -58,6 +58,9 @@ pub struct Progress {
     pub checkpoint_builds: u64,
     pub checkpoint_metadata_bytes: u64,
     pub checkpoint_payload_bytes: u64,
+    /// Local builds abandoned before install for a newer waiting snapshot.
+    pub checkpoint_yields: u64,
+    pub last_checkpoint_yield: Option<crate::replication::CheckpointYield>,
     pub collected_files: u64,
     pub collected_bytes: u64,
     pub log_passes: u64,
@@ -185,12 +188,21 @@ pub(crate) async fn run(
             else {
                 return Ok(());
             };
-            let result: Result<bool> = async {
+            let result: Result<Option<bool>> = async {
                 let Some(capture) = prepared?.await? else {
-                    return Ok(false);
+                    return Ok(Some(false));
                 };
                 let capture = capture.with_record_digests(options.checkpoint_record_digests);
-                let built = tokio::task::spawn_blocking(move || capture.run()).await??;
+                let built =
+                    match tokio::task::spawn_blocking(move || capture.run_yielding()).await?? {
+                        crate::replication::CheckpointBuild::Prepared(built) => built,
+                        crate::replication::CheckpointBuild::Superseded(yielded) => {
+                            let mut p = progress.lock().unwrap();
+                            p.checkpoint_yields = p.checkpoint_yields.saturating_add(1);
+                            p.last_checkpoint_yield = Some(yielded);
+                            return Ok(None);
+                        }
+                    };
                 {
                     let image = built.image();
                     let mut p = progress.lock().unwrap();
@@ -205,11 +217,11 @@ pub(crate) async fn run(
                 handle
                     .install_checkpoint_retaining(built, options.checkpoint_trailing_bytes)?
                     .await?;
-                Ok(true)
+                Ok(Some(true))
             }
             .await;
             match result {
-                Ok(built) => {
+                Ok(Some(built)) => {
                     // A received snapshot may already have covered this cut.
                     // A failed attempt leaves this cut overdue. Retry on the
                     // next scheduler tick instead of extending log retention.
@@ -232,6 +244,9 @@ pub(crate) async fn run(
                         }
                     }
                 }
+                // Yield is neither a failed attempt nor a completed checkpoint.
+                // Keep the old clock and hints if the incoming image later fails.
+                Ok(None) => {}
                 Err(e) => error(&progress, e),
             }
             if *background.stop.borrow() {
