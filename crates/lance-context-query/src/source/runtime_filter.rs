@@ -32,6 +32,12 @@
 //! [`RuntimeFilterOptions`] and run that rule, as the query engine's do
 //! (with [`RuntimeFilterCarry`]); in any other DataFusion session (whose
 //! dynamic filters are on by default) they take none.
+//!
+//! Distributed tasks decode their plans on the workers that run them, where
+//! a filter cannot reach a scan from the coordinator's plan: encoded scans
+//! carry none, and a decoded join holds a copy of its filter that nothing
+//! else holds. [`within_task`] makes each decoded task plan's joins and
+//! top-k sorts push filters again, to the scans of the same task.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -51,6 +57,7 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr};
 use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
+use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::joins::{
@@ -87,6 +94,59 @@ pub(crate) fn enabled(config: &ConfigOptions) -> bool {
         .extensions
         .get::<RuntimeFilterOptions>()
         .is_some_and(|options| options.enabled)
+}
+
+/// Sets the DataFusion options that make operators push runtime filters to
+/// match whether scans take them: those of joins and top-k sorts on or off
+/// with the scans, those of `min`/`max` aggregations always off (see the
+/// query engine's session).
+pub(crate) fn configure(config: &mut ConfigOptions) {
+    let enabled = enabled(config);
+    let optimizer = &mut config.optimizer;
+    optimizer.enable_dynamic_filter_pushdown = enabled;
+    optimizer.enable_join_dynamic_filter_pushdown = enabled;
+    optimizer.enable_topk_dynamic_filter_pushdown = enabled;
+    optimizer.enable_aggregate_dynamic_filter_pushdown = false;
+}
+
+/// `plan`, a task plan a worker decoded, with runtime filters that work
+/// within the task, when its session takes them (`config`).
+///
+/// The decoded plan's hash joins hold copies of their filters that nothing
+/// else holds, so they compute none, and its Lance scans hold none. Its
+/// leaves are network boundaries or committed outputs of other stages,
+/// which pass no filter on, and its scans are those of this task. This
+/// drops the joins' copies and runs DataFusion's post-optimization filter
+/// pushdown again, so each join and top-k sort pushes a filter of its own
+/// to the scans below it in the task, then [`NullEqualJoinFilters`] and
+/// [`RuntimeFilterCarry`], as the query engine's sessions do. A filter
+/// therefore only ever filters rows of the task attempt that built it, read
+/// from the dataset version its query bound. Only the nodes change, not the
+/// plan's shape, its partitioning or the rows each partition returns.
+pub(crate) fn within_task(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if !enabled(config) {
+        return Ok(plan);
+    }
+    let mut config = config.clone();
+    configure(&mut config);
+    let plan = plan
+        .transform_up(|node| {
+            match node.downcast_ref::<HashJoinExec>() {
+                // The copy's expression id is the coordinator's, which a
+                // filter this process makes could share.
+                Some(join) if join.dynamic_filter_expr().is_some() => {
+                    node.reset_state().map(Transformed::yes)
+                }
+                _ => Ok(Transformed::no(node)),
+            }
+        })?
+        .data;
+    let plan = FilterPushdown::new_post_optimization().optimize(plan, &config)?;
+    let plan = NullEqualJoinFilters.optimize(plan, &config)?;
+    RuntimeFilterCarry.optimize(plan, &config)
 }
 
 /// The rows a scan partition evaluates a residual runtime filter on before

@@ -46,6 +46,7 @@ use crate::distributed::{
 use crate::engine::PreparedQuery;
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::NodePool;
+use crate::source::RuntimeFilterOptions;
 use crate::worker::NodeWorker;
 
 /// Exchange compression.
@@ -197,6 +198,12 @@ impl PoolContext {
                 .unwrap_or_else(|| LanceSessionOptions::default().time_zone),
             query_id: query_id.to_string(),
         };
+        // Workers' scans take runtime filters when the query's do.
+        let runtime_filters = options
+            .extensions
+            .get::<RuntimeFilterOptions>()
+            .cloned()
+            .unwrap_or_default();
         let batch_size = options.execution.batch_size;
         let compression = match self.config.compression {
             Compression::Lz4 => Some(CompressionType::LZ4_FRAME),
@@ -214,6 +221,7 @@ impl PoolContext {
             .with_distributed_local_worker_context(self.worker.local_context(self.self_url.clone()))
             .with_distributed_route_tasks_handler(route)
             .with_distributed_option_extension(session)
+            .with_distributed_option_extension(runtime_filters)
             .with_distributed_max_tasks_per_stage(self.config.max_tasks_per_stage)?
             .with_distributed_compression(compression)?
             .with_distributed_worker_connection_buffer_budget_bytes(

@@ -201,8 +201,20 @@ removed after Lance returned them, `runtime_filter_time`, the CPU time
 spent removing them, `runtime_filters_suspended`, the times scan partitions
 suspended a filter, and `runtime_filter_skipped_rows`, the scan's rows while
 one was, summed over the filters).
-Distributed queries do not use them yet: the tasks their workers run are
-encoded without them.
+
+Distributed (`streaming` and `scales`) queries use them within each task. A
+task's plan travels to the worker that runs it without filters; when the
+member that planned the query has `SQL_RUNTIME_FILTERS` on (the setting
+travels with its tasks), the worker lets the task's joins and top-k sorts
+hand filters of their own to the scans of the same task. A filter thus only
+removes rows of the task attempt that built it, read at the versions its
+query bound, and a retried or recomputed task builds its filters again. A
+filter does not cross a network boundary or a stage's committed outputs: a
+join whose build input is broadcast to its tasks filters the scans of its
+other input in each task, but a join whose inputs are both shuffled filters
+no scan.
+`EXPLAIN ANALYZE` of a `streaming` query shows the workers' joins with their
+`input_rows` and `probe_hit_rate`, the rows that reached them.
 
 ## Query pools
 

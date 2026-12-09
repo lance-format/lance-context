@@ -10,14 +10,24 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_distributed::{DistributedCodec, DistributedExt};
 use futures::TryStreamExt;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
+use lance::io::ObjectStoreRegistry;
 use lance_context_query::catalog::StaticDirectory;
+use lance_context_query::codec::LanceQueryCodec;
 use lance_context_query::engine::{
     EngineConfig, PreparedQuery, QueryEngine, QueryRequest, VersionPin,
 };
 use lance_context_query::error::{ErrorCode, QueryError};
-use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener, LanceScanExec};
+use lance_context_query::scales::{
+    AttemptId, MaterializeExec, ObjectCompression, ScalesRuntime, TaskOutputSpec,
+};
+use lance_context_query::source::{
+    DatasetOpenerConfig, LanceDatasetOpener, LanceScanExec, RuntimeFilterOptions,
+};
 use lance_context_query::sql::{QueryParams, StatementKind};
 use serde_json::json;
 use tempfile::TempDir;
@@ -956,25 +966,27 @@ async fn queries_report_and_cap_their_memory() {
 /// The Lance scans of an executed plan: whether each applied runtime
 /// filters, and the rows it returned.
 fn scans_after_execution(prepared: &PreparedQuery) -> Vec<(String, bool, usize)> {
-    use datafusion::physical_plan::ExecutionPlan as _;
+    scans_of(prepared.physical_plan())
+}
+
+/// [`scans_after_execution`] of `plan`.
+fn scans_of(plan: &Arc<dyn ExecutionPlan>) -> Vec<(String, bool, usize)> {
     let mut scans = Vec::new();
-    prepared
-        .physical_plan()
-        .apply(|node| {
-            if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
-                let rows = scan
-                    .metrics()
-                    .and_then(|metrics| metrics.output_rows())
-                    .unwrap_or_default();
-                scans.push((
-                    scan.spec().table.clone(),
-                    !scan.runtime_filters().is_empty(),
-                    rows,
-                ));
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .unwrap();
+    plan.apply(|node| {
+        if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+            let rows = scan
+                .metrics()
+                .and_then(|metrics| metrics.output_rows())
+                .unwrap_or_default();
+            scans.push((
+                scan.spec().table.clone(),
+                !scan.runtime_filters().is_empty(),
+                rows,
+            ));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
     scans
 }
 
@@ -1070,6 +1082,123 @@ async fn joins_that_need_null_keys_leave_their_scans_unfiltered() {
         scans.iter().any(|(_, filtered, _)| *filtered),
         "{sql}: {scans:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_plans_filter_their_own_scans_where_they_run() {
+    // A staged task's plan travels encoded, and its scans carry no runtime
+    // filter. The worker that runs it decodes it: its joins and top-k sorts
+    // push filters of their own to its scans when the query's session takes
+    // them, and the plan returns the same rows either way.
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine_with(EngineConfig::default(), false);
+    let without = fixture.engine_with(
+        EngineConfig {
+            runtime_filters: false,
+            ..Default::default()
+        },
+        false,
+    );
+    let runtime = Arc::new(ScalesRuntime::new(
+        Arc::new(ObjectStoreRegistry::default()),
+        None,
+    ));
+    let codecs = SessionConfig::new().with_distributed_user_codec(
+        LanceQueryCodec::new(Arc::new(LanceDatasetOpener::new(
+            DatasetOpenerConfig::default(),
+        )))
+        .with_scales(Arc::clone(&runtime)),
+    );
+    let spec = TaskOutputSpec {
+        retention: std::time::Duration::from_secs(3600),
+        output_budget: None,
+        storage_uri: "memory://task-plans".into(),
+        attempt: AttemptId {
+            query: "node-0.q1".into(),
+            stage: 1,
+            task: 0,
+            attempt: 0,
+        },
+        task_count: 1,
+        compression: ObjectCompression::Lz4,
+    };
+    let live = common::live_count();
+    // (query, whether its plan filters a scan, whether the filter keeps
+    // a small part of t)
+    let cases = [
+        (
+            "SELECT t.id, dim.label FROM t JOIN dim ON t.k = dim.k WHERE dim.weight > 11",
+            true,
+            true,
+        ),
+        (
+            "SELECT a.id, a.v FROM t a JOIN t b ON a.id = b.id WHERE b.v < 100",
+            true,
+            true,
+        ),
+        (
+            "SELECT id, v FROM t ORDER BY v DESC, id LIMIT 3",
+            true,
+            false,
+        ),
+        // Joins that need NULL keys leave their scans unfiltered.
+        (
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.k IS NOT DISTINCT FROM b.k \
+             WHERE a.id < 40 AND b.id > 1450",
+            false,
+            false,
+        ),
+        (
+            "SELECT k FROM t WHERE id < 200 EXCEPT SELECT k FROM t WHERE id > 1000",
+            false,
+            false,
+        ),
+        (
+            "SELECT id FROM t WHERE id < 60 AND k NOT IN \
+             (SELECT k FROM t WHERE id > 1000 AND (k < 5 OR k IS NULL))",
+            false,
+            false,
+        ),
+    ];
+    for (sql, filtered, selective) in cases {
+        let prepared = engine.prepare(&request(sql)).await.unwrap();
+        let expected = without.prepare(&request(sql)).await.unwrap();
+        let expected = common::row_multiset(&collect(&expected).await.unwrap());
+        let head = MaterializeExec::try_new(
+            Arc::clone(prepared.physical_plan()),
+            &DistributedCodec::new_combined_with_user(&codecs),
+            spec.clone(),
+            Arc::clone(&runtime),
+        )
+        .unwrap();
+        for takes in [true, false] {
+            let mut options = RuntimeFilterOptions::default();
+            options.enabled = takes;
+            let context =
+                SessionContext::new_with_config(codecs.clone().with_option_extension(options))
+                    .task_ctx();
+            let plan = head.decode_plan(&context).unwrap();
+            let rows = datafusion::physical_plan::collect(Arc::clone(&plan), context)
+                .await
+                .unwrap();
+            assert_eq!(common::row_multiset(&rows), expected, "{sql}: {takes}");
+            let scans = scans_of(&plan);
+            let probes: Vec<_> = scans.iter().filter(|(_, filtered, _)| *filtered).collect();
+            if !(takes && filtered) {
+                assert!(probes.is_empty(), "{sql}: {takes}: {scans:?}");
+                continue;
+            }
+            assert_eq!(probes.len(), 1, "{sql}: {scans:?}");
+            let (table, _, returned) = probes[0];
+            assert_eq!(table, "lance.generic.t", "{sql}");
+            if selective {
+                assert!(
+                    *returned > 0 && *returned * 5 < live,
+                    "{sql}: {returned} of {live}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

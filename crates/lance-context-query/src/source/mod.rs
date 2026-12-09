@@ -13,6 +13,7 @@ pub use binding::{
 };
 pub use exec::{LanceScanExec, ScanWork};
 pub use provider::{LanceSqlTableProvider, ScanConfig};
+pub(crate) use runtime_filter::{configure as configure_runtime_filters, within_task};
 pub use runtime_filter::{NullEqualJoinFilters, RuntimeFilterCarry, RuntimeFilterOptions};
 pub use sample::{FilterSample, SampleConfig};
 pub use spec::{LanceScanSpec, ScanOptions};
