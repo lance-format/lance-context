@@ -143,7 +143,8 @@ pub struct StageStats {
     pub stage: usize,
     pub tasks: usize,
     /// Tasks the stage was planned as, when adaptive staged execution ran
-    /// it as fewer.
+    /// it as other tasks (fewer when it coalesced them, more when it split
+    /// skewed ones).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned_tasks: Option<usize>,
     /// Rows the stage's tasks produced, in total and for the tasks that
@@ -166,9 +167,10 @@ pub struct AdaptiveStats {
     /// `not_skewed` (coalescing is off and none was skewed),
     /// `splits_sources` (its tasks split a scan), `task_dependent` (it reads
     /// an input coalesced by task or runs per-task plans),
-    /// `no_shuffle_input` or `empty_inputs` (its committed inputs prove it
+    /// `no_shuffle_input`, `empty_inputs` (its committed inputs prove it
     /// produces no rows, so it ran no tasks; any stage, not only those
-    /// planned as several tasks).
+    /// planned as several tasks) or `decision_failed` (deciding failed, so
+    /// it ran as planned; any stage).
     pub decision: &'static str,
     pub planned_tasks: usize,
     pub tasks: usize,

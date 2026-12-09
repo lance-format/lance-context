@@ -1595,3 +1595,146 @@ async fn staged_queries_survive_faults_and_a_killed_process() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// Staged queries across OS processes, with every adaptive rule on, survive
+/// faults at every point, failed adaptive decisions included, and return
+/// single-node rows: each stage commits as the tasks its decision says, and
+/// a stage whose decision failed runs as planned. First with stages
+/// coalesced, then with coalescing off so skewed join tasks split. Needs a
+/// server built with the `sql-fault-injection` feature.
+#[cfg(feature = "sql-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_staged_queries_survive_faults_across_processes() {
+    // The same seeded faults in every process, so they make the same choices.
+    const FAULTS: &str = "seed=9,before_task=0.15,while_writing=0.15,after_write=0.15,\
+                          before_read=0.15,lose=0.3,duplicate=0.15,adapt=0.3";
+    // Nine rows of `a` in ten join the one row of `b` with v = 1; `pad` widens
+    // them, so the hot task's committed bytes, not the fixed size of each
+    // shuffled object, dominate what the join stage reads.
+    const SKEWED: &str = "SELECT b.grp, count(*), sum(a.v), max(a.pad) FROM \
+                          (SELECT CASE WHEN v % 10 = 0 THEN v ELSE 1 END AS hk, v, \
+                          repeat(id, 4) AS pad FROM events) a \
+                          JOIN (SELECT v, grp FROM events WHERE v < 300) b ON a.hk = b.v \
+                          GROUP BY b.grp ORDER BY b.grp";
+    const EMPTY: &str =
+        "SELECT k % 7 AS g, count(*), sum(v) FROM events WHERE v < -1000 GROUP BY 1 ORDER BY 1";
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let intermediate = dir.path().join("intermediate");
+    std::fs::create_dir_all(&intermediate).unwrap();
+    let client = reqwest::Client::new();
+    for (phase, coalesce_target) in ["1073741824", "0"].into_iter().enumerate() {
+        let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
+        let pool = ports
+            .iter()
+            .enumerate()
+            .map(|(i, (http, worker))| {
+                format!("node-{phase}-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        let env = [
+            ("SQL_SCALES_FAULTS", FAULTS),
+            ("SQL_SCALES_COALESCE_TARGET_BYTES", coalesce_target),
+            ("SQL_SCALES_ADAPTIVE_JOINS", "true"),
+            ("SQL_SCALES_SKIP_EMPTY_STAGES", "true"),
+            ("SQL_SCALES_SKEW_THRESHOLD_BYTES", "1"),
+            ("SQL_SCALES_SKEW_FACTOR", "3"),
+            // Every hash join partitions both inputs.
+            ("SQL_JOIN_COLLECT_MAX_BYTES", "0"),
+            ("SQL_JOIN_COLLECT_MAX_ROWS", "0"),
+        ];
+        let mut nodes: Vec<Node> = (0..2)
+            .map(|i| {
+                let (http, worker) = &ports[i];
+                let id = format!("node-{phase}-{i}");
+                Node::spawn_with(&id, &data_dir, http, worker, &pool, &env)
+            })
+            .collect();
+        for node in &mut nodes {
+            node.wait_healthy(&client).await;
+        }
+        wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+        if phase == 0 {
+            create_store(&client, &nodes[0]).await;
+        }
+        // Each query of the second phase's skewed join is decided anew:
+        // its split stage's decision fails in some runs only.
+        let queries: Vec<&str> = if phase == 0 {
+            [QUERIES, &[SKEWED, EMPTY][..]].concat().repeat(2)
+        } else {
+            [QUERIES, &[EMPTY][..], &[SKEWED; 10][..]].concat()
+        };
+        let runs = queries.len();
+        let mut decisions: Vec<String> = Vec::new();
+        let mut recovered = 0;
+        for (n, sql) in queries.into_iter().enumerate() {
+            let node = &nodes[n % 2];
+            let (_, expected) = run(&client, node, sql, "single").await;
+            let (_, staged) = run(&client, node, sql, "scales").await;
+            let stats = &staged["stats"];
+            assert_eq!(staged["rows"], expected["rows"], "{sql}: {stats}");
+            for decision in stats["adaptive"].as_array().into_iter().flatten() {
+                let committed = stats["stages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|stage| stage["stage"] == decision["stage"])
+                    .unwrap_or_else(|| panic!("{sql}: {decision} was not committed: {stats}"));
+                assert_eq!(committed["tasks"], decision["tasks"], "{sql}: {stats}");
+                let name = decision["decision"].as_str().unwrap();
+                if name == "decision_failed" {
+                    assert_eq!(
+                        decision["tasks"], decision["planned_tasks"],
+                        "{sql}: {stats}"
+                    );
+                    assert!(committed.get("planned_tasks").is_none(), "{sql}: {stats}");
+                }
+                decisions.push(name.to_string());
+            }
+            let retries = stats["task_retries"].as_u64().unwrap();
+            let recomputed = stats["recomputed_tasks"].as_u64().unwrap();
+            if retries + recomputed > 0 {
+                recovered += 1;
+            }
+        }
+        let count = |name: &str| {
+            decisions
+                .iter()
+                .filter(|decision| *decision == name)
+                .count()
+        };
+        eprintln!(
+            "adaptive faults across processes (coalescing target {coalesce_target}): \
+             {recovered} of {runs} queries recovered; decisions {decisions:?}"
+        );
+        assert!(recovered > 0, "no query met a fault");
+        assert!(
+            count("decision_failed") > 0,
+            "no decision failed: {decisions:?}"
+        );
+        if phase == 0 {
+            assert!(count("coalesced") > 0, "{decisions:?}");
+        } else {
+            assert!(count("split_skewed") > 0, "{decisions:?}");
+        }
+
+        // Every staged query removed its intermediate outputs.
+        let start = Instant::now();
+        loop {
+            let left: Vec<_> = std::fs::read_dir(&intermediate)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            if left.is_empty() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "{left:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for node in &mut nodes {
+            node.kill();
+        }
+    }
+}

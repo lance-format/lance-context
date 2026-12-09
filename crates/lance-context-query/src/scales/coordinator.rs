@@ -127,7 +127,7 @@ mod task_queue_tests;
 pub use adaptive::{
     AdaptiveConfig, AdaptiveDecision, AdaptiveReason, JoinDecision, JoinReason, SkewSplit,
 };
-use adaptive::{Grouping, SkewSettings, StageAdaptation, TaskSettings};
+use adaptive::{Decided, Grouping, SkewSettings, StageAdaptation, TaskSettings};
 use attempts::AttemptCounters;
 use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
@@ -928,7 +928,8 @@ impl Coordinator {
     /// as fewer tasks than planned or with skewed tasks split, and which
     /// input each of its partitioned hash joins builds from (see
     /// [`AdaptiveConfig`]), from the committed outputs of the stages it
-    /// reads; all of them have committed.
+    /// reads; all of them have committed. A decision that fails because what
+    /// it needs could not be read or charged runs the stage as planned.
     fn adapt(&self, stage: &StagePlan, context: &Arc<TaskContext>) -> Result<(), QueryError> {
         let config = self.config.adaptive;
         let coalesce = config.coalesce_target_bytes > 0 && stage.planned_tasks >= 2;
@@ -942,39 +943,85 @@ impl Coordinator {
         {
             return Ok(());
         }
-        let mut adaptation = StageAdaptation::default();
+        let decided = self
+            .decide_adaptation(stage, context, coalesce, skew)
+            .and_then(|decided| {
+                if let Some(error) = self
+                    .runtime
+                    .faults()
+                    .and_then(|faults| faults.while_adapting(&self.query, stage.num))
+                {
+                    return Err(error);
+                }
+                if let Some(grouping) = &decided.adaptation.grouping {
+                    // Split tasks run as several: count their parts' attempts
+                    // too. Nothing changes if this fails.
+                    self.next_attempts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .extend(stage.num, grouping.groups.tasks())?;
+                }
+                Ok(decided)
+            });
+        let adaptation = match decided {
+            Ok(decided) => self.report_adaptation(stage, decided),
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::IntermediateUnavailable | ErrorCode::ResourcesExhausted
+                ) =>
+            {
+                // Nothing of the decision applied: no plan, grouping or
+                // attempt counters changed, and none of it was reported.
+                tracing::warn!(
+                    query = %self.query,
+                    stage = stage.num,
+                    planned_tasks = stage.planned_tasks,
+                    code = error.code.as_str(),
+                    error = %error.message,
+                    "adaptive stage decision failed: the stage runs as planned"
+                );
+                self.progress
+                    .decided(AdaptiveDecision::failed(stage.num, stage.planned_tasks));
+                StageAdaptation::default()
+            }
+            Err(error) => return Err(error),
+        };
+        if stage.adapted.set(adaptation).is_err() {
+            return Err(QueryError::new(
+                ErrorCode::Internal,
+                format!("stage {} was adapted twice", stage.num),
+            ));
+        }
+        Ok(())
+    }
+
+    /// What adaptive execution decides for `stage`, without applying or
+    /// reporting it.
+    fn decide_adaptation(
+        &self,
+        stage: &StagePlan,
+        context: &Arc<TaskContext>,
+        coalesce: bool,
+        skew: bool,
+    ) -> Result<Decided, QueryError> {
+        let config = self.config.adaptive;
+        let mut decided = Decided::default();
         if config.skip_empty_stages
             && adaptive::produces_no_rows(&stage.plan, &|input| Ok(self.manifest(input)?.rows()))?
         {
-            tracing::debug!(
-                query = %self.query,
-                stage = stage.num,
-                planned_tasks = stage.planned_tasks,
-                "adaptive stage decision: empty inputs, no tasks"
-            );
-            self.progress
-                .decided(AdaptiveDecision::empty(stage.num, stage.planned_tasks));
-            adaptation.empty = true;
-        } else if config.swap_join_inputs {
+            decided.adaptation.empty = true;
+            decided.decision = Some(AdaptiveDecision::empty(stage.num, stage.planned_tasks));
+            return Ok(decided);
+        }
+        if config.swap_join_inputs {
             let (plan, joins) = adaptive::select_joins(stage.num, &stage.plan, &|input| {
                 Ok(self.manifest(input)?.bytes())
             })?;
-            for join in &joins {
-                tracing::debug!(
-                    query = %self.query,
-                    stage = stage.num,
-                    join = join.join,
-                    join_type = %join.join_type,
-                    reason = join.reason.as_str(),
-                    build_bytes = ?join.build_bytes,
-                    probe_bytes = ?join.probe_bytes,
-                    "adaptive join selection"
-                );
-            }
-            self.progress.joins_selected(stage.num, joins);
-            adaptation.plan = plan;
+            decided.adaptation.plan = plan;
+            decided.joins = Some(joins);
         }
-        if (coalesce || skew) && !adaptation.empty {
+        if coalesce || skew {
             let target = if coalesce {
                 config.coalesce_target_bytes
             } else {
@@ -988,7 +1035,7 @@ impl Coordinator {
                     target,
                 }),
             };
-            let plan = adaptation.plan.as_ref().unwrap_or(&stage.plan);
+            let plan = decided.adaptation.plan.as_ref().unwrap_or(&stage.plan);
             let metadata = MetadataBudget::new(context.memory_pool())?;
             let (decision, grouping) = adaptive::decide(
                 stage.num,
@@ -998,6 +1045,32 @@ impl Coordinator {
                 settings,
                 &metadata,
             )?;
+            decided.adaptation.grouping = grouping;
+            decided.decision = Some(decision);
+        }
+        Ok(decided)
+    }
+
+    /// Log and report what adaptive execution decided for `stage`, and
+    /// return the adaptation it runs with.
+    fn report_adaptation(&self, stage: &StagePlan, decided: Decided) -> StageAdaptation {
+        let target = self.config.adaptive.coalesce_target_bytes;
+        if let Some(joins) = decided.joins {
+            for join in &joins {
+                tracing::debug!(
+                    query = %self.query,
+                    stage = stage.num,
+                    join = join.join,
+                    join_type = %join.join_type,
+                    reason = join.reason.as_str(),
+                    build_bytes = ?join.build_bytes,
+                    probe_bytes = ?join.probe_bytes,
+                    "adaptive join selection"
+                );
+            }
+            self.progress.joins_selected(stage.num, joins);
+        }
+        if let Some(decision) = decided.decision {
             tracing::debug!(
                 query = %self.query,
                 stage = stage.num,
@@ -1023,22 +1096,8 @@ impl Coordinator {
                 );
             }
             self.progress.decided(decision);
-            adaptation.grouping = grouping;
         }
-        if let Some(grouping) = &adaptation.grouping {
-            // Split tasks run as several: count their parts' attempts too.
-            self.next_attempts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend(stage.num, grouping.groups.tasks())?;
-        }
-        if stage.adapted.set(adaptation).is_err() {
-            return Err(QueryError::new(
-                ErrorCode::Internal,
-                format!("stage {} was adapted twice", stage.num),
-            ));
-        }
-        Ok(())
+        decided.adaptation
     }
 
     /// Commit a generation of a stage's manifest and make it the one

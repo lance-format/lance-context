@@ -3,17 +3,20 @@
 //! A [`FaultInjector`] is consulted at the points where staged execution
 //! must survive a failure: before a task attempt runs (it can fail or be
 //! slow), while and after it writes its outputs, when a consumer reads a
-//! committed object, after a stage commits (its outputs can be lost) and
-//! when an attempt is dispatched (it can be duplicated). Members consult the injector of their
-//! own [`ScalesRuntime`](super::ScalesRuntime); none is set unless a test
-//! or a fault drill sets one.
+//! committed object, after a stage commits (its outputs can be lost), when
+//! an attempt is dispatched (it can be duplicated) and when the coordinator
+//! adapts a stage to its inputs' committed outputs (the decision can fail).
+//! Members consult the injector of their own
+//! [`ScalesRuntime`](super::ScalesRuntime); none is set unless a test or a
+//! fault drill sets one.
 //!
 //! [`SeededFaults`] injects faults at configured rates. Its choices are a
 //! function of the seed and of what is being done (the attempt, the object,
 //! the stage), so every member of a pool running the same build makes the
 //! same choices and a run can be repeated. Faults stop before a task's last attempts, a committed
-//! generation is lost at most once and an object fails to read at most once
-//! per member, so a query with enough attempts always succeeds.
+//! generation is lost at most once, an object fails to read at most once
+//! per member and a stage that fails to adapt runs as planned, so a query
+//! with enough attempts always succeeds.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -72,6 +75,13 @@ pub trait FaultInjector: fmt::Debug + Send + Sync {
     fn duplicate(&self, _attempt: &AttemptId) -> bool {
         false
     }
+
+    /// After the coordinator decided how stage `stage` of `query` runs from
+    /// its inputs' committed outputs, before it applies the decision: an
+    /// error fails the decision, and the stage runs as planned.
+    fn while_adapting(&self, _query: &str, _stage: usize) -> Option<QueryError> {
+        None
+    }
 }
 
 /// The points [`SeededFaults`] injects at, with the fraction of chances at
@@ -89,6 +99,8 @@ pub struct FaultRates {
     /// Fraction of committed tasks whose shared partition index is lost.
     pub lose_index: f64,
     pub duplicate: f64,
+    /// Fraction of adaptive stage decisions that fail.
+    pub adapt: f64,
 }
 
 /// What [`SeededFaults`] injected so far.
@@ -101,6 +113,7 @@ pub struct InjectedFaults {
     pub before_read: u64,
     pub lost: u64,
     pub duplicates: u64,
+    pub adapt: u64,
 }
 
 /// Injects faults at configured rates, deterministically from a seed (see
@@ -121,6 +134,7 @@ pub struct SeededFaults {
     before_read: AtomicU64,
     lost: AtomicU64,
     duplicates: AtomicU64,
+    adapt: AtomicU64,
 }
 
 impl fmt::Debug for SeededFaults {
@@ -151,6 +165,7 @@ impl SeededFaults {
             before_read: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             duplicates: AtomicU64::new(0),
+            adapt: AtomicU64::new(0),
         }
     }
 
@@ -162,8 +177,8 @@ impl SeededFaults {
 
     /// Parse `seed=<n>,attempts=<n>,delay_ms=<n>,<point>=<rate>,...`, where
     /// the points are `slow`, `before_task`, `while_writing`, `after_write`,
-    /// `before_read`, `lose`, `lose_index` and `duplicate`, and rates are fractions from 0
-    /// to 1. `attempts` (default 1) is how many attempts of a task may fail
+    /// `before_read`, `lose`, `lose_index`, `duplicate` and `adapt`, and rates
+    /// are fractions from 0 to 1. `attempts` (default 1) is how many attempts of a task may fail
     /// or be slow; `delay_ms` (default 1000) is how long slow ones wait.
     pub fn parse(spec: &str) -> Result<Self, QueryError> {
         let invalid = |detail: String| {
@@ -221,6 +236,7 @@ impl SeededFaults {
                 "lose" => rates.lose = rate()?,
                 "lose_index" => rates.lose_index = rate()?,
                 "duplicate" => rates.duplicate = rate()?,
+                "adapt" => rates.adapt = rate()?,
                 other => return Err(invalid(format!("unknown key {other:?}"))),
             }
         }
@@ -242,6 +258,7 @@ impl SeededFaults {
             before_read: self.before_read.load(Ordering::Relaxed),
             lost: self.lost.load(Ordering::Relaxed),
             duplicates: self.duplicates.load(Ordering::Relaxed),
+            adapt: self.adapt.load(Ordering::Relaxed),
         }
     }
 
@@ -385,6 +402,18 @@ impl FaultInjector for SeededFaults {
         self.duplicates.fetch_add(1, Ordering::Relaxed);
         true
     }
+
+    fn while_adapting(&self, query: &str, stage: usize) -> Option<QueryError> {
+        // A stage adapts once per query, so each decision fails at most once.
+        if !self.hit(self.rates.adapt, ("adapt", query, stage)) {
+            return None;
+        }
+        self.adapt.fetch_add(1, Ordering::Relaxed);
+        Some(QueryError::new(
+            ErrorCode::IntermediateUnavailable,
+            format!("injected fault while adapting stage {stage} of {query}"),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -403,7 +432,8 @@ mod tests {
     #[test]
     fn specifications_parse_and_are_checked() {
         let faults = SeededFaults::parse(
-            "seed=7, attempts=2, delay_ms=250, slow=0.1, before_task=0.5, lose=1, duplicate=0",
+            "seed=7, attempts=2, delay_ms=250, slow=0.1, before_task=0.5, lose=1, duplicate=0, \
+             adapt=0.25",
         )
         .unwrap();
         assert_eq!(faults.seed, 7);
@@ -415,6 +445,7 @@ mod tests {
                 slow: 0.1,
                 before_task: 0.5,
                 lose: 1.0,
+                adapt: 0.25,
                 ..FaultRates::default()
             }
         );
@@ -427,6 +458,7 @@ mod tests {
             "seed=1,typo=0.1",
             "seed=1,before_task",
             "seed=1,delay_ms=soon",
+            "seed=1,adapt=-0.5",
         ] {
             assert!(SeededFaults::parse(bad).is_err(), "{bad}");
         }
@@ -454,6 +486,43 @@ mod tests {
         // Attempts past the faulty ones never fail.
         assert!((0..64).all(|task| one.before_task(&attempt(task, 1)).is_none()));
         assert_eq!(one.injected().before_task, hits as u64);
+    }
+
+    #[test]
+    fn adaptive_decisions_fail_by_query_and_stage() {
+        let rates = FaultRates {
+            adapt: 0.5,
+            ..FaultRates::default()
+        };
+        let one = SeededFaults::new(1, rates.clone(), 1);
+        let same = SeededFaults::new(1, rates, 1);
+        let choices = |faults: &SeededFaults, query: &str| -> Vec<bool> {
+            (0..64)
+                .map(|stage| faults.while_adapting(query, stage).is_some())
+                .collect()
+        };
+        let first = choices(&one, "q");
+        let hits = first.iter().filter(|hit| **hit).count();
+        assert!((16..=48).contains(&hits), "{hits} of 64 at rate 0.5");
+        assert_eq!(one.injected().adapt, hits as u64);
+        // The same seed fails the same decisions; another query's, others.
+        assert_eq!(first, choices(&same, "q"));
+        assert_ne!(first, choices(&one, "other"));
+        let error = SeededFaults::new(
+            2,
+            FaultRates {
+                adapt: 1.0,
+                ..FaultRates::default()
+            },
+            1,
+        )
+        .while_adapting("q", 3)
+        .unwrap();
+        assert_eq!(error.code, ErrorCode::IntermediateUnavailable);
+        assert!(error.message.contains("stage 3 of q"), "{}", error.message);
+        assert!(SeededFaults::new(1, FaultRates::default(), 1)
+            .while_adapting("q", 0)
+            .is_none());
     }
 
     #[test]
