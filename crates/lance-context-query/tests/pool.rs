@@ -28,6 +28,9 @@ mod stage_cache;
 #[path = "pool_timestamps/mod.rs"]
 mod timestamps;
 
+#[path = "pool_contract_matrix/mod.rs"]
+mod contract_matrix;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
