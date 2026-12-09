@@ -15,6 +15,11 @@ const POOL_ROWS: usize = POOL_GROUPS * 2;
 const QUERY_MEMORY: usize = 64 * MIB;
 const NODE_MEMORY: usize = 64 * MIB;
 const SPILL_QUOTA: u64 = 256 * MIB as u64;
+// Disk refusal must come from a sorter's spill-file write. Before opening that
+// file, DataFusion merges the sorter's buffered runs while holding each run and
+// its row-encoded sort keys. Narrow keys keep that merge within the memory the
+// sorted runs release; the wide payload still makes every sorter spill.
+const DISK_REFUSAL_SORT: &str = "SELECT id, payload FROM t ORDER BY v, id";
 
 struct Node {
     service: QueryService,
@@ -263,22 +268,23 @@ async fn disk_refusal_releases_distributed_work_and_allows_next_query() {
     for quota in [0, 1] {
         let pool = SpillPool::start(&fixture, quota).await;
         for mode in [ExecutionMode::Streaming, ExecutionMode::Scales] {
-            let info = pool.submit(SORT, mode).await;
+            let info = pool.submit(DISK_REFUSAL_SORT, mode).await;
             let error = pool.collect(&info).await.unwrap_err();
             assert_eq!(
                 error.code,
                 ErrorCode::ResourcesExhausted,
                 "{mode:?}: {error}"
             );
-            if quota > 0 {
-                assert!(
-                    error.message.contains("max_temp_directory_size"),
-                    "{mode:?}: {error}"
-                );
-            }
+            let refusal = if quota > 0 {
+                "max_temp_directory_size"
+            } else {
+                "DiskManager is disabled"
+            };
+            assert!(error.message.contains(refusal), "{mode:?}: {error}");
             let done = pool.owner().status(&info.query_id).unwrap();
             assert_eq!(done.state, QueryState::Failed);
             assert!(done.stats.remote_execution_tasks > 0);
+            assert!(done.stats.peak_memory_bytes <= QUERY_MEMORY as u64);
             pool.idle().await;
             eprintln!("{mode:?}, quota={quota}: disk refusal and cleanup reached; starting healthy control");
             pool.healthy_control(mode).await;
