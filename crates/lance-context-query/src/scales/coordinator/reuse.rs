@@ -66,6 +66,34 @@ struct StageKey {
     plan_sha256: [u8; 32],
 }
 
+impl StageKey {
+    /// The key as one digest: what the stages above encode in place of the
+    /// stage, and what the stage cache looks stages up by.
+    fn digest(&self) -> [u8; 32] {
+        let kind: u8 = match self.kind {
+            ExchangeKind::Shuffle => 0,
+            ExchangeKind::Broadcast => 1,
+            ExchangeKind::Coalesce => 2,
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(b"lance-context staged stage v1");
+        hasher.update([kind]);
+        hasher.update((self.tasks as u64).to_le_bytes());
+        hasher.update((self.plan_bytes as u64).to_le_bytes());
+        hasher.update(self.plan_sha256);
+        hasher.finalize().into()
+    }
+}
+
+/// What [`reuse_exchanges`] found: the head as it runs, the stages that do
+/// not run, and the key digest of every reproducible stage that runs.
+#[derive(Debug)]
+pub(in crate::scales) struct ReusedPlan {
+    pub head: Arc<dyn ExecutionPlan>,
+    pub reused: Vec<ReusedStage>,
+    pub keys: HashMap<usize, [u8; 32]>,
+}
+
 /// `head`, a staged query's head stage, with every boundary reading the
 /// stage that runs in place of the one it read, and the stages that do not
 /// run, by planned stage number. `config` holds the codecs of the query's
@@ -75,19 +103,24 @@ pub(in crate::scales) fn reuse_exchanges(
     config: &SessionConfig,
     runtime: &Arc<ScalesRuntime>,
     pool: &Arc<dyn MemoryPool>,
-) -> Result<(Arc<dyn ExecutionPlan>, Vec<ReusedStage>)> {
+) -> Result<ReusedPlan> {
     let mut rewriter = Rewriter {
         codec: DistributedCodec::new_combined_with_user(config),
         runtime,
         pool,
         first: HashMap::new(),
         stages: HashMap::new(),
+        keys: HashMap::new(),
         reused: Vec::new(),
     };
     let head = rewriter.rewrite(Arc::clone(head))?;
     let mut reused = rewriter.reused;
     reused.sort_by_key(|reused| reused.stage);
-    Ok((head, reused))
+    Ok(ReusedPlan {
+        head,
+        reused,
+        keys: rewriter.keys,
+    })
 }
 
 struct Rewriter<'a> {
@@ -99,6 +132,8 @@ struct Rewriter<'a> {
     /// Every stage met that runs, as it runs, and whether it is
     /// reproducible, by stage number.
     stages: HashMap<usize, (Stage, bool)>,
+    /// The key digest of every reproducible stage that runs and has a key.
+    keys: HashMap<usize, [u8; 32]>,
     reused: Vec<ReusedStage>,
 }
 
@@ -141,6 +176,7 @@ impl Rewriter<'_> {
                     });
                     return Ok(runs.clone());
                 }
+                self.keys.insert(stage.num, key.digest());
                 self.first.insert(key, stage.num);
             }
         }
@@ -172,18 +208,25 @@ impl Rewriter<'_> {
     }
 
     /// The key of a stage with this plan (its boundaries already read the
-    /// stages that run), or `None` when the codecs cannot encode it.
+    /// stages that run), or `None` when the codecs cannot encode it or a
+    /// stage it reads has no key. Each boundary is encoded as the key of the
+    /// stage it reads, so equal stages have equal keys in every query.
     fn key(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
         kind: ExchangeKind,
         tasks: usize,
     ) -> Result<Option<StageKey>> {
+        let mut unkeyed = false;
         let comparable = Arc::clone(plan).transform_down(|node| {
             if let Some(boundary) = node.as_network_boundary() {
+                let Some(digest) = self.keys.get(&boundary.input_stage().num()) else {
+                    unkeyed = true;
+                    return Ok(Transformed::new(node, false, TreeNodeRecursion::Stop));
+                };
                 let input = StageManifest {
-                    query: String::new(),
-                    stage: boundary.input_stage().num(),
+                    query: hex(digest),
+                    stage: 0,
                     generation: 0,
                     tasks: Vec::new(),
                 };
@@ -215,10 +258,14 @@ impl Rewriter<'_> {
                 _ => Ok(Transformed::no(node)),
             }
         });
-        let node = comparable.and_then(|comparable| {
-            PhysicalPlanNode::try_from_physical_plan(comparable.data, &self.codec)
-        });
-        let Ok(node) = node else {
+        let Ok(comparable) = comparable else {
+            return Ok(None);
+        };
+        if unkeyed {
+            return Ok(None);
+        }
+        let Ok(node) = PhysicalPlanNode::try_from_physical_plan(comparable.data, &self.codec)
+        else {
             return Ok(None);
         };
         let plan_bytes = node.encoded_len();
@@ -232,6 +279,10 @@ impl Rewriter<'_> {
             plan_sha256,
         }))
     }
+}
+
+fn hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]

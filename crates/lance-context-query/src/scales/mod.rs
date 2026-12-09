@@ -14,6 +14,7 @@
 //! their lineage. A [`FaultInjector`] injects faults at every point where
 //! staged execution must recover, for tests and fault drills.
 
+mod cache;
 mod coordinator;
 mod exec;
 mod faults;
@@ -25,10 +26,13 @@ pub(crate) mod quota;
 mod retention;
 mod storage;
 
+pub use cache::{
+    CacheKey, EntryRemover, StageCache, StageCacheConfig, StageCacheStatus, MAX_ENTRIES,
+};
 pub use coordinator::{
-    AdaptiveConfig, AdaptiveDecision, AdaptiveReason, JoinDecision, JoinReason, ProgressSnapshot,
-    ReusedStage, ScalesConfig, ScalesExec, ScalesProgress, SkewSplit, StageSummary, TaskPlacement,
-    LATE_WRITE_GRACE,
+    AdaptiveConfig, AdaptiveDecision, AdaptiveReason, CacheOutcome, CachedStage, JoinDecision,
+    JoinReason, ProgressSnapshot, RemoveEntries, ReusedStage, ScalesConfig, ScalesExec,
+    ScalesProgress, SkewSplit, StageSummary, TaskPlacement, LATE_WRITE_GRACE,
 };
 pub use exec::{
     objects_for, producer_tasks_read, specialize_for_task, written_objects, written_schema,

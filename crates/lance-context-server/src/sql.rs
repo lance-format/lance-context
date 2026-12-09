@@ -39,7 +39,7 @@ use lance_context_query::pool_registration::{RegistrationConfig, WorkerRegistry}
 use lance_context_query::resources::{
     default_memory_limit, default_native_memory_limit, runtime_env, ResourceConfig,
 };
-use lance_context_query::scales::{ObjectCompression, ScalesConfig};
+use lance_context_query::scales::{ObjectCompression, ScalesConfig, StageCacheConfig};
 use lance_context_query::service::{
     validate_node_id, Compression, PoolSetup, QueryRuntime, QueryService, ServiceConfig,
     StreamingConfig,
@@ -548,6 +548,33 @@ pub struct SqlArgs {
         action = clap::ArgAction::Set
     )]
     pub sql_scales_reuse_exchanges: bool,
+    /// Committed outputs of reproducible stages this node keeps for later
+    /// staged queries it owns that run an equal stage over the same table
+    /// versions, in the same session settings and authorization scope (the
+    /// stage cache), at most this many bytes; 0 disables the cache. Enabling
+    /// it reuses exchanges within queries too.
+    #[arg(
+        long = "sql-scales-stage-cache-bytes",
+        env = "SQL_SCALES_STAGE_CACHE_BYTES",
+        default_value_t = 0
+    )]
+    pub sql_scales_stage_cache_bytes: u64,
+    /// The most committed bytes of one stage the stage cache keeps; 0 for a
+    /// quarter of SQL_SCALES_STAGE_CACHE_BYTES.
+    #[arg(
+        long = "sql-scales-stage-cache-entry-bytes",
+        env = "SQL_SCALES_STAGE_CACHE_ENTRY_BYTES",
+        default_value_t = 0
+    )]
+    pub sql_scales_stage_cache_entry_bytes: u64,
+    /// Stage cache entries are not read once this old. Plus twice
+    /// SQL_MAX_TIMEOUT_MS, it must be less than SQL_SCALES_RETENTION_SECONDS.
+    #[arg(
+        long = "sql-scales-stage-cache-ttl-seconds",
+        env = "SQL_SCALES_STAGE_CACHE_TTL_SECONDS",
+        default_value_t = 3600
+    )]
+    pub sql_scales_stage_cache_ttl_seconds: u64,
     /// Intermediate outputs a staged query left behind (its owner stopped
     /// before removing them) are removed once this old. Must exceed
     /// SQL_MAX_TIMEOUT_MS.
@@ -923,6 +950,14 @@ fn pool_setup(
             scales.adaptive.skew_threshold_bytes = args.sql_scales_skew_threshold_bytes;
             scales.adaptive.skew_factor = args.sql_scales_skew_factor;
             scales.reuse_exchanges = args.sql_scales_reuse_exchanges;
+            scales.stage_cache = StageCacheConfig {
+                max_bytes: args.sql_scales_stage_cache_bytes,
+                max_entry_bytes: match args.sql_scales_stage_cache_entry_bytes {
+                    0 => args.sql_scales_stage_cache_bytes / 4,
+                    bytes => bytes,
+                },
+                ttl: Duration::from_secs(args.sql_scales_stage_cache_ttl_seconds),
+            };
             scales.shuffle.max_task_output_bytes = args.sql_scales_task_output_limit_bytes;
             scales.max_query_output_bytes = args.sql_scales_query_output_limit_bytes;
             scales.shuffle.max_fetches = args.sql_scales_max_fetches;
@@ -1044,6 +1079,42 @@ mod tests {
         let setup = pool_setup(&configured, "a", None).unwrap().unwrap();
         assert_eq!(setup.streaming.scan.bytes_per_task, 1_048_576);
         assert_eq!(setup.streaming.scan.cpu_rows_per_task, 4_096);
+    }
+
+    #[test]
+    fn stage_cache_settings_reach_staged_execution() {
+        let cache = |extra: &[&str]| {
+            let mut argv = vec![
+                "--sql-pool",
+                "a=http://127.0.0.1:19000,http://127.0.0.1:19001",
+                "--sql-worker-listen",
+                "127.0.0.1:0",
+                "--sql-scales-storage",
+                "/tmp/intermediate",
+            ];
+            argv.extend_from_slice(extra);
+            let setup = pool_setup(&args(&argv), "a", None).unwrap().unwrap();
+            let cache = setup.scales.unwrap().stage_cache;
+            (cache.max_bytes, cache.max_entry_bytes, cache.ttl)
+        };
+        let hour = Duration::from_secs(3600);
+        assert_eq!(cache(&[]), (0, 0, hour));
+        // An entry may take a quarter of the cache unless set.
+        assert_eq!(
+            cache(&["--sql-scales-stage-cache-bytes", "1048576"]),
+            (1_048_576, 262_144, hour)
+        );
+        assert_eq!(
+            cache(&[
+                "--sql-scales-stage-cache-bytes",
+                "1048576",
+                "--sql-scales-stage-cache-entry-bytes",
+                "4096",
+                "--sql-scales-stage-cache-ttl-seconds",
+                "60",
+            ]),
+            (1_048_576, 4_096, Duration::from_secs(60))
+        );
     }
 
     async fn call(
@@ -1426,6 +1497,34 @@ mod tests {
                     "3600",
                 ],
                 "must exceed the longest query deadline",
+            ),
+            (
+                vec![
+                    "--sql-pool",
+                    one,
+                    "--sql-scales-storage",
+                    "/tmp/intermediate",
+                    "--sql-scales-stage-cache-bytes",
+                    "1048576",
+                    "--sql-scales-stage-cache-ttl-seconds",
+                    "0",
+                ],
+                "positive entry size and time to live",
+            ),
+            (
+                vec![
+                    "--sql-pool",
+                    one,
+                    "--sql-worker-listen",
+                    &free,
+                    "--sql-scales-storage",
+                    "/tmp/intermediate",
+                    "--sql-scales-stage-cache-bytes",
+                    "1048576",
+                    "--sql-scales-stage-cache-ttl-seconds",
+                    "86400",
+                ],
+                "stage cache's time to live",
             ),
             (vec!["--sql-pool", "nonsense"], "SQL_POOL"),
             (

@@ -160,6 +160,7 @@ impl TaskPlacements {
             adaptive: Vec::new(),
             adaptive_joins: Vec::new(),
             reused_stages: Vec::new(),
+            cached_stages: Vec::new(),
         }
     }
 }

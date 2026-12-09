@@ -198,6 +198,7 @@ pub(crate) struct BudgetRegistration {
 }
 
 impl BudgetRegistration {
+    #[cfg(test)]
     pub(crate) fn reference(&self, owner: Url) -> StorageBudgetRef {
         StorageBudgetRef {
             owner,
@@ -208,6 +209,52 @@ impl BudgetRegistration {
 
     pub(crate) fn budget(&self) -> &Arc<StorageBudget> {
         &self.budget
+    }
+
+    /// Let attempts that write under `query` (the directory of a stage cache
+    /// entry this query builds) charge this budget. The alias ends with the
+    /// registration: when it finishes or drops.
+    pub(crate) fn alias(&self, query: &str) -> std::result::Result<(), QueryError> {
+        if query.is_empty() || query.len() > 512 {
+            return Err(QueryError::invalid_request(
+                "invalid scales query output budget",
+            ));
+        }
+        let mut entries = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !entries
+            .get(&self.query)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            return Err(QueryError::new(
+                ErrorCode::Internal,
+                "the staged query output budget ended before its stage cache entry",
+            ));
+        }
+        match entries.get(query) {
+            Some((token, _)) if *token == self.token => Ok(()),
+            Some(_) => Err(QueryError::new(
+                ErrorCode::Internal,
+                "a stage cache entry already has an active output budget",
+            )),
+            None => {
+                entries.insert(query.to_owned(), (self.token, Arc::clone(&self.budget)));
+                Ok(())
+            }
+        }
+    }
+
+    /// A reference that charges this budget for attempts writing under
+    /// `query`: the query itself or one of its aliases.
+    pub(crate) fn reference_for(&self, owner: Url, query: &str) -> StorageBudgetRef {
+        StorageBudgetRef {
+            owner,
+            query: query.to_owned(),
+            token: self.token,
+        }
     }
 
     /// Once the head can return its first batch, staging cannot restart. Close
@@ -229,7 +276,9 @@ impl BudgetRegistration {
                 "the staged query output budget ended before its result",
             ));
         }
-        entries.remove(&self.query);
+        // The query and every alias stop charging together.
+        let token = self.token;
+        entries.retain(|_, (current, _)| *current != token);
         self.budget.ensure_available()
     }
 }
@@ -241,12 +290,8 @@ impl Drop for BudgetRegistration {
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if entries
-            .get(&self.query)
-            .is_some_and(|(token, _)| *token == self.token)
-        {
-            entries.remove(&self.query);
-        }
+        let token = self.token;
+        entries.retain(|_, (current, _)| *current != token);
     }
 }
 

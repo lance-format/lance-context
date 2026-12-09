@@ -118,6 +118,11 @@ pub struct QueryRequest {
     pub default_schema: Option<String>,
     /// Versions to bind instead of each table's latest version.
     pub versions: Vec<VersionPin>,
+    /// Who the request acts for, as the transport that received it tells
+    /// principals apart (the HTTP API: a digest of the request's
+    /// `Authorization` header); `None` for anonymous requests. Staged
+    /// queries share stage cache entries only within one scope.
+    pub authorization_scope: Option<String>,
 }
 
 /// Planning-time estimate of the source data a plan reads.
@@ -144,6 +149,8 @@ pub struct PreparedQuery {
     explained: Option<Box<PreparedQuery>>,
     /// The query's view of the node's memory pool.
     memory: Arc<QueryMemoryPool>,
+    /// See [`QueryRequest::authorization_scope`].
+    authorization_scope: Option<String>,
 }
 
 impl PreparedQuery {
@@ -172,6 +179,11 @@ impl PreparedQuery {
     /// The version every referenced table is bound to, ordered by name.
     pub fn bindings(&self) -> &[TableBinding] {
         &self.bindings
+    }
+
+    /// Who the query acts for (see [`QueryRequest::authorization_scope`]).
+    pub fn authorization_scope(&self) -> Option<&str> {
+        self.authorization_scope.as_deref()
     }
 
     pub fn logical_plan(&self) -> &LogicalPlan {
@@ -376,6 +388,7 @@ impl QueryEngine {
                 bindings: bindings.clone(),
                 explained: None,
                 memory: Arc::clone(&memory),
+                authorization_scope: request.authorization_scope.clone(),
             })
         });
         Ok(PreparedQuery {
@@ -386,6 +399,7 @@ impl QueryEngine {
             bindings,
             explained,
             memory,
+            authorization_scope: request.authorization_scope.clone(),
         })
     }
 

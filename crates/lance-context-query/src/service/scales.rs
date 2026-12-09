@@ -23,7 +23,9 @@ use super::streaming::{describe, PoolContext};
 use crate::engine::PreparedQuery;
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::NodePool;
-use crate::scales::{MaterializeExec, ScalesConfig, ScalesExec, ScalesRuntime, TaskPlacement};
+use crate::scales::{
+    MaterializeExec, ScalesConfig, ScalesExec, ScalesRuntime, StageCache, TaskPlacement,
+};
 
 /// Places staged tasks on the pool's ready members.
 struct PoolPlacement {
@@ -72,6 +74,8 @@ pub struct ScalesBackend {
     context: PoolContext,
     config: ScalesConfig,
     runtime: Arc<ScalesRuntime>,
+    /// This node's stage cache, when enabled.
+    cache: Option<Arc<StageCache>>,
 }
 
 impl fmt::Debug for ScalesBackend {
@@ -88,13 +92,72 @@ impl ScalesBackend {
         context: PoolContext,
         config: ScalesConfig,
         runtime: Arc<ScalesRuntime>,
+        cache: Option<Arc<StageCache>>,
     ) -> Self {
         Self {
             context,
             config,
             runtime,
+            cache,
         }
     }
+}
+
+/// The digest of what decides the rows and layout of a staged query's
+/// stages besides their plans, which stage keys digest (with the versions
+/// of the tables they read): the session's options, the functions it may
+/// call, the staged execution settings and whom the query acts for.
+fn cache_scope(prepared: &PreparedQuery, config: &ScalesConfig) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let state = prepared.session().state();
+    let mut options: Vec<String> = state
+        .config()
+        .options()
+        .entries()
+        .into_iter()
+        .map(|entry| format!("{}={:?}", entry.key, entry.value))
+        .collect();
+    options.sort();
+    let mut functions: Vec<String> = state
+        .scalar_functions()
+        .iter()
+        .map(|(name, udf)| format!("scalar {name} {:?}", udf.signature()))
+        .chain(
+            state
+                .aggregate_functions()
+                .iter()
+                .map(|(name, udaf)| format!("aggregate {name} {:?}", udaf.signature())),
+        )
+        .chain(
+            state
+                .window_functions()
+                .iter()
+                .map(|(name, udwf)| format!("window {name} {:?}", udwf.signature())),
+        )
+        .collect();
+    functions.sort();
+    let settings = [
+        format!("storage {}", config.storage_uri),
+        format!("compression {:?}", config.compression),
+        format!("shuffle {:?}", config.shuffle),
+        format!("adaptive {:?}", config.adaptive),
+        match prepared.authorization_scope() {
+            Some(scope) => format!("principal {scope}"),
+            None => "anonymous".to_owned(),
+        },
+    ];
+    let mut digest = Sha256::new();
+    for field in std::iter::once("lance-context stage cache scope v1")
+        .chain(options.iter().map(String::as_str))
+        .chain(std::iter::once("functions"))
+        .chain(functions.iter().map(String::as_str))
+        .chain(std::iter::once("settings"))
+        .chain(settings.iter().map(String::as_str))
+    {
+        digest.update((field.len() as u64).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.finalize().into()
 }
 
 #[async_trait]
@@ -126,6 +189,10 @@ impl ExecutionBackend for ScalesBackend {
         // The coordinator of the distributed plan (under EXPLAIN ANALYZE's
         // node, for example) is replaced by the staged coordinator.
         let mut progress = None;
+        let cache = self
+            .cache
+            .as_ref()
+            .map(|cache| (Arc::clone(cache), cache_scope(prepared, &self.config)));
         let staged = plan
             .transform_down(|node| {
                 if node.downcast_ref::<DistributedExec>().is_none() {
@@ -145,9 +212,13 @@ impl ExecutionBackend for ScalesBackend {
                     Arc::clone(&self.runtime),
                     Arc::clone(&placement),
                 )?;
-                if self.config.reuse_exchanges {
+                // The stage cache keys stages as exchange reuse does.
+                if self.config.reuse_exchanges || cache.is_some() {
                     staged = staged
                         .with_exchange_reuse(state.config(), &state.runtime_env().memory_pool)?;
+                }
+                if let Some((cache, scope)) = &cache {
+                    staged = staged.with_stage_cache(Arc::clone(cache), *scope);
                 }
                 progress = Some(Arc::clone(staged.progress()));
                 Ok(Transformed::new(

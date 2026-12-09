@@ -137,6 +137,10 @@ pub struct QueryStats {
     /// consumers read, when exchange reuse is enabled.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reused_stages: Vec<ReusedStageStats>,
+    /// How the owner's stage cache served each stage of a staged query it
+    /// may keep, when the cache is enabled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cached_stages: Vec<CachedStageStats>,
     /// The most memory the query's operators held at once in this node's
     /// pool (for a distributed query, its part on the owner).
     pub peak_memory_bytes: u64,
@@ -238,6 +242,19 @@ pub struct ReusedStageStats {
     pub reuses: usize,
 }
 
+/// How the stage cache served a stage of a staged query.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CachedStageStats {
+    pub stage: usize,
+    /// `hit` (committed from a cache entry: it ran no tasks), `built` (it
+    /// ran and was published), `not_cached` (it ran and did not fit),
+    /// `adapted` (adaptive execution changed how it ran, so the cache does
+    /// not keep it) or `uncached` (the cache was full of builds).
+    pub outcome: &'static str,
+    /// Whether the query first waited for another query's build of it.
+    pub waited: bool,
+}
+
 /// Where a query's tasks ran and what they exchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionCounters {
@@ -251,6 +268,7 @@ pub struct ExecutionCounters {
     pub adaptive: Vec<AdaptiveStats>,
     pub adaptive_joins: Vec<AdaptiveJoinStats>,
     pub reused_stages: Vec<ReusedStageStats>,
+    pub cached_stages: Vec<CachedStageStats>,
 }
 
 impl ExecutionCounters {
@@ -553,6 +571,7 @@ impl QueryHandle {
             adaptive: progress.counters.adaptive.clone(),
             adaptive_joins: progress.counters.adaptive_joins.clone(),
             reused_stages: progress.counters.reused_stages.clone(),
+            cached_stages: progress.counters.cached_stages.clone(),
             peak_memory_bytes: self.meta.memory.peak() as u64,
         };
         QueryInfo {

@@ -34,8 +34,8 @@ use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
 use super::admission::memory_budget;
 use super::handle::{
-    AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, ExecutionCounters, ReusedStageStats,
-    StageStats,
+    AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, CachedStageStats, ExecutionCounters,
+    ReusedStageStats, StageStats,
 };
 use super::streaming::{self, TaskPlacements};
 pub use crate::cost::ReferenceBudget;
@@ -332,6 +332,15 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
             .map(|reused| ReusedStageStats {
                 stage: reused.stage,
                 reuses: reused.reuses,
+            })
+            .collect(),
+        cached_stages: progress
+            .cached
+            .iter()
+            .map(|cached| CachedStageStats {
+                stage: cached.stage,
+                outcome: cached.outcome.as_str(),
+                waited: cached.waited,
             })
             .collect(),
     }
