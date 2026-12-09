@@ -668,6 +668,20 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
         Err(error) if append && error.is::<crate::admission::DiskBudgetExhausted>() => {
             (Reply::AppendNotSubmittedDiskBudget, Bytes::new())
         }
+        // Runtime credit refusal happens before enqueue, so this append was
+        // not submitted and can use the existing bounded-capacity retry path.
+        Err(error)
+            if append
+                && matches!(
+                    error.downcast_ref::<super::SubmissionFailure>(),
+                    Some(
+                        super::SubmissionFailure::RequestCredits
+                            | super::SubmissionFailure::ByteCredits
+                    )
+                ) =>
+        {
+            (Reply::AppendNotSubmittedPendingCapacity, Bytes::new())
+        }
         Err(error)
             if append
                 && matches!(
