@@ -2143,12 +2143,14 @@ impl ScalesExec {
     /// ranges, a stage of one task per range computes the window over each,
     /// and the head reads the ranges in order and fixes up the window's
     /// columns. Split points are chosen from the routed rows once they are
-    /// committed. Other windows, and all of them unless
+    /// committed. The window stage returns batches of `batch_size` rows,
+    /// the session's. Other windows, and all of them unless
     /// `range_window_tasks` is at least 2, run as planned (see the `ranges`
     /// module). Apply before [`Self::with_exchange_reuse`].
-    pub fn with_range_windows(mut self) -> Result<Self> {
+    pub fn with_range_windows(mut self, batch_size: usize) -> Result<Self> {
         if self.config.range_window_tasks >= 2 {
-            self.head = ranges::route_windows(&self.head, self.config.range_window_tasks)?;
+            self.head =
+                ranges::route_windows(&self.head, self.config.range_window_tasks, batch_size)?;
         }
         Ok(self)
     }

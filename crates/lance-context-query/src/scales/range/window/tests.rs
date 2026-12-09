@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -887,6 +888,160 @@ fn ranges_must_end_and_are_emitted_as_their_input_emits() {
         SortExec::new(LexOrdering::new([n]).unwrap(), ranges).with_preserve_partitioning(true);
     let concat = RangeConcatExec::try_new(Arc::new(sorted), Vec::new()).unwrap();
     assert_eq!(concat.properties().emission_type, EmissionType::Final);
+}
+
+/// A range that returns its batch, if any, a few polls after it starts,
+/// counting the ranges starting at once.
+#[derive(Debug)]
+struct Starting {
+    schema: SchemaRef,
+    batch: Option<RecordBatch>,
+    starting: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+
+impl PartitionStream for Starting {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let batch = self.batch.clone();
+        let (starting, most) = (Arc::clone(&self.starting), Arc::clone(&self.most));
+        let first = async move {
+            let now = starting.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            most.fetch_max(now, AtomicOrdering::SeqCst);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            starting.fetch_sub(1, AtomicOrdering::SeqCst);
+            batch.map(Ok)
+        };
+        let batches = futures::stream::once(first).filter_map(|batch| async move { batch });
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            batches,
+        ))
+    }
+}
+
+/// Bounded, the ranges start in order that many at a time, each holding
+/// its first batch until its turn; otherwise all at once.
+#[tokio::test]
+async fn ranges_start_in_order_a_few_at_a_time() {
+    let schema = numbers(0..0).schema();
+    for at_once in [None, Some(1), Some(2), Some(4)] {
+        let starting = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let ranges: Vec<Arc<dyn PartitionStream>> = (0..6)
+            .map(|range| {
+                Arc::new(Starting {
+                    schema: Arc::clone(&schema),
+                    batch: (range != 2).then(|| numbers(range * 10..range * 10 + 10)),
+                    starting: Arc::clone(&starting),
+                    most: Arc::clone(&most),
+                }) as Arc<dyn PartitionStream>
+            })
+            .collect();
+        let input = StreamingTableExec::try_new(Arc::clone(&schema), ranges, None, [], false, None)
+            .unwrap();
+        let mut concat = RangeConcatExec::try_new(Arc::new(input), Vec::new()).unwrap();
+        if let Some(at_once) = at_once {
+            concat = concat.with_ranges_at_once(at_once);
+        }
+        // The bound outlasts a rewrite of the plan.
+        let concat: Arc<dyn ExecutionPlan> = Arc::new(concat);
+        let children = concat.children().into_iter().cloned().collect();
+        let concat = Arc::clone(&concat).with_new_children(children).unwrap();
+        let batches = collect(concat, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let expected: Vec<i64> = (0..20).chain(30..60).collect();
+        assert_eq!(values(&batches), expected, "{at_once:?}");
+        assert_eq!(
+            most.load(AtomicOrdering::SeqCst),
+            at_once.unwrap_or(6),
+            "{at_once:?}"
+        );
+    }
+}
+
+/// `rows` strings of 40 bytes or more, views into one buffer.
+fn long_views(rows: usize) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::Utf8View,
+        false,
+    )]));
+    let views = StringViewArray::from_iter_values((0..rows).map(|row| format!("{row:0>40}")));
+    RecordBatch::try_new(schema, vec![Arc::new(views)]).unwrap()
+}
+
+#[tokio::test]
+async fn compacted_batches_have_their_rows_in_buffers_of_their_own() {
+    // Slices of a larger batch, an empty batch and batches smaller and
+    // larger than a batch of 100 rows.
+    let input = MemorySourceConfig::try_new_exec(
+        &[vec![
+            numbers(0..1000).slice(10, 250),
+            numbers(0..0),
+            numbers(260..265),
+            numbers(265..700),
+        ]],
+        numbers(0..0).schema(),
+        None,
+    )
+    .unwrap();
+    let compact: Arc<dyn ExecutionPlan> =
+        Arc::new(CompactBatchesExec::try_new(input, 100).unwrap());
+    let batches = collect(compact, Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    let rows: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(rows, [100, 100, 100, 100, 100, 100, 90]);
+    assert_eq!(values(&batches), (10..700).collect::<Vec<_>>());
+    // A slice of the 1000-row batch would count all its 8000 bytes.
+    for batch in &batches {
+        let compact = numbers(0..batch.num_rows() as i64).get_array_memory_size();
+        assert!(batch.get_array_memory_size() <= compact + 64, "{batch:?}");
+    }
+    // Views keep only the values they show.
+    let views = long_views(1000);
+    let input =
+        MemorySourceConfig::try_new_exec(&[vec![views.slice(0, 100)]], views.schema(), None)
+            .unwrap();
+    let compact: Arc<dyn ExecutionPlan> =
+        Arc::new(CompactBatchesExec::try_new(input, 100).unwrap());
+    let batches = collect(compact, Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0], views.slice(0, 100));
+    assert!(
+        batches[0].get_array_memory_size() < views.get_array_memory_size() / 5,
+        "{} of {}",
+        batches[0].get_array_memory_size(),
+        views.get_array_memory_size()
+    );
+    // A failure ends the output.
+    let schema = numbers(0..0).schema();
+    let failing = MockExec::new(
+        vec![
+            Ok(numbers(0..50)),
+            Err(DataFusionError::Execution("lost".into())),
+        ],
+        Arc::clone(&schema),
+    );
+    let compact = CompactBatchesExec::try_new(Arc::new(failing), 100).unwrap();
+    let mut output = compact
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap();
+    let error = output.next().await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("lost"), "{error}");
+    assert!(output.next().await.is_none());
+    // A batch has a row at least.
+    let input = MemorySourceConfig::try_new_exec(&[vec![numbers(0..3)]], schema, None).unwrap();
+    assert!(CompactBatchesExec::try_new(input, 0).is_err());
 }
 
 #[test]

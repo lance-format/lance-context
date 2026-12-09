@@ -28,6 +28,7 @@ use crate::error::QueryError;
 /// Operators with one input that never produce a row from no rows.
 const ROW_PRESERVING: &[&str] = &[
     "CoalesceBatchesExec",
+    "CompactBatchesExec",
     "CoalescePartitionsExec",
     "CooperativeExec",
     "RepartitionExec",

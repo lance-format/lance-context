@@ -45,8 +45,8 @@ pub use indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
 pub(crate) use manifest_decode::ManifestInput;
 pub use quota::StorageBudgetRef;
 pub use range::{
-    choose_splitters, range_window, splitters_schema, Fixup, RangeConcatExec, RangeRouteExec,
-    RangeWindow,
+    choose_splitters, range_window, splitters_schema, CompactBatchesExec, Fixup, RangeConcatExec,
+    RangeRouteExec, RangeWindow,
 };
 pub(crate) use retention::RetentionSweep;
 pub use storage::{

@@ -40,7 +40,7 @@ use super::indexed::MAX_OUTPUT_PARTITIONS;
 
 mod window;
 
-pub use window::{range_window, Fixup, RangeConcatExec, RangeWindow};
+pub use window::{range_window, CompactBatchesExec, Fixup, RangeConcatExec, RangeWindow};
 
 /// Batches each range's channel holds before its producers wait.
 const CHANNEL_BATCHES: usize = 2;

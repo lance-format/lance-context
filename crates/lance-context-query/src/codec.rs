@@ -46,8 +46,9 @@ use prost::Message;
 
 use crate::error::{wire_error, ErrorCode, QueryError};
 use crate::scales::{
-    splitters_schema, ExchangeKind, ManifestInput, MaterializeExec, MaterializedReadExec,
-    ProducerRanges, RangeRouteExec, ScalesRuntime, TaskGroups, TaskOutputSpec, TaskVariantsExec,
+    splitters_schema, CompactBatchesExec, ExchangeKind, ManifestInput, MaterializeExec,
+    MaterializedReadExec, ProducerRanges, RangeRouteExec, ScalesRuntime, TaskGroups,
+    TaskOutputSpec, TaskVariantsExec,
 };
 use crate::source::{DatasetOpener, LanceScanExec, LanceScanSpec, ScanOptions, VersionRef};
 
@@ -55,15 +56,16 @@ use crate::source::{DatasetOpener, LanceScanExec, LanceScanSpec, ScanOptions, Ve
 /// explicitly instead of guessing at an incompatible encoding. Version 2 adds
 /// adaptive task groups and planned producer counts to staged readers; a
 /// version-1 node would ignore them and read the wrong partitions. Version 3
-/// adds range partitioning, which a version-2 node cannot decode.
-pub const PLAN_FORMAT_VERSION: u32 = 3;
+/// adds range partitioning, which a version-2 node cannot decode, and
+/// version 4 compacted batches, which a version-3 node cannot.
+pub const PLAN_FORMAT_VERSION: u32 = 4;
 
 /// Envelope for every custom plan node of this engine.
 #[derive(Clone, PartialEq, Message)]
 pub struct QueryPlanNodeProto {
     #[prost(uint32, tag = "1")]
     pub format_version: u32,
-    #[prost(oneof = "query_plan_node_proto::Node", tags = "2, 3, 4, 5, 6")]
+    #[prost(oneof = "query_plan_node_proto::Node", tags = "2, 3, 4, 5, 6, 7")]
     pub node: Option<query_plan_node_proto::Node>,
 }
 
@@ -80,7 +82,16 @@ pub mod query_plan_node_proto {
         TaskVariants(super::TaskVariantsProto),
         #[prost(message, tag = "6")]
         RangeRoute(super::RangeRouteProto),
+        #[prost(message, tag = "7")]
+        CompactBatches(super::CompactBatchesProto),
     }
+}
+
+/// Wire form of [`CompactBatchesExec`]: the rows of a batch.
+#[derive(Clone, PartialEq, Message)]
+pub struct CompactBatchesProto {
+    #[prost(uint64, tag = "1")]
+    pub rows: u64,
 }
 
 /// Wire form of [`RangeRouteExec`]: the sort keys, the number of ranges, and
@@ -477,6 +488,18 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                     route.ranges as usize,
                 )?))
             }
+            Some(query_plan_node_proto::Node::CompactBatches(compact)) => {
+                let [input] = inputs else {
+                    return internal_err!("CompactBatchesExec has one input, got {}", inputs.len());
+                };
+                let rows = usize::try_from(compact.rows).map_err(|_| {
+                    DataFusionError::Internal("CompactBatchesExec rows overflow".into())
+                })?;
+                Ok(Arc::new(CompactBatchesExec::try_new(
+                    Arc::clone(input),
+                    rows,
+                )?))
+            }
             None => internal_err!("lance-context-query plan node is empty"),
         }
     }
@@ -511,6 +534,10 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                     &splitters_schema(route.keys(), &route.input().schema())?,
                     route.splitters(),
                 )?,
+            })
+        } else if let Some(compact) = node.downcast_ref::<CompactBatchesExec>() {
+            query_plan_node_proto::Node::CompactBatches(CompactBatchesProto {
+                rows: compact.rows() as u64,
             })
         } else if let Some(read) = node.downcast_ref::<MaterializedReadExec>() {
             let codec = DefaultPhysicalExtensionCodec {};
@@ -1035,5 +1062,40 @@ mod tests {
         assert_eq!(boundaries, 1);
         assert_eq!(window_filter(&above), window);
         assert_eq!(task_window_filter(&above), None);
+    }
+
+    #[tokio::test]
+    async fn compacted_batches_keep_their_rows_once_encoded() {
+        use datafusion::physical_plan::displayable;
+
+        use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+
+        let ctx = SessionContext::new();
+        let compact = Arc::new(CompactBatchesExec::try_new(keys((0..100).collect()), 30).unwrap())
+            as Arc<dyn ExecutionPlan>;
+        let codec = LanceQueryCodec::new(Arc::new(LanceDatasetOpener::new(
+            DatasetOpenerConfig::default(),
+        )));
+        let bytes = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&compact), &codec)
+            .unwrap()
+            .encode_to_vec();
+        let decoded = PhysicalPlanNode::try_decode(&bytes)
+            .unwrap()
+            .try_into_physical_plan(&ctx.task_ctx(), &codec)
+            .unwrap();
+        let shown =
+            |plan: &Arc<dyn ExecutionPlan>| displayable(plan.as_ref()).indent(false).to_string();
+        assert_eq!(shown(&decoded), shown(&compact));
+        assert_eq!(
+            decoded.downcast_ref::<CompactBatchesExec>().unwrap().rows(),
+            30
+        );
+        let rows: Vec<usize> = collect(decoded, ctx.task_ctx())
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .collect();
+        assert_eq!(rows, [30, 30, 30, 10]);
     }
 }

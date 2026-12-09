@@ -657,9 +657,9 @@ pub struct SqlArgs {
     /// in its last stage (over the merged output of a sorted stage) over
     /// this many ranges of its sort key, one task each, when its functions
     /// and frames allow (row_number, rank, dense_rank, and running count,
-    /// integer or decimal sum, min and max, without FILTER); 0 or 1
-    /// computes such windows on the owner. Keep it modest: every range is a
-    /// task, and the owner reads every range at once.
+    /// integer or decimal sum, min and max, without DISTINCT, IGNORE NULLS
+    /// or FILTER); 0 or 1 computes such windows on the owner. Keep it
+    /// modest: every range is a task, and the owner opens every range.
     #[arg(
         long = "sql-scales-range-window-tasks",
         env = "SQL_SCALES_RANGE_WINDOW_TASKS",

@@ -16,7 +16,10 @@ use object_store::ObjectStoreExt;
 use sha2::{Digest, Sha256};
 
 use super::super::storage::{AttemptId, ObjectCompression, PartitionObject, ScalesStorage};
-use super::{frame_read_bytes, ShuffleConfig, ENTRY_BYTES, HEADER_BYTES, MAX_OUTPUT_PARTITIONS};
+use super::{
+    frame_read_bytes, index_read_bytes, ShuffleConfig, ENTRY_BYTES, HEADER_BYTES,
+    MAX_OUTPUT_PARTITIONS,
+};
 use crate::error::{ErrorCode, QueryError};
 
 fn schema() -> SchemaRef {
@@ -807,7 +810,9 @@ async fn frames_of_many_columns_are_charged_for_their_own_bytes() {
             pool(64 * 1024 * 1024),
         )
         .await;
-        let memory = pool(64 * 1024 * 1024);
+        // It reads within what a head starting a range charges for reading it.
+        let limit = index_read_bytes(1, 1) + frame_read_bytes(own, &schema, compression) + 4096;
+        let memory = pool(limit);
         let read = collect(storage.read_partition_with_memory(
             &objects[0],
             Arc::clone(&schema),
@@ -936,7 +941,8 @@ async fn reading_a_frame_takes_about_its_estimated_charge() {
     .unwrap();
     let decoded = batch.get_array_memory_size();
     // The index of one frame, read in two buffers, and a word per partition.
-    let index = 2 * (HEADER_BYTES + ENTRY_BYTES) + 8;
+    let index = index_read_bytes(1, 1);
+    assert_eq!(index, 2 * (HEADER_BYTES + ENTRY_BYTES) + 8);
     for compression in [
         ObjectCompression::None,
         ObjectCompression::Lz4,

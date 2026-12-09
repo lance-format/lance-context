@@ -1,4 +1,6 @@
-use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array};
+use datafusion::arrow::array::{
+    ArrayRef, Decimal128Array, Float64Array, Int64Array, StringArray, StringViewArray, UInt64Array,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -18,6 +20,9 @@ use crate::scales::{
     AttemptId, CommittedTask, ExchangeKind, MaterializedReadExec, ObjectCompression, ScalesRuntime,
 };
 use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+
+/// Rows of a batch of the window stages.
+const BATCH_ROWS: usize = 8192;
 
 /// The physical plan of `sql` over `t(k, v, f)` in two partitions, with the
 /// input of every merge staged as the distributed planner stages it: a
@@ -141,7 +146,7 @@ async fn windows_over_merged_sorted_stages_run_over_ranges() {
         "SELECT v, row_number() OVER (ORDER BY f, v) FROM t OFFSET 1",
     ] {
         let head = staged(sql, 2).await;
-        let routed = route_windows(&head, 3).unwrap();
+        let routed = route_windows(&head, 3, BATCH_ROWS).unwrap();
         let context = format!("{sql}\n{}", shown(&routed));
         let window = merged_window(&head);
         let RangeWindow { keys, fixups } = range_window(window.as_ref()).unwrap();
@@ -159,11 +164,19 @@ async fn windows_over_merged_sorted_stages_run_over_ranges() {
             .unwrap();
         let concat = concat.unwrap_or_else(|| panic!("no RangeConcatExec: {context}"));
         assert_eq!(concat.schema(), window.schema(), "{context}");
+        // It starts the ranges a few at a time.
+        let starts = concat.downcast_ref::<RangeConcatExec>().unwrap();
+        assert_eq!(starts.ranges_at_once(), Some(FIRST_READS), "{context}");
         let exprs = window.downcast_ref::<BoundedWindowAggExec>().unwrap();
         assert_eq!(fixups.len(), exprs.window_expr().len(), "{context}");
-        // Stage 3: one task per range sorts it and computes the window.
-        let (tasks, windows) = stage(&routed, 3);
+        // Stage 3: one task per range sorts it and computes the window,
+        // returned in batches of the session's size.
+        let (tasks, batches) = stage(&routed, 3);
         assert_eq!(tasks, 3, "{context}");
+        let batches = batches.downcast_ref::<CompactBatchesExec>().unwrap();
+        assert_eq!(batches.rows(), BATCH_ROWS, "{context}");
+        let windows = batches.input();
+        assert!(windows.downcast_ref::<BoundedWindowAggExec>().is_some());
         let merge = window.children()[0]
             .downcast_ref::<SortPreservingMergeExec>()
             .unwrap();
@@ -233,7 +246,7 @@ async fn other_windows_keep_their_plan() {
         ("SELECT k, rank() OVER (ORDER BY k) FROM t", 1),
     ] {
         let head = staged(sql, tasks).await;
-        let routed = route_windows(&head, 3).unwrap();
+        let routed = route_windows(&head, 3, BATCH_ROWS).unwrap();
         assert_eq!(shown(&routed), shown(&head), "{sql}");
     }
     // A window whose input is not a staged merge.
@@ -246,7 +259,7 @@ async fn other_windows_keep_their_plan() {
             .unwrap()])
         .unwrap();
     assert_eq!(
-        shown(&route_windows(&unstaged, 3).unwrap()),
+        shown(&route_windows(&unstaged, 3, BATCH_ROWS).unwrap()),
         shown(&unstaged)
     );
 }
@@ -261,11 +274,11 @@ async fn windows_with_a_filter_keep_their_plan() {
     ] {
         let filtered = staged(sql, 2).await;
         assert!(range_window(merged_window(&filtered).as_ref()).is_some());
-        let routed = route_windows(&filtered, 3).unwrap();
+        let routed = route_windows(&filtered, 3, BATCH_ROWS).unwrap();
         assert_eq!(shown(&routed), shown(&filtered), "{sql}");
     }
     let unfiltered = staged("SELECT k, count(*) OVER (ORDER BY k) FROM t", 2).await;
-    let routed = route_windows(&unfiltered, 3).unwrap();
+    let routed = route_windows(&unfiltered, 3, BATCH_ROWS).unwrap();
     assert!(head_operators(&routed).contains(&"RangeConcatExec".into()));
 }
 
@@ -278,7 +291,7 @@ async fn windows_above_a_routed_window_stay_in_the_head() {
         2,
     )
     .await;
-    let routed = route_windows(&head, 4).unwrap();
+    let routed = route_windows(&head, 4, BATCH_ROWS).unwrap();
     let operators = head_operators(&routed);
     let window = operators
         .iter()
@@ -288,48 +301,217 @@ async fn windows_above_a_routed_window_stay_in_the_head() {
     // The new stages are numbered after the sorted stage.
     let (tasks, windows) = stage(&routed, 3);
     assert_eq!(tasks, 4);
-    assert!(windows.downcast_ref::<BoundedWindowAggExec>().is_some());
+    let batches = windows.downcast_ref::<CompactBatchesExec>().unwrap();
+    assert!(batches
+        .input()
+        .downcast_ref::<BoundedWindowAggExec>()
+        .is_some());
+}
+
+/// A window stage of `id` and `s`, routed, and `rn`, `c`, `d` and `m`,
+/// the window's: `row_number`, `count`, a decimal `sum` and a `max` of `s`.
+fn window_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("rn", DataType::UInt64, false),
+        Field::new("c", DataType::Int64, false),
+        Field::new("d", DataType::Decimal128(38, 10), true),
+        Field::new("m", DataType::Utf8, true),
+    ]))
+}
+
+/// `rows` rows of the window stage from `first`, `s` of up to `longest`
+/// bytes (NULL every seventh row) and the window's columns over them, in
+/// buffers of their own, as the stage returns them.
+fn window_rows(first: i64, rows: usize, longest: usize) -> RecordBatch {
+    let ids: Vec<i64> = (first..first + rows as i64).collect();
+    let s: Vec<Option<String>> = ids
+        .iter()
+        .map(|id| (id % 7 != 0).then(|| "x".repeat(*id as usize * 37 % (longest + 1))))
+        .collect();
+    let mut max: Option<String> = None;
+    let m: Vec<Option<String>> = s
+        .iter()
+        .map(|value| {
+            if value > &max {
+                max.clone_from(value);
+            }
+            max.clone()
+        })
+        .collect();
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from(ids.clone())),
+        Arc::new(StringArray::from(s)),
+        Arc::new(UInt64Array::from_iter_values(1..=rows as u64)),
+        Arc::new(Int64Array::from_iter_values(1..=rows as i64)),
+        Arc::new(
+            Decimal128Array::from_iter(ids.iter().map(|id| (id % 5 != 0).then_some(*id as i128)))
+                .with_precision_and_scale(38, 10)
+                .unwrap(),
+        ),
+        Arc::new(StringArray::from(m)),
+    ];
+    let batch = RecordBatch::try_new(window_schema(), columns).unwrap();
+    let indices: Vec<(usize, usize)> = (0..rows).map(|row| (0, row)).collect();
+    datafusion::arrow::compute::interleave_record_batch(&[&batch], &indices).unwrap()
+}
+
+/// `batch` after an Arrow IPC round trip with LZ4, as a reader decodes and
+/// keeps it ([`crate::scales::storage::own_buffers`]).
+fn decoded(batch: &RecordBatch) -> RecordBatch {
+    use datafusion::arrow::ipc::reader::StreamReader;
+    use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+    use datafusion::arrow::ipc::CompressionType;
+    let options = IpcWriteOptions::default()
+        .try_with_compression(Some(CompressionType::LZ4_FRAME))
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut writer =
+        StreamWriter::try_new_with_options(&mut bytes, &batch.schema(), options).unwrap();
+    writer.write(batch).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+    let mut reader = StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+    crate::scales::storage::own_buffers(reader.next().unwrap().unwrap()).unwrap()
+}
+
+/// The estimate covers the window stage's frames, as written and as read:
+/// a row is as wide as the sampled routed rows plus each window column's
+/// width (a `max` of strings as wide as the longest sampled argument), and
+/// each frame adds every column's fixed bytes. It stays within a small
+/// factor of them.
+#[test]
+fn the_window_stages_frames_are_estimated_from_its_schema() {
+    for (rows, longest) in [(100, 200), (1, 200), (100, 0), (8192, 40)] {
+        let frame = window_rows(1, rows, longest);
+        // The sample decodes whole frames of the routed columns.
+        let routed = decoded(&frame.project(&[0, 1]).unwrap());
+        let routed_row_bytes = routed.get_array_memory_size().div_ceil(rows);
+        let first = FirstBatches::new(
+            window_schema(),
+            2,
+            routed_row_bytes,
+            &[0, 0, 0, longest],
+            rows,
+            ObjectCompression::Lz4,
+        );
+        let estimate = first.decoded(rows, 1);
+        let context = format!("{rows} rows of up to {longest} bytes: estimate {estimate}");
+        for batch in [&frame, &decoded(&frame)] {
+            let bytes = batch.get_array_memory_size();
+            assert!(bytes <= estimate, "{context}, frame {bytes}");
+            assert!(estimate <= 2 * bytes + 1024, "{context}, frame {bytes}");
+        }
+    }
+    // Narrow routed rows under many window columns: the routed rows'
+    // width alone would miss most of the frame.
+    let mut fields = vec![Field::new("id", DataType::Int64, false)];
+    fields.extend((0..18).map(|column| Field::new(format!("w{column}"), DataType::UInt64, true)));
+    let schema = Arc::new(Schema::new(fields));
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..100))];
+    columns.extend((0..18).map(|_| Arc::new(UInt64Array::from_iter_values(0..100)) as ArrayRef));
+    let frame = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+    let routed_row_bytes = frame
+        .project(&[0])
+        .unwrap()
+        .get_array_memory_size()
+        .div_ceil(100);
+    let first = FirstBatches::new(
+        schema,
+        1,
+        routed_row_bytes,
+        &[],
+        100,
+        ObjectCompression::Lz4,
+    );
+    let bytes = frame.get_array_memory_size();
+    assert!(100 * routed_row_bytes < bytes / 10);
+    let estimate = first.decoded(100, 1);
+    assert!(
+        bytes <= estimate && estimate <= 2 * bytes,
+        "{bytes} {estimate}"
+    );
+    assert!(decoded(&frame).get_array_memory_size() <= estimate);
 }
 
 #[test]
-fn only_ranges_whose_first_batches_the_head_can_read_at_once_receive_rows() {
-    // Reading a batch charges 4 times its bytes plus 100 kB: 500 kB for a
-    // batch of 1000 rows of 100 bytes.
-    let frame = |bytes: usize| bytes.saturating_mul(4).saturating_add(100_000);
-    let ranges =
-        |limit: MemoryLimit, rows: u64| affordable_ranges(64, limit, rows, 100, 1000, frame);
-    // Without a limit, every range.
-    assert_eq!(ranges(MemoryLimit::Infinite, u64::MAX), 64);
-    assert_eq!(ranges(MemoryLimit::Unknown, u64::MAX), 64);
-    // Every range when the first batches fit in half the limit however the
-    // rows fall: 1000 rows in one batch (500 kB) and an empty batch for
-    // each of the other 63 ranges (6.3 MB).
-    assert_eq!(ranges(MemoryLimit::Finite(13_600_000), 1000), 64);
-    // Otherwise as many as half the limit reads full first batches of.
-    assert_eq!(ranges(MemoryLimit::Finite(13_599_999), 1000), 13);
-    // Ten rows reach ten ranges at most (104 kB and 900 kB).
-    assert_eq!(ranges(MemoryLimit::Finite(2_008_000), 10), 64);
-    assert_eq!(ranges(MemoryLimit::Finite(2_007_999), 10), 2);
-    assert_eq!(ranges(MemoryLimit::Finite(8_000_000), 1_000_000), 8);
-    assert_eq!(ranges(MemoryLimit::Finite(8_999_999), u64::MAX), 8);
-    assert_eq!(ranges(MemoryLimit::Finite(9_000_000), u64::MAX), 9);
-    // At least one range, at most all of them.
-    assert_eq!(ranges(MemoryLimit::Finite(1), u64::MAX), 1);
-    assert_eq!(ranges(MemoryLimit::Finite(usize::MAX), u64::MAX), 64);
-    // Charges saturate rather than overflow.
-    let huge = affordable_ranges(
-        64,
-        MemoryLimit::Finite(usize::MAX),
-        u64::MAX,
-        usize::MAX,
-        8192,
-        frame,
+fn window_columns_are_as_wide_as_their_type_or_longest_value() {
+    assert_eq!(window_column_bytes(&DataType::UInt64, 1000), 9);
+    assert_eq!(window_column_bytes(&DataType::Decimal128(38, 10), 0), 17);
+    assert_eq!(window_column_bytes(&DataType::Boolean, 0), 2);
+    assert_eq!(window_column_bytes(&DataType::FixedSizeBinary(5), 0), 6);
+    assert_eq!(window_column_bytes(&DataType::Utf8, 30), 35);
+    assert_eq!(window_column_bytes(&DataType::LargeBinary, 30), 39);
+    assert_eq!(window_column_bytes(&DataType::Utf8View, 30), 47);
+    let strings = StringArray::from(vec![Some("ab"), None, Some("abcd"), Some("")]);
+    assert_eq!(longest_value(&strings), 4);
+    assert_eq!(longest_value(&strings.slice(0, 2)), 2);
+    let views = StringViewArray::from(vec![Some("a".repeat(40)), None, Some("b".into())]);
+    assert_eq!(longest_value(&views), 40);
+    assert_eq!(longest_value(&Int64Array::from(vec![1, 2])), 0);
+}
+
+/// What `first` charges to start `ranges` ranges that share `rows` rows,
+/// every range of `with_rows` holding a first batch.
+fn charged(first: &FirstBatches, ranges: usize, with_rows: usize, rows: usize) -> usize {
+    first.charge(ranges, with_rows.min(rows), rows)
+}
+
+#[test]
+fn only_ranges_the_head_can_start_in_half_the_limit_receive_rows() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("rn", DataType::UInt64, false),
+    ]));
+    // Rows of 16 sampled bytes and a row number, in frames of 1000 rows.
+    let first = FirstBatches::new(
+        Arc::clone(&schema),
+        1,
+        16,
+        &[],
+        1000,
+        ObjectCompression::Lz4,
     );
-    assert_eq!(huge, 1);
-    // Nothing sampled (no rows): every range.
+    assert_eq!(first.row_bytes, 25);
+    let decoded = 25_000 + frame_bytes(&schema);
+    // The head holds each first batch twice, reads two at once, and holds
+    // every range's index.
+    let read = frame_read_bytes(decoded, &schema, ObjectCompression::Lz4);
+    let index = |frames| index_read_bytes(frames, 1);
     assert_eq!(
-        affordable_ranges(64, MemoryLimit::Finite(1), 0, 0, 1000, frame),
-        64
+        first.charge(64, 1, 1_000_000),
+        2 * decoded + read + index(1001) + 63 * index(0)
+    );
+    assert_eq!(
+        first.charge(64, 3, 1_000_000),
+        6 * decoded + 2 * read + index(1003) + 63 * index(0)
+    );
+    let ranges =
+        |limit: usize, rows: u64| affordable_ranges(64, MemoryLimit::Finite(limit), rows, &first);
+    // As many ranges as half the limit starts, at least one.
+    for with_rows in [2, 3, 10, 63] {
+        let limit = 2 * charged(&first, 64, with_rows, 1_000_000);
+        assert_eq!(ranges(limit, 1_000_000), with_rows);
+        assert_eq!(ranges(limit - 2, 1_000_000), with_rows - 1);
+    }
+    assert_eq!(ranges(2 * charged(&first, 64, 1, 1_000_000), 1_000_000), 1);
+    assert_eq!(ranges(1, 1_000_000), 1);
+    // Ten rows reach ten ranges at most: every range once ten fit.
+    let ten = 2 * charged(&first, 64, 10, 10);
+    assert_eq!(ranges(ten, 10), 64);
+    assert_eq!(ranges(ten - 2, 10), 9);
+    // Without a limit, or without rows, every range.
+    let all = |limit, rows| affordable_ranges(64, limit, rows, &first);
+    assert_eq!(all(MemoryLimit::Infinite, u64::MAX), 64);
+    assert_eq!(all(MemoryLimit::Unknown, u64::MAX), 64);
+    assert_eq!(all(MemoryLimit::Finite(2 * 64 * index(0)), 0), 64);
+    // Charges saturate rather than overflow.
+    assert_eq!(all(MemoryLimit::Finite(usize::MAX), u64::MAX), 64);
+    let huge = FirstBatches::new(schema, 1, usize::MAX, &[], 8192, ObjectCompression::Zstd);
+    assert_eq!(
+        affordable_ranges(64, MemoryLimit::Finite(usize::MAX), u64::MAX, &huge),
+        1
     );
 }
 
@@ -377,7 +559,7 @@ async fn routed_stages_keep_their_plans_once_encoded() {
         2,
     )
     .await;
-    let routed = route_windows(&head, 3).unwrap();
+    let routed = route_windows(&head, 3, BATCH_ROWS).unwrap();
     let runtime = runtime();
     let opener = Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default()));
     let config = SessionConfig::new().with_distributed_user_codec(
@@ -482,6 +664,7 @@ async fn outputs_that_cannot_be_read_are_left_out_of_the_sample() {
         schema: Arc::clone(&schema),
         keys: &keys,
         keys_schema: splitters_schema(&keys, &schema).unwrap(),
+        values: Vec::new(),
         pool: &pool,
     };
     // The tasks whose keys were sampled.

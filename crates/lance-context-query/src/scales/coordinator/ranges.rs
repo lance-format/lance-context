@@ -27,14 +27,23 @@
 //!
 //! The head holds the first batch of every range that has rows before it
 //! returns a row (so that a range that cannot start fails while the head
-//! can still start again), and so reads all the ranges at once; reads of
-//! committed outputs share the node's fetch limit anyway. So that those
-//! reads fit, the decision lets only as many ranges receive rows as the
-//! head can read the first batches of at once in half the query's memory
-//! limit, estimated from the sampled rows' decoded size at the session's
-//! batch size and from what a reader reserves to read and decode a frame
-//! (up to about eleven times its batch, plus the codec's workspace); the
-//! other ranges stay empty.
+//! can still start again). It starts the ranges in order, [`FIRST_READS`]
+//! at a time, so that it reads only that many first batches at once. W
+//! returns its rows in batches of the session's batch size that own their
+//! buffers ([`CompactBatchesExec`]), and writes a frame of each, so its
+//! frames hold that many rows at most, however long a run of peers the
+//! window returns at once. So that the first batches and the reads fit, the
+//! decision lets only as many ranges receive rows as the head can start in
+//! half the query's memory limit, at least one; the other ranges stay
+//! empty. It estimates W's frames from W's output schema: a row is as wide
+//! as the sampled rows decode to, plus each window column's width by its
+//! type (a `min` or `max` of strings or bytes as wide as the longest value
+//! its argument takes in the sampled frames), and every frame adds each
+//! column's array and the least of its buffers. The head holds each first
+//! batch twice (its reader keeps the decoded batch, and the head charges it
+//! until it returns it), and the indexes of the ranges' outputs; reading a
+//! frame reserves up to about eleven times its size, plus the codec's
+//! workspace.
 //!
 //! A window stays in the head, as planned, unless the result stays exact
 //! and the plan reads no more than it must: no LIMIT or other fetch above
@@ -48,9 +57,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use datafusion::arrow::array::{new_empty_array, RecordBatch, UInt32Array};
+use datafusion::arrow::array::{
+    new_empty_array, new_null_array, Array, AsArray, OffsetSizeTrait, RecordBatch, UInt32Array,
+};
+use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::take;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::execution::memory_pool::{
@@ -58,7 +70,7 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{Partitioning, PhysicalSortExpr};
+use datafusion::physical_expr::{Partitioning, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -72,10 +84,11 @@ use uuid::Uuid;
 
 use super::{Coordinator, StagePlan};
 use crate::error::{ErrorCode, QueryError};
-use crate::scales::indexed::frame_read_bytes;
+use crate::scales::indexed::{frame_read_bytes, index_read_bytes};
 use crate::scales::{
-    choose_splitters, range_window, splitters_schema, PartitionObject, RangeConcatExec,
-    RangeRouteExec, RangeWindow, ScalesStorage, StageManifest, OBJECT_READ_ATTEMPTS,
+    choose_splitters, range_window, splitters_schema, CompactBatchesExec, ObjectCompression,
+    PartitionObject, RangeConcatExec, RangeRouteExec, RangeWindow, ScalesStorage, StageManifest,
+    OBJECT_READ_ATTEMPTS,
 };
 
 /// Frames of the routed stage's committed outputs read to choose split
@@ -90,10 +103,13 @@ const SAMPLE_ROWS_PER_RANGE: usize = 128;
 const SAMPLE_READS: usize = 8;
 
 /// The part of the query's memory limit (one in this many) that the head
-/// may take to read the first batches of the ranges that have rows at once.
-/// The rest covers the window's columns, which widen the sampled rows, and
-/// the rest of the head.
+/// may take to start the ranges that have rows: to hold their first
+/// batches and their outputs' indexes, and to read [`FIRST_READS`] first
+/// batches at once. The rest covers the rest of the head.
 const FIRST_BATCHES_SHARE: usize = 2;
+
+/// Ranges whose first batches the head reads at once, at most, in order.
+const FIRST_READS: usize = 2;
 
 /// Where a stage that routes the rows of a window to ranges of its sort key
 /// splits them, chosen before it first runs.
@@ -103,9 +119,9 @@ pub struct RangeDecision {
     /// The ranges, each computed by one task of the stage that reads it.
     pub ranges: usize,
     /// The split points chosen: `ranges - 1`, or fewer when the sampled
-    /// keys repeat or are few, or when the head could not read the first
-    /// batches of that many ranges at once in its memory (some ranges are
-    /// then empty); none when the decision failed.
+    /// keys repeat or are few, or when the head could not start that many
+    /// ranges with rows in its memory (some ranges are then empty); none
+    /// when the decision failed.
     pub split_points: usize,
     /// Committed rows whose keys were sampled.
     pub sampled_rows: u64,
@@ -116,11 +132,12 @@ pub struct RangeDecision {
 
 /// `head`, a staged plan's head stage, with every window it can compute
 /// over ranges of its sort key planned as stages that do (see the module
-/// documentation), over `ranges` ranges; new stages are numbered after the
-/// plan's.
+/// documentation), over `ranges` ranges, each returning batches of
+/// `batch_rows` rows; new stages are numbered after the plan's.
 pub(super) fn route_windows(
     head: &Arc<dyn ExecutionPlan>,
     ranges: usize,
+    batch_rows: usize,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut next = last_stage(head) + 1;
     Arc::clone(head)
@@ -130,7 +147,7 @@ pub(super) fn route_windows(
             if node.fetch().is_some() || node.is_network_boundary() {
                 return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
             }
-            match routed(&node, ranges, next)? {
+            match routed(&node, ranges, batch_rows, next)? {
                 Some(plan) => {
                     next += 2;
                     Ok(Transformed::new(plan, true, TreeNodeRecursion::Jump))
@@ -154,10 +171,12 @@ fn last_stage(plan: &Arc<dyn ExecutionPlan>) -> usize {
 }
 
 /// `node` computed over `ranges` ranges by stages `num` (R) and `num + 1`
-/// (W), when it is a window that can be.
+/// (W), which returns batches of `batch_rows` rows, when it is a window
+/// that can be.
 fn routed(
     node: &Arc<dyn ExecutionPlan>,
     ranges: usize,
+    batch_rows: usize,
     num: usize,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(RangeWindow { keys, fixups }) = range_window(node.as_ref()) else {
@@ -216,9 +235,15 @@ fn routed(
     let shuffle = numbered(&shuffle, query, num, Some(route))?;
     let sort: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ordering.clone(), shuffle));
     let windows = Arc::clone(node).with_new_children(vec![sort])?;
+    // W writes a frame of each batch: no more rows than the ranges'
+    // decision charges the head for reading.
+    let windows: Arc<dyn ExecutionPlan> =
+        Arc::new(CompactBatchesExec::try_new(windows, batch_rows)?);
     let windows = NetworkCoalesceExec::try_new(windows, ranges, 1)?;
     let windows = numbered(&windows, query, num + 1, None)?;
-    Ok(Some(Arc::new(RangeConcatExec::try_new(windows, fixups)?)))
+    // W's committed outputs need not be read together.
+    let concat = RangeConcatExec::try_new(windows, fixups)?.with_ranges_at_once(FIRST_READS);
+    Ok(Some(Arc::new(concat)))
 }
 
 /// `boundary` reading stage `num` of query `query`, which runs `plan`
@@ -349,6 +374,7 @@ impl Coordinator {
             ));
         };
         let manifest = self.manifest(input)?;
+        let (batches, window) = self.ranges_window(stage.num)?;
         let schema = route.input().schema();
         let keys_schema = splitters_schema(route.keys(), &schema)?;
         let sample = Sample {
@@ -356,6 +382,7 @@ impl Coordinator {
             schema,
             keys: route.keys(),
             keys_schema: Arc::clone(&keys_schema),
+            values: variable_width_arguments(window),
             pool: context.memory_pool(),
         };
         let sampled = sample.keys(&manifest, route.ranges()).await?;
@@ -377,14 +404,19 @@ impl Coordinator {
                 PhysicalSortExpr::new(Arc::new(column), key.options)
             })
             .collect();
-        let compression = self.config.compression;
+        let first = FirstBatches::new(
+            window.schema(),
+            window.input().schema().fields().len(),
+            sampled.row_bytes(),
+            &sampled.longest,
+            batches.rows(),
+            self.config.compression,
+        );
         let ranges = affordable_ranges(
             route.ranges(),
             context.memory_pool().memory_limit(),
             manifest.rows(),
-            sampled.row_bytes(),
-            context.session_config().batch_size(),
-            |bytes| frame_read_bytes(bytes, &sample.schema, compression),
+            &first,
         );
         if ranges < route.ranges() {
             tracing::debug!(
@@ -392,8 +424,8 @@ impl Coordinator {
                 stage = stage.num,
                 ranges = route.ranges(),
                 affordable = ranges,
-                "the head can read the first batches of fewer ranges than planned \
-                 at once: the others stay empty"
+                "the head can start fewer ranges with rows than planned in its memory: \
+                 the others stay empty"
             );
         }
         let splitters = choose_splitters(&keys, &keys_schema, &sampled.keys, ranges)?;
@@ -416,41 +448,210 @@ impl Coordinator {
         )?;
         Ok((Arc::new(plan), decision))
     }
+
+    /// The window that the stage reading range stage `num` computes over
+    /// each range, and how that stage returns the window's rows.
+    fn ranges_window(
+        &self,
+        num: usize,
+    ) -> Result<(&CompactBatchesExec, &BoundedWindowAggExec), QueryError> {
+        self.stages
+            .iter()
+            .find(|(_, stage)| stage.inputs.contains(&num))
+            .and_then(|(_, stage)| {
+                let batches = stage.plan.downcast_ref::<CompactBatchesExec>()?;
+                let window = batches.input().downcast_ref::<BoundedWindowAggExec>()?;
+                Some((batches, window))
+            })
+            .ok_or_else(|| {
+                QueryError::new(
+                    ErrorCode::Internal,
+                    format!("no stage computes a window over the ranges of stage {num}"),
+                )
+            })
+    }
 }
 
-/// The ranges, of `ranges`, that may receive rows: as many as the head can
-/// read the first batches of at once in its share of the query's memory
-/// `limit` ([`FIRST_BATCHES_SHARE`]). A first batch holds up to
-/// `batch_size` of the `rows`, of `row_bytes` decoded bytes each, and
-/// `frame` charges reading a batch by its decoded bytes: what its reader
-/// reserves to read and decode it, which grows by the same for every byte
-/// and covers what the reader and [`RangeConcatExec`] hold once it is
-/// decoded. The rows are the routed stage's, sampled; the window's columns
-/// widen them. Every range may when the query has no limit, or when the
-/// first batches fit however the rows fall into the ranges.
-fn affordable_ranges(
-    ranges: usize,
-    limit: MemoryLimit,
-    rows: u64,
+/// For each output column of `window`, the argument whose values it takes
+/// when their width varies (a `min` or `max` of strings or bytes).
+fn variable_width_arguments(window: &BoundedWindowAggExec) -> Vec<Option<Arc<dyn PhysicalExpr>>> {
+    window
+        .window_expr()
+        .iter()
+        .map(|expr| {
+            let varies = expr
+                .field()
+                .is_ok_and(|field| fixed_width(field.data_type()).is_none());
+            if varies {
+                expr.expressions().first().cloned()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Bytes of a value of `data_type` when all its values are as wide: none
+/// for strings and bytes. A boolean takes a bit, counted as a byte.
+fn fixed_width(data_type: &DataType) -> Option<usize> {
+    match data_type {
+        DataType::Boolean => Some(1),
+        DataType::FixedSizeBinary(size) => usize::try_from(*size).ok(),
+        data_type => data_type.primitive_width(),
+    }
+}
+
+/// Decoded bytes per row, at most about, of a window output column of
+/// `data_type` whose values are at most `longest` bytes long: its value,
+/// with the offset or view of a value whose width varies, and a byte for
+/// its validity bit.
+fn window_column_bytes(data_type: &DataType, longest: usize) -> usize {
+    let value = match data_type {
+        DataType::Utf8 | DataType::Binary => longest.saturating_add(4),
+        DataType::LargeUtf8 | DataType::LargeBinary => longest.saturating_add(8),
+        DataType::Utf8View | DataType::BinaryView => longest.saturating_add(16),
+        data_type => fixed_width(data_type).unwrap_or(longest),
+    };
+    value.saturating_add(1)
+}
+
+/// Decoded bytes of a frame of `schema` besides its rows': each column's
+/// array, and the least of its buffers (a one-row array of NULLs has them).
+fn frame_bytes(schema: &Schema) -> usize {
+    schema
+        .fields()
+        .iter()
+        .map(|field| new_null_array(field.data_type(), 1).get_array_memory_size())
+        .fold(0, usize::saturating_add)
+}
+
+/// The bytes of the longest of `values`, strings or bytes; 0 for values of
+/// other types.
+fn longest_value(values: &dyn Array) -> usize {
+    fn longest<O: OffsetSizeTrait>(offsets: &OffsetBuffer<O>) -> usize {
+        offsets
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_usize())
+            .max()
+            .unwrap_or(0)
+    }
+    // A view's low 32 bits are its value's length.
+    let longest_view = |views: &[u128]| views.iter().map(|view| *view as u32 as usize).max();
+    match values.data_type() {
+        DataType::Utf8 => longest(values.as_string::<i32>().offsets()),
+        DataType::LargeUtf8 => longest(values.as_string::<i64>().offsets()),
+        DataType::Binary => longest(values.as_binary::<i32>().offsets()),
+        DataType::LargeBinary => longest(values.as_binary::<i64>().offsets()),
+        DataType::Utf8View => longest_view(values.as_string_view().views()).unwrap_or(0),
+        DataType::BinaryView => longest_view(values.as_binary_view().views()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// What the head holds, at most about, to start the ranges of a window
+/// stage (W): the first batch of each range that has rows, twice (its
+/// reader keeps the decoded batch, and the head charges it until it returns
+/// it), the frames it reads at once ([`FIRST_READS`]), and the indexes of
+/// the ranges' outputs, which their readers hold.
+#[derive(Debug, Clone)]
+struct FirstBatches {
+    /// Rows of a frame, at most: W writes a frame of each batch it returns
+    /// ([`CompactBatchesExec`]).
+    frame_rows: usize,
+    /// Decoded bytes of a row of W, about.
     row_bytes: usize,
-    batch_size: usize,
-    frame: impl Fn(usize) -> usize,
-) -> usize {
+    /// Decoded bytes of a frame besides its rows' ([`frame_bytes`]).
+    frame_bytes: usize,
+    /// W's output schema, which every frame holds.
+    schema: SchemaRef,
+    compression: ObjectCompression,
+}
+
+impl FirstBatches {
+    /// Estimated for W of output `schema`, whose first `routed` columns are
+    /// those of the rows routed to the ranges and the rest the window's, from
+    /// `row_bytes`, the decoded bytes of a sampled routed row, and `longest`,
+    /// for each window column, the longest value sampled of the argument it
+    /// takes its values from, if their width varies. W returns batches of
+    /// `frame_rows` rows and writes them with `compression`.
+    fn new(
+        schema: SchemaRef,
+        routed: usize,
+        row_bytes: usize,
+        longest: &[usize],
+        frame_rows: usize,
+        compression: ObjectCompression,
+    ) -> Self {
+        let window_bytes = schema.fields()[routed.min(schema.fields().len())..]
+            .iter()
+            .zip(longest.iter().copied().chain(std::iter::repeat(0)))
+            .map(|(field, longest)| window_column_bytes(field.data_type(), longest))
+            .fold(0, usize::saturating_add);
+        Self {
+            frame_rows: frame_rows.max(1),
+            row_bytes: row_bytes.saturating_add(window_bytes),
+            frame_bytes: frame_bytes(&schema),
+            schema,
+            compression,
+        }
+    }
+
+    /// Decoded bytes of `frames` frames of `rows` rows in all.
+    fn decoded(&self, rows: usize, frames: usize) -> usize {
+        rows.saturating_mul(self.row_bytes)
+            .saturating_add(frames.saturating_mul(self.frame_bytes))
+    }
+
+    /// What reading `frames` frames of `rows` rows in all at once charges.
+    /// A frame's charge grows by the same for every decoded byte
+    /// ([`frame_read_bytes`]), so this is one frame's of all their bytes
+    /// and the charge of an empty frame for each of the others.
+    fn read(&self, rows: usize, frames: usize) -> usize {
+        let read = |decoded| frame_read_bytes(decoded, &self.schema, self.compression);
+        match frames {
+            0 => 0,
+            frames => {
+                read(self.decoded(rows, frames)).saturating_add(read(0).saturating_mul(frames - 1))
+            }
+        }
+    }
+
+    /// What the head holds, at most about, to start `ranges` ranges when
+    /// `with_rows` of them share `rows` rows.
+    fn charge(&self, ranges: usize, with_rows: usize, rows: usize) -> usize {
+        // A first batch holds a frame's rows at most, and they all hold
+        // every row at most.
+        let first_rows = rows.min(with_rows.saturating_mul(self.frame_rows));
+        let held = self.decoded(first_rows, with_rows).saturating_mul(2);
+        let reads = FIRST_READS.min(with_rows);
+        let reading = self.read(rows.min(reads.saturating_mul(self.frame_rows)), reads);
+        // Every range's output has an index of an entry per frame; frames
+        // hold `frame_rows` rows but a range's last. An index's charge also
+        // grows by the same for every frame.
+        let frames = rows.div_ceil(self.frame_rows).saturating_add(with_rows);
+        let indexes = index_read_bytes(frames, 1)
+            .saturating_add(index_read_bytes(0, 1).saturating_mul(ranges.saturating_sub(1)));
+        held.saturating_add(reading).saturating_add(indexes)
+    }
+}
+
+/// The ranges, of `ranges`, that may receive the `rows` rows: as many as
+/// the head can start in its share of the query's memory `limit`
+/// ([`FIRST_BATCHES_SHARE`]), as `first` charges them, and at least one.
+/// Every range may when the query has no limit, or when the head can start
+/// them all however the rows fall into them.
+fn affordable_ranges(ranges: usize, limit: MemoryLimit, rows: u64, first: &FirstBatches) -> usize {
     let MemoryLimit::Finite(limit) = limit else {
         return ranges;
     };
     let share = limit / FIRST_BATCHES_SHARE;
     let rows = usize::try_from(rows).unwrap_or(usize::MAX);
-    // The first batches hold every row at most, and at most one range per
-    // row has any: a frame of every row, and an empty one for each of the
-    // others.
-    let others = ranges.min(rows).saturating_sub(1);
-    let every_row =
-        frame(rows.saturating_mul(row_bytes)).saturating_add(frame(0).saturating_mul(others));
-    if rows == 0 || every_row <= share {
-        return ranges;
-    }
-    (share / frame(batch_size.saturating_mul(row_bytes)).max(1)).clamp(1, ranges)
+    // At most one range per row has any.
+    let fits = |with_rows: usize| first.charge(ranges, with_rows.min(rows), rows) <= share;
+    (2..=ranges)
+        .take_while(|&with_rows| fits(with_rows))
+        .last()
+        .unwrap_or(1)
 }
 
 /// Keys sampled from a stage's committed outputs.
@@ -461,6 +662,9 @@ struct Sampled {
     /// bytes.
     frame_rows: usize,
     frame_bytes: usize,
+    /// For each of [`Sample::values`], the bytes of the longest value it
+    /// took in those frames.
+    longest: Vec<usize>,
     /// The keys' charge, which covers their row format too.
     memory: Vec<MemoryReservation>,
     /// Outputs to sample that could not be read.
@@ -485,6 +689,10 @@ struct Sample<'a> {
     keys: &'a [PhysicalSortExpr],
     /// Of the sampled keys: one column per key.
     keys_schema: SchemaRef,
+    /// Values whose longest the sampled frames take is sampled too, where
+    /// given: the arguments of the window's functions whose values vary in
+    /// width.
+    values: Vec<Option<Arc<dyn PhysicalExpr>>>,
     pool: &'a Arc<dyn MemoryPool>,
 }
 
@@ -496,7 +704,10 @@ impl Sample<'_> {
     /// are left out unless none can be read: split points chosen from any
     /// of the keys keep the result exact, only the ranges less even.
     async fn keys(&self, manifest: &StageManifest, ranges: usize) -> Result<Sampled, QueryError> {
-        let mut sampled = Sampled::default();
+        let mut sampled = Sampled {
+            longest: vec![0; self.values.len()],
+            ..Sampled::default()
+        };
         let total = manifest.rows();
         let frames = manifest
             .objects()
@@ -548,6 +759,9 @@ impl Sample<'_> {
             sampled.keys.extend(read.keys);
             sampled.frame_rows += read.frame_rows;
             sampled.frame_bytes += read.frame_bytes;
+            for (longest, read) in sampled.longest.iter_mut().zip(read.longest) {
+                *longest = (*longest).max(read);
+            }
             sampled.memory.extend(read.memory);
         }
         match unreadable {
@@ -568,7 +782,10 @@ impl Sample<'_> {
         let mut failures = 0;
         loop {
             let memory = MemoryConsumer::new("ScalesRangeSample").register(self.pool);
-            let mut sampled = Sampled::default();
+            let mut sampled = Sampled {
+                longest: vec![0; self.values.len()],
+                ..Sampled::default()
+            };
             let read = self
                 .storage
                 .read_indexed_frames(
@@ -579,6 +796,13 @@ impl Sample<'_> {
                     |frame| {
                         sampled.frame_rows += frame.num_rows();
                         sampled.frame_bytes += frame.get_array_memory_size();
+                        for (longest, value) in sampled.longest.iter_mut().zip(&self.values) {
+                            if let Some(value) = value {
+                                let values =
+                                    value.evaluate(&frame)?.into_array(frame.num_rows())?;
+                                *longest = (*longest).max(longest_value(&values));
+                            }
+                        }
                         let keys = self.thin(&frame, per_frame)?;
                         // The batch, and the rows choosing split points
                         // makes of it.

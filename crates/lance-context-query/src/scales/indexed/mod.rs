@@ -224,6 +224,18 @@ pub(in crate::scales) fn frame_read_bytes(
         .unwrap_or(usize::MAX)
 }
 
+/// What a reader holds, at most, to read the index of an output of
+/// `partitions` partitions written in `frames` frames: two buffers of the
+/// index (it reads the index in chunks of at most its whole size) and a
+/// sequence number per partition. It grows by the same for every frame.
+pub(in crate::scales) fn index_read_bytes(frames: usize, partitions: usize) -> usize {
+    frames
+        .saturating_mul(ENTRY_BYTES)
+        .saturating_add(HEADER_BYTES)
+        .saturating_mul(2)
+        .saturating_add(partitions.saturating_mul(std::mem::size_of::<u64>()))
+}
+
 /// Bound the encoder's output before a Vec can grow past its admission.
 /// Compression scratch space is admitted separately by `codec_bytes`.
 struct FrameBuffer {

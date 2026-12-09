@@ -224,7 +224,7 @@ impl ExecutionBackend for ScalesBackend {
                     Arc::clone(&self.runtime),
                     Arc::clone(&placement),
                 )?
-                .with_range_windows()?;
+                .with_range_windows(state.config().batch_size())?;
                 // The stage cache keys stages as exchange reuse does.
                 if self.config.reuse_exchanges || cache.is_some() {
                     staged = staged
