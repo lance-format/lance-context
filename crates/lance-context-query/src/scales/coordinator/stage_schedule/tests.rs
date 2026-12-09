@@ -23,14 +23,14 @@ fn plans(pool: &Arc<dyn MemoryPool>, graph: &[(usize, Vec<usize>)]) -> StagePlan
             stages.record_input(&mut inputs, *dependency).unwrap();
         }
         stages
-            .insert(StagePlan {
-                num: *num,
-                tasks: 1,
-                plan: Arc::clone(&plan),
-                kind: ExchangeKind::Coalesce,
+            .insert(StagePlan::new(
+                *num,
+                1,
+                Arc::clone(&plan),
+                ExchangeKind::Coalesce,
                 inputs,
-                reproducible: true,
-            })
+                true,
+            ))
             .unwrap();
     }
     stages

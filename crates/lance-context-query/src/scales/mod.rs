@@ -26,13 +26,13 @@ mod retention;
 mod storage;
 
 pub use coordinator::{
-    ProgressSnapshot, ScalesConfig, ScalesExec, ScalesProgress, StageSummary, TaskPlacement,
-    LATE_WRITE_GRACE,
+    AdaptiveConfig, AdaptiveDecision, AdaptiveReason, ProgressSnapshot, ScalesConfig, ScalesExec,
+    ScalesProgress, StageSummary, TaskPlacement, LATE_WRITE_GRACE,
 };
 pub use exec::{
     objects_for, producer_tasks_read, specialize_for_task, written_objects, written_schema,
     CommittedInputStatistics, ExchangeKind, MaterializeExec, MaterializedReadExec, ScalesRuntime,
-    TaskOutputSpec, TaskVariantsExec, OBJECT_READ_ATTEMPTS,
+    TaskGroups, TaskOutputSpec, TaskVariantsExec, OBJECT_READ_ATTEMPTS,
 };
 pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
 pub use indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};

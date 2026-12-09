@@ -472,6 +472,16 @@ pub struct SqlArgs {
         default_value_t = 0
     )]
     pub sql_scales_max_running_tasks: usize,
+    /// Run a staged stage that reads shuffled outputs as fewer tasks than
+    /// planned, each covering consecutive planned tasks that together read
+    /// at most this many committed (encoded) bytes; 0 keeps the planned
+    /// tasks.
+    #[arg(
+        long = "sql-scales-coalesce-target-bytes",
+        env = "SQL_SCALES_COALESCE_TARGET_BYTES",
+        default_value_t = 0
+    )]
+    pub sql_scales_coalesce_target_bytes: u64,
     /// Intermediate outputs a staged query left behind (its owner stopped
     /// before removing them) are removed once this old. Must exceed
     /// SQL_MAX_TIMEOUT_MS.
@@ -839,6 +849,7 @@ fn pool_setup(
                 .map_err(|error| format!("SQL_SCALES_COMPRESSION: {}", error.message))?;
             scales.task_attempts = args.sql_scales_task_attempts;
             scales.max_running_tasks = args.sql_scales_max_running_tasks;
+            scales.adaptive.coalesce_target_bytes = args.sql_scales_coalesce_target_bytes;
             scales.shuffle.max_task_output_bytes = args.sql_scales_task_output_limit_bytes;
             scales.max_query_output_bytes = args.sql_scales_query_output_limit_bytes;
             scales.shuffle.max_fetches = args.sql_scales_max_fetches;

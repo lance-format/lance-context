@@ -156,6 +156,7 @@ impl TaskPlacements {
             shuffle_bytes: None,
             charged_output_bytes: None,
             stages: Vec::new(),
+            adaptive: Vec::new(),
         }
     }
 }
@@ -484,6 +485,7 @@ pub(crate) async fn exchanged(
             StageStats {
                 stage: stage.num(),
                 tasks: stage.task_count(),
+                planned_tasks: None,
                 output_rows: rows.values().sum(),
                 min_task_rows: rows.values().copied().min().unwrap_or(0),
                 max_task_rows: rows.values().copied().max().unwrap_or(0),

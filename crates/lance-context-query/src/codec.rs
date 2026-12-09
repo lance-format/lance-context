@@ -33,14 +33,16 @@ use prost::Message;
 
 use crate::error::{wire_error, ErrorCode, QueryError};
 use crate::scales::{
-    ExchangeKind, ManifestInput, MaterializeExec, MaterializedReadExec, ScalesRuntime,
+    ExchangeKind, ManifestInput, MaterializeExec, MaterializedReadExec, ScalesRuntime, TaskGroups,
     TaskOutputSpec, TaskVariantsExec,
 };
 use crate::source::{DatasetOpener, LanceScanExec, LanceScanSpec, ScanOptions, VersionRef};
 
 /// Version of the encoded plan-node format. A node rejects any other version
-/// explicitly instead of guessing at an incompatible encoding.
-pub const PLAN_FORMAT_VERSION: u32 = 1;
+/// explicitly instead of guessing at an incompatible encoding. Version 2 adds
+/// adaptive task groups and planned producer counts to staged readers; a
+/// version-1 node would ignore them and read the wrong partitions.
+pub const PLAN_FORMAT_VERSION: u32 = 2;
 
 /// Envelope for every custom plan node of this engine.
 #[derive(Clone, PartialEq, Message)]
@@ -107,6 +109,14 @@ pub struct MaterializedReadProto {
     pub schema: Option<protobuf::Schema>,
     #[prost(message, optional, tag = "5")]
     pub partitioning: Option<protobuf::Partitioning>,
+    /// Adaptive task group boundaries ([`TaskGroups`]); empty when the
+    /// consumer runs its planned tasks.
+    #[prost(uint64, repeated, tag = "6")]
+    pub task_groups: Vec<u64>,
+    /// The producer stage's planned task count when it ran as fewer tasks;
+    /// 0 when it ran its planned tasks.
+    #[prost(uint64, tag = "7")]
+    pub planned_input_tasks: u64,
 }
 
 /// Wire form of [`LanceScanSpec`].
@@ -323,14 +333,41 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                         "MaterializedReadExec is missing its partitioning".into(),
                     )
                 })?;
-                Ok(Arc::new(MaterializedReadExec::decoded_input(
-                    kind,
-                    read.storage_uri,
-                    input,
-                    Arc::new(schema),
-                    partitioning,
-                    self.scales_runtime()?,
-                )))
+                let task_groups = if read.task_groups.is_empty() {
+                    None
+                } else {
+                    let boundaries = read
+                        .task_groups
+                        .iter()
+                        .map(|boundary| usize::try_from(*boundary))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| {
+                            DataFusionError::Internal(
+                                "MaterializedReadExec task groups overflow".into(),
+                            )
+                        })?;
+                    Some(TaskGroups::new(boundaries).map_err(wire_error)?)
+                };
+                let planned_input_tasks = match read.planned_input_tasks {
+                    0 => None,
+                    planned => Some(usize::try_from(planned).map_err(|_| {
+                        DataFusionError::Internal(
+                            "MaterializedReadExec planned input tasks overflow".into(),
+                        )
+                    })?),
+                };
+                Ok(Arc::new(
+                    MaterializedReadExec::decoded_input(
+                        kind,
+                        read.storage_uri,
+                        input,
+                        Arc::new(schema),
+                        partitioning,
+                        self.scales_runtime()?,
+                    )
+                    .with_task_groups(task_groups)
+                    .with_planned_input_tasks(planned_input_tasks),
+                ))
             }
             Some(query_plan_node_proto::Node::TaskVariants(variants)) => {
                 if inputs.len() != variants.variants as usize + 1 {
@@ -378,6 +415,17 @@ impl PhysicalExtensionCodec for LanceQueryCodec {
                     &codec,
                     &DefaultPhysicalProtoConverter {},
                 )?),
+                task_groups: read
+                    .task_groups()
+                    .map(|groups| {
+                        groups
+                            .boundaries()
+                            .iter()
+                            .map(|boundary| *boundary as u64)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                planned_input_tasks: read.planned_input_tasks().unwrap_or(0) as u64,
             })
         } else {
             return Err(DataFusionError::NotImplemented(format!(

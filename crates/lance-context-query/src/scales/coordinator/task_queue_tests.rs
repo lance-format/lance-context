@@ -54,14 +54,14 @@ async fn fixture(
     let mut stages = StagePlans::new(context.memory_pool()).unwrap();
     for num in [1, 2] {
         stages
-            .insert(StagePlan {
+            .insert(StagePlan::new(
                 num,
                 tasks,
-                plan: Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
-                kind: ExchangeKind::Coalesce,
-                inputs: stages.inputs(),
-                reproducible: true,
-            })
+                Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
+                ExchangeKind::Coalesce,
+                stages.inputs(),
+                true,
+            ))
             .unwrap();
     }
     let coordinator = Coordinator {

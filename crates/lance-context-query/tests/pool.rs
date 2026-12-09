@@ -2243,6 +2243,151 @@ async fn cross_stage_queries_match_the_reference_in_every_mode() {
     pool.wait_until_idle().await;
 }
 
+/// With a byte target no stage reaches, adaptive execution runs every stage
+/// that reads only shuffled (and broadcast) outputs as one task. Each query
+/// of `common::CROSS_STAGE` still returns the reference's rows, every stage
+/// planned as several tasks reports one decision, and each stage commits as
+/// the tasks it ran as.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_coalescing_keeps_cross_stage_results_and_explains_its_decisions() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let mut config = scales_config(intermediate.path());
+    config.adaptive.coalesce_target_bytes = u64::MAX;
+    let pool = Pool::start(PoolOptions {
+        scales: Some(config),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let mut coalesced = 0;
+    for (compare, sql) in common::CROSS_STAGE {
+        let expected = reference(sql).await;
+        let context = format!("adaptive: {sql}");
+        let (info, rows) = run(receiver, sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+        common::assert_same_rows(*compare, &rows, &expected, &context);
+        let distribution = info.execution.distribution.as_ref().unwrap();
+        if !distribution.distributed {
+            continue;
+        }
+        let stats = &info.stats;
+        let mut several: Vec<(usize, usize)> = distribution
+            .stages
+            .iter()
+            .filter(|stage| stage.tasks > 1)
+            .map(|stage| (stage.stage, stage.tasks))
+            .collect();
+        several.sort();
+        let decided: Vec<(usize, usize)> = stats
+            .adaptive
+            .iter()
+            .map(|decision| (decision.stage, decision.planned_tasks))
+            .collect();
+        assert_eq!(decided, several, "{context}: {stats:?}");
+        for decision in &stats.adaptive {
+            let committed = stats
+                .stages
+                .iter()
+                .find(|stage| stage.stage == decision.stage)
+                .unwrap_or_else(|| panic!("{context}: {decision:?} was not committed"));
+            assert_eq!(committed.tasks, decision.tasks, "{context}: {decision:?}");
+            match decision.decision {
+                "coalesced" => {
+                    assert_eq!(decision.tasks, 1, "{context}: {decision:?}");
+                    assert_eq!(committed.planned_tasks, Some(decision.planned_tasks));
+                    assert!(decision.input_bytes.is_some(), "{context}: {decision:?}");
+                    assert_eq!(decision.input_bytes, decision.max_task_input_bytes);
+                    coalesced += 1;
+                }
+                "splits_sources" | "task_dependent" | "no_shuffle_input" => {
+                    assert_eq!(decision.tasks, decision.planned_tasks, "{context}");
+                    assert_eq!(committed.planned_tasks, None, "{context}");
+                    assert_eq!(decision.input_bytes, None, "{context}");
+                }
+                other => panic!("{context}: unexpected decision {other}: {decision:?}"),
+            }
+        }
+        // Every task the stages ran as ran once.
+        let ran: usize = stats.stages.iter().map(|stage| stage.tasks).sum();
+        assert_eq!(stats.task_retries, 0, "{context}: {stats:?}");
+        assert_eq!(
+            stats.execution_tasks,
+            ran as u64 + stats.recomputed_tasks,
+            "{context}: {stats:?}"
+        );
+    }
+    assert!(coalesced > 0, "no stage was coalesced");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// Committed outputs of coalesced stages that are lost are recomputed from
+/// their lineage with the same groups: the query returns the reference's
+/// rows, and each task a stage ran as (not each planned task) runs again
+/// exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_outputs_of_coalesced_stages_are_recomputed_with_their_groups() {
+    let intermediate = tempfile::tempdir().unwrap();
+    // Once committed, every first attempt of every task loses an output.
+    let faults = Arc::new(SeededFaults::new(
+        1,
+        FaultRates {
+            lose: 1.0,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let mut config = faulty_scales_config(intermediate.path(), &faults);
+    config.adaptive.coalesce_target_bytes = u64::MAX;
+    let pool = Pool::start(PoolOptions {
+        scales: Some(config),
+        ..Default::default()
+    })
+    .await;
+    for sql in [
+        "SELECT k, count(*), min(v), max(id) FROM t GROUP BY k",
+        "SELECT a.k, count(*), sum(b.v) FROM t a JOIN t b ON a.k = b.k GROUP BY a.k",
+    ] {
+        let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&reference(sql).await),
+            "{sql}"
+        );
+        let stats = &info.stats;
+        assert!(
+            stats
+                .adaptive
+                .iter()
+                .any(|decision| decision.decision == "coalesced"),
+            "{sql}: {stats:?}"
+        );
+        let ran: u64 = stats.stages.iter().map(|stage| stage.tasks as u64).sum();
+        let planned: u64 = info
+            .execution
+            .distribution
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .map(|stage| stage.tasks as u64)
+            .sum();
+        assert!(ran < planned, "{sql}: {stats:?}");
+        assert_eq!(stats.recomputed_tasks, ran, "{sql}: {stats:?}");
+        assert_eq!(
+            stats.execution_tasks,
+            ran + stats.task_retries + stats.recomputed_tasks,
+            "{sql}: {stats:?}"
+        );
+    }
+    assert!(faults.injected().lost > 0, "{:?}", faults.injected());
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_routes_three_ways_when_it_selects_scales() {
     // dim's one small fragment estimates below the single threshold; t's

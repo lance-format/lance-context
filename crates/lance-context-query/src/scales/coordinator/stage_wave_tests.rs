@@ -61,14 +61,14 @@ async fn fixture(
             stages.record_input(&mut inputs, *dependency).unwrap();
         }
         stages
-            .insert(StagePlan {
-                num: *num,
-                tasks: 1,
-                plan: Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
-                kind: ExchangeKind::Coalesce,
+            .insert(StagePlan::new(
+                *num,
+                1,
+                Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
+                ExchangeKind::Coalesce,
                 inputs,
-                reproducible: true,
-            })
+                true,
+            ))
             .unwrap();
     }
     let manifests = ManifestIndex::new(stages.keys().copied(), context.memory_pool()).unwrap();

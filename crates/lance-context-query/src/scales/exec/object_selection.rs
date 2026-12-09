@@ -4,16 +4,40 @@ use std::ops::{Deref, Range};
 
 use super::{
     input_statistics, task_group, CommittedInputStatistics, ExchangeKind, PartitionObject,
-    StageManifest,
+    StageManifest, TaskGroups,
 };
 use crate::error::{ErrorCode, QueryError};
 use crate::scales::ManifestInput;
 
+/// How adaptive execution changed the tasks on either side of one read.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Adaptation<'a> {
+    /// The planned consumer tasks each executing consumer task covers.
+    pub groups: Option<&'a TaskGroups>,
+    /// The producer's planned task count, when it ran as fewer tasks. A
+    /// coalescing read keeps the partition layout of the planned count,
+    /// which the boundary's partition count assumes.
+    pub planned_producers: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Selection {
-    Shuffle { index: usize, producers: usize },
-    Broadcast { index: usize, producers: usize },
-    One { producer: usize, partition: usize },
+    /// `count` global indexes `index + k * stride`, each from every producer,
+    /// in that order. One index unless adaptive task groups apply.
+    Shuffle {
+        index: usize,
+        stride: usize,
+        count: usize,
+        producers: usize,
+    },
+    Broadcast {
+        index: usize,
+        producers: usize,
+    },
+    One {
+        producer: usize,
+        partition: usize,
+    },
     Empty,
 }
 
@@ -25,7 +49,9 @@ impl Selection {
         task: usize,
         tasks: usize,
         partition: usize,
+        adaptation: Adaptation<'_>,
     ) -> Result<Self, QueryError> {
+        let groups = adaptation.groups;
         let damaged = |detail: String| {
             QueryError::new(
                 ErrorCode::Internal,
@@ -38,19 +64,36 @@ impl Selection {
         if task >= tasks || partition >= partitions {
             return Err(damaged(format!("{partitions} partitions per task")));
         }
+        if groups.is_some_and(|groups| groups.tasks() != tasks) {
+            return Err(damaged("adaptive task groups of another task count".into()));
+        }
         let producers = &input.tasks;
         match kind {
             ExchangeKind::Shuffle | ExchangeKind::Broadcast => {
+                // A broadcast replica is the same for every consumer task, so
+                // adaptive groups only change which shuffle partitions a task
+                // reads: those of every planned task in its group.
+                let (first, count) = match (kind, groups) {
+                    (ExchangeKind::Shuffle, Some(groups)) => {
+                        let planned = groups.range(task).expect("task checked above");
+                        (planned.start, planned.len())
+                    }
+                    _ => (task, 1),
+                };
                 let index = partitions
-                    .checked_mul(task)
+                    .checked_mul(first)
                     .and_then(|offset| offset.checked_add(partition))
+                    .ok_or_else(|| damaged("partition mapping overflow".into()))?;
+                let last = partitions
+                    .checked_mul(count - 1)
+                    .and_then(|offset| offset.checked_add(index))
                     .ok_or_else(|| damaged("partition mapping overflow".into()))?;
                 // Validate every producer before exposing any read. A malformed
                 // later producer must not become an apparently successful prefix.
                 for producer in producers {
                     let written = producer.partitions.len();
                     match kind {
-                        ExchangeKind::Shuffle if index >= written => {
+                        ExchangeKind::Shuffle if last >= written => {
                             return Err(damaged(format!(
                                 "task {} wrote {written} partitions",
                                 producer.task
@@ -68,6 +111,8 @@ impl Selection {
                 Ok(match kind {
                     ExchangeKind::Shuffle => Self::Shuffle {
                         index,
+                        stride: partitions,
+                        count,
                         producers: producers.len(),
                     },
                     _ => Self::Broadcast {
@@ -76,9 +121,21 @@ impl Selection {
                     },
                 })
             }
+            ExchangeKind::Coalesce if groups.is_some() => Err(damaged(
+                "a coalesced input cannot be read by adaptive task groups".into(),
+            )),
             ExchangeKind::Coalesce => {
                 let input_tasks = producers.len();
-                let per_task = partitions / input_tasks.div_ceil(tasks).max(1);
+                // The boundary's partitions assume the planned producer count;
+                // a producer stage that ran as fewer tasks leaves the
+                // partitions of its absent tasks empty.
+                let planned = adaptation.planned_producers.unwrap_or(input_tasks);
+                if planned < input_tasks {
+                    return Err(damaged(format!(
+                        "{input_tasks} producer tasks of {planned} planned"
+                    )));
+                }
+                let per_task = partitions / planned.div_ceil(tasks).max(1);
                 if per_task == 0 {
                     return Err(damaged(format!("{input_tasks} producer tasks")));
                 }
@@ -107,7 +164,10 @@ impl Selection {
 
     fn len(self) -> usize {
         match self {
-            Self::Shuffle { producers, .. } | Self::Broadcast { producers, .. } => producers,
+            Self::Shuffle {
+                producers, count, ..
+            } => producers * count,
+            Self::Broadcast { producers, .. } => producers,
             Self::One { .. } => 1,
             Self::Empty => 0,
         }
@@ -115,7 +175,15 @@ impl Selection {
 
     fn position(self, input: &StageManifest, position: usize) -> (usize, usize) {
         match self {
-            Self::Shuffle { index, .. } => (position, index),
+            Self::Shuffle {
+                index,
+                stride,
+                producers,
+                ..
+            } => (
+                position % producers,
+                index + (position / producers) * stride,
+            ),
             Self::Broadcast { index, .. } => {
                 (position, index % input.tasks[position].partitions.len())
             }
@@ -143,7 +211,15 @@ pub(super) fn borrowed(
     tasks: usize,
     partition: usize,
 ) -> Result<impl ExactSizeIterator<Item = &PartitionObject>, QueryError> {
-    let selection = Selection::new(kind, input, partitions, task, tasks, partition)?;
+    let selection = Selection::new(
+        kind,
+        input,
+        partitions,
+        task,
+        tasks,
+        partition,
+        Adaptation::default(),
+    )?;
     Ok((0..selection.len()).map(move |position| selection.object(input, position)))
 }
 
@@ -155,6 +231,8 @@ pub(super) struct SelectedObjects {
 }
 
 impl SelectedObjects {
+    /// [`Self::adapted`] for a stage running exactly its planned tasks.
+    #[cfg(test)]
     pub(super) fn new(
         kind: ExchangeKind,
         input: impl Into<ManifestInput>,
@@ -163,8 +241,32 @@ impl SelectedObjects {
         tasks: usize,
         partition: usize,
     ) -> Result<Self, QueryError> {
+        Self::adapted(
+            kind,
+            input,
+            partitions,
+            task,
+            tasks,
+            partition,
+            Adaptation::default(),
+        )
+    }
+
+    /// Selects the objects one consumer task partition reads. `adaptation`
+    /// describes a consumer or producer stage that runs as fewer tasks than
+    /// planned; the default selects the planned layout.
+    pub(super) fn adapted(
+        kind: ExchangeKind,
+        input: impl Into<ManifestInput>,
+        partitions: usize,
+        task: usize,
+        tasks: usize,
+        partition: usize,
+        adaptation: Adaptation<'_>,
+    ) -> Result<Self, QueryError> {
         let input = input.into();
-        let selection = Selection::new(kind, &input, partitions, task, tasks, partition)?;
+        let selection =
+            Selection::new(kind, &input, partitions, task, tasks, partition, adaptation)?;
         Ok(Self {
             input,
             selection,
@@ -357,6 +459,181 @@ mod tests {
                 assert_eq!(Arc::strong_count(&input), 1);
             }
         }
+    }
+
+    fn adapted(
+        kind: ExchangeKind,
+        input: &Arc<StageManifest>,
+        partitions: usize,
+        task: usize,
+        tasks: usize,
+        partition: usize,
+        adaptation: Adaptation<'_>,
+    ) -> Result<Vec<(usize, usize)>, QueryError> {
+        Ok(SelectedObjects::adapted(
+            kind,
+            Arc::clone(input),
+            partitions,
+            task,
+            tasks,
+            partition,
+            adaptation,
+        )?
+        .map(|object| (object.producer, object.partition))
+        .collect())
+    }
+
+    #[test]
+    fn grouped_shuffle_reads_every_planned_task_of_its_group() {
+        // Four planned consumer tasks of two partitions run as two, covering
+        // planned tasks 0..3 and 3..4; three producers wrote 4 * 2 partitions.
+        let input = manifest(3, 8);
+        let groups = TaskGroups::new(vec![0, 3, 4]).unwrap();
+        let grouped = Adaptation {
+            groups: Some(&groups),
+            planned_producers: None,
+        };
+        let read = |task, partition| {
+            adapted(
+                ExchangeKind::Shuffle,
+                &input,
+                2,
+                task,
+                2,
+                partition,
+                grouped,
+            )
+            .unwrap()
+        };
+        // Partition 1 of task 0: global partitions 1, 3 and 5 of every producer.
+        assert_eq!(
+            read(0, 1),
+            [
+                (0, 1),
+                (1, 1),
+                (2, 1),
+                (0, 3),
+                (1, 3),
+                (2, 3),
+                (0, 5),
+                (1, 5),
+                (2, 5)
+            ]
+        );
+        assert_eq!(read(1, 0), [(0, 6), (1, 6), (2, 6)]);
+        // Every committed partition is read once, by the partition of its
+        // planned task's local index.
+        let mut all: Vec<_> = (0..2)
+            .flat_map(|task| (0..2).flat_map(move |partition| read(task, partition)))
+            .collect();
+        all.sort();
+        let expected: Vec<_> = (0..3)
+            .flat_map(|producer| (0..8).map(move |partition| (producer, partition)))
+            .collect();
+        assert_eq!(all, expected);
+        let statistics = SelectedObjects::adapted(
+            ExchangeKind::Shuffle,
+            Arc::clone(&input),
+            2,
+            0,
+            2,
+            1,
+            grouped,
+        )
+        .unwrap()
+        .statistics()
+        .unwrap();
+        assert_eq!((statistics.partition_objects, statistics.rows), (9, 9));
+
+        // A staged broadcast writes the reader's partitions once; every task
+        // reads them whole whatever the groups.
+        assert_eq!(
+            adapted(
+                ExchangeKind::Broadcast,
+                &manifest(3, 2),
+                2,
+                1,
+                2,
+                1,
+                grouped
+            )
+            .unwrap(),
+            [(0, 1), (1, 1), (2, 1)]
+        );
+        // Groups of another task count, groups beyond what the producers
+        // wrote and grouped coalescing reads are refused.
+        for (input, tasks, kind) in [
+            (manifest(3, 8), 3, ExchangeKind::Shuffle),
+            (manifest(3, 6), 2, ExchangeKind::Shuffle),
+            (manifest(3, 8), 2, ExchangeKind::Coalesce),
+        ] {
+            let error = adapted(kind, &input, 2, 1, tasks, 0, grouped).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Internal, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn coalescing_reads_of_a_coalesced_producer_keep_the_planned_layout() {
+        // A producer planned as five tasks of two partitions ran as two. The
+        // head (one task) declares 2 * 5 partitions; the last six are empty.
+        let input = manifest(2, 2);
+        let coalesced = Adaptation {
+            groups: None,
+            planned_producers: Some(5),
+        };
+        let head: Vec<_> = (0..10)
+            .map(|partition| {
+                adapted(
+                    ExchangeKind::Coalesce,
+                    &input,
+                    10,
+                    0,
+                    1,
+                    partition,
+                    coalesced,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(head[..4], [[(0, 0)], [(0, 1)], [(1, 0)], [(1, 1)]]);
+        assert!(head[4..].iter().all(Vec::is_empty));
+        // Two consumer tasks of 2 * ceil(5 / 2) partitions read one producer
+        // task each.
+        for (task, producer) in [(0, 0), (1, 1)] {
+            let read: Vec<_> = (0..6)
+                .flat_map(|partition| {
+                    adapted(
+                        ExchangeKind::Coalesce,
+                        &input,
+                        6,
+                        task,
+                        2,
+                        partition,
+                        coalesced,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            assert_eq!(read, [(producer, 0), (producer, 1)]);
+        }
+        // More committed producer tasks than planned is damage.
+        let error = adapted(
+            ExchangeKind::Coalesce,
+            &manifest(3, 2),
+            10,
+            0,
+            1,
+            0,
+            Adaptation {
+                groups: None,
+                planned_producers: Some(2),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("3 producer tasks of 2 planned"),
+            "{error:?}"
+        );
     }
 
     #[test]

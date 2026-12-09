@@ -260,6 +260,7 @@ mod tests {
                 shuffle_bytes: Some(17_931),
                 charged_output_bytes: None,
                 stages: Vec::new(),
+                adaptive: Vec::new(),
             };
             query_finished(
                 Backend::Streaming,

@@ -64,7 +64,7 @@ fn control_complete_graph_preserves_dependencies_tasks_and_replayability() {
     for (num, tasks, reproducible) in [(2, 2, true), (7, 3, true), (9, 1, false), (42, 2, true)] {
         let stage = stages.get(&num).unwrap();
         assert_eq!(stage.num, num);
-        assert_eq!(stage.tasks, tasks);
+        assert_eq!(stage.planned_tasks, tasks);
         assert_eq!(stage.kind, ExchangeKind::Coalesce);
         assert_eq!(stage.reproducible, reproducible);
     }
@@ -80,7 +80,7 @@ fn control_repeated_stage_replaces_the_index_but_keeps_all_input_references() {
     let (stages, inputs) = collect(&plan, &pool).unwrap();
     assert_eq!(stages.keys().copied().collect::<Vec<_>>(), vec![7]);
     assert_eq!(&*inputs, &[7, 7]);
-    assert_eq!(stages.get(&7).unwrap().tasks, 4);
+    assert_eq!(stages.get(&7).unwrap().planned_tasks, 4);
     drop((stages, inputs));
     assert_eq!(pool.reserved(), 0);
 }
