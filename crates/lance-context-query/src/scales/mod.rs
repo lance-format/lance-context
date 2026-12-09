@@ -23,6 +23,7 @@ mod manifest_decode;
 mod measurements;
 mod metadata;
 pub(crate) mod quota;
+mod range;
 mod retention;
 mod storage;
 
@@ -43,6 +44,7 @@ pub use faults::{FaultInjector, FaultRates, InjectedFaults, SeededFaults};
 pub use indexed::{PartitionIndex, ShuffleConfig, MAX_OUTPUT_PARTITIONS};
 pub(crate) use manifest_decode::ManifestInput;
 pub use quota::StorageBudgetRef;
+pub use range::{choose_splitters, splitters_schema, RangeRouteExec};
 pub(crate) use retention::RetentionSweep;
 pub use storage::{
     AttemptId, CommittedTask, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
