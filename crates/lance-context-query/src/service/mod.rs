@@ -55,8 +55,8 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 pub use admission::{Admission, AdmissionConfig, Admitted, Demand, QueryClass};
 pub use handle::{
     AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, BindingInfo, CachedStageStats,
-    DeliveryState, ErrorInfo, OwnerInfo, QueryInfo, QueryState, QueryStats, ResultFormat,
-    ResultStream, ReusedStageStats, StageStats, StreamEvent,
+    DeliveryState, ErrorInfo, OwnerInfo, QueryInfo, QueryState, QueryStats, RangeStageStats,
+    ResultFormat, ResultStream, ReusedStageStats, StageStats, StreamEvent,
 };
 pub use id::{new_instance_id, validate_node_id, QueryId};
 pub use race::{RaceConfig, RaceInfo, RaceMode, RaceState};

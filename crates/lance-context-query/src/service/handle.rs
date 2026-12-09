@@ -155,6 +155,10 @@ pub struct QueryStats {
     /// may keep, when the cache is enabled.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cached_stages: Vec<CachedStageStats>,
+    /// Where each stage of a staged query that routes the rows of a window
+    /// to ranges of its sort key split them, when range windows are enabled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub range_stages: Vec<RangeStageStats>,
     /// The most memory the query's operators held at once in this node's
     /// pool (for a distributed query, its part on the owner). For a racing
     /// query it counts both attempts and their race buffers, whichever won.
@@ -270,6 +274,26 @@ pub struct CachedStageStats {
     pub waited: bool,
 }
 
+/// Where a stage that routes the rows of a window to ranges of its sort
+/// key split them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RangeStageStats {
+    pub stage: usize,
+    /// The ranges, each computed by one task of the stage that reads it.
+    pub ranges: usize,
+    /// Split points chosen from a sample of its committed input: fewer than
+    /// `ranges - 1` when the sampled keys repeat or are few, or when the
+    /// owner could not hold the first batches of that many ranges in the
+    /// query's memory (some ranges are then empty); none when choosing them
+    /// failed.
+    pub split_points: usize,
+    /// Rows of its committed input whose keys were sampled.
+    pub sampled_rows: u64,
+    /// Whether choosing split points failed, so that every row went to the
+    /// first range.
+    pub failed: bool,
+}
+
 /// Where a query's tasks ran and what they exchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionCounters {
@@ -285,6 +309,7 @@ pub struct ExecutionCounters {
     pub adaptive_joins: Vec<AdaptiveJoinStats>,
     pub reused_stages: Vec<ReusedStageStats>,
     pub cached_stages: Vec<CachedStageStats>,
+    pub range_stages: Vec<RangeStageStats>,
 }
 
 impl ExecutionCounters {
@@ -613,6 +638,7 @@ impl QueryHandle {
             adaptive_joins: progress.counters.adaptive_joins.clone(),
             reused_stages: progress.counters.reused_stages.clone(),
             cached_stages: progress.counters.cached_stages.clone(),
+            range_stages: progress.counters.range_stages.clone(),
             peak_memory_bytes: self.meta.memory.peak() as u64,
         };
         QueryInfo {

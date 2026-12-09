@@ -653,6 +653,17 @@ pub struct SqlArgs {
         action = clap::ArgAction::Set
     )]
     pub sql_scales_reuse_exchanges: bool,
+    /// Compute a window without PARTITION BY that a staged query computes
+    /// last (over the merged output of a sorted stage) over this many ranges
+    /// of its sort key, one task each, when its functions and frames allow
+    /// (row_number, rank, dense_rank, and running count, integer sum, min
+    /// and max, without FILTER); 0 or 1 computes such windows on the owner.
+    #[arg(
+        long = "sql-scales-range-window-tasks",
+        env = "SQL_SCALES_RANGE_WINDOW_TASKS",
+        default_value_t = 0
+    )]
+    pub sql_scales_range_window_tasks: usize,
     /// Committed outputs of reproducible stages this node keeps for later
     /// staged queries it owns that run an equal stage over the same table
     /// versions, in the same session settings and authorization scope (the
@@ -1091,6 +1102,7 @@ fn pool_setup(
             scales.adaptive.skew_threshold_bytes = args.sql_scales_skew_threshold_bytes;
             scales.adaptive.skew_factor = args.sql_scales_skew_factor;
             scales.reuse_exchanges = args.sql_scales_reuse_exchanges;
+            scales.range_window_tasks = args.sql_scales_range_window_tasks;
             scales.stage_cache = StageCacheConfig {
                 max_bytes: args.sql_scales_stage_cache_bytes,
                 max_entry_bytes: match args.sql_scales_stage_cache_entry_bytes {
@@ -1350,6 +1362,29 @@ mod tests {
         );
         let error = race_config(&args(&["--sql-race", "sometimes"])).unwrap_err();
         assert!(error.contains("SQL_RACE"), "{error}");
+    }
+
+    #[test]
+    fn range_window_tasks_reach_staged_execution() {
+        let setup = |extra: &[&str]| {
+            let mut argv = vec![
+                "--sql-pool",
+                "a=http://127.0.0.1:19000,http://127.0.0.1:19001",
+                "--sql-worker-listen",
+                "127.0.0.1:0",
+                "--sql-scales-storage",
+                "/tmp/intermediate",
+            ];
+            argv.extend_from_slice(extra);
+            pool_setup(&args(&argv), "a", None)
+                .map(|setup| setup.unwrap().scales.unwrap().range_window_tasks)
+        };
+        assert_eq!(setup(&[]), Ok(0));
+        assert_eq!(setup(&["--sql-scales-range-window-tasks", "8"]), Ok(8));
+        // A stage writes at most 4096 partitions.
+        assert!(setup(&["--sql-scales-range-window-tasks", "4097"])
+            .unwrap_err()
+            .contains("ranges"));
     }
 
     async fn call(

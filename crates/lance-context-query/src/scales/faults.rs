@@ -77,8 +77,10 @@ pub trait FaultInjector: fmt::Debug + Send + Sync {
     }
 
     /// After the coordinator decided how stage `stage` of `query` runs from
-    /// its inputs' committed outputs, before it applies the decision: an
-    /// error fails the decision, and the stage runs as planned.
+    /// its inputs' committed outputs (adaptively, or where the ranges it
+    /// routes rows to split), before it applies the decision: an error
+    /// fails the decision, and the stage runs as planned (routing every row
+    /// to its first range).
     fn while_adapting(&self, _query: &str, _stage: usize) -> Option<QueryError> {
         None
     }

@@ -32,8 +32,8 @@ pub use cache::{
 };
 pub use coordinator::{
     AdaptiveConfig, AdaptiveDecision, AdaptiveReason, CacheOutcome, CachedStage, JoinDecision,
-    JoinReason, ProgressSnapshot, RemoveEntries, ReusedStage, ScalesConfig, ScalesExec,
-    ScalesProgress, SkewSplit, StageSummary, TaskPlacement, LATE_WRITE_GRACE,
+    JoinReason, ProgressSnapshot, RangeDecision, RemoveEntries, ReusedStage, ScalesConfig,
+    ScalesExec, ScalesProgress, SkewSplit, StageSummary, TaskPlacement, LATE_WRITE_GRACE,
 };
 pub use exec::{
     objects_for, producer_tasks_read, specialize_for_task, written_objects, written_schema,

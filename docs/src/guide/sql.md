@@ -393,11 +393,12 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_SKEW_THRESHOLD_BYTES` | `0` | Skew splits (see [Skew splits](#skew-splits)): a planned task of a staged join stage that reads more than this many committed (encoded) bytes from a splittable join input, and more than `SQL_SCALES_SKEW_FACTOR` times that input's median task, runs as several tasks, each reading a range of the input's producers. `0` never splits. |
 | `SQL_SCALES_SKEW_FACTOR` | `5` | How many times its input's median task a skewed task reads, at least (see `SQL_SCALES_SKEW_THRESHOLD_BYTES`); 1 or more. |
 | `SQL_SCALES_REUSE_EXCHANGES` | `false` | Exchange reuse (see [Exchange reuse](#exchange-reuse)): a stage of a staged query that computes the same rows as another of its stages runs once, for the consumers of both. |
+| `SQL_SCALES_RANGE_WINDOW_TASKS` | `0` | Range windows (see [Range windows](#range-windows)): a window without `PARTITION BY` that a staged query computes last runs as this many tasks, each over one range of its sort key, when its functions and frames allow; at most 4096. `0` or `1` computes such windows on the owner. |
 | `SQL_SCALES_STAGE_CACHE_BYTES` | `0` | Stage cache (see [Stage cache](#stage-cache)): committed bytes of stage outputs this node keeps for later staged queries it owns that run an equal stage; `0` disables it. Enabling it also reuses exchanges within queries. |
 | `SQL_SCALES_STAGE_CACHE_ENTRY_BYTES` | `0` | The most committed bytes of one cached stage; `0` means a quarter of `SQL_SCALES_STAGE_CACHE_BYTES`. Larger stages run without the cache. |
 | `SQL_SCALES_STAGE_CACHE_TTL_SECONDS` | `3600` | Cached stages are not read once this old. Plus twice `SQL_MAX_TIMEOUT_MS`, it must be less than `SQL_SCALES_RETENTION_SECONDS`. |
 | `SQL_SCALES_RETENTION_SECONDS` | `86400` | Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed `SQL_MAX_TIMEOUT_MS`. |
-| `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted), `duplicate` (a second attempt races the first) and `adapt` (an adaptive stage decision fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
+| `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted), `duplicate` (a second attempt races the first) and `adapt` (an adaptive stage decision, or the split points of a [range window](#range-windows), fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
 
 A task can read anything the member's storage settings can open, so the worker
 endpoint must only be reachable from the pool's network (for example, a
@@ -1105,6 +1106,52 @@ returns how many were `cleared`. See the
 [design](../design/sql-stage-cache.md) for the key, lease and lifetime
 rules.
 
+#### Range windows
+
+DataFusion computes a window without `PARTITION BY` over all its rows in one
+partition, so a staged query computes it in its last stage, on the owner,
+over the merged output of the sorted stage below. With
+`SQL_SCALES_RANGE_WINDOW_TASKS` at 2 or more, such a window runs as that many
+tasks instead, each over one range of its sort key. A new stage routes the
+sorted stage's rows (which it no longer sorts) to the ranges by the `ORDER
+BY` prefix that all the window's functions share; another runs one task per
+range, which sorts its range and computes the window over it; the owner
+reads the ranges in order and adds what the earlier ranges contribute: their
+rows to `row_number` and `rank`, their last value to `dense_rank`, `count`
+and `sum`, and the lesser or greater of the two for `min` and `max`. Rows
+with equal keys always share a range, so the results are the one-task
+window's, ties included.
+
+The split points between the ranges are chosen once, before the routing
+stage first runs, from a sample of the rows the sorted stage committed (at
+most 64 frames, about 128 keys per range), and kept for retries and
+recomputation. Repeated keys give fewer split points, and some ranges stay
+empty. The owner holds the first batch of every range that has rows before
+it returns the first row, so that a range that cannot start fails while
+the query can still start its last stage again; only as many ranges
+receive rows as fit those batches in half the query's memory limit
+(estimated from the sampled rows' size at the session's batch size), and
+the others stay empty too. When the sample cannot be read or charged to
+the query's memory, every row goes to the first range: the result is the
+same, computed by one task, the decision is reported as failed and the
+server logs a warning. Adaptive coalescing can run the window stage as
+fewer tasks, each over consecutive ranges. Neither new stage is
+reproducible, so neither is reused or cached.
+
+A window qualifies when its functions are `row_number`, `rank`,
+`dense_rank`, and `count`, `sum` of integers or decimals, `min` and `max`
+over a frame from `UNBOUNDED PRECEDING` to `CURRENT ROW` (in `ROWS`, `RANGE`
+or `GROUPS`) without `DISTINCT`, `IGNORE NULLS` or `FILTER`; it has no
+`PARTITION BY` and sort keys the Arrow row format can compare (not
+dictionaries); its input is exactly the merge of a sorted stage of two or
+more tasks; and nothing between it and the query's result stops reading
+early (`LIMIT`, top-k sorts). Other windows run as planned. `EXPLAIN` shows
+the new stages with `RangeRouteExec` and `RangeConcatExec` (split points are
+chosen when the query runs), and `stats.range_stages` and the `ScalesExec`
+line of `EXPLAIN ANALYZE` (`range stage <stage>=[ranges=<n>,
+split_points=<n>, sampled_rows=<n>]`) report each decision. Streaming
+queries compute such windows on one task, as planned.
+
 #### Intermediate outputs
 
 Recovery consumes stage listings incrementally and retains presence and size
@@ -1429,6 +1476,7 @@ produced and delivered, and where the query ran:
 | `adaptive_joins` | For a staged query with adaptive join selection enabled, per partitioned hash join: `stage`, `join`, `join_type`, `decision` and, when known, `build_bytes` and `probe_bytes` (see [Adaptive join selection](#adaptive-join-selection)). Absent otherwise. |
 | `reused_stages` | For a staged query with exchange reuse enabled, each planned stage that ran no tasks because it computes the same rows as another stage: `stage` and the stage it `reuses`. Absent when none. |
 | `cached_stages` | For a staged query on a node with a stage cache, each stage the cache may keep: `stage`, how the cache served it (`outcome`: `hit`, `built`, `not_cached`, `adapted` or `uncached`) and whether the query `waited` for another query's build (see [Stage cache](#stage-cache)). Absent otherwise. |
+| `range_stages` | For a staged query with range windows enabled, each stage that routes the rows of a window to ranges: `stage`, `ranges`, the `split_points` chosen, `sampled_rows` and whether choosing them `failed` (see [Range windows](#range-windows)). Absent otherwise. |
 
 A streaming stage of one task runs on the owner. A larger stage places its
 tasks round-robin over the ready members, starting one member further for each

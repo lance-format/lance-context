@@ -868,3 +868,50 @@ async fn uncompressed_frames_of_many_columns_can_be_read() {
         "a batch of {own} bytes was charged {charged}"
     );
 }
+
+#[tokio::test]
+async fn only_the_frames_holding_sampled_rows_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let memory = pool(32 * 1024 * 1024);
+    // Partition 1's frames hold its rows 0..2, 2..5 and 5..6, interleaved
+    // with partition 0's in the task's data object.
+    let frames = vec![
+        vec![batch(vec![Some(0)]), batch(vec![Some(1)])],
+        vec![
+            batch(vec![Some(10), Some(11)]),
+            batch(vec![Some(12), None, Some(14)]),
+            batch(vec![Some(15)]),
+        ],
+    ];
+    let objects = write(
+        &storage,
+        schema(),
+        frames,
+        ObjectCompression::None,
+        Arc::clone(&memory),
+    )
+    .await;
+    let read = |positions: Vec<u64>| {
+        let (storage, object, memory) = (&storage, objects[1].clone(), Arc::clone(&memory));
+        async move {
+            let mut read = Vec::new();
+            storage
+                .read_indexed_frames(object, schema(), memory, &positions, |frame| {
+                    let values = frame.column(0).as_any().downcast_ref::<Int32Array>();
+                    read.push(values.unwrap().iter().collect::<Vec<_>>());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            read
+        }
+    };
+    assert_eq!(
+        read(vec![0, 1, 5]).await,
+        [vec![Some(10), Some(11)], vec![Some(15)]]
+    );
+    assert_eq!(read(vec![4]).await, [vec![Some(12), None, Some(14)]]);
+    assert!(read(Vec::new()).await.is_empty());
+    assert_eq!(memory.reserved(), 0);
+}

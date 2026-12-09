@@ -3,11 +3,11 @@
 //!
 //! The proof is conservative. Starting from the committed row counts of the
 //! stages it reads, it follows only operators that never produce a row from
-//! no rows: projections, filters, sorts, limits, repartitions, windows,
-//! grouped aggregates (not global aggregates or grouping sets, which return
-//! a row for empty input), unions of empty inputs and joins whose preserved
-//! inputs are empty. Any other operator, and any scan, counts as producing
-//! rows.
+//! no rows: projections, filters, sorts, limits, repartitions (by hash or
+//! by sort-key range), windows, grouped aggregates (not global aggregates
+//! or grouping sets, which return a row for empty input), unions of empty
+//! inputs and joins whose preserved inputs are empty. Any other operator,
+//! and any scan, counts as producing rows.
 
 use std::sync::Arc;
 
@@ -31,6 +31,7 @@ const ROW_PRESERVING: &[&str] = &[
     "CoalescePartitionsExec",
     "CooperativeExec",
     "RepartitionExec",
+    "RangeRouteExec",
     "SortExec",
     "SortPreservingMergeExec",
     "GlobalLimitExec",

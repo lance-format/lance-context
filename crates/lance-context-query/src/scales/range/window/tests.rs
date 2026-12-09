@@ -1,20 +1,31 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    new_null_array, Array, ArrayRef, AsArray, Decimal128Array, Float64Array, Int32Array,
-    Int64Array, RecordBatch, StringArray,
+    new_null_array, Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray,
+    Decimal128Array, Decimal256Array, Decimal32Array, Decimal64Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, StringArray, StringViewArray, TimestampNanosecondArray, UInt32Array,
+    UInt64Array,
 };
 use datafusion::arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
-use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, UInt64Type};
+use datafusion::arrow::datatypes::{
+    i256, DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit, UInt64Type,
+};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::MemTable;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_expr::expressions::col;
+use datafusion::physical_expr::LexOrdering;
+use datafusion::physical_optimizer::enforce_sorting::EnforceSorting;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::test::exec::MockExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::WindowAggExec;
-use datafusion::physical_plan::{collect, InputOrderMode};
+use datafusion::physical_plan::{collect, displayable, InputOrderMode};
 use datafusion::prelude::{SessionConfig, SessionContext};
 
 use super::super::{choose_splitters, RangeRouteExec};
@@ -31,14 +42,30 @@ fn schema() -> SchemaRef {
         Field::new("d", DataType::Decimal128(12, 2), true),
         Field::new("big", DataType::Int64, true),
         Field::new("f", DataType::Float64, true),
+        Field::new("u", DataType::UInt64, true),
+        Field::new("w", DataType::UInt32, true),
+        Field::new("d32", DataType::Decimal32(9, 2), true),
+        Field::new("d64", DataType::Decimal64(18, 2), true),
+        Field::new("d256", DataType::Decimal256(40, 2), true),
+        Field::new("b", DataType::Boolean, true),
+        Field::new("bin", DataType::Binary, true),
+        Field::new("sv", DataType::Utf8View, true),
+        Field::new("bv", DataType::BinaryView, true),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("+05:30".into())),
+            true,
+        ),
     ]))
 }
 
 /// The rows of `t`, ids shuffled. `k` repeats multiples of 10 below 70 and
 /// `s` short strings, both with NULLs. `x` is NULL wherever `k` is NULL or
 /// below 30, so running aggregates in the order of `k` start or end with
-/// NULLs. Sums of `big`, near `i64::MAX` and `i64::MIN`, overflow; `f`
-/// holds NaN, -0.0 and 0.0.
+/// NULLs. Sums of `big`, near `i64::MAX` and `i64::MIN`, overflow, and so do
+/// sums of `u`, near `u64::MAX`; `f` holds NaN, a negative NaN, -0.0 and
+/// 0.0. The other columns are of more types for sums (`w`, the decimals)
+/// and for min and max, all with NULLs.
 fn table() -> RecordBatch {
     let ids: Vec<i64> = (0..ROWS).map(|row| row * 389 % ROWS).collect();
     let k: Int32Array = ids
@@ -76,9 +103,63 @@ fn table() -> RecordBatch {
             1 => Some(f64::NAN),
             2 => Some(-0.0),
             3 => Some(0.0),
+            4 => Some(-f64::NAN),
             _ => Some((id % 37) as f64 / 4.0 - 4.0),
         })
         .collect();
+    let u: UInt64Array = ids
+        .iter()
+        .map(|id| (id % 5 != 0).then(|| u64::MAX - (*id as u64) * 1_000_003))
+        .collect();
+    let w: UInt32Array = ids
+        .iter()
+        .map(|id| (id % 7 != 1).then_some((id * 7919 % 100_000) as u32))
+        .collect();
+    let d32 = ids
+        .iter()
+        .map(|id| (id % 3 != 0).then_some((id * 37 % 2000 - 1000) as i32))
+        .collect::<Decimal32Array>()
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let d64 = ids
+        .iter()
+        .map(|id| (id % 4 != 1).then_some(id * 7_919_993 - 4_000_000_000))
+        .collect::<Decimal64Array>()
+        .with_precision_and_scale(18, 2)
+        .unwrap();
+    let d256 = ids
+        .iter()
+        .map(|id| {
+            (id % 6 != 2).then(|| {
+                i256::from_i128(i128::from(id % 97 - 48) * 10_i128.pow(30))
+                    .wrapping_add(i256::from_i128(i128::from(*id)))
+            })
+        })
+        .collect::<Decimal256Array>()
+        .with_precision_and_scale(40, 2)
+        .unwrap();
+    let b: BooleanArray = ids
+        .iter()
+        .map(|id| (id % 9 != 0).then_some(id % 3 == 0))
+        .collect();
+    let bin: BinaryArray = ids
+        .iter()
+        .map(|id| (id % 8 != 0).then(|| format!("b{}", id % 19).into_bytes()))
+        .collect();
+    // Longer than 12 bytes, so views point to buffers.
+    let sv: StringViewArray = ids
+        .iter()
+        .map(|id| (id % 6 != 0).then(|| format!("a string view {}", id % 23)))
+        .collect();
+    let bv: BinaryViewArray = ids
+        .iter()
+        .map(|id| (id % 5 != 3).then(|| format!("a binary view {}", id % 29).into_bytes()))
+        .collect();
+    let ts = ids
+        .iter()
+        .map(|id| (id % 7 != 3).then_some(1_700_000_000_000_000_000 + (id % 41) * 1_000_000_007))
+        .collect::<TimestampNanosecondArray>()
+        .with_timezone("+05:30");
     RecordBatch::try_new(
         schema(),
         vec![
@@ -89,6 +170,16 @@ fn table() -> RecordBatch {
             Arc::new(d),
             Arc::new(big),
             Arc::new(f),
+            Arc::new(u),
+            Arc::new(w),
+            Arc::new(d32),
+            Arc::new(d64),
+            Arc::new(d256),
+            Arc::new(b),
+            Arc::new(bin),
+            Arc::new(sv),
+            Arc::new(bv),
+            Arc::new(ts),
         ],
     )
     .unwrap()
@@ -120,6 +211,8 @@ enum Ranges {
     /// Ranges split at [`gaps`]: the first or the last range and a middle
     /// one are empty.
     Gaps,
+    /// Ranges split at the keys of every row of a batch of `t`'s schema.
+    Points(RecordBatch),
 }
 
 impl Ranges {
@@ -130,6 +223,7 @@ impl Ranges {
             Self::Sampled(ranges) => (vec![table()], *ranges),
             // A range more than points, so that every point splits.
             Self::Gaps => (vec![gaps()], gaps().num_rows() + 1),
+            Self::Points(points) => (vec![points.clone()], points.num_rows() + 1),
         };
         let splitters = choose_splitters(keys, &schema(), &samples, ranges).unwrap();
         (splitters, ranges)
@@ -208,6 +302,21 @@ fn by_id(schema: &SchemaRef, batches: &[RecordBatch]) -> RecordBatch {
 /// give the same rows, in the window's order. `sql` selects `id` and the
 /// window's dense_rank as `dr`.
 async fn assert_ranges_match(ctx: &SessionContext, sql: &str) {
+    assert_ranges_match_over(
+        ctx,
+        sql,
+        &[
+            Ranges::One,
+            Ranges::Sampled(4),
+            Ranges::Sampled(9),
+            Ranges::Gaps,
+        ],
+    )
+    .await;
+}
+
+/// [`assert_ranges_match`] over `kinds` of ranges.
+async fn assert_ranges_match_over(ctx: &SessionContext, sql: &str, kinds: &[Ranges]) {
     let plan = ctx
         .sql(sql)
         .await
@@ -217,13 +326,8 @@ async fn assert_ranges_match(ctx: &SessionContext, sql: &str) {
         .unwrap();
     let schema = plan.schema();
     let expected = by_id(&schema, &collect(plan, ctx.task_ctx()).await.unwrap());
-    for ranges in [
-        Ranges::One,
-        Ranges::Sampled(4),
-        Ranges::Sampled(9),
-        Ranges::Gaps,
-    ] {
-        let plan = ranged_plan(ctx, sql, &ranges).await;
+    for ranges in kinds {
+        let plan = ranged_plan(ctx, sql, ranges).await;
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
         let actual = concat_batches(&schema, &batches).unwrap();
         let ranks = actual
@@ -303,6 +407,91 @@ async fn groups_and_range_frames_over_two_keys_match_one_partition() {
              min(f) {range} AS mnf FROM t"
         );
         assert_ranges_match(&ctx, &sql).await;
+    }
+}
+
+/// Unsigned sums wrap as DataFusion's do; sums of decimals of every width
+/// and min and max of decimals, booleans, binaries, views and timestamps
+/// with a time zone are fixed up exactly.
+#[tokio::test]
+async fn running_aggregates_of_more_types_match_one_partition() {
+    let table = table();
+    let u = table
+        .column_by_name("u")
+        .unwrap()
+        .as_primitive::<UInt64Type>();
+    let total = u
+        .iter()
+        .flatten()
+        .try_fold(0_u64, |total, value| total.checked_add(value));
+    assert!(total.is_none(), "the sum of u should overflow");
+    let ctx = session();
+    for order in ORDERS {
+        let over = format!("OVER (ORDER BY k {order})");
+        let sql = format!(
+            "SELECT *, dense_rank() {over} AS dr, sum(u) {over} AS su, sum(w) {over} AS sw, \
+             sum(d32) {over} AS s32, sum(d64) {over} AS s64, sum(d256) {over} AS s256, \
+             min(d32) {over} AS mn32, max(d64) {over} AS mx64, min(d256) {over} AS mn256, \
+             min(b) {over} AS mnb, max(b) {over} AS mxb, min(bin) {over} AS mnbin, \
+             max(bin) {over} AS mxbin, min(sv) {over} AS mnsv, max(sv) {over} AS mxsv, \
+             min(bv) {over} AS mnbv, max(bv) {over} AS mxbv, min(ts) {over} AS mnts, \
+             max(ts) {over} AS mxts FROM t"
+        );
+        assert_ranges_match(&ctx, &sql).await;
+    }
+}
+
+/// Split points at the float keys whose order matters, all among `t`'s
+/// `f`: a negative NaN (first in IEEE 754 total order), -0.0 and 0.0 (two
+/// keys, not peers), the greatest number, and NaN (last).
+fn float_points() -> RecordBatch {
+    let schema = schema();
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| -> ArrayRef {
+            match field.name().as_str() {
+                "id" => Arc::new(Int64Array::from(vec![0; 5])),
+                "f" => Arc::new(Float64Array::from(vec![
+                    -f64::NAN,
+                    -0.0,
+                    0.0,
+                    5.0,
+                    f64::NAN,
+                ])),
+                _ => new_null_array(field.data_type(), 5),
+            }
+        })
+        .collect();
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+/// Float keys route as DataFusion sorts and ranks them, in IEEE 754 total
+/// order: -0.0 and 0.0 are different keys, and so are NaNs of either sign,
+/// so ranges split between them keep their ranks and running aggregates.
+#[tokio::test]
+async fn float_keys_split_ranges_in_total_order() {
+    let ctx = session();
+    let kinds = [
+        Ranges::One,
+        Ranges::Sampled(4),
+        Ranges::Sampled(9),
+        Ranges::Points(float_points()),
+    ];
+    for order in ORDERS {
+        let over = format!("OVER (ORDER BY f {order})");
+        let sql = format!(
+            "SELECT *, rank() {over} AS r, dense_rank() {over} AS dr, count(*) {over} AS c, \
+             sum(x) {over} AS sx, min(f) {over} AS mnf, max(f) {over} AS mxf FROM t"
+        );
+        assert_ranges_match_over(&ctx, &sql, &kinds).await;
+        let order_by = format!("ORDER BY f {order}, id");
+        let rows = format!("OVER ({order_by} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)");
+        let sql = format!(
+            "SELECT *, row_number() OVER ({order_by}) AS rn, dense_rank() OVER ({order_by}) AS dr, \
+             sum(big) {rows} AS sb, max(f) {rows} AS mxf FROM t"
+        );
+        assert_ranges_match_over(&ctx, &sql, &kinds).await;
     }
 }
 
@@ -411,6 +600,146 @@ async fn a_range_that_cannot_start_fails_before_any_output() {
     assert!(output.next().await.is_none());
 }
 
+/// A range that returned only empty batches has not started: when it fails
+/// next, the output fails before any row.
+#[tokio::test]
+async fn a_range_that_fails_after_empty_batches_fails_before_any_output() {
+    let schema = numbers(0..0).schema();
+    let ranges = MemorySourceConfig::try_new_exec(
+        &[vec![numbers(0..10)], vec![numbers(10..20)]],
+        Arc::clone(&schema),
+        None,
+    )
+    .unwrap();
+    let lost = Err(DataFusionError::Execution(
+        "range 2 is lost after empty batches".to_string(),
+    ));
+    let failing = MockExec::new(vec![Ok(numbers(0..0)), Ok(numbers(0..0)), lost], schema);
+    let input = UnionExec::try_new(vec![ranges, Arc::new(failing)]).unwrap();
+    let concat = RangeConcatExec::try_new(input, Vec::new()).unwrap();
+    let mut output = concat.execute(0, Arc::new(TaskContext::default())).unwrap();
+    let error = output.next().await.unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("range 2 is lost after empty batches"),
+        "{error}"
+    );
+    assert!(output.next().await.is_none());
+}
+
+/// Ranges of `n` and the window outputs `rn`, its row number, and `sn`, its
+/// running sum, over each range alone; each range's batches have the given
+/// row counts, empty ones included.
+fn windowed_ranges(sizes: &[&[usize]]) -> (Vec<Arc<dyn ExecutionPlan>>, SchemaRef) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("n", DataType::Int64, false),
+        Field::new("rn", DataType::UInt64, false),
+        Field::new("sn", DataType::Int64, false),
+    ]));
+    let mut next = 0;
+    let ranges = sizes
+        .iter()
+        .map(|batches| {
+            let (mut row, mut sum) = (0, 0);
+            let batches = batches
+                .iter()
+                .map(|&size| {
+                    let n: Vec<i64> = (next..next + size as i64).collect();
+                    next += size as i64;
+                    let rn = n.iter().map(|_| {
+                        row += 1;
+                        row
+                    });
+                    let rn = UInt64Array::from_iter_values(rn);
+                    let sn = Int64Array::from_iter_values(n.iter().map(|value| {
+                        sum += value;
+                        sum
+                    }));
+                    let columns: Vec<ArrayRef> =
+                        vec![Arc::new(Int64Array::from(n)), Arc::new(rn), Arc::new(sn)];
+                    Ok::<_, DataFusionError>(
+                        RecordBatch::try_new(Arc::clone(&schema), columns).unwrap(),
+                    )
+                })
+                .collect();
+            Arc::new(MockExec::new(batches, Arc::clone(&schema))) as Arc<dyn ExecutionPlan>
+        })
+        .collect();
+    (ranges, schema)
+}
+
+/// Empty batches, wherever a range returns them, neither start a range nor
+/// change its fix-ups; a range of only empty batches has no rows.
+#[tokio::test]
+async fn empty_batches_change_no_output() {
+    let (ranges, schema) =
+        windowed_ranges(&[&[0, 3, 0, 2, 0], &[0, 0], &[], &[0, 4], &[1, 0, 0, 2]]);
+    let input = UnionExec::try_new(ranges).unwrap();
+    let concat = RangeConcatExec::try_new(input, vec![Fixup::AddRows, Fixup::AddLast]).unwrap();
+    let context = Arc::new(TaskContext::default());
+    let batches = collect(Arc::new(concat), Arc::clone(&context))
+        .await
+        .unwrap();
+    assert!(batches.iter().all(|batch| batch.num_rows() > 0));
+    let all = concat_batches(&schema, &batches).unwrap();
+    let column = |index: usize| {
+        all.column(index)
+            .as_primitive::<Int64Type>()
+            .values()
+            .to_vec()
+    };
+    assert_eq!(column(0), (0..12).collect::<Vec<_>>());
+    let numbers: Vec<u64> = all.column(1).as_primitive::<UInt64Type>().values().to_vec();
+    assert_eq!(numbers, (1..=12).collect::<Vec<_>>());
+    let sums: Vec<i64> = (0..12)
+        .scan(0, |sum, n| {
+            *sum += n;
+            Some(*sum)
+        })
+        .collect();
+    assert_eq!(column(2), sums);
+    assert_eq!(context.memory_pool().reserved(), 0);
+}
+
+/// A range that fails after its first rows ends the output where it fails:
+/// the rows before the failure come out, nothing after it, and the batches
+/// held are released.
+#[tokio::test]
+async fn failures_after_a_range_started_end_the_output() {
+    let schema = numbers(0..0).schema();
+    for failing in 0..3_i64 {
+        let ranges: Vec<Arc<dyn ExecutionPlan>> = (0..3_i64)
+            .map(|range| {
+                let mut batches = vec![Ok(numbers(10 * range..10 * range + 10))];
+                if range == failing {
+                    batches.push(Ok(numbers(0..0)));
+                    batches.push(Err(DataFusionError::Execution(format!(
+                        "range {range} fails after its first rows"
+                    ))));
+                }
+                Arc::new(MockExec::new(batches, Arc::clone(&schema))) as Arc<dyn ExecutionPlan>
+            })
+            .collect();
+        let concat =
+            RangeConcatExec::try_new(UnionExec::try_new(ranges).unwrap(), Vec::new()).unwrap();
+        let context = Arc::new(TaskContext::default());
+        let mut output = concat.execute(0, Arc::clone(&context)).unwrap();
+        let mut rows = Vec::new();
+        let error = loop {
+            match output.next().await.expect("an error ends the output") {
+                Ok(batch) => rows.extend(values(&[batch])),
+                Err(error) => break error,
+            }
+        };
+        let expected = format!("range {failing} fails after its first rows");
+        assert!(error.to_string().contains(&expected), "{error}");
+        assert_eq!(rows, (0..10 * failing + 10).collect::<Vec<_>>());
+        assert!(output.next().await.is_none());
+        assert_eq!(context.memory_pool().reserved(), 0);
+    }
+}
+
 #[tokio::test]
 async fn first_batches_are_held_in_the_memory_pool() {
     let ranges = vec![
@@ -448,6 +777,116 @@ async fn first_batches_are_held_in_the_memory_pool() {
     }
     assert_eq!(values(&batches), (1000..3000).collect::<Vec<_>>());
     assert_eq!(context.memory_pool().reserved(), 0);
+}
+
+/// The ranges in order are sorted as the window's input, as the output's
+/// equivalence properties tell, so a sort by that order above them goes.
+/// A sort by anything else stays above them, where it sorts all their rows:
+/// pushed into the ranges, it would sort each range alone, and the fix-ups
+/// would take a range's last row for the total of its rows.
+#[tokio::test]
+async fn sorts_above_the_ranges_sort_all_their_rows() {
+    let ctx = session();
+    let sql = "SELECT *, dense_rank() OVER (ORDER BY k) AS dr, sum(x) OVER (ORDER BY k) AS sx, \
+               max(s) OVER (ORDER BY k) AS mxs FROM t";
+    let one = window(&ctx, sql).await;
+    let schema = one.schema();
+    let expected = by_id(
+        &schema,
+        &collect(Arc::clone(&one), ctx.task_ctx()).await.unwrap(),
+    );
+    let mut concat = None;
+    ranged_plan(&ctx, sql, &Ranges::Sampled(4))
+        .await
+        .apply(|node| {
+            if node.is::<RangeConcatExec>() {
+                concat = Some(Arc::clone(node));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    let concat = concat.unwrap();
+    let config = ConfigOptions::new();
+    let sorted = |ordering: Vec<PhysicalSortExpr>| {
+        let sort = SortExec::new(LexOrdering::new(ordering).unwrap(), Arc::clone(&concat));
+        EnforceSorting::new()
+            .optimize(Arc::new(sort), &config)
+            .unwrap()
+    };
+    let order = one
+        .downcast_ref::<BoundedWindowAggExec>()
+        .unwrap()
+        .window_expr()[0]
+        .order_by()
+        .to_vec();
+    let by_order = sorted(order);
+    let shown = displayable(by_order.as_ref()).indent(true).to_string();
+    assert!(by_order.is::<RangeConcatExec>(), "{shown}");
+    let id = PhysicalSortExpr::new_default(col("id", &schema).unwrap());
+    let by_id_plan = sorted(vec![id]);
+    let shown = displayable(by_id_plan.as_ref()).indent(true).to_string();
+    assert!(
+        by_id_plan
+            .downcast_ref::<SortExec>()
+            .is_some_and(|sort| sort.input().is::<RangeConcatExec>()),
+        "{shown}"
+    );
+    let batches = collect(by_id_plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        concat_batches(&schema, &batches).unwrap(),
+        expected,
+        "{shown}"
+    );
+}
+
+/// Ranges that never end.
+#[derive(Debug)]
+struct Endless(SchemaRef);
+
+impl PartitionStream for Endless {
+    fn schema(&self) -> &SchemaRef {
+        &self.0
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.0),
+            futures::stream::pending::<Result<RecordBatch>>(),
+        ))
+    }
+}
+
+/// The ranges must end, since each is read to its end before the next; the
+/// output emits as its ranges do, once they all started.
+#[test]
+fn ranges_must_end_and_are_emitted_as_their_input_emits() {
+    let schema = numbers(0..0).schema();
+    let endless = StreamingTableExec::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Endless(Arc::clone(&schema)))],
+        None,
+        [],
+        true,
+        None,
+    )
+    .unwrap();
+    let error = RangeConcatExec::try_new(Arc::new(endless), Vec::new()).unwrap_err();
+    assert!(error.to_string().contains("unbounded"), "{error}");
+    let ranges: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
+        &[vec![numbers(0..3)], vec![numbers(3..6)]],
+        Arc::clone(&schema),
+        None,
+    )
+    .unwrap();
+    let concat = RangeConcatExec::try_new(Arc::clone(&ranges), Vec::new()).unwrap();
+    assert_eq!(concat.properties().emission_type, EmissionType::Incremental);
+    assert_eq!(concat.properties().boundedness, Boundedness::Bounded);
+    let n = PhysicalSortExpr::new_default(col("n", &schema).unwrap());
+    let sorted =
+        SortExec::new(LexOrdering::new([n]).unwrap(), ranges).with_preserve_partitioning(true);
+    let concat = RangeConcatExec::try_new(Arc::new(sorted), Vec::new()).unwrap();
+    assert_eq!(concat.properties().emission_type, EmissionType::Final);
 }
 
 #[test]

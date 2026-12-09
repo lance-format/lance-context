@@ -42,7 +42,7 @@ use datafusion::functions_window::row_number::RowNumber;
 use datafusion::logical_expr::WindowFrameBound;
 use datafusion::physical_expr::{Partitioning, PhysicalSortExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
-use datafusion::physical_plan::execution_plan::EmissionType;
+use datafusion::physical_plan::execution_plan::Boundedness;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::windows::{
     BoundedWindowAggExec, PlainAggregateWindowExpr, StandardWindowExpr, WindowExpr, WindowUDFExpr,
@@ -285,10 +285,22 @@ fn fixup(expr: &dyn WindowExpr) -> Option<Fixup> {
 ///
 /// Input partition `i` is the window over range `i` alone, its rows sorted
 /// as the window requires; the window's output columns are the input's last
-/// columns, one per fix-up. Before emitting anything, the output polls the
-/// first batch of every range together and holds them, so that a range
-/// that cannot start fails the output before its first batch; then it
-/// streams the ranges one after another.
+/// columns, one per fix-up. The input must be bounded: each range is read
+/// to its end before the next. The output is sorted as the window's input,
+/// which its equivalence properties advertise; it does not maintain any
+/// other order of its input, so a sort above is never pushed into the
+/// ranges, where it would sort each range alone.
+///
+/// Before emitting anything, the output polls every range together until
+/// its first rows (its first batch that has any) or its end, and holds
+/// those batches in its memory reservation, so that a range that cannot
+/// start fails the output before its first row; then it streams the ranges
+/// one after another. The ranges are polled together, not a few at a time,
+/// because ranges that one [`RangeRouteExec`](super::RangeRouteExec) feeds
+/// must be read together. The memory held thus grows with the ranges that
+/// have rows, one batch each; whoever chooses the ranges keeps them few
+/// enough for that (staged queries cap the ranges that receive rows by the
+/// query's memory limit when they choose the split points).
 #[derive(Debug)]
 pub struct RangeConcatExec {
     input: Arc<dyn ExecutionPlan>,
@@ -315,15 +327,22 @@ impl RangeConcatExec {
                 );
             }
         }
+        // A range that never ends would hold back every later range.
+        if input.boundedness().is_unbounded() {
+            return plan_err!(
+                "the ranges of a RangeConcatExec must end, but its input is unbounded"
+            );
+        }
         // The ranges in order keep every range's ordering, but a constant
         // of each range need not be the same in all.
         let mut equivalences = input.equivalence_properties().clone();
         equivalences.clear_per_partition_constants();
+        // It emits as its input does, once every range has started.
         let properties = Arc::new(PlanProperties::new(
             equivalences,
             Partitioning::UnknownPartitioning(1),
-            EmissionType::Incremental,
-            input.boundedness(),
+            input.pipeline_behavior(),
+            Boundedness::Bounded,
         ));
         Ok(Self {
             input,
@@ -367,7 +386,9 @@ impl ExecutionPlan for RangeConcatExec {
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
+        // Only the window's own ordering, which routed the rows to the
+        // ranges, holds across them (see the equivalence properties).
+        vec![false]
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -450,7 +471,7 @@ struct Range {
 
 /// The output of a [`RangeConcatExec`].
 struct Concat {
-    /// Every range's stream, until their first batches are polled.
+    /// Every range's stream, until the ranges are opened.
     unopened: Option<Vec<SendableRecordBatchStream>>,
     /// The ranges with rows not yet read to their end, in order.
     ranges: VecDeque<Range>,
@@ -536,14 +557,22 @@ impl Concat {
     }
 }
 
-/// Poll the first batch of every range together, holding them in
-/// `reservation`: the ranges that have any, in order.
+/// Poll every range together until its first rows or its end, holding its
+/// first batch with rows in `reservation`: the ranges that have rows, in
+/// order. An empty batch does not start a range: a range that fails after
+/// one has not shown that it can return rows.
 async fn open(
     streams: Vec<SendableRecordBatchStream>,
     reservation: &MemoryReservation,
 ) -> Result<VecDeque<Range>> {
     let ranges = futures::future::try_join_all(streams.into_iter().map(|mut stream| async move {
-        let Some(first) = stream.next().await.transpose()? else {
+        let first = loop {
+            match stream.next().await.transpose()? {
+                Some(batch) if batch.num_rows() == 0 => continue,
+                first => break first,
+            }
+        };
+        let Some(first) = first else {
             return Ok(None);
         };
         let size = first.get_array_memory_size();
