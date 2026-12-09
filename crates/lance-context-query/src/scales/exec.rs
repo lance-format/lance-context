@@ -55,10 +55,12 @@ use crate::error::{wire_error, ErrorCode, QueryError};
 
 mod input_statistics;
 mod object_selection;
+mod task_groups;
 mod worker_report;
 
 pub use input_statistics::CommittedInputStatistics;
-use object_selection::{SelectedObject, SelectedObjects};
+use object_selection::{Adaptation, SelectedObject, SelectedObjects};
+pub use task_groups::TaskGroups;
 use worker_report::written_batch;
 
 /// What a node needs to run staged plans: its own storage options for the
@@ -274,6 +276,12 @@ pub struct MaterializedReadExec {
     input: super::ManifestInput,
     properties: Arc<PlanProperties>,
     runtime: Arc<ScalesRuntime>,
+    /// The planned consumer tasks each executing task covers, when adaptive
+    /// execution runs the consumer stage as fewer tasks than planned.
+    task_groups: Option<TaskGroups>,
+    /// The producer stage's planned task count, when adaptive execution ran
+    /// it as fewer tasks (a coalescing read lays partitions out by it).
+    planned_input_tasks: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -283,6 +291,8 @@ impl fmt::Debug for MaterializedReadExec {
             .field("kind", &self.kind)
             .field("stage", &self.input.stage)
             .field("input_tasks", &self.input.tasks.len())
+            .field("task_groups", &self.task_groups)
+            .field("planned_input_tasks", &self.planned_input_tasks)
             .finish_non_exhaustive()
     }
 }
@@ -312,7 +322,39 @@ impl MaterializedReadExec {
             input,
             properties,
             runtime,
+            task_groups: None,
+            planned_input_tasks: None,
             metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
+    /// This reader for a consumer that runs as `groups.tasks()` tasks, each
+    /// covering consecutive planned tasks. Only shuffle reads change.
+    pub fn with_task_groups(mut self, groups: Option<TaskGroups>) -> Self {
+        self.task_groups = groups;
+        self
+    }
+
+    pub fn task_groups(&self) -> Option<&TaskGroups> {
+        self.task_groups.as_ref()
+    }
+
+    /// This reader of a producer stage planned as `planned` tasks that ran
+    /// as fewer. Only coalescing reads change: they keep the planned
+    /// partition layout and leave the partitions of absent tasks empty.
+    pub fn with_planned_input_tasks(mut self, planned: Option<usize>) -> Self {
+        self.planned_input_tasks = planned;
+        self
+    }
+
+    pub fn planned_input_tasks(&self) -> Option<usize> {
+        self.planned_input_tasks
+    }
+
+    fn adaptation(&self) -> Adaptation<'_> {
+        Adaptation {
+            groups: self.task_groups.as_ref(),
+            planned_producers: self.planned_input_tasks,
         }
     }
 
@@ -378,13 +420,14 @@ impl MaterializedReadExec {
         tasks: usize,
         partition: usize,
     ) -> Result<CommittedInputStatistics, QueryError> {
-        SelectedObjects::new(
+        SelectedObjects::adapted(
             self.kind,
             self.input.clone(),
             self.properties.partitioning.partition_count(),
             task,
             tasks,
             partition,
+            self.adaptation(),
         )?
         .statistics()
     }
@@ -402,7 +445,19 @@ impl DisplayAs for MaterializedReadExec {
             self.input.tasks.len(),
             self.input.rows(),
             self.input.bytes()
-        )
+        )?;
+        if let Some(groups) = &self.task_groups {
+            write!(
+                f,
+                ", adaptive_tasks={} of {} planned",
+                groups.tasks(),
+                groups.planned()
+            )?;
+        }
+        if let Some(planned) = self.planned_input_tasks {
+            write!(f, ", planned_input_tasks={planned}")?;
+        }
+        Ok(())
     }
 }
 
@@ -435,13 +490,14 @@ impl ExecutionPlan for MaterializedReadExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let task = DistributedTaskContext::from_ctx(&context);
-        let objects = SelectedObjects::new(
+        let objects = SelectedObjects::adapted(
             self.kind,
             self.input.clone(),
             self.properties.partitioning.partition_count(),
             task.task_index,
             task.task_count,
             partition,
+            self.adaptation(),
         )
         .map_err(wire_error)?;
         let statistics = objects.statistics().map_err(wire_error)?;

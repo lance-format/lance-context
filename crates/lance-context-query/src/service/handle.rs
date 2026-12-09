@@ -124,6 +124,10 @@ pub struct QueryStats {
     /// The stages of a distributed query, once its task metrics arrived.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageStats>,
+    /// What adaptive staged execution decided for the stages planned as
+    /// several tasks, when it is enabled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adaptive: Vec<AdaptiveStats>,
     /// The most memory the query's operators held at once in this node's
     /// pool (for a distributed query, its part on the owner).
     pub peak_memory_bytes: u64,
@@ -134,6 +138,10 @@ pub struct QueryStats {
 pub struct StageStats {
     pub stage: usize,
     pub tasks: usize,
+    /// Tasks the stage was planned as, when adaptive staged execution ran
+    /// it as fewer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned_tasks: Option<usize>,
     /// Rows the stage's tasks produced, in total and for the tasks that
     /// produced the fewest and the most.
     pub output_rows: u64,
@@ -142,6 +150,25 @@ pub struct StageStats {
     /// Bytes the stage's consumers read from it over the network, or in
     /// staged execution the bytes it wrote to the intermediate storage.
     pub shuffle_bytes: u64,
+}
+
+/// What adaptive staged execution decided for one stage, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AdaptiveStats {
+    pub stage: usize,
+    /// `coalesced` (it runs as fewer tasks), `inputs_at_target` (its planned
+    /// tasks already read about the target each), `splits_sources` (its
+    /// tasks split a scan), `task_dependent` (it reads an input coalesced by
+    /// task or runs per-task plans) or `no_shuffle_input`.
+    pub decision: &'static str,
+    pub planned_tasks: usize,
+    pub tasks: usize,
+    /// Committed encoded bytes its shuffle reads select, in total and for
+    /// the task that reads the most (stages that could be coalesced).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_task_input_bytes: Option<u64>,
 }
 
 /// Where a query's tasks ran and what they exchanged.
@@ -154,6 +181,7 @@ pub struct ExecutionCounters {
     pub shuffle_bytes: Option<u64>,
     pub charged_output_bytes: Option<u64>,
     pub stages: Vec<StageStats>,
+    pub adaptive: Vec<AdaptiveStats>,
 }
 
 impl ExecutionCounters {
@@ -453,6 +481,7 @@ impl QueryHandle {
             shuffle_bytes: progress.counters.shuffle_bytes,
             charged_output_bytes: progress.counters.charged_output_bytes,
             stages: progress.counters.stages.clone(),
+            adaptive: progress.counters.adaptive.clone(),
             peak_memory_bytes: self.meta.memory.peak() as u64,
         };
         QueryInfo {

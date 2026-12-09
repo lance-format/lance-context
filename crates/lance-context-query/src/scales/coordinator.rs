@@ -42,6 +42,11 @@
 //! repair only before it returned its first batch. Repairs, like retries,
 //! are bounded by `task_attempts` and never extend the deadline.
 //!
+//! With [`AdaptiveConfig`], a stage that reads shuffled outputs can run as
+//! fewer tasks than planned, decided once from the committed outputs it
+//! reads before it first runs (see the `adaptive` module); every decision is
+//! reported in [`ProgressSnapshot::decisions`].
+//!
 //! When the query ends, however it ends, its intermediate objects are
 //! removed, and once more after
 //! [`LATE_WRITE_GRACE`]: attempts the query stopped waiting for (cancelled,
@@ -88,7 +93,7 @@ use uuid::Uuid;
 
 use super::exec::{
     producer_tasks_read, written_output_with_memory, ExchangeKind, MaterializeExec,
-    MaterializedReadExec, ScalesRuntime, TaskOutputSpec,
+    MaterializedReadExec, ScalesRuntime, TaskGroups, TaskOutputSpec,
 };
 use super::faults::FaultInjector;
 use super::metadata::MetadataBudget;
@@ -99,6 +104,7 @@ use crate::error::{find_error, ErrorCode, QueryError};
 use crate::history::{EventKind, Recorder, TaskProfile};
 use crate::source::LanceScanExec;
 
+mod adaptive;
 mod attempts;
 mod manifests;
 mod recovery_errors;
@@ -116,6 +122,8 @@ mod task_set;
 #[cfg(test)]
 mod task_queue_tests;
 
+use adaptive::StageAdaptation;
+pub use adaptive::{AdaptiveConfig, AdaptiveDecision, AdaptiveReason};
 use attempts::AttemptCounters;
 use manifests::ManifestIndex;
 use recovery_errors::RecoveryErrors;
@@ -149,6 +157,8 @@ pub struct ScalesConfig {
     /// Carried with this owner's outputs; must exceed the entire query lifetime.
     /// A sweeping member also waits at least its own configured retention.
     pub retention: Duration,
+    /// Decisions from the statistics of committed stages.
+    pub adaptive: AdaptiveConfig,
     /// Faults to inject into staged execution on this node (tests and fault
     /// drills; see [`FaultInjector`]).
     pub faults: Option<Arc<dyn FaultInjector>>,
@@ -165,6 +175,7 @@ impl fmt::Debug for ScalesConfig {
             .field("task_attempts", &self.task_attempts)
             .field("max_running_tasks", &self.max_running_tasks)
             .field("retention", &self.retention)
+            .field("adaptive", &self.adaptive)
             .field("faults", &self.faults)
             .finish()
     }
@@ -181,6 +192,7 @@ impl ScalesConfig {
             task_attempts: 3,
             max_running_tasks: 0,
             retention: Duration::from_secs(24 * 60 * 60),
+            adaptive: AdaptiveConfig::default(),
             faults: None,
         }
     }
@@ -223,7 +235,10 @@ pub trait TaskPlacement: fmt::Debug + Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageSummary {
     pub stage: usize,
+    /// Tasks the stage ran as, and tasks it was planned as (more when
+    /// adaptive execution coalesced it).
     pub tasks: usize,
+    pub planned_tasks: usize,
     /// Rows the stage wrote, in total and for its tasks that wrote the
     /// fewest and the most.
     pub rows: u64,
@@ -252,6 +267,9 @@ pub struct ProgressSnapshot {
     pub head_restarts: u64,
     /// Committed stages, by stage number.
     pub stages: Vec<StageSummary>,
+    /// Adaptive decisions, by stage number, for stages planned as several
+    /// tasks (when adaptive execution is enabled).
+    pub decisions: Vec<AdaptiveDecision>,
 }
 
 /// Progress of one staged query, shared with its handle.
@@ -331,7 +349,16 @@ impl ScalesProgress {
         self.lock().head_restarts += 1;
     }
 
-    fn committed(&self, manifest: &StageManifest) {
+    fn decided(&self, decision: AdaptiveDecision) {
+        let mut progress = self.lock();
+        progress
+            .decisions
+            .retain(|known| known.stage != decision.stage);
+        progress.decisions.push(decision);
+        progress.decisions.sort_by_key(|decision| decision.stage);
+    }
+
+    fn committed(&self, manifest: &StageManifest, planned_tasks: usize) {
         let rows: Vec<u64> = manifest
             .tasks
             .iter()
@@ -340,6 +367,7 @@ impl ScalesProgress {
         let summary = StageSummary {
             stage: manifest.stage,
             tasks: manifest.tasks.len(),
+            planned_tasks,
             rows: rows.iter().sum(),
             min_task_rows: rows.iter().copied().min().unwrap_or(0),
             max_task_rows: rows.iter().copied().max().unwrap_or(0),
@@ -366,7 +394,12 @@ impl ScalesProgress {
 #[derive(Debug)]
 struct StagePlan {
     num: usize,
-    tasks: usize,
+    /// Tasks the distributed planner planned.
+    planned_tasks: usize,
+    /// Set once, before the stage first runs, when adaptive execution runs
+    /// it as fewer tasks; every later run of it (retries, recomputation)
+    /// keeps the same groups, so its manifests and lineage stay consistent.
+    adapted: OnceLock<StageAdaptation>,
     plan: Arc<dyn ExecutionPlan>,
     /// How the stage's consumer reads it.
     kind: ExchangeKind,
@@ -376,6 +409,38 @@ struct StagePlan {
     /// output partitions: its plan is [`determinate`], and so is every
     /// stage below.
     reproducible: bool,
+}
+
+impl StagePlan {
+    fn new(
+        num: usize,
+        planned_tasks: usize,
+        plan: Arc<dyn ExecutionPlan>,
+        kind: ExchangeKind,
+        inputs: StageInputs,
+        reproducible: bool,
+    ) -> Self {
+        Self {
+            num,
+            planned_tasks,
+            adapted: OnceLock::new(),
+            plan,
+            kind,
+            inputs,
+            reproducible,
+        }
+    }
+
+    /// The tasks the stage runs as.
+    fn tasks(&self) -> usize {
+        self.groups().map_or(self.planned_tasks, TaskGroups::tasks)
+    }
+
+    /// The planned tasks each of its tasks covers, when it runs as fewer
+    /// tasks than planned.
+    fn groups(&self) -> Option<&TaskGroups> {
+        self.adapted.get().map(|adapted| &adapted.groups)
+    }
 }
 
 fn exchange_kind(node: &Arc<dyn ExecutionPlan>) -> Result<ExchangeKind> {
@@ -415,14 +480,14 @@ fn collect_stages(plan: &Arc<dyn ExecutionPlan>, stages: &mut StagePlans) -> Res
                 .iter()
                 .all(|input| stages.get(input).is_some_and(|input| input.reproducible));
         stages
-            .insert(StagePlan {
-                num: stage.num,
-                tasks: stage.tasks,
-                plan: Arc::clone(&stage.plan),
+            .insert(StagePlan::new(
+                stage.num,
+                stage.tasks,
+                Arc::clone(&stage.plan),
                 kind,
-                inputs: nested,
+                nested,
                 reproducible,
-            })
+            ))
             .map_err(QueryError::into_datafusion)?;
         stages
             .record_input(&mut inputs, stage.num)
@@ -558,10 +623,13 @@ fn aggregate_is_determinate(function: &AggregateFunctionExpr) -> bool {
 }
 
 /// `plan` with every network boundary replaced by a reader of the committed
-/// stage it reads.
+/// stage it reads. `groups` are those of the stage whose plan this is, when
+/// it runs as fewer tasks than planned; they change its shuffle reads.
 fn with_readers(
     plan: &Arc<dyn ExecutionPlan>,
     manifests: &ManifestIndex,
+    stages: &StagePlans,
+    groups: Option<&TaskGroups>,
     storage_uri: &str,
     runtime: &Arc<ScalesRuntime>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -574,13 +642,29 @@ fn with_readers(
             let Some(manifest) = manifests.get(stage) else {
                 return internal_err!("stage {stage} has not been committed");
             };
+            let kind = exchange_kind(&node)?;
+            // A coalescing read lays partitions out by the producer's planned
+            // tasks; only shuffle reads change for a coalesced consumer.
+            let planned_input_tasks = match kind {
+                ExchangeKind::Coalesce => stages
+                    .get(&stage)
+                    .filter(|producer| producer.groups().is_some())
+                    .map(|producer| producer.planned_tasks),
+                ExchangeKind::Shuffle | ExchangeKind::Broadcast => None,
+            };
+            let groups = match kind {
+                ExchangeKind::Shuffle => groups.cloned(),
+                ExchangeKind::Broadcast | ExchangeKind::Coalesce => None,
+            };
             let reader = MaterializedReadExec::with_input(
-                exchange_kind(&node)?,
+                kind,
                 storage_uri.to_string(),
                 manifest.clone(),
                 Arc::clone(node.properties()),
                 Arc::clone(runtime),
-            );
+            )
+            .with_task_groups(groups)
+            .with_planned_input_tasks(planned_input_tasks);
             Ok(Transformed::new(
                 Arc::new(reader),
                 true,
@@ -733,6 +817,7 @@ impl Coordinator {
     fn read_plan(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
+        groups: Option<&TaskGroups>,
     ) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
         let manifests = self
             .manifests
@@ -743,6 +828,8 @@ impl Coordinator {
         Ok(with_readers(
             plan,
             &manifests,
+            &self.stages,
+            groups,
             &self.config.storage_uri,
             &self.runtime,
         )?)
@@ -788,12 +875,53 @@ impl Coordinator {
     ) -> BoxFuture<'a, Result<(), QueryError>> {
         async move {
             let stage = self.stage(num)?;
-            let all = TaskSet::all(stage.tasks, context.memory_pool())?;
+            self.adapt(stage, context)?;
+            let all = TaskSet::all(stage.tasks(), context.memory_pool())?;
             let (tasks, _) = self.run_tasks(stage, all, false, context, storage).await?;
             let manifest = tasks.fresh(&self.query, num)?;
             self.commit(manifest, storage, context).await
         }
         .boxed()
+    }
+
+    /// Decide, once and before it first runs, whether `stage` runs as fewer
+    /// tasks than planned (see [`AdaptiveConfig`]), from the committed
+    /// outputs of the stages it reads; all of them have committed.
+    fn adapt(&self, stage: &StagePlan, context: &Arc<TaskContext>) -> Result<(), QueryError> {
+        let target = self.config.adaptive.coalesce_target_bytes;
+        if target == 0 || stage.planned_tasks < 2 || stage.adapted.get().is_some() {
+            return Ok(());
+        }
+        let metadata = MetadataBudget::new(context.memory_pool())?;
+        let (decision, adaptation) = adaptive::decide(
+            stage.num,
+            &stage.plan,
+            || self.read_plan(&stage.plan, None),
+            stage.planned_tasks,
+            target,
+            &metadata,
+        )?;
+        if let Some(adaptation) = adaptation {
+            if stage.adapted.set(adaptation).is_err() {
+                return Err(QueryError::new(
+                    ErrorCode::Internal,
+                    format!("stage {} was adapted twice", stage.num),
+                ));
+            }
+        }
+        tracing::debug!(
+            query = %self.query,
+            stage = stage.num,
+            reason = decision.reason.as_str(),
+            planned_tasks = decision.planned_tasks,
+            tasks = decision.tasks,
+            input_bytes = ?decision.input_bytes,
+            max_task_input_bytes = ?decision.max_task_input_bytes,
+            target,
+            "adaptive stage decision"
+        );
+        self.progress.decided(decision);
+        Ok(())
     }
 
     /// Commit a generation of a stage's manifest and make it the one
@@ -836,7 +964,8 @@ impl Coordinator {
                     )
                 })?
         };
-        self.progress.committed(&manifest);
+        self.progress
+            .committed(&manifest, self.stage(manifest.stage)?.planned_tasks);
         if let Some(faults) = self.runtime.faults() {
             for path in faults.lost_after_commit(&manifest) {
                 tracing::info!(
@@ -858,7 +987,7 @@ impl Coordinator {
     /// The plan the tasks of `stage` run: its network boundaries read the
     /// current generations of the stages below.
     fn stage_plan(&self, stage: &StagePlan) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
-        let plan = self.read_plan(&stage.plan)?;
+        let plan = self.read_plan(&stage.plan, stage.groups())?;
         Ok(match stage.kind {
             ExchangeKind::Broadcast => without_broadcast_head(plan),
             ExchangeKind::Shuffle | ExchangeKind::Coalesce => plan,
@@ -880,14 +1009,14 @@ impl Coordinator {
         storage: &ScalesStorage,
     ) -> Result<(TaskOutputs, TaskSet), QueryError> {
         let metadata = MetadataBudget::new(context.memory_pool())?;
-        let mut done = TaskOutputs::new(stage.tasks, &metadata)?;
+        let mut done = TaskOutputs::new(stage.tasks(), &metadata)?;
         let mut ran = tasks.try_clone()?;
         let mut pending = tasks;
         let mut repairs = 0;
         loop {
             let plan = self.stage_plan(stage)?;
             let mut lost = RecoveryErrors::new(pending.len(), &metadata);
-            let mut failed = TaskSet::empty(stage.tasks, context.memory_pool())?;
+            let mut failed = TaskSet::empty(stage.tasks(), context.memory_pool())?;
             {
                 // Build only a bounded window of task futures per stage.
                 // The shared semaphore still limits attempts across stages;
@@ -934,7 +1063,7 @@ impl Coordinator {
             let changed = self
                 .repair(
                     &stage.inputs,
-                    stage.tasks,
+                    stage.tasks(),
                     lost.as_slice(),
                     nested,
                     context,
@@ -999,7 +1128,7 @@ impl Coordinator {
                     });
                     if damaged {
                         lost.insert(input, task.task, || {
-                            TaskSet::empty(self.stage(input)?.tasks, context.memory_pool())
+                            TaskSet::empty(self.stage(input)?.tasks(), context.memory_pool())
                         })?;
                     }
                 }
@@ -1035,7 +1164,7 @@ impl Coordinator {
                 for consumer in 0..consumer_tasks {
                     let read = producer_tasks_read(
                         producer.kind,
-                        producer.tasks,
+                        producer.tasks(),
                         consumer,
                         consumer_tasks,
                     );
@@ -1224,7 +1353,7 @@ impl Coordinator {
             storage_uri: self.config.storage_uri.clone(),
             retention: self.config.retention,
             attempt: attempt.clone(),
-            task_count: stage.tasks,
+            task_count: stage.tasks(),
             compression: self.config.compression,
             output_budget: Some(self.output_budget.reference(self.placement.owner().clone())),
         };
@@ -1234,7 +1363,7 @@ impl Coordinator {
                 bytes,
                 partitions: expected_partitions,
                 _slot,
-            } = task_plan::admit(&self.slots, plan, attempt.task, stage.tasks, context)
+            } = task_plan::admit(&self.slots, plan, attempt.task, stage.tasks(), context)
                 .await
                 .map_err(QueryError::into_datafusion)?;
             let report =
@@ -1553,16 +1682,32 @@ impl DisplayAs for ScalesExec {
                 )?;
             }
             for stage in &progress.stages {
+                write!(f, ", stage {}=[tasks={}", stage.stage, stage.tasks)?;
+                if stage.planned_tasks != stage.tasks {
+                    write!(f, ", planned_tasks={}", stage.planned_tasks)?;
+                }
                 write!(
                     f,
-                    ", stage {}=[tasks={}, rows={}, task_rows={}..{}, bytes={}]",
-                    stage.stage,
-                    stage.tasks,
-                    stage.rows,
-                    stage.min_task_rows,
-                    stage.max_task_rows,
-                    stage.bytes
+                    ", rows={}, task_rows={}..{}, bytes={}]",
+                    stage.rows, stage.min_task_rows, stage.max_task_rows, stage.bytes
                 )?;
+            }
+            for decision in &progress.decisions {
+                write!(
+                    f,
+                    ", adaptive stage {}=[{}, tasks={} of {}",
+                    decision.stage,
+                    decision.reason.as_str(),
+                    decision.tasks,
+                    decision.planned_tasks
+                )?;
+                if let Some(bytes) = decision.input_bytes {
+                    write!(f, ", input_bytes={bytes}")?;
+                }
+                if let Some(bytes) = decision.max_task_input_bytes {
+                    write!(f, ", max_task_input_bytes={bytes}")?;
+                }
+                write!(f, "]")?;
             }
         }
         Ok(())
@@ -1621,7 +1766,10 @@ impl ExecutionPlan for ScalesExec {
             limit => limit,
         };
         let next_attempts = AttemptCounters::new(
-            stages.iter().map(|(num, stage)| (*num, stage.tasks)),
+            // Adaptive execution only ever runs a stage as fewer tasks.
+            stages
+                .iter()
+                .map(|(num, stage)| (*num, stage.planned_tasks)),
             context.memory_pool(),
         )
         .map_err(QueryError::into_datafusion)?;
@@ -1691,7 +1839,7 @@ impl ExecutionPlan for ScalesExec {
             let mut restarts = 0;
             loop {
                 let running = coordinator
-                    .read_plan(&head)
+                    .read_plan(&head, None)
                     .map_err(QueryError::into_datafusion)?;
                 let mut batches = running.execute(0, Arc::clone(&context))?;
                 let error = match batches.next().await {
@@ -1794,7 +1942,10 @@ mod tests {
         assert!(charged > 0);
         let mut manifests = ManifestIndex::new(std::iter::once(stage), &pool).unwrap();
         manifests.insert(selected).unwrap();
-        let reader = with_readers(&boundary, &manifests, uri, &runtime).unwrap();
+        // The stage index is charged elsewhere; only the manifests matter here.
+        let index_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+        let stages = StagePlans::new(&index_pool).unwrap();
+        let reader = with_readers(&boundary, &manifests, &stages, None, uri, &runtime).unwrap();
         assert_eq!(
             reader
                 .downcast_ref::<MaterializedReadExec>()

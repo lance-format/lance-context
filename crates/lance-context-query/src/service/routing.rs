@@ -33,7 +33,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
 use super::admission::memory_budget;
-use super::handle::{ExecutionCounters, StageStats};
+use super::handle::{AdaptiveStats, ExecutionCounters, StageStats};
 use super::streaming::{self, TaskPlacements};
 pub use crate::cost::ReferenceBudget;
 use crate::cost::{Basis, Execution, MemoryEstimate, ModeCost, PlanCost, TimeBreakdown};
@@ -272,6 +272,7 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
         .map(|stage| StageStats {
             stage: stage.stage,
             tasks: stage.tasks,
+            planned_tasks: (stage.planned_tasks != stage.tasks).then_some(stage.planned_tasks),
             output_rows: stage.rows,
             min_task_rows: stage.min_task_rows,
             max_task_rows: stage.max_task_rows,
@@ -286,6 +287,18 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
         shuffle_bytes: Some(stages.iter().map(|stage| stage.shuffle_bytes).sum()),
         charged_output_bytes: Some(progress.charged_output_bytes),
         stages,
+        adaptive: progress
+            .decisions
+            .iter()
+            .map(|decision| AdaptiveStats {
+                stage: decision.stage,
+                decision: decision.reason.as_str(),
+                planned_tasks: decision.planned_tasks,
+                tasks: decision.tasks,
+                input_bytes: decision.input_bytes,
+                max_task_input_bytes: decision.max_task_input_bytes,
+            })
+            .collect(),
     }
 }
 

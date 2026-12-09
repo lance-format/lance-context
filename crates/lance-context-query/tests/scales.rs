@@ -39,7 +39,7 @@ use lance_context_query::error::{ErrorCode, QueryError};
 use lance_context_query::scales::{
     specialize_for_task, written_objects, AttemptId, CommittedTask, ExchangeKind, MaterializeExec,
     MaterializedReadExec, ObjectCompression, PartitionObject, ScalesRuntime, StageManifest,
-    TaskOutputSpec, TaskVariantsExec,
+    TaskGroups, TaskOutputSpec, TaskVariantsExec,
 };
 use lance_context_query::source::{DatasetOpenerConfig, LanceDatasetOpener};
 
@@ -637,6 +637,33 @@ async fn codec_round_trips_the_staged_nodes() {
             Partitioning::Hash(vec![col("id", &schema()).unwrap()], 6)
         )
     );
+    assert_eq!(decoded.task_groups(), None);
+    assert_eq!(decoded.planned_input_tasks(), None);
+
+    // Adaptive task groups and a coalesced producer's planned task count
+    // travel with the reader.
+    let groups = TaskGroups::new(vec![0, 2, 5]).unwrap();
+    let adapted = MaterializedReadExec::decoded(
+        ExchangeKind::Shuffle,
+        "s3://bucket/scales".into(),
+        Arc::new(StageManifest {
+            query: QUERY.into(),
+            stage: 4,
+            generation: 0,
+            tasks: Vec::new(),
+        }),
+        schema(),
+        Partitioning::UnknownPartitioning(3),
+        Arc::clone(&runtime),
+    )
+    .with_task_groups(Some(groups.clone()))
+    .with_planned_input_tasks(Some(7));
+    let mut buf = Vec::new();
+    codec.try_encode(Arc::new(adapted), &mut buf).unwrap();
+    let decoded = codec.try_decode(&buf, &[], &context).unwrap();
+    let decoded = decoded.downcast_ref::<MaterializedReadExec>().unwrap();
+    assert_eq!(decoded.task_groups(), Some(&groups));
+    assert_eq!(decoded.planned_input_tasks(), Some(7));
 
     let spec = TaskOutputSpec {
         retention: std::time::Duration::from_secs(7200),
