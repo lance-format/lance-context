@@ -79,9 +79,10 @@ larger than the rows, a partition that buffered roughly 100 MiB before
 spilling fails even alone. Other spilling operators on the node, such as the
 query's other sorting partitions, can also take what a merge needs, or the
 10 MiB a partition sets aside again after spilling. The pool's equal shares
-among spilling operators limit how much one partition takes; a
-`SQL_QUERY_MEMORY_LIMIT_BYTES` below the pool has no shares of its own, so
-within it one sorting partition can take all that another's merge needs.
+among spilling operators limit how much one partition takes.
+`SQL_QUERY_MEMORY_LIMIT_BYTES` defaults to `0`, the whole pool; set below the
+pool, it has no shares of its own, so within it one sorting partition can take
+all that another's merge needs.
 
 On Linux, the effective limit is the smaller of physical memory and the
 process's cgroup memory limits. The engine resolves the process's cgroup
