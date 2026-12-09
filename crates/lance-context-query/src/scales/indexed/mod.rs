@@ -7,6 +7,8 @@
 mod reader;
 mod upload;
 
+pub(super) use reader::retain_batch;
+
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +19,7 @@ use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::SendableRecordBatchStream;
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -93,6 +95,22 @@ pub struct PartitionIndex {
     pub data_bytes: u64,
     pub partition: usize,
     pub partitions: usize,
+}
+
+/// Keep the worker's descriptors admitted until its report has been built.
+/// Public low-level writers transfer the Vec to their caller as before.
+#[derive(Debug)]
+pub(crate) struct WrittenPartitions {
+    objects: Vec<PartitionObject>,
+    _memory: MemoryReservation,
+}
+
+impl std::ops::Deref for WrittenPartitions {
+    type Target = [PartitionObject];
+
+    fn deref(&self) -> &Self::Target {
+        &self.objects
+    }
 }
 
 #[derive(Debug)]
@@ -250,6 +268,7 @@ impl ScalesStorage {
     ) -> Result<Vec<PartitionObject>> {
         self.write_indexed_with_budget(attempt, schema, streams, compression, pool, None)
             .await
+            .map(|written| written.objects)
     }
 
     pub(crate) async fn write_indexed_with_budget(
@@ -260,7 +279,7 @@ impl ScalesStorage {
         compression: ObjectCompression,
         pool: Arc<dyn MemoryPool>,
         budget: Option<OutputCharge>,
-    ) -> Result<Vec<PartitionObject>> {
+    ) -> Result<WrittenPartitions> {
         let count = streams.len();
         if count == 0 || count > MAX_OUTPUT_PARTITIONS {
             return Err(exhausted("scales output partition count exceeds its bound"));
@@ -377,6 +396,9 @@ impl ScalesStorage {
                 partitions: count,
             });
         }
-        Ok(objects)
+        Ok(WrittenPartitions {
+            objects,
+            _memory: metadata,
+        })
     }
 }
