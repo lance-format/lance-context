@@ -165,7 +165,8 @@ pub struct ScalesConfig {
     pub max_query_output_bytes: u64,
     /// Attempts a task gets before its query fails (1: no retries).
     pub task_attempts: u32,
-    /// Tasks of one query running at once; 0: one per ready pool member.
+    /// Tasks of one query running at once; 0: one per ready pool member
+    /// when the query starts, or one per member if none is ready then.
     pub max_running_tasks: usize,
     /// Minimum monotonic observation age before automatic orphan cleanup.
     /// Carried with this owner's outputs; must exceed the entire query lifetime.
@@ -262,6 +263,11 @@ pub trait TaskPlacement: fmt::Debug + Send + Sync {
     /// does not wait.
     fn wait_ready_workers(&self) -> BoxFuture<'_, Vec<Url>> {
         Box::pin(std::future::ready(self.ready_workers()))
+    }
+    /// How many members the pool has, ready or not. The default counts the
+    /// ready ones.
+    fn members(&self) -> usize {
+        self.ready_workers().len()
     }
 }
 
@@ -1832,28 +1838,71 @@ async fn ready_members(
     if !ready.is_empty() {
         return Ok(ready);
     }
-    let started = std::time::Instant::now();
-    let ready = placement.wait_ready_workers().await;
+    // Counted before the wait, which the query's end may cut short.
     progress.waited_for_member();
-    let waited_ms = started.elapsed().as_millis() as u64;
+    let mut wait = MemberWait {
+        query,
+        started: std::time::Instant::now(),
+        ready: None,
+    };
+    let ready = placement.wait_ready_workers().await;
+    wait.ready = Some(ready.len());
+    drop(wait);
     if ready.is_empty() {
-        tracing::warn!(
-            query,
-            waited_ms,
-            "no query pool member became ready to execute tasks"
-        );
         return Err(QueryError::new(
             ErrorCode::ResourcesExhausted,
             "no query pool member is ready to execute tasks",
         ));
     }
-    tracing::info!(
-        query,
-        waited_ms,
-        members = ready.len(),
-        "a staged task waited for a query pool member to become ready"
-    );
     Ok(ready)
+}
+
+/// Tasks of a query that run at once when its `max_running_tasks` is
+/// automatic: one per member ready to run tasks when it starts. While none
+/// is, as for a moment after the pool's membership changed (until a probe saw
+/// the members observe the change), one per member: its tasks wait for
+/// members to become ready (see [`ready_members`]), and a query that started
+/// in that moment must not run one task at a time for its whole life.
+fn automatic_slots(placement: &dyn TaskPlacement) -> usize {
+    match placement.ready_workers().len() {
+        0 => placement.members().max(1),
+        ready => ready,
+    }
+}
+
+/// Logs how a staged task's wait for a ready member ended, once: also when
+/// the query ended (its deadline, cancellation or another failure) and
+/// dropped the task while it waited.
+struct MemberWait<'a> {
+    query: &'a str,
+    started: std::time::Instant,
+    /// The members ready when the wait ended; `None` while it lasts.
+    ready: Option<usize>,
+}
+
+impl Drop for MemberWait<'_> {
+    fn drop(&mut self) {
+        let query = self.query;
+        let waited_ms = self.started.elapsed().as_millis() as u64;
+        match self.ready {
+            None => tracing::info!(
+                query,
+                waited_ms,
+                "a staged query ended while its task waited for a query pool member to become ready"
+            ),
+            Some(0) => tracing::warn!(
+                query,
+                waited_ms,
+                "no query pool member became ready to execute tasks"
+            ),
+            Some(members) => tracing::info!(
+                query,
+                waited_ms,
+                members,
+                "a staged task waited for a query pool member to become ready"
+            ),
+        }
+    }
 }
 
 /// The output of the first of two attempts of a task to succeed, or the
@@ -2242,9 +2291,8 @@ impl ExecutionPlan for ScalesExec {
             .map_err(QueryError::into_datafusion)?;
         let manifests = ManifestIndex::new(stages.keys().copied(), context.memory_pool())
             .map_err(QueryError::into_datafusion)?;
-        let ready = self.placement.ready_workers().len().max(1);
         let slots = match self.config.max_running_tasks {
-            0 => ready,
+            0 => automatic_slots(self.placement.as_ref()),
             limit => limit,
         };
         let next_attempts = AttemptCounters::new(
@@ -2600,6 +2648,94 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             "denied"
         ))));
+    }
+
+    /// A pool of `members`, of which `ready` are ready to run tasks; a wait
+    /// for a ready member ends with `after_wait`, or never when `None`.
+    #[derive(Debug)]
+    struct Members {
+        owner: Url,
+        ready: Vec<Url>,
+        members: usize,
+        after_wait: Option<Vec<Url>>,
+    }
+
+    impl Members {
+        fn new(ready: usize, members: usize, after_wait: Option<usize>) -> Self {
+            let urls = |count: usize| {
+                (0..count)
+                    .map(|index| Url::parse(&format!("http://127.0.0.1:{}", 1000 + index)).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            Self {
+                owner: urls(1).remove(0),
+                ready: urls(ready),
+                members,
+                after_wait: after_wait.map(urls),
+            }
+        }
+    }
+
+    impl TaskPlacement for Members {
+        fn owner(&self) -> &Url {
+            &self.owner
+        }
+
+        fn ready_workers(&self) -> Vec<Url> {
+            self.ready.clone()
+        }
+
+        fn wait_ready_workers(&self) -> BoxFuture<'_, Vec<Url>> {
+            match &self.after_wait {
+                Some(ready) => Box::pin(std::future::ready(ready.clone())),
+                None => Box::pin(std::future::pending()),
+            }
+        }
+
+        fn members(&self) -> usize {
+            self.members
+        }
+    }
+
+    #[test]
+    fn automatic_capacity_is_one_task_per_member_while_none_is_ready() {
+        // One task per ready member, as a query usually starts.
+        assert_eq!(automatic_slots(&Members::new(2, 4, None)), 2);
+        // A query that starts while no member is ready, as for a moment
+        // after the membership changed, waits for members to become ready:
+        // it runs as many tasks as the pool has members, not one at a time.
+        assert_eq!(automatic_slots(&Members::new(0, 4, None)), 4);
+        assert_eq!(automatic_slots(&Members::new(0, 0, None)), 1);
+    }
+
+    #[tokio::test]
+    async fn every_wait_for_a_ready_member_is_counted_however_it_ends() {
+        let progress = ScalesProgress::default();
+        let waits = || progress.snapshot().placement_waits;
+        // A member is ready: no wait.
+        let ready = ready_members(&Members::new(1, 2, None), &progress, "q")
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(waits(), 0);
+        // The query ends (its deadline passes, it is cancelled) during the
+        // wait, which drops it: the wait still counts.
+        let placement = Members::new(0, 2, None);
+        let mut waiting = Box::pin(ready_members(&placement, &progress, "q"));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(waiting);
+        assert_eq!(waits(), 1);
+        // A member became ready, or none did.
+        let ready = ready_members(&Members::new(0, 2, Some(2)), &progress, "q")
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 2);
+        assert_eq!(waits(), 2);
+        let error = ready_members(&Members::new(0, 2, Some(0)), &progress, "q")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
+        assert_eq!(waits(), 3);
     }
 
     #[test]

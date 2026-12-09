@@ -54,6 +54,10 @@ impl TaskPlacement for PoolPlacement {
     fn wait_ready_workers(&self) -> BoxFuture<'_, Vec<Url>> {
         Box::pin(self.pool.wait_ready_workers(self.pool.placement_wait()))
     }
+
+    fn members(&self) -> usize {
+        self.pool.size()
+    }
 }
 
 /// Routes the one-task query of a staged task to the member its head names.

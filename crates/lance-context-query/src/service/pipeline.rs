@@ -2,8 +2,10 @@
 //! stage. A global process-identity order prevents cycles while owners wait
 //! for capacity. Earlier leases renew during later acquisitions; a refusal
 //! or cancellation releases the partial reservation set. A worker that
-//! reserved nothing because it is draining or unreachable (before any task
-//! started) is left out, and the graph is placed again on the others.
+//! reserved nothing because it is draining, replaced or unreachable (before
+//! any task started) is left out, and so is a worker that did not answer the
+//! release of its share; the graph is placed again on the others, which
+//! include the new process of a replaced member once a probe found it ready.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -136,34 +138,66 @@ impl PipelineAdmission {
                 "a streaming pipeline cannot execute twice",
             ));
         }
-        // Workers that refused the pipeline without reserving anything:
-        // draining, stopping, replaced or unreachable before any of its
-        // tasks started, which this node's last probe may not show yet. The
-        // pipeline is placed again on the other ready workers; it fails as
-        // the refusal did only when they cannot take it. Every round
-        // excludes one more worker, at most as many as the pool has members.
-        let mut refused: Vec<Url> = Vec::new();
-        let mut refusal = None;
+        // Workers the next placement leaves out. A worker that refused the
+        // pipeline without reserving anything (draining, stopping, replaced
+        // or unreachable before any of its tasks started, which this node's
+        // last probe may not show yet) is probed again first, for at most
+        // the probe timeout, so that the next round can pin a new process
+        // that replaced the one this node pinned. A worker that did not
+        // answer the release of the share it had granted may hold that
+        // share until its lease expires: placed on it again, the pipeline
+        // would queue behind, or be refused for, its own slots. Every round
+        // leaves out at least one more worker, and there are at most as
+        // many rounds as the pool has members.
+        let mut excluded: Vec<Url> = Vec::new();
+        // Once the remaining workers cannot take the pipeline, the query
+        // fails as the first refusal did, whatever the later rounds ran into
+        // (too few slots left, a full worker queue): that refusal is why
+        // they ran.
+        let mut refusal: Option<QueryError> = None;
+        let mut rounds = 0;
         loop {
             let capacity: Vec<_> = self
                 .pool
                 .ready_worker_capacity()
                 .into_iter()
-                .filter(|(url, _, _)| !refused.contains(url))
+                .filter(|(url, _, _)| !excluded.contains(url))
                 .collect();
-            let (routes, counts) =
-                match place(&self.demands, &capacity, &self.owner, &self.next_worker) {
-                    Ok(placed) => placed,
-                    Err(error) => return Err(refusal.unwrap_or(error)),
-                };
-            match self.reserve(&capacity, counts).await? {
+            let reserved = match place(&self.demands, &capacity, &self.owner, &self.next_worker) {
+                Ok((routes, counts)) => self
+                    .reserve(&capacity, counts)
+                    .await
+                    .map(|reserved| (routes, reserved)),
+                Err(error) => Err(error),
+            };
+            let (routes, reserved) = match reserved {
+                Ok(reserved) => reserved,
+                Err(error) => {
+                    let Some(first) = refusal else {
+                        return Err(error);
+                    };
+                    tracing::warn!(
+                        query = %self.query_id,
+                        code = %error.code.as_str(),
+                        error = %error.message,
+                        "the other ready workers cannot take a streaming pipeline a worker refused"
+                    );
+                    return Err(first);
+                }
+            };
+            match reserved {
                 Reserved::Granted(active) => {
                     *self.routes.routes.lock().unwrap_or_else(|p| p.into_inner()) = routes.into();
                     return Ok(active);
                 }
-                Reserved::Refused { worker, error } => {
-                    if refused.len() + 1 >= self.pool.size().max(1) {
-                        return Err(error);
+                Reserved::Refused {
+                    worker,
+                    error,
+                    unreleased,
+                } => {
+                    rounds += 1;
+                    if rounds >= self.pool.size().max(1) {
+                        return Err(refusal.unwrap_or(error));
                     }
                     tracing::warn!(
                         query = %self.query_id,
@@ -171,8 +205,10 @@ impl PipelineAdmission {
                         error = %error.message,
                         "a worker refused a streaming pipeline's capacity; placing the pipeline on the other ready workers"
                     );
-                    refused.push(worker);
-                    refusal = Some(error);
+                    refusal.get_or_insert(error);
+                    self.pool.probe_worker(&worker).await;
+                    excluded.push(worker);
+                    excluded.extend(unreleased);
                 }
             }
         }
@@ -181,7 +217,8 @@ impl PipelineAdmission {
     /// Reserve `counts` slots on the workers of `capacity`, in one global
     /// order. A worker that refuses without reserving anything (see
     /// [`crate::pool::ReservationFailure::unavailable`]) makes it return
-    /// [`Reserved::Refused`] once what the others granted is released.
+    /// [`Reserved::Refused`] once the releases of what the others granted
+    /// were answered or failed.
     async fn reserve(
         &self,
         capacity: &[(Url, usize, usize)],
@@ -234,14 +271,25 @@ impl PipelineAdmission {
                 Ok(reply) => reply,
                 Err(failure) if failure.unavailable() => {
                     // Released before the pipeline is placed again, so that
-                    // it does not wait for, or get refused, its own slots.
+                    // it does not wait for, or get refused, its own slots. A
+                    // worker that did not answer its release may still hold
+                    // them, until its lease expires.
                     active.close();
-                    for task in maintenance {
-                        let _ = task.await;
+                    let mut unreleased = Vec::new();
+                    for (granted, task) in maintenance {
+                        if !matches!(task.await, Ok(true)) {
+                            tracing::warn!(
+                                query = %self.query_id,
+                                worker = %granted,
+                                "a worker did not answer the release of a streaming pipeline's slots; leaving it out of the pipeline's next placement"
+                            );
+                            unreleased.push(granted);
+                        }
                     }
                     return Ok(Reserved::Refused {
                         worker: url.clone(),
                         error: failure.into(),
+                        unreleased,
                     });
                 }
                 Err(failure) => return Err(failure.into()),
@@ -257,7 +305,7 @@ impl PipelineAdmission {
                 .insert(url.clone(), value);
             // Renewal starts as soon as each worker grants capacity, even
             // while subsequent workers are still being contacted.
-            maintenance.push(maintain(
+            let task = maintain(
                 channels.clone(),
                 url.clone(),
                 self.query_id.clone(),
@@ -268,7 +316,8 @@ impl PipelineAdmission {
                 Instant::now(),
                 active.cancel.clone(),
                 errors_tx.clone(),
-            ));
+            );
+            maintenance.push((url.clone(), task));
         }
         if let Ok(error) = active.errors.try_recv() {
             return Err(error);
@@ -282,8 +331,13 @@ enum Reserved {
     /// Every worker granted its slots.
     Granted(ActivePipeline),
     /// `worker` refused without reserving anything, and the slots the others
-    /// granted were released.
-    Refused { worker: Url, error: QueryError },
+    /// granted were released, except on the `unreleased` workers, which did
+    /// not answer the release (it failed or timed out).
+    Refused {
+        worker: Url,
+        error: QueryError,
+        unreleased: Vec<Url>,
+    },
 }
 
 fn place(
@@ -370,7 +424,9 @@ fn invalid_reply() -> QueryError {
 }
 
 /// Renew a granted reservation until `cancel`, then release it. The returned
-/// task ends once the release was answered or timed out.
+/// task ends once the release was answered or failed, with whether the
+/// worker answered it: until then, or its lease expires, the worker may still
+/// hold the slots.
 fn maintain(
     channels: PoolChannels,
     url: Url,
@@ -379,7 +435,7 @@ fn maintain(
     first_renewal: Instant,
     cancel: CancellationToken,
     errors: mpsc::Sender<QueryError>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<bool> {
     let maintenance = channels.clone();
     maintenance.spawn_control(async move {
         let mut renewal = first_renewal;
@@ -414,7 +470,7 @@ fn maintain(
         }
         // A bounded release attempt improves cleanup latency. Worker-side
         // monotonic expiry remains authoritative after owner/network loss.
-        let _ = channels
+        channels
             .reservation(
                 &url,
                 ReservationRequest {
@@ -424,7 +480,8 @@ fn maintain(
                     ..Default::default()
                 },
             )
-            .await;
+            .await
+            .is_ok()
     })
 }
 
@@ -504,7 +561,7 @@ mod tests {
 
     use crate::catalog::StaticDirectory;
     use crate::engine::{EngineConfig, QueryEngine};
-    use crate::pool::{PoolConfig, PoolMember, PROTOCOL_VERSION};
+    use crate::pool::{MemberState, PoolConfig, PoolMember, PROTOCOL_VERSION};
     use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
     use crate::worker::{NodeWorker, WorkerConfig};
     use datafusion::execution::runtime_env::RuntimeEnv;
@@ -512,8 +569,15 @@ mod tests {
     struct Workers {
         pool: Arc<NodePool>,
         workers: Vec<NodeWorker>,
+        /// Where each worker listens. A proxied worker's member address is
+        /// its proxy's.
+        addresses: Vec<std::net::SocketAddr>,
+        proxies: Vec<Proxy>,
+        engine: QueryEngine,
+        config: WorkerConfig,
         stop: CancellationToken,
-        servers: Vec<tokio::task::JoinHandle<()>>,
+        /// Each server's own shutdown, and its task.
+        servers: Vec<(CancellationToken, tokio::task::JoinHandle<()>)>,
     }
 
     impl Workers {
@@ -522,19 +586,41 @@ mod tests {
         }
 
         async fn with_queue(max_queued_requests: usize) -> Self {
+            Self::build(2, max_queued_requests, false, Duration::from_secs(3)).await
+        }
+
+        /// `count` workers with two task slots each and reservation leases
+        /// of `lease`, reached through a proxy each when `proxied`.
+        async fn build(
+            count: usize,
+            max_queued_requests: usize,
+            proxied: bool,
+            lease: Duration,
+        ) -> Self {
             let mut listeners = Vec::new();
+            let mut addresses = Vec::new();
+            let mut proxies = Vec::new();
             let mut members = Vec::new();
-            for index in 0..2 {
+            for index in 0..count {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let member_address = if proxied {
+                    let proxy = Proxy::start(address).await;
+                    let proxy_address = proxy.address;
+                    proxies.push(proxy);
+                    proxy_address
+                } else {
+                    address
+                };
                 members.push(
                     PoolMember::parse(&format!(
-                        "n{index}=http://127.0.0.1:{},http://{}",
+                        "n{index}=http://127.0.0.1:{},http://{member_address}",
                         index + 1,
-                        listener.local_addr().unwrap()
                     ))
                     .unwrap(),
                 );
                 listeners.push(listener);
+                addresses.push(address);
             }
             let pool = NodePool::new("n0", PROTOCOL_VERSION, PoolConfig::new(members)).unwrap();
             let engine = QueryEngine::new(
@@ -543,36 +629,72 @@ mod tests {
                 Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
                 Arc::new(RuntimeEnv::default()),
             );
-            let stop = CancellationToken::new();
-            let mut workers = Vec::new();
-            let mut servers = Vec::new();
-            for listener in listeners {
-                let worker = NodeWorker::new(
-                    &engine,
-                    Some(pool.channels()),
-                    WorkerConfig {
-                        max_tasks: 2,
-                        max_queued_requests,
-                        reservation_lease: Duration::from_secs(3),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                let server = worker.clone();
-                let shutdown = stop.clone().cancelled_owned();
-                servers.push(tokio::spawn(async move {
-                    server.serve(listener, shutdown).await.unwrap()
-                }));
-                workers.push(worker);
-            }
-            pool.probe().await;
-            assert_eq!(pool.ready_workers().len(), 2);
-            Self {
+            let mut workers = Self {
                 pool,
-                workers,
-                stop,
-                servers,
+                workers: Vec::new(),
+                addresses,
+                proxies,
+                engine,
+                config: WorkerConfig {
+                    max_tasks: 2,
+                    max_queued_requests,
+                    reservation_lease: lease,
+                    ..Default::default()
+                },
+                stop: CancellationToken::new(),
+                servers: Vec::new(),
+            };
+            for listener in listeners {
+                let (worker, server) = workers.serve(listener);
+                workers.workers.push(worker);
+                workers.servers.push(server);
             }
+            workers.pool.probe().await;
+            assert_eq!(workers.pool.ready_workers().len(), count);
+            workers
+        }
+
+        fn serve(
+            &self,
+            listener: tokio::net::TcpListener,
+        ) -> (NodeWorker, (CancellationToken, tokio::task::JoinHandle<()>)) {
+            let worker = NodeWorker::new(
+                &self.engine,
+                Some(self.pool.channels()),
+                self.config.clone(),
+            )
+            .unwrap();
+            let stop = self.stop.child_token();
+            let server = worker.clone();
+            let shutdown = stop.clone().cancelled_owned();
+            let task = tokio::spawn(async move { server.serve(listener, shutdown).await.unwrap() });
+            (worker, (stop, task))
+        }
+
+        /// Stop worker `index`, and serve a new process (another instance)
+        /// at its address, which this node has not probed.
+        async fn replace(&mut self, index: usize) {
+            let (stop, server) = &mut self.servers[index];
+            stop.cancel();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("the worker did not stop")
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind(self.addresses[index])
+                .await
+                .unwrap();
+            let (worker, server) = self.serve(listener);
+            self.workers[index] = worker;
+            self.servers[index] = server;
+        }
+
+        /// The index of the worker `url` pins.
+        fn index(&self, url: &Url) -> usize {
+            let instance = split_worker_url(url).unwrap().1;
+            self.workers
+                .iter()
+                .position(|worker| Some(worker.instance_id()) == instance)
+                .unwrap()
         }
 
         fn admission(&self, query: &str) -> PipelineAdmission {
@@ -609,10 +731,75 @@ mod tests {
     impl Drop for Workers {
         fn drop(&mut self) {
             self.stop.cancel();
-            for server in &self.servers {
+            for (_, server) in &self.servers {
                 server.abort();
             }
         }
+    }
+
+    /// Forwards the connections to a worker. While paused it holds what
+    /// either side sends, as if the worker's host had stopped answering.
+    struct Proxy {
+        address: std::net::SocketAddr,
+        paused: tokio::sync::watch::Sender<bool>,
+        accepting: tokio::task::JoinHandle<()>,
+    }
+
+    impl Proxy {
+        async fn start(worker: std::net::SocketAddr) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (paused, held) = tokio::sync::watch::channel(false);
+            let accepting = tokio::spawn(async move {
+                while let Ok((inbound, _)) = listener.accept().await {
+                    let Ok(outbound) = tokio::net::TcpStream::connect(worker).await else {
+                        continue;
+                    };
+                    let (from_owner, to_owner) = inbound.into_split();
+                    let (from_worker, to_worker) = outbound.into_split();
+                    tokio::spawn(forward(from_owner, to_worker, held.clone()));
+                    tokio::spawn(forward(from_worker, to_owner, held.clone()));
+                }
+            });
+            Self {
+                address,
+                paused,
+                accepting,
+            }
+        }
+
+        fn pause(&self, paused: bool) {
+            self.paused.send_replace(paused);
+        }
+    }
+
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            self.accepting.abort();
+        }
+    }
+
+    async fn forward(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        mut paused: tokio::sync::watch::Receiver<bool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(read) = from.read(&mut buffer).await {
+            if read == 0 {
+                break;
+            }
+            while *paused.borrow_and_update() {
+                if paused.changed().await.is_err() {
+                    return;
+                }
+            }
+            if to.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -685,8 +872,17 @@ mod tests {
                 .unwrap()
         };
         let (kept, draining) = (index(&ordered[0]), index(&ordered[1]));
+        // Another owner, whose last probe predates the drain as well.
+        let other = NodePool::new(
+            "n1",
+            PROTOCOL_VERSION,
+            PoolConfig::new(workers.pool.members().collect()),
+        )
+        .unwrap();
+        other.probe().await;
         workers.workers[draining].drain();
         assert_eq!(workers.pool.ready_workers().len(), 2);
+        assert_eq!(other.ready_workers().len(), 2);
 
         // Two tasks, placed one on each worker, fit on the other one alone.
         let mut admission = workers.admission("replaced");
@@ -699,19 +895,198 @@ mod tests {
         let refused = workers.workers[draining].stats();
         assert_eq!(refused.reservations, 0, "{refused:?}");
         assert_eq!(refused.tasks_admitted, 0, "{refused:?}");
+        // The refusal made this owner probe the draining worker again.
+        assert_eq!(workers.pool.ready_workers(), vec![ordered[0].clone()]);
         drop(active);
         workers.released(&[kept]).await;
 
-        // Four tasks do not fit on the other worker: the pipeline fails as
-        // the refusal did, and leaves nothing reserved.
-        let error = workers
-            .admission("too-large")
-            .acquire()
-            .await
-            .err()
-            .unwrap();
+        // Four tasks do not fit on the other worker: the pipeline of the
+        // other owner fails as the refusal did, and leaves nothing reserved.
+        let mut too_large = workers.admission("too-large");
+        too_large.pool = other;
+        let error = too_large.acquire().await.err().unwrap();
         assert_eq!(error.code, ErrorCode::ExecutionFailed, "{error:?}");
         assert!(error.message.contains("draining"), "{error:?}");
+        workers.released(&[0, 1]).await;
+    }
+
+    /// The process of a member is replaced between two probes (as when it is
+    /// killed and restarted at once with the same addresses): this node still
+    /// reports the member ready, pinning the process its last probe saw, and
+    /// the new process refuses that process's reservation. Probed again, the
+    /// member takes its share on its new process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replaced_worker_refusal_places_the_pipeline_on_its_new_process() {
+        let mut workers = Workers::start().await;
+        let stale = workers.pool.ready_workers()[1].clone();
+        workers.replace(1).await;
+        let status = workers.pool.status().remove(1);
+        assert_eq!(status.state, MemberState::Ready, "{status:?}");
+        assert_ne!(
+            status.instance_id,
+            Some(workers.workers[1].instance_id().to_string())
+        );
+        assert_eq!(workers.pool.ready_workers()[1], stale);
+
+        // Four tasks need both workers' two slots.
+        let admission = workers.admission("restarted");
+        let active = admission.acquire().await.unwrap();
+        let fresh = workers.pool.ready_workers()[1].clone();
+        assert_ne!(fresh, stale);
+        assert_eq!(workers.index(&fresh), 1);
+        let routes = admission.routes.routes.lock().unwrap().clone();
+        let placed: Vec<_> = routes.iter().flatten().collect();
+        assert_eq!(placed.len(), 4);
+        assert_eq!(placed.iter().filter(|url| ***url == fresh).count(), 2);
+        assert!(!placed.contains(&&stale));
+        assert!(workers
+            .workers
+            .iter()
+            .all(|worker| worker.stats().reserved_tasks == 2));
+        assert_eq!(workers.workers[1].stats().tasks_admitted, 0);
+        drop(active);
+        workers.released(&[0, 1]).await;
+    }
+
+    /// A worker that granted its share and does not answer its release may
+    /// hold that share until its lease expires. The next round leaves it out
+    /// with the worker that refused, rather than queueing behind (or being
+    /// refused for) the pipeline's own slots.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_that_did_not_answer_its_release_is_left_out_of_the_next_round() {
+        // Leases outlast the release's two-second timeout by a margin.
+        let workers = Workers::build(3, 8, true, Duration::from_secs(5)).await;
+        // Two tasks go to the first two members, which grant in process
+        // order; the third member is spare.
+        let ready = workers.pool.ready_workers();
+        let mut placed = [ready[0].clone(), ready[1].clone()];
+        placed.sort_by_key(|url| split_worker_url(url).unwrap().1.unwrap());
+        let (granting, refusing) = (workers.index(&placed[0]), workers.index(&placed[1]));
+        let spare = workers.index(&ready[2]);
+
+        // Another owner holds both slots of the worker contacted second, so
+        // the pipeline's request waits there once the first granted.
+        let channels = workers.pool.channels();
+        let held = channels
+            .reservation(
+                &placed[1],
+                ReservationRequest {
+                    operation: Operation::Reserve as i32,
+                    request_id: Uuid::new_v4().to_string(),
+                    query_id: "other-owner".to_string(),
+                    slots: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut admission = workers.admission("unanswered-release");
+        admission.demands = vec![2];
+        let admission = Arc::new(admission);
+        let acquiring = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move { admission.acquire().await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while workers.workers[refusing].stats().queued_requests != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pipeline did not wait for the second worker");
+        assert_eq!(workers.workers[granting].stats().reserved_tasks, 1);
+
+        // The first worker stops answering; the second drains, refusing the
+        // waiting request. The release of the first share times out.
+        workers.proxies[granting].pause(true);
+        workers.workers[refusing].drain();
+        let active = tokio::time::timeout(Duration::from_secs(10), acquiring)
+            .await
+            .expect("the pipeline was placed on a worker that did not answer its release")
+            .unwrap()
+            .unwrap();
+        let routes = admission.routes.routes.lock().unwrap().clone();
+        assert_eq!(routes, VecDeque::from([vec![ready[2].clone(); 2]]));
+        assert_eq!(workers.workers[spare].stats().reserved_tasks, 2);
+        assert_eq!(workers.workers[granting].stats().reserved_tasks, 1);
+
+        // Once it answers again, the held release arrives, or the lease
+        // expires.
+        workers.proxies[granting].pause(false);
+        drop(active);
+        channels
+            .reservation(
+                &placed[1],
+                ReservationRequest {
+                    operation: Operation::Release as i32,
+                    query_id: "other-owner".to_string(),
+                    token: held.token,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while workers
+                .workers
+                .iter()
+                .any(|worker| worker.stats().reservations != 0)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the reservations were neither released nor expired");
+    }
+
+    /// When the other workers cannot take a pipeline a worker refused, the
+    /// query fails as that first refusal did, not with what a later round
+    /// ran into.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pipeline_the_others_cannot_take_fails_with_the_first_refusal() {
+        let workers = Workers::start().await;
+        let urls = workers.pool.ready_workers();
+        // Another owner holds one of the first worker's two slots, which the
+        // owner's last probe does not show, and the second worker drains.
+        let channels = workers.pool.channels();
+        let held = channels
+            .reservation(
+                &urls[0],
+                ReservationRequest {
+                    operation: Operation::Reserve as i32,
+                    request_id: Uuid::new_v4().to_string(),
+                    query_id: "other-owner".to_string(),
+                    slots: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        workers.workers[workers.index(&urls[1])].drain();
+
+        // Two tasks: the draining worker refuses its one, and the first
+        // worker, without a queue, refuses both for lack of a second slot.
+        let mut admission = workers.admission("first-refusal");
+        admission.demands = vec![2];
+        let error = admission.acquire().await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::ExecutionFailed, "{error:?}");
+        assert!(error.message.contains("draining"), "{error:?}");
+        assert!(workers
+            .workers
+            .iter()
+            .all(|worker| worker.stats().tasks_admitted == 0));
+        channels
+            .reservation(
+                &urls[0],
+                ReservationRequest {
+                    operation: Operation::Release as i32,
+                    query_id: "other-owner".to_string(),
+                    token: held.token,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         workers.released(&[0, 1]).await;
     }
 

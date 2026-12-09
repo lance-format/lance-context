@@ -386,7 +386,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES` | `68719476736` (64 GiB) | Positive byte budget for all data, index and manifest writes of one staged query across workers, stages and attempts. Charges precede writes and are not refunded during the query, including on failure, cancellation or cleanup. |
 | `SQL_SCALES_MAX_FETCHES` | `8` | Concurrent intermediate object reads per node and configured store, shared across staged queries; 1 to 1024. Waiting readers remain cancellable. |
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
-| `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member. |
+| `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member when the query starts, or one per member if none is ready then (as briefly after a membership change). |
 | `SQL_SCALES_COALESCE_TARGET_BYTES` | `0` | Adaptive coalescing (see [Adaptive coalescing](#adaptive-coalescing)): a staged stage that reads shuffled outputs runs as fewer tasks than planned, each covering consecutive planned tasks that together read at most this many committed (encoded) bytes. `0` keeps the planned tasks. |
 | `SQL_SCALES_ADAPTIVE_JOINS` | `false` | Adaptive join selection (see [Adaptive join selection](#adaptive-join-selection)): each partitioned hash join of a staged query builds its table from whichever input committed fewer bytes. |
 | `SQL_SCALES_SKIP_EMPTY_STAGES` | `false` | Empty-stage elimination (see [Empty stages](#empty-stages)): a staged stage whose committed inputs prove it produces no rows runs no tasks. |
@@ -424,16 +424,25 @@ calls, unused `reserved_tasks`, outstanding `reservations`, `queued_requests`,
 `queued_task_slots` and cumulative `queue_wait_millis`, including current
 waiters). Successful member probes also report `instance_id`, `task_slots`
 and `available_slots`. Free slots are a heartbeat snapshot, not a reservation;
-`available_slots` is omitted after expiry.
+`available_slots` is omitted after expiry. A member whose process restarted
+between two probes stays `ready` with its previous `instance_id` until this
+node probes it again, and the new process refuses work pinned to the previous
+one: to see that every node probed the new process, compare the `instance_id`
+each node reports for that member with the one the member reports in its own
+`this_node` entry.
 
 Before a streaming query registers any task, it reserves real worker slots
 for all stages of its live execution graph. Every worker must grant its
 share; a refusal releases the partial reservation set and fails the query
 explicitly without starting partial work. A worker that reserved nothing
-because it is draining, stopping or unreachable, which this node's last
-probe may not show yet, is the exception: the owner releases the partial
-set and places the whole graph again on the other ready members, and fails
-the query only when they cannot take it. Each worker uses one bounded FIFO
+because it is draining, stopping, restarted or unreachable, which this node's
+last probe may not show yet, is the exception: the owner releases the partial
+set, probes that member again, and places the whole graph again on the ready
+members, leaving out each worker that refused and each worker that did not
+answer the release of its share (it may hold that share until its lease
+expires). A restarted member takes part with its new process once that probe
+finds it ready. The query fails with the first refusal only when the
+remaining members cannot take the graph. Each worker uses one bounded FIFO
 for complete pipeline reservations and individual staged tasks whose inputs
 are already committed. A large head request accumulates free slots; later
 small requests cannot take them first. Waiting occurs before task registration.

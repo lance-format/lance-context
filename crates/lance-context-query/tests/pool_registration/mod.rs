@@ -287,6 +287,17 @@ async fn staged_tasks_wait_for_a_ready_member_across_a_membership_change() {
     let pool = Pool::start(PoolOptions {
         registry: Some(registry.clone()),
         scales: Some(scales_config(intermediate.path())),
+        // While the silent member below is registered, each probe round
+        // lasts the probe timeout (1 s), and its results apply only at its
+        // end. A heartbeat lives the probe interval plus that timeout from
+        // when its member answered: with the harness's 100 ms interval,
+        // rounds follow each other at once, and members would be ready for
+        // only ~100 ms of each second, which a waiting placement woken a
+        // little late could miss every time. With an interval longer than
+        // a round, each round's results apply about when the previous
+        // ones expire, so members that observed the change stay ready from
+        // one round to the next.
+        probe_interval: Some(Duration::from_secs(2)),
         ..Default::default()
     })
     .await;

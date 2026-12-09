@@ -80,6 +80,13 @@ pub const PROTOCOL_VERSION: &str = concat!(
 /// Members observe a change at their next registry refresh.
 const SETTLING_PROBE_DELAY: Duration = Duration::from_millis(200);
 
+/// `at + delay`, or when that cannot be represented (a huge configured probe
+/// interval), about 30 years after `at`, as tokio's own timers do.
+fn later(at: tokio::time::Instant, delay: Duration) -> tokio::time::Instant {
+    at.checked_add(delay)
+        .unwrap_or_else(|| at + Duration::from_secs(30 * 365 * 24 * 60 * 60))
+}
+
 /// One node of the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolMember {
@@ -524,7 +531,7 @@ impl NodePool {
     /// become ready when none is: each probe round and registry snapshot
     /// looks again. Empty when none became ready in time.
     pub async fn wait_ready_workers(&self, timeout: Duration) -> Vec<Url> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = later(tokio::time::Instant::now(), timeout);
         // Subscribed before the first look, so a round that completes in
         // between is not missed.
         let mut readiness = self.readiness.subscribe();
@@ -621,12 +628,28 @@ impl NodePool {
     /// Probe every member once, concurrently. A slower earlier probe cannot
     /// replace a result from a later round.
     pub async fn probe(&self) {
+        self.probe_members(|_| true).await;
+    }
+
+    /// Probe at once the member whose worker `url` addresses (pinned to a
+    /// process or not), as after it refused work this node's last probe let
+    /// a placement give it: it may be draining, or a new process may have
+    /// replaced the one that probe saw, which a placement can then pin.
+    pub(crate) async fn probe_worker(&self, url: &Url) {
+        if let Ok((address, _)) = split_worker_url(url) {
+            self.probe_members(|member| member.worker_url == address)
+                .await;
+        }
+    }
+
+    async fn probe_members(&self, selected: impl Fn(&PoolMember) -> bool) {
         let revision = self.next_probe.fetch_add(1, Ordering::Relaxed);
         let members: Vec<_> = {
             let membership = self.membership();
             membership
                 .members
                 .values()
+                .filter(|member| selected(member))
                 .map(|member| {
                     (
                         member.clone(),
@@ -796,7 +819,7 @@ impl NodePool {
                         interval
                     }
                 };
-                next = started + delay;
+                next = later(started, delay);
             }
         }
     }
@@ -2005,6 +2028,41 @@ mod tests {
         assert_eq!(started.worker_name(&pinned(&a)), "a at 127.0.0.1:7");
         let outside = Url::parse("http://127.0.0.1:5/").unwrap();
         assert_eq!(started.worker_name(&outside), "at 127.0.0.1:5");
+    }
+
+    #[tokio::test]
+    async fn a_huge_probe_interval_or_wait_does_not_overflow_the_clock() {
+        // Nothing listens on these ports.
+        let mut config = PoolConfig::new(vec![member("a=http://127.0.0.1:9,http://127.0.0.1:1")]);
+        config.probe_interval = Duration::MAX;
+        config.probe_timeout = Duration::from_millis(500);
+        config.connect_timeout = Duration::from_millis(200);
+        let pool = NodePool::new("a", "v", config).unwrap();
+        let mut probing = tokio::spawn(pool.probe_forever());
+        // The first round runs at once, and the next one is decades away.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.status()[0].state == MemberState::Unknown {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut probing)
+                .await
+                .is_err(),
+            "the probe loop ended"
+        );
+        // A wait for a ready member lasts as long as asked.
+        for wait in [Duration::MAX, pool.placement_wait()] {
+            assert!(tokio::time::timeout(
+                Duration::from_millis(100),
+                pool.wait_ready_workers(wait)
+            )
+            .await
+            .is_err());
+        }
+        probing.abort();
     }
 }
 
