@@ -627,11 +627,24 @@ fn maintain(
                     query_id: query_id.clone(), token: token.clone(), ..Default::default()
                 }) => result,
             };
+            // Every error a renewal fails with names the worker once: a
+            // failed call's names it already, an invalid reply's here.
             let renewed = result.and_then(|reply| {
-                if reply.token != token {
-                    return Err(invalid_reply().into());
-                }
-                validate_reply(&reply).map_err(ReservationFailure::from)
+                let granted = if reply.token == token {
+                    validate_reply(&reply)
+                } else {
+                    Err(invalid_reply())
+                };
+                granted.map_err(|error| {
+                    ReservationFailure::from(QueryError::new(
+                        error.code,
+                        format!(
+                            "{} from query worker {}",
+                            error.message,
+                            channels.worker_name(&url)
+                        ),
+                    ))
+                })
             });
             let failure = match renewed {
                 Ok(granted) => {
@@ -670,7 +683,7 @@ fn maintain(
                 let _ = errors.try_send(QueryError::new(
                     error.code,
                     format!(
-                        "no renewal of the streaming pipeline's reservation on {url} was answered for a whole lease ({lease:?}): {}",
+                        "no renewal of the streaming pipeline's reservation was answered for a whole lease ({lease:?}): {}",
                         error.message
                     ),
                 ));
@@ -1934,13 +1947,13 @@ mod tests {
         );
         let error = QueryError::from(error);
         assert_eq!(error.code, ErrorCode::ExecutionFailed, "{error:?}");
-        let named = format!("no renewal of the streaming pipeline's reservation on {url}");
-        assert!(
-            error.message.contains(&named)
-                && error
-                    .message
-                    .contains("worker capacity reservation timed out"),
-            "{error:?}"
+        // The failed renewal names the worker, once.
+        assert_eq!(
+            error.message,
+            format!(
+                "no renewal of the streaming pipeline's reservation was answered for a whole lease ({lease:?}): worker capacity reservation timed out on query worker n{lost} at {}",
+                workers.proxies[lost].address
+            )
         );
         assert!(stream.next().await.is_none());
         workers.proxies[lost].pause(false);

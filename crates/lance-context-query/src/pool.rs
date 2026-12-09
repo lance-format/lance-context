@@ -1576,7 +1576,7 @@ impl PoolChannels {
     /// query started with (a member that left since); a worker outside both
     /// is named by its address alone. A member that took over a departed
     /// member's address is named as itself.
-    fn worker_name(&self, url: &Url) -> String {
+    pub(crate) fn worker_name(&self, url: &Url) -> String {
         let address = split_worker_url(url).map_or_else(|_| url.clone(), |(address, _)| address);
         let host = &address[url::Position::BeforeHost..url::Position::AfterPort];
         let node = self
