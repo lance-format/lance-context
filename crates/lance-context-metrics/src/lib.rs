@@ -60,6 +60,12 @@ const STORAGE_LATENCY_BUCKETS: &[f64] = &[
 /// as [`REQUEST_LATENCY_BUCKETS`].
 const SQL_QUERY_LATENCY_BUCKETS: &[f64] = &[0.01, 0.05, 0.25, 1.0, 5.0, 30.0, 120.0, 600.0, 3600.0];
 
+/// A SQL worker grants a capacity request at once (recorded as zero), as soon
+/// as a running task ends, or not before the request's wait limit (30 s by
+/// default, at most 300 s). 9 buckets from 1 ms to 300 s.
+const SQL_WORKER_QUEUE_WAIT_BUCKETS: &[f64] =
+    &[0.001, 0.01, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0, 300.0];
+
 /// Coarser buckets (upper bounds, seconds) for long-running background jobs
 /// (compaction, WAL merge, index builds) whose latency can reach minutes.
 /// Without the extended tail every sample over 60s would fall into `+Inf`,
@@ -161,7 +167,12 @@ pub fn install_recorder() -> MetricsHandle {
             Matcher::Full("sql_query_duration_seconds".to_string()),
             SQL_QUERY_LATENCY_BUCKETS,
         )
-        .expect("SQL query latency buckets are non-empty");
+        .expect("SQL query latency buckets are non-empty")
+        .set_buckets_for_metric(
+            Matcher::Full("sql_worker_queue_wait_seconds".to_string()),
+            SQL_WORKER_QUEUE_WAIT_BUCKETS,
+        )
+        .expect("SQL worker queue wait buckets are non-empty");
     let prometheus = builder
         .install_recorder()
         .expect("failed to install Prometheus recorder");
@@ -555,6 +566,23 @@ fn describe_metrics() {
         "sql_pool_ready_members",
         "SQL query pool members, this node included, ready to run tasks at the last probe."
     );
+    describe_gauge!(
+        "sql_worker_queued_requests",
+        "Capacity requests (pipeline reservations and staged task requests) waiting for this node's SQL worker to free task slots."
+    );
+    describe_gauge!(
+        "sql_worker_queued_task_slots",
+        "Task slots the capacity requests waiting at this node's SQL worker ask for in all."
+    );
+    describe_histogram!(
+        "sql_worker_queue_wait_seconds",
+        Unit::Seconds,
+        "How long each capacity request that got task slots from this node's SQL worker waited for them, zero when they were free at once."
+    );
+    describe_counter!(
+        "sql_worker_unserved_requests_total",
+        "Capacity requests that left this node's SQL worker queue without task slots. Label: reason (expired at its wait limit | cancelled by its caller | closed by a drain)."
+    );
 }
 
 /// Process metrics and fresh, read-only cgroup observations for recovery admission.
@@ -673,6 +701,7 @@ mod tests {
         metrics::histogram!("master_merge_wal_worker_duration_seconds").record(200.0);
         // SQL queries run from milliseconds to the hour-long streaming range.
         metrics::histogram!("sql_query_duration_seconds", "mode" => "streaming").record(900.0);
+        metrics::histogram!("sql_worker_queue_wait_seconds").record(0.0);
         metrics::counter!("sql_queries_total", "mode" => "single", "state" => "succeeded")
             .increment(2);
         // Flushes need to distinguish subsecond work from minute-long stalls.
@@ -800,6 +829,14 @@ mod tests {
                     && line.contains("le=\"3600\"")
             }),
             "SQL query latency should use its own bucket set; body: {text}"
+        );
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with("sql_worker_queue_wait_seconds_bucket{")
+                    && line.contains("le=\"0.001\"")
+                    && line.ends_with(" 1")
+            }),
+            "SQL worker queue waits should use their own bucket set; body: {text}"
         );
         assert!(
             text.contains("# TYPE sql_queries_total counter")
@@ -935,13 +972,15 @@ mod tests {
         // Keep this bound explicit so another label/bucket requires review.
         // The SQL fixture adds 13: one `mode` of the query latency histogram
         // (9 finite buckets, +Inf/sum/count) and one query counter series.
+        // The SQL worker queue wait histogram adds 12 (9 finite buckets,
+        // +Inf/sum/count; it has no labels).
         let series = text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
             .count();
         assert!(
-            series <= 330,
-            "metric cardinality regressed to {series} series (budget 330). Every series is a \
+            series <= 342,
+            "metric cardinality regressed to {series} series (budget 342). Every series is a \
              billed custom metric in Datadog — prefer a counter label over a histogram label."
         );
     }

@@ -64,6 +64,18 @@ pub const WORKER_RUNNING_TASKS: &str = "sql_worker_running_tasks";
 pub const WORKER_REFUSED_CALLS: &str = "sql_worker_refused_calls_total";
 /// Pool members, this node included, ready to run tasks at the last probe.
 pub const POOL_READY_MEMBERS: &str = "sql_pool_ready_members";
+/// Capacity requests (pipeline reservations and staged task requests)
+/// waiting for this node's worker to free task slots.
+pub const WORKER_QUEUED_REQUESTS: &str = "sql_worker_queued_requests";
+/// Task slots the waiting worker capacity requests ask for in all.
+pub const WORKER_QUEUED_TASK_SLOTS: &str = "sql_worker_queued_task_slots";
+/// How long each worker capacity request that got its task slots waited for
+/// them, zero when they were free at once.
+pub const WORKER_QUEUE_WAIT: &str = "sql_worker_queue_wait_seconds";
+/// Worker capacity requests that left the queue without task slots. Label
+/// `reason`: `expired` (it reached its wait limit) | `cancelled` (its caller
+/// left) | `closed` (the worker began draining).
+pub const WORKER_UNSERVED_REQUESTS: &str = "sql_worker_unserved_requests_total";
 
 /// A query finished executing.
 #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
@@ -176,6 +188,73 @@ pub(crate) fn worker_call_refused() {
 pub(crate) fn pool_probed(ready_members: usize) {
     #[cfg(feature = "metrics")]
     metrics::gauge!(POOL_READY_MEMBERS).set(ready_members as f64);
+}
+
+/// How a capacity request left the worker's queue.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum QueueExit {
+    Granted,
+    Expired,
+    Cancelled,
+    Closed,
+}
+
+#[cfg(feature = "metrics")]
+impl QueueExit {
+    /// The `reason` label of a request that left without task slots.
+    fn unserved_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Granted => None,
+            Self::Expired => Some("expired"),
+            Self::Cancelled => Some("cancelled"),
+            Self::Closed => Some("closed"),
+        }
+    }
+}
+
+/// A worker capacity queue started. Its gauges read zero, rather than being
+/// absent, until requests wait.
+pub(crate) fn worker_queue_started() {
+    #[cfg(feature = "metrics")]
+    {
+        metrics::gauge!(WORKER_QUEUED_REQUESTS).increment(0.0);
+        metrics::gauge!(WORKER_QUEUED_TASK_SLOTS).increment(0.0);
+    }
+}
+
+/// A capacity request got free task slots without waiting.
+pub(crate) fn worker_request_granted_at_once() {
+    #[cfg(feature = "metrics")]
+    metrics::histogram!(WORKER_QUEUE_WAIT).record(0.0);
+}
+
+/// A capacity request for `slots` task slots joined the worker's queue. The
+/// gauges change by deltas, so several workers in one process add up.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn worker_request_queued(slots: u32) {
+    #[cfg(feature = "metrics")]
+    {
+        metrics::gauge!(WORKER_QUEUED_REQUESTS).increment(1.0);
+        metrics::gauge!(WORKER_QUEUED_TASK_SLOTS).increment(f64::from(slots));
+    }
+}
+
+/// A queued capacity request for `slots` task slots left the worker's queue
+/// after waiting `waited`. Only granted requests' waits are timed; the others
+/// are counted by reason, so the wait histogram carries no labels.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn worker_request_left_queue(slots: u32, waited: Duration, exit: QueueExit) {
+    #[cfg(feature = "metrics")]
+    {
+        metrics::gauge!(WORKER_QUEUED_REQUESTS).decrement(1.0);
+        metrics::gauge!(WORKER_QUEUED_TASK_SLOTS).decrement(f64::from(slots));
+        match exit.unserved_reason() {
+            None => metrics::histogram!(WORKER_QUEUE_WAIT).record(waited.as_secs_f64()),
+            Some(reason) => {
+                metrics::counter!(WORKER_UNSERVED_REQUESTS, "reason" => reason).increment(1)
+            }
+        }
+    }
 }
 
 #[cfg(feature = "metrics")]

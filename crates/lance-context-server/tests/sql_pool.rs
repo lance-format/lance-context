@@ -732,12 +732,27 @@ async fn two_processes_share_distributed_queries() {
         Some(1.0),
         "{text}"
     );
-    // Worker tasks end with their queries' streams.
+    // Worker tasks end with their queries' streams, and nothing waits in the
+    // worker's capacity queue afterwards. Every capacity request the queue
+    // granted was timed.
     for node in &nodes {
         let start = Instant::now();
         loop {
             let text = scrape(&client, node).await;
-            if sample(&text, "sql_worker_running_tasks", &[]) == Some(0.0) {
+            if sample(&text, "sql_worker_running_tasks", &[]) == Some(0.0)
+                && sample(&text, "sql_worker_queued_requests", &[]) == Some(0.0)
+            {
+                assert_eq!(
+                    sample(&text, "sql_worker_queued_task_slots", &[]),
+                    Some(0.0),
+                    "{text}"
+                );
+                let granted = sample(&text, "sql_worker_queue_wait_seconds_count", &[]);
+                assert!(granted > Some(0.0), "{} {text}", node.id);
+                assert!(
+                    text.contains("# HELP sql_worker_queue_wait_seconds How long each capacity"),
+                    "{text}"
+                );
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(10), "{text}");

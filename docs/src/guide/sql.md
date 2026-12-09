@@ -1653,6 +1653,10 @@ stages and their rows is in each query's `stats`, not in labels.
 | `sql_worker_running_tasks` | gauge | Tasks this node's worker runs now. |
 | `sql_worker_refused_calls_total` | counter | Worker calls refused for lacking the pool secret. |
 | `sql_pool_ready_members` | gauge | Pool members, this node included, ready to run tasks at the last probe. |
+| `sql_worker_queued_requests` | gauge | Capacity requests (pipeline reservations and staged task requests) waiting for this node's worker to free task slots. |
+| `sql_worker_queued_task_slots` | gauge | Task slots the waiting capacity requests ask for in all. |
+| `sql_worker_queue_wait_seconds` | histogram | How long each capacity request that got task slots waited for them, zero when they were free at once (1 ms to 300 s buckets). |
+| `sql_worker_unserved_requests_total{reason}` | counter | Capacity requests that left the queue without task slots: `expired` (they reached their wait limit), `cancelled` (their caller left) or `closed` (the worker began draining). |
 
 Process memory (`process_resident_memory_bytes`) and CPU are exported as
 well, for watching a node's footprint while it runs queries.
