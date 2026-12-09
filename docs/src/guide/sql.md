@@ -469,22 +469,30 @@ renewal fails a live streaming query explicitly while a task placed on that
 worker has not registered there yet, since the worker would refuse it. Once
 the owner has seen every task of a worker's share registered, the lease
 holds no slot the query still needs. The worker's answer that the lease
-expired or was released, for example after the owner stalled for longer
-than the lease, is then logged as a warning and ends that lease's renewals;
-the owner still sends the lease's release, which frees nothing the tasks
-hold. Any other failed renewal, such as a timeout or a lost connection, is
-logged and renewals continue at the usual interval, and the query fails only
-when a renewal that started a whole lease after the last successful one
-fails as well. A lost path between the owner and a worker therefore fails
-the query within about a lease plus one renewal timeout (2 seconds),
-before HTTP/2 keep-alive closes the connection of the task registrations
-(after 20 to 30 seconds), while an owner stall shorter than the lease is
-tolerated. A lost registration stream alone fails the query only once its
-output has ended, and the worker frees that task's slot at once, although
-the task may still stream to other workers. A worker that loses the tasks
-themselves fails the query through the streams that read them. Draining
-rejects queued
-and new work while existing leases may still renew and register their tasks.
+expired or was released, for example after the owner stalled for longer than
+the lease, is then logged as a warning and does not fail the query: it
+counts as contact with the worker, like a successful renewal, and renewals
+continue, so that a worker lost later is still detected. Any other failed
+renewal, such as a timeout or a lost connection, is logged and renewals
+continue at the usual interval; the query fails, with an error that names
+the worker, only when a renewal that started a whole lease after the last
+one the worker answered fails as well. A lost path between the owner and a
+worker therefore fails the query within the lease plus one renewal timeout,
+which is the pool's connect timeout but at least 2 seconds (2 seconds by
+default), or plus two renewal timeouts when a third of the lease is shorter
+than one. With the defaults, that is at most 17 seconds, before HTTP/2
+keep-alive closes the connection of the task registrations (after 20 to 30
+seconds). An owner stall shorter than the lease is tolerated, but a stall
+that delays a renewal's start past a lease after the last answer, which a
+stall longer than two thirds of the lease can, leaves the decision to that
+renewal alone: unless the worker answers it, the query fails. Like the task
+registrations, renewals and releases keep reaching a worker that drops out
+of this node's view of the pool membership while the query runs. A lost
+registration stream alone fails the query only once its output has ended,
+and the worker frees that task's slot at once, although the task may still
+stream to other workers. A worker that loses the tasks themselves fails the
+query through the streams that read them. Draining rejects queued and new
+work while existing leases may still renew and register their tasks.
 Cancellation and disconnection remove pending queue positions; pending
 reservation retries share one allocation and the number of duplicate RPC
 observers is also bounded. The worker wait limit applies independently of
