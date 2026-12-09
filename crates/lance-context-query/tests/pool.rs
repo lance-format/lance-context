@@ -215,6 +215,14 @@ struct PoolOptions {
     partition_joins: bool,
     /// Whether scans take runtime filters (on by default, as in the engine).
     runtime_filters: bool,
+    /// DataFusion Distributed's partial reduce (off by default, as in the
+    /// server).
+    partial_reduce: bool,
+    /// Whether collected join inputs are broadcast to their probing tasks
+    /// (on by default, as in the server).
+    broadcast_joins: bool,
+    /// Rows per batch of worker stages; 0 uses the query's batch size.
+    shuffle_batch_size: usize,
 }
 
 impl Default for PoolOptions {
@@ -239,6 +247,9 @@ impl Default for PoolOptions {
             history: None,
             partition_joins: false,
             runtime_filters: true,
+            partial_reduce: false,
+            broadcast_joins: true,
+            shuffle_batch_size: 0,
         }
     }
 }
@@ -517,6 +528,9 @@ async fn start_node(
             if let Some(scan) = &options.scan {
                 config.scan = scan.clone();
             }
+            config.partial_reduce = options.partial_reduce;
+            config.broadcast_joins = options.broadcast_joins;
+            config.shuffle_batch_size = options.shuffle_batch_size;
             config
         },
         scales: options
@@ -897,6 +911,53 @@ async fn forced_streaming_matches_single_and_the_reference() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::UnsupportedMode);
     assert!(error.message.contains("intermediate storage"), "{error:?}");
+}
+
+/// DataFusion Distributed's partial reduce, plans that read collected join
+/// inputs without broadcasting them, and shuffles of small batches keep both
+/// distributed modes exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planner_options_keep_distributed_results_exact() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        partial_reduce: true,
+        broadcast_joins: false,
+        shuffle_batch_size: 7,
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    // The partial reduce runs above the shuffle of a grouping's partial
+    // aggregates.
+    let (_, batches) = run(
+        receiver,
+        "EXPLAIN SELECT k, count(*) FROM t GROUP BY k",
+        ExecutionMode::Streaming,
+    )
+    .await
+    .unwrap();
+    let rows = explain_rows(&batches);
+    let plan = plan_of(&rows, "distributed_plan").unwrap();
+    assert!(plan.contains("mode=PartialReduce"), "{plan}");
+    for sql in common::UNORDERED.iter().chain(common::JOINS) {
+        let expected = common::row_multiset(&reference(sql).await);
+        for mode in [ExecutionMode::Streaming, ExecutionMode::Scales] {
+            let (_, rows) = run(receiver, sql, mode)
+                .await
+                .unwrap_or_else(|error| panic!("{mode:?} {sql}: {error:?}"));
+            assert_eq!(common::row_multiset(&rows), expected, "{mode:?}: {sql}");
+        }
+    }
+    for sql in common::ORDERED {
+        let expected = common::rendered_rows(&reference(sql).await);
+        for mode in [ExecutionMode::Streaming, ExecutionMode::Scales] {
+            let (_, rows) = run(receiver, sql, mode).await.unwrap();
+            assert_eq!(common::rendered_rows(&rows), expected, "{mode:?}: {sql}");
+        }
+    }
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
 }
 
 impl Pool {

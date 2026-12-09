@@ -313,6 +313,10 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
 | `SQL_SCAN_CPU_ROWS_PER_TASK` | `0` | Optional pre-filter live rows per scan task as a CPU-work target, including when projected byte sizes are known. The larger byte/row estimate requests tasks, subject to fragment and stage limits. When both statistics are known, assignment balances each fragment's larger normalized byte/row weight. Zero preserves byte-first sizing. This is a work proxy, not measured CPU time or a memory guarantee; whole fragments remain indivisible. |
 | `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
+| `SQL_EXCHANGE_BUFFER_BYTES` | 64 MiB | Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted. |
+| `SQL_BROADCAST_JOINS` | `true` | Send the build input of a collected hash join (see `SQL_JOIN_COLLECT_MAX_BYTES`) to every task of the stage that probes it; with `false`, that stage runs as one task that reads the whole build input. |
+| `SQL_PARTIAL_REDUCE` | `false` | Aggregate again above each hash repartition that feeds a network shuffle, so a grouping that reduces its input shuffles fewer rows, at the cost of a pass when it does not. |
+| `SQL_SHUFFLE_BATCH_SIZE` | `0` | Rows per batch that the worker stages of a streaming query produce, and so per shuffled message; `0` uses `SQL_BATCH_SIZE`. |
 | `SQL_SINGLE_MAX_ESTIMATED_SECONDS` | `600` | `auto` runs a query on its owner alone when its estimated time on one reference node is below this. |
 | `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | At or above this, a query is a staged-execution (`scales`) candidate; below it (and at or above the single threshold), a streaming candidate. |
 | `SQL_AUTO_SCALES` | `false` | Whether `auto` runs `scales` candidates in `scales` mode (three-way routing). Otherwise they stream, and the routing reason says so. |

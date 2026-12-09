@@ -424,6 +424,43 @@ pub struct SqlArgs {
         default_value = "lz4"
     )]
     pub sql_exchange_compression: String,
+    /// Bytes the reader of a stage's tasks buffers per worker connection
+    /// before it stops pulling from that worker (a soft limit: one larger
+    /// message is still admitted).
+    #[arg(
+        long = "sql-exchange-buffer-bytes",
+        env = "SQL_EXCHANGE_BUFFER_BYTES",
+        default_value_t = 64 * 1024 * 1024
+    )]
+    pub sql_exchange_buffer_bytes: usize,
+    /// Send the build input of a collected hash join to every task of the
+    /// stage that probes it; `false` runs that stage as one task that reads
+    /// the whole build input.
+    #[arg(
+        long = "sql-broadcast-joins",
+        env = "SQL_BROADCAST_JOINS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_broadcast_joins: bool,
+    /// Aggregate rows again above each hash repartition that feeds a
+    /// network shuffle of a distributed query, so that groupings that reduce
+    /// their input shuffle fewer rows.
+    #[arg(
+        long = "sql-partial-reduce",
+        env = "SQL_PARTIAL_REDUCE",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_partial_reduce: bool,
+    /// Rows per batch that the worker stages of a distributed query
+    /// produce, and so per shuffled message; 0 uses SQL_BATCH_SIZE.
+    #[arg(
+        long = "sql-shuffle-batch-size",
+        env = "SQL_SHUFFLE_BATCH_SIZE",
+        default_value_t = 0
+    )]
+    pub sql_shuffle_batch_size: usize,
     /// `auto` runs a query on its owner alone when its estimated time on
     /// one reference node is below this.
     #[arg(
@@ -924,6 +961,10 @@ fn pool_setup(
     let mut streaming = StreamingConfig {
         max_tasks_per_stage: args.sql_stage_max_tasks,
         compression,
+        connection_buffer_bytes: args.sql_exchange_buffer_bytes,
+        broadcast_joins: args.sql_broadcast_joins,
+        partial_reduce: args.sql_partial_reduce,
+        shuffle_batch_size: args.sql_shuffle_batch_size,
         ..Default::default()
     };
     streaming.scan.bytes_per_task = args.sql_scan_bytes_per_task;
@@ -1079,6 +1120,41 @@ mod tests {
         let setup = pool_setup(&configured, "a", None).unwrap().unwrap();
         assert_eq!(setup.streaming.scan.bytes_per_task, 1_048_576);
         assert_eq!(setup.streaming.scan.cpu_rows_per_task, 4_096);
+    }
+
+    #[test]
+    fn exchange_and_planner_options_reach_distributed_execution() {
+        let streaming = |extra: &[&str]| {
+            let mut argv = vec![
+                "--sql-pool",
+                "a=http://127.0.0.1:19000,http://127.0.0.1:19001",
+                "--sql-worker-listen",
+                "127.0.0.1:0",
+            ];
+            argv.extend_from_slice(extra);
+            let setup = pool_setup(&args(&argv), "a", None).unwrap().unwrap();
+            let streaming = setup.streaming;
+            (
+                streaming.connection_buffer_bytes,
+                streaming.broadcast_joins,
+                streaming.partial_reduce,
+                streaming.shuffle_batch_size,
+            )
+        };
+        assert_eq!(streaming(&[]), (64 << 20, true, false, 0));
+        assert_eq!(
+            streaming(&[
+                "--sql-exchange-buffer-bytes",
+                "1048576",
+                "--sql-broadcast-joins",
+                "false",
+                "--sql-partial-reduce",
+                "true",
+                "--sql-shuffle-batch-size",
+                "32768",
+            ]),
+            (1 << 20, false, true, 32_768)
+        );
     }
 
     #[test]
