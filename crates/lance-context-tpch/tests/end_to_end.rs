@@ -99,13 +99,15 @@ impl Drop for Node {
 }
 
 /// `nodes` in-process nodes over `manifest`'s tables, in one pool when
-/// there are several, staging intermediate outputs in `intermediate` and
-/// injecting `faults` into staged execution.
+/// there are several, staging intermediate outputs in `intermediate`,
+/// injecting `faults` into staged execution and reusing the equal stages of
+/// staged queries when `reuse_exchanges`.
 async fn start_nodes(
     manifest: &Manifest,
     nodes: usize,
     intermediate: Option<&Path>,
     faults: Option<&Arc<SeededFaults>>,
+    reuse_exchanges: bool,
 ) -> Vec<Node> {
     let mut listeners = Vec::new();
     let mut members = Vec::new();
@@ -142,6 +144,7 @@ async fn start_nodes(
                 streaming,
                 scales: intermediate.map(|dir| ScalesConfig {
                     faults: faults.map(|faults| Arc::clone(faults) as Arc<dyn FaultInjector>),
+                    reuse_exchanges,
                     ..ScalesConfig::new(dir.to_str().unwrap().to_string())
                 }),
                 listener: worker,
@@ -320,7 +323,7 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     assert!(answers.values().all(|answer| !answer.rows.is_empty()));
 
     // One node: single mode (and auto, which stays single without a pool).
-    let nodes = start_nodes(&manifest, 1, None, None).await;
+    let nodes = start_nodes(&manifest, 1, None, None, false).await;
     let sink = Arc::new(Collect::default());
     let samples = run::run(
         &run_options(
@@ -381,7 +384,7 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     // queries; every result is still the reference's.
     let intermediate = dir.path().join("intermediate");
     std::fs::create_dir_all(&intermediate).unwrap();
-    let nodes = start_nodes(&manifest, 2, Some(&intermediate), None).await;
+    let nodes = start_nodes(&manifest, 2, Some(&intermediate), None, false).await;
     let options = run_options(
         &nodes,
         &["streaming", "scales"],
@@ -479,7 +482,7 @@ async fn every_query_matches_the_reference_single_and_distributed() {
         },
         1,
     ));
-    let nodes = start_nodes(&manifest, 2, Some(&intermediate), Some(&faults)).await;
+    let nodes = start_nodes(&manifest, 2, Some(&intermediate), Some(&faults), false).await;
     let samples = run::run(
         &run_options(&nodes, &["scales"], Verify::Answers(Arc::clone(&answers))),
         &manifest,
@@ -508,6 +511,80 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     println!("TPC-H under faults: {injected:?}; {recovered} of 22 queries recovered");
 }
 
+/// Staged execution that runs equal stages once: TPC-H Q15 reads its
+/// revenue view twice, and Q2 and Q11 repeat joins in a subquery. Every
+/// result is still the reference's, also when committed outputs are lost,
+/// and every query reports what it reused consistently with what it ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_queries_run_equal_stages_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = fixture::generate(&options(dir.path(), SCALE_FACTOR))
+        .await
+        .unwrap();
+    let answers = Arc::new(reference(SCALE_FACTOR).await);
+    let intermediate = dir.path().join("intermediate");
+    std::fs::create_dir_all(&intermediate).unwrap();
+    let faults = Arc::new(SeededFaults::new(
+        29,
+        FaultRates {
+            before_read: 0.1,
+            lose: 0.3,
+            duplicate: 0.1,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    for faults in [None, Some(&faults)] {
+        let nodes = start_nodes(&manifest, 2, Some(&intermediate), faults, true).await;
+        let samples = run::run(
+            &run_options(&nodes, &["scales"], Verify::Answers(Arc::clone(&answers))),
+            &manifest,
+            Arc::new(Collect::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(samples.len(), 22);
+        assert_all_right(&samples);
+        let mut reused = BTreeMap::new();
+        for sample in &samples {
+            let stats = &sample.run.stats;
+            let Some(stages) = stats["reused_stages"].as_array() else {
+                continue;
+            };
+            let committed: Vec<u64> = stats["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|stage| stage["stage"].as_u64().unwrap())
+                .collect();
+            for stage in stages {
+                assert!(
+                    !committed.contains(&stage["stage"].as_u64().unwrap()),
+                    "Q{}: {stats}",
+                    sample.query
+                );
+                assert!(
+                    committed.contains(&stage["reuses"].as_u64().unwrap()),
+                    "Q{}: {stats}",
+                    sample.query
+                );
+            }
+            reused.insert(sample.query, stages.len());
+        }
+        println!(
+            "TPC-H staged with exchange reuse (faults: {}): reused stages by query {reused:?}",
+            faults.is_some()
+        );
+        for query in [2, 11, 15] {
+            assert!(reused.contains_key(&query), "Q{query}: {reused:?}");
+        }
+        if let Some(faults) = faults {
+            assert!(faults.injected().lost > 0, "{:?}", faults.injected());
+        }
+        drop(nodes);
+    }
+}
+
 /// The official answers at scale factor 1, on one node. Generates about
 /// 1 GB; run with `cargo test -p lance-context-tpch --release -- --ignored`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -517,7 +594,7 @@ async fn official_answers_at_sf1() {
     let mut options = options(dir.path(), 1.0);
     options.rows_per_fragment = 1 << 20;
     let manifest = fixture::generate(&options).await.unwrap();
-    let nodes = start_nodes(&manifest, 1, None, None).await;
+    let nodes = start_nodes(&manifest, 1, None, None, false).await;
     let samples = run::run(
         &run_options(&nodes, &["single"], Verify::Official),
         &manifest,

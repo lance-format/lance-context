@@ -197,7 +197,7 @@ impl ScalesRuntime {
 
 /// How a consumer stage reads a producer stage's outputs: the network
 /// boundaries of DataFusion Distributed, with their partition mappings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExchangeKind {
     /// Hash partitioned: each producer task wrote `partitions × consumer

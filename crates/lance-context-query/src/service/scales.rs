@@ -111,7 +111,7 @@ impl ExecutionBackend for ScalesBackend {
         let ready_workers = self.context.pool.ready_workers().len();
         let state = self.context.state(prepared, query_id, route_staged_task)?;
         let plan = self.context.distribute(prepared, &state).await?;
-        let distribution = describe(&plan, ready_workers);
+        let mut distribution = describe(&plan, ready_workers);
         if !distribution.distributed {
             return Ok(PlannedExecution::new(
                 plan,
@@ -138,13 +138,17 @@ impl ExecutionBackend for ScalesBackend {
                     )
                     .into_datafusion());
                 }
-                let staged = ScalesExec::try_new(
+                let mut staged = ScalesExec::try_new(
                     &node,
                     query_id,
                     self.config.clone(),
                     Arc::clone(&self.runtime),
                     Arc::clone(&placement),
                 )?;
+                if self.config.reuse_exchanges {
+                    staged = staged
+                        .with_exchange_reuse(state.config(), &state.runtime_env().memory_pool)?;
+                }
                 progress = Some(Arc::clone(staged.progress()));
                 Ok(Transformed::new(
                     Arc::new(staged) as Arc<dyn ExecutionPlan>,
@@ -160,6 +164,8 @@ impl ExecutionBackend for ScalesBackend {
                 "a distributed plan has no distributed coordinator",
             ));
         };
+        // The stages that run: a reused stage's consumers read another.
+        distribution.stages = describe(&staged, ready_workers).stages;
         Ok(
             PlannedExecution::new(staged, state.task_ctx(), Some(distribution))
                 .with_scales_progress(progress),

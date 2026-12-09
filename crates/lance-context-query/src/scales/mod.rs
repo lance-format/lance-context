@@ -27,7 +27,7 @@ mod storage;
 
 pub use coordinator::{
     AdaptiveConfig, AdaptiveDecision, AdaptiveReason, JoinDecision, JoinReason, ProgressSnapshot,
-    ScalesConfig, ScalesExec, ScalesProgress, SkewSplit, StageSummary, TaskPlacement,
+    ReusedStage, ScalesConfig, ScalesExec, ScalesProgress, SkewSplit, StageSummary, TaskPlacement,
     LATE_WRITE_GRACE,
 };
 pub use exec::{

@@ -1596,12 +1596,14 @@ async fn staged_queries_survive_faults_and_a_killed_process() {
     }
 }
 
-/// Staged queries across OS processes, with every adaptive rule on, survive
-/// faults at every point, failed adaptive decisions included, and return
-/// single-node rows: each stage commits as the tasks its decision says, and
-/// a stage whose decision failed runs as planned. First with stages
-/// coalesced, then with coalescing off so skewed join tasks split. Needs a
-/// server built with the `sql-fault-injection` feature.
+/// Staged queries across OS processes, with every adaptive rule on and
+/// equal stages run once, survive faults at every point, failed adaptive
+/// decisions included, and return single-node rows: each stage commits as
+/// the tasks its decision says, a stage whose decision failed runs as
+/// planned, and a reused stage commits nothing while the stage it reuses
+/// serves both consumers. First with stages coalesced, then with coalescing
+/// off so skewed join tasks split. Needs a server built with the
+/// `sql-fault-injection` feature.
 #[cfg(feature = "sql-fault-injection")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adaptive_staged_queries_survive_faults_across_processes() {
@@ -1618,6 +1620,14 @@ async fn adaptive_staged_queries_survive_faults_across_processes() {
                           GROUP BY b.grp ORDER BY b.grp";
     const EMPTY: &str =
         "SELECT k % 7 AS g, count(*), sum(v) FROM events WHERE v < -1000 GROUP BY 1 ORDER BY 1";
+    // Equal subqueries: two stages read the outputs of one, so an output lost
+    // under one consumer is recomputed for both.
+    const REUSED: &[&str] = &[
+        "WITH t AS (SELECT k % 50 AS g, sum(v) AS total FROM events GROUP BY 1) \
+         SELECT g, total FROM t WHERE total = (SELECT max(total) FROM t) ORDER BY g",
+        "WITH t AS (SELECT k % 50 AS g, sum(v) AS total FROM events GROUP BY 1) \
+         SELECT (SELECT max(total) FROM t) AS top, (SELECT min(total) FROM t) AS bottom",
+    ];
     let dir = TempDir::new().unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -1641,6 +1651,7 @@ async fn adaptive_staged_queries_survive_faults_across_processes() {
             ("SQL_SCALES_SKIP_EMPTY_STAGES", "true"),
             ("SQL_SCALES_SKEW_THRESHOLD_BYTES", "1"),
             ("SQL_SCALES_SKEW_FACTOR", "3"),
+            ("SQL_SCALES_REUSE_EXCHANGES", "true"),
             // Every hash join partitions both inputs.
             ("SQL_JOIN_COLLECT_MAX_BYTES", "0"),
             ("SQL_JOIN_COLLECT_MAX_ROWS", "0"),
@@ -1662,13 +1673,14 @@ async fn adaptive_staged_queries_survive_faults_across_processes() {
         // Each query of the second phase's skewed join is decided anew:
         // its split stage's decision fails in some runs only.
         let queries: Vec<&str> = if phase == 0 {
-            [QUERIES, &[SKEWED, EMPTY][..]].concat().repeat(2)
+            [QUERIES, &[SKEWED, EMPTY][..], REUSED].concat().repeat(2)
         } else {
-            [QUERIES, &[EMPTY][..], &[SKEWED; 10][..]].concat()
+            [QUERIES, &[EMPTY][..], REUSED, &[SKEWED; 10][..]].concat()
         };
         let runs = queries.len();
         let mut decisions: Vec<String> = Vec::new();
         let mut recovered = 0;
+        let mut reused = 0;
         for (n, sql) in queries.into_iter().enumerate() {
             let node = &nodes[n % 2];
             let (_, expected) = run(&client, node, sql, "single").await;
@@ -1693,6 +1705,27 @@ async fn adaptive_staged_queries_survive_faults_across_processes() {
                 }
                 decisions.push(name.to_string());
             }
+            let committed = stats["stages"].as_array().cloned().unwrap_or_default();
+            let reuses = stats["reused_stages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for reuse in &reuses {
+                assert!(
+                    committed
+                        .iter()
+                        .all(|stage| stage["stage"] != reuse["stage"]),
+                    "{sql}: {stats}"
+                );
+                assert!(
+                    committed
+                        .iter()
+                        .any(|stage| stage["stage"] == reuse["reuses"]),
+                    "{sql}: {stats}"
+                );
+            }
+            assert_eq!(!reuses.is_empty(), REUSED.contains(&sql), "{sql}: {stats}");
+            reused += reuses.len();
             let retries = stats["task_retries"].as_u64().unwrap();
             let recomputed = stats["recomputed_tasks"].as_u64().unwrap();
             if retries + recomputed > 0 {
@@ -1707,7 +1740,8 @@ async fn adaptive_staged_queries_survive_faults_across_processes() {
         };
         eprintln!(
             "adaptive faults across processes (coalescing target {coalesce_target}): \
-             {recovered} of {runs} queries recovered; decisions {decisions:?}"
+             {recovered} of {runs} queries recovered; {reused} stages reused; \
+             decisions {decisions:?}"
         );
         assert!(recovered > 0, "no query met a fault");
         assert!(

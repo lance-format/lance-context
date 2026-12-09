@@ -2865,6 +2865,168 @@ async fn lost_outputs_of_split_stages_are_recomputed_with_their_parts() {
     pool.wait_until_idle().await;
 }
 
+/// Queries that read one subquery twice, and whether a stage of the second
+/// read computes the same rows as one of the first (aggregates of `id` are
+/// exact; floating-point sums of `v` depend on the order of their input).
+const REPEATED_SUBQUERIES: &[(&str, bool)] = &[
+    // A common table expression joined with itself: one stage reads both.
+    ("WITH g AS (SELECT k, count(*) AS n, sum(id) AS total FROM t GROUP BY k) SELECT a.k, a.n, a.total, b.n, b.total FROM g a JOIN g b ON a.k = b.k", true),
+    // The same aggregate twice.
+    ("SELECT k, count(*), min(id) FROM t GROUP BY k UNION ALL SELECT k, count(*), min(id) FROM t GROUP BY k", true),
+    // TPC-H Q15's shape: the view's maximum selects rows of the view.
+    ("WITH revenue AS (SELECT k AS supplier_no, sum(id) AS total_revenue FROM t GROUP BY k) SELECT supplier_no, total_revenue FROM revenue WHERE total_revenue = (SELECT max(total_revenue) FROM revenue)", true),
+    // Two scalar subqueries over one view: two stages read it.
+    ("WITH g AS (SELECT k, sum(id) AS total FROM t GROUP BY k) SELECT (SELECT max(total) FROM g) AS top, (SELECT min(total) FROM g) AS bottom", true),
+    ("WITH g AS (SELECT k, count(*) AS n, sum(v) AS total FROM t GROUP BY k) SELECT a.k, a.n, a.total, b.n, b.total FROM g a JOIN g b ON a.k = b.k", false),
+];
+
+/// The stages a staged query reused, each checked against what it ran: a
+/// reused stage committed nothing, and every task it planned for the stages
+/// that ran ran once.
+fn checked_reuse(context: &str, info: &QueryInfo) -> Vec<(usize, usize)> {
+    let stats = &info.stats;
+    let reused: Vec<(usize, usize)> = stats
+        .reused_stages
+        .iter()
+        .map(|reused| (reused.stage, reused.reuses))
+        .collect();
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    for (stage, reuses) in &reused {
+        assert!(
+            stats
+                .stages
+                .iter()
+                .all(|committed| committed.stage != *stage),
+            "{context}: {stats:?}"
+        );
+        assert!(
+            stats
+                .stages
+                .iter()
+                .any(|committed| committed.stage == *reuses),
+            "{context}: {stats:?}"
+        );
+        assert!(
+            distribution
+                .stages
+                .iter()
+                .all(|planned| planned.stage != *stage),
+            "{context}: {distribution:?}"
+        );
+    }
+    let committed: Vec<(usize, usize)> = stats
+        .stages
+        .iter()
+        .map(|stage| (stage.stage, stage.tasks))
+        .collect();
+    let planned: Vec<(usize, usize)> = distribution
+        .stages
+        .iter()
+        .map(|stage| (stage.stage, stage.tasks))
+        .collect();
+    assert_eq!(committed, planned, "{context}: {stats:?}");
+    let ran: u64 = stats.stages.iter().map(|stage| stage.tasks as u64).sum();
+    assert_eq!(
+        stats.execution_tasks,
+        ran + stats.task_retries + stats.recomputed_tasks,
+        "{context}: {stats:?}"
+    );
+    reused
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stages_that_compute_the_same_rows_run_once() {
+    for reuse in [true, false] {
+        let intermediate = tempfile::tempdir().unwrap();
+        let mut config = scales_config(intermediate.path());
+        config.reuse_exchanges = reuse;
+        let pool = Pool::start(PoolOptions {
+            scales: Some(config),
+            ..Default::default()
+        })
+        .await;
+        let receiver = &pool.nodes[1];
+        for (sql, reproducible) in REPEATED_SUBQUERIES {
+            let context = format!("{sql} (reuse: {reuse})");
+            let (info, rows) = run(receiver, sql, ExecutionMode::Scales)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            assert_eq!(
+                common::row_multiset(&rows),
+                common::row_multiset(&reference(sql).await),
+                "{context}"
+            );
+            let reused = checked_reuse(&context, &info);
+            eprintln!(
+                "{context}: reused {reused:?}, stages {:?}",
+                info.stats.stages
+            );
+            assert_eq!(!reused.is_empty(), reuse && *reproducible, "{context}");
+
+            // EXPLAIN shows the same decision before anything runs.
+            let (explained, batches) =
+                run(receiver, &format!("EXPLAIN {sql}"), ExecutionMode::Scales)
+                    .await
+                    .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            assert_eq!(explained.stats.execution_tasks, 0, "{context}");
+            let rows = explain_rows(&batches);
+            let described = plan_of(&rows, "distributed_plan").unwrap();
+            let line = described.lines().next().unwrap();
+            for (stage, reuses) in &reused {
+                assert!(
+                    line.contains(&format!("reused stage {stage}=[stage {reuses}]")),
+                    "{context}: {line}"
+                );
+            }
+            assert_eq!(line.contains("reused stage"), !reused.is_empty(), "{line}");
+            assert_eq!(
+                explained.execution.distribution, info.execution.distribution,
+                "{context}"
+            );
+        }
+        wait_until_removed(intermediate.path()).await;
+        pool.wait_until_idle().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_outputs_of_reused_stages_are_recomputed_for_every_consumer() {
+    let intermediate = tempfile::tempdir().unwrap();
+    // Once committed, every task of every stage loses an output.
+    let faults = Arc::new(SeededFaults::new(
+        3,
+        FaultRates {
+            lose: 1.0,
+            ..FaultRates::default()
+        },
+        1,
+    ));
+    let mut config = faulty_scales_config(intermediate.path(), &faults);
+    config.reuse_exchanges = true;
+    let pool = Pool::start(PoolOptions {
+        scales: Some(config),
+        ..Default::default()
+    })
+    .await;
+    for (sql, reproducible) in REPEATED_SUBQUERIES {
+        let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Scales)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&reference(sql).await),
+            "{sql}"
+        );
+        let reused = checked_reuse(sql, &info);
+        eprintln!("{sql}: reused {reused:?}, stats {:?}", info.stats);
+        assert_eq!(!reused.is_empty(), *reproducible, "{sql}");
+        assert!(info.stats.recomputed_tasks > 0, "{sql}: {:?}", info.stats);
+    }
+    assert!(faults.injected().lost > 0, "{:?}", faults.injected());
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
 /// Staged execution with every adaptive rule: coalescing to a target (off
 /// at 0), skew splits, join selection and empty stages.
 fn adaptive_config(config: ScalesConfig, coalesce_target_bytes: u64) -> ScalesConfig {

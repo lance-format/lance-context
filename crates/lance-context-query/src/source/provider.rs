@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, Result, Statistics};
+use datafusion::common::{Column, Result, ScalarValue, Statistics};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, Volatility};
@@ -205,9 +205,14 @@ impl TableProvider for LanceSqlTableProvider {
                 full.fields().iter().map(|f| f.name().clone()).collect(),
             ),
         };
+        // A filter that is always true (subquery decorrelation leaves some)
+        // filters nothing; without it, equal subqueries scan alike.
         let filter = conjunction(
             filters
                 .iter()
+                .filter(|filter| {
+                    !matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+                })
                 .cloned()
                 .map(unqualify)
                 .collect::<Result<Vec<_>>>()?,
