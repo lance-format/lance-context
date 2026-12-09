@@ -141,14 +141,15 @@ impl PipelineAdmission {
         // Workers the next placement leaves out. A worker that refused the
         // pipeline without reserving anything (draining, stopping, replaced
         // or unreachable before any of its tasks started, which this node's
-        // last probe may not show yet) is probed again first, for at most
-        // the probe timeout, so that the next round can pin a new process
-        // that replaced the one this node pinned. A worker that did not
-        // answer the release of the share it had granted may hold that
-        // share until its lease expires: placed on it again, the pipeline
-        // would queue behind, or be refused for, its own slots. Every round
-        // leaves out at least one more worker, and there are at most as
-        // many rounds as the pool has members.
+        // last probe may not show yet), or whose reservation failed in the
+        // connection to it, is probed again first, for at most the probe
+        // timeout, so that the next round can pin a new process that
+        // replaced the one this node pinned. A worker that did not answer
+        // the release of the share it had granted may hold that share until
+        // its lease expires: placed on it again, the pipeline would queue
+        // behind, or be refused for, its own slots. Every round leaves out
+        // at least one more worker, and there are at most as many rounds as
+        // the pool has members.
         let mut excluded: Vec<Url> = Vec::new();
         // Once the remaining workers cannot take the pipeline, the query
         // fails as the first refusal did, whatever the later rounds ran into
@@ -912,9 +913,12 @@ mod tests {
 
     /// The process of a member is replaced between two probes (as when it is
     /// killed and restarted at once with the same addresses): this node still
-    /// reports the member ready, pinning the process its last probe saw, and
-    /// the new process refuses that process's reservation. Probed again, the
-    /// member takes its share on its new process.
+    /// reports the member ready, pinning the process its last probe saw. The
+    /// reservation for that process fails: the new process refuses it, or, on
+    /// a loaded node (pinned to one CPU, say), it is queued on this node's
+    /// cached connection to the old process, which cancels it as that
+    /// connection closes. Probed again, the member takes its share on its new
+    /// process.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replaced_worker_refusal_places_the_pipeline_on_its_new_process() {
         let mut workers = Workers::start().await;

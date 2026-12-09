@@ -1123,11 +1123,25 @@ pub(crate) enum ReservationFailure {
 }
 
 impl ReservationFailure {
-    /// Whether the worker reserved nothing because it is draining, stopping,
-    /// has lost its registration or process, or could not be reached
-    /// (`Unavailable`), so other workers may take its share.
+    /// Whether other workers may take the worker's share: the worker answered
+    /// `Unavailable` (it is draining, stopping, or has lost its registration
+    /// or process), or the call failed in this node's transport, whatever the
+    /// status code. tonic keeps the transport error as the source of such a
+    /// status. The transport fails a call when it cannot connect
+    /// (`Unavailable`), and when the cached connection to a process that
+    /// stopped or was replaced at the same address closes with the call
+    /// queued on it (`Cancelled`) or already written to it. The worker then
+    /// reserved nothing, or granted slots that no one renews, which its lease
+    /// frees. Any other answer from the worker, a `Cancelled` one included,
+    /// fails the query; the query's own cancellation drops the call instead
+    /// of failing it.
     pub(crate) fn unavailable(&self) -> bool {
-        matches!(self, Self::Refused { status, .. } if status.code() == tonic::Code::Unavailable)
+        matches!(
+            self,
+            Self::Refused { status, .. }
+                if status.code() == tonic::Code::Unavailable
+                    || std::error::Error::source(status).is_some()
+        )
     }
 }
 
@@ -1795,6 +1809,57 @@ mod tests {
         let authorization = secret.authorization();
         assert!(authorization.is_sensitive());
         assert_eq!(authorization, "Bearer 0123456789abcdef");
+    }
+
+    #[test]
+    fn transport_failures_and_unavailable_answers_let_other_workers_take_a_share() {
+        // tonic builds a status from the transport's error and keeps that
+        // error as its source. A call queued on a connection that closed
+        // fails as hyper's cancellation (`Cancelled`) the same way.
+        let raised = |error: Box<dyn std::error::Error + Send + Sync>, code| {
+            let status = tonic::Status::from_error(error);
+            assert_eq!(status.code(), code);
+            assert!(std::error::Error::source(&status).is_some());
+            status
+        };
+        let refusal = |status| ReservationFailure::Refused {
+            status,
+            worker: "b at 127.0.0.1:1".to_string(),
+        };
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        for status in [
+            tonic::Status::unavailable("the worker is draining"),
+            raised(
+                Box::new(tonic::ConnectError(Box::new(refused))),
+                tonic::Code::Unavailable,
+            ),
+            raised(Box::new(tonic::TimeoutExpired(())), tonic::Code::Cancelled),
+            raised(
+                Box::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+                tonic::Code::Unknown,
+            ),
+        ] {
+            let failure = refusal(status);
+            assert!(failure.unavailable(), "{failure:?}");
+        }
+        // The worker's answers, and failures outside the transport.
+        for failure in [
+            refusal(tonic::Status::cancelled("cancelled")),
+            refusal(tonic::Status::resource_exhausted(
+                "the worker capacity queue is full",
+            )),
+            refusal(tonic::Status::internal("invalid reservation")),
+            ReservationFailure::Failed(QueryError::new(
+                ErrorCode::Cancelled,
+                "the query was cancelled",
+            )),
+            ReservationFailure::Failed(QueryError::new(
+                ErrorCode::ExecutionFailed,
+                "worker capacity reservation timed out",
+            )),
+        ] {
+            assert!(!failure.unavailable(), "{failure:?}");
+        }
     }
 
     #[tokio::test]
