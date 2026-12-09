@@ -1225,6 +1225,186 @@ async fn sigterm_drains_a_member_before_it_stops() {
     assert!(exit.success(), "{exit}: {}", nodes[1].log_tail());
 }
 
+/// A streaming query whose every joined row costs string work: each
+/// process's share of the join takes seconds in a debug build, so a member
+/// is still working on it when it is killed.
+const HEAVY_STREAMING: &str = "SELECT a.grp, count(*) AS n, \
+     sum(length(concat(a.id, b.id, a.grp, b.grp))) AS chars \
+     FROM events a CROSS JOIN events b GROUP BY a.grp ORDER BY a.grp";
+
+/// `node`'s worker runs no task and holds no reservation or waiting request.
+async fn worker_idle(client: &reqwest::Client, node: &Node) -> bool {
+    let status = pool_status(client, node).await;
+    let worker = &status["worker"];
+    worker["running_tasks"] == 0
+        && worker["reserved_tasks"] == 0
+        && worker["reservations"] == 0
+        && worker["queued_requests"] == 0
+}
+
+/// A member killed (SIGKILL) while it runs part of a streaming query that
+/// spans both processes: the query fails explicitly (its NDJSON stream
+/// ends with an error record, after no rows, and its status is failed with
+/// the same code), not after a hang and not with partial results.
+/// The owner releases the query's tasks and reservations. The killed member
+/// restarts with the same identity and ports, rejoins as a new incarnation,
+/// and the same streaming query returns single-node rows across both
+/// processes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streaming_query_fails_explicitly_when_a_member_is_killed_and_succeeds_after_restart() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(dir.path().join("intermediate")).unwrap();
+    let ports: Vec<_> = (0..2).map(|_| (free_port(), free_port())).collect();
+    let pool = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            format!("node-{i}=http://127.0.0.1:{http},http://127.0.0.1:{worker}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let client = reqwest::Client::new();
+    let mut nodes: Vec<Node> = ports
+        .iter()
+        .enumerate()
+        .map(|(i, (http, worker))| {
+            Node::spawn(&format!("node-{i}"), &data_dir, http, worker, &pool)
+        })
+        .collect();
+    for node in &mut nodes {
+        node.wait_healthy(&client).await;
+    }
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    create_store(&client, &nodes[0]).await;
+    let started = Instant::now();
+    let (_, expected) = run(&client, &nodes[0], HEAVY_STREAMING, "single").await;
+    eprintln!("single: {:?}", started.elapsed());
+    let old_instance = pool_status(&client, &nodes[0]).await["members"][1]["instance_id"]
+        .as_str()
+        .expect("ready workers report a process identity")
+        .to_string();
+
+    // node-0 owns the query and node-1 runs part of it; the NDJSON stream
+    // is open when node-1 is killed.
+    let (status, submitted) = send(client.post(nodes[0].url("/api/v1/sql")).json(&json!({
+        "sql": HEAVY_STREAMING,
+        "execution": "streaming",
+    })))
+    .await;
+    assert_eq!(status, 202, "{submitted}");
+    let execution = &submitted["execution"];
+    assert_eq!(execution["mode"], "streaming", "{submitted}");
+    assert_eq!(
+        execution["distribution"]["distributed"], true,
+        "{submitted}"
+    );
+    let results = format!(
+        "{}?format=ndjson",
+        submitted["results_url"].as_str().unwrap()
+    );
+    let response = client.get(nodes[0].url(&results)).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let stream = tokio::spawn(async move { response.text().await.unwrap() });
+    let start = Instant::now();
+    while pool_status(&client, &nodes[1]).await["worker"]["running_tasks"] == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "node-1 ran no task"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let killed = Instant::now();
+    nodes[1].kill();
+    eprintln!("killed node-1 {:?} after submitting", start.elapsed());
+
+    let text = tokio::time::timeout(Duration::from_secs(60), stream)
+        .await
+        .expect("the result stream ends once the member is lost")
+        .unwrap();
+    assert!(
+        killed.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        killed.elapsed()
+    );
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], "error", "{text}");
+    assert!(
+        records
+            .iter()
+            .all(|record| record["type"] != "rows" && record["type"] != "complete"),
+        "{text}"
+    );
+    let code = last["error"]["code"].as_str().unwrap().to_string();
+    assert!(
+        !last["error"]["message"].as_str().unwrap().is_empty(),
+        "{last}"
+    );
+    eprintln!("lost member error: {last}");
+    let (status, failed) =
+        send(client.get(nodes[0].url(submitted["status_url"].as_str().unwrap()))).await;
+    assert_eq!(status, 200, "{failed}");
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["error"]["code"], code.as_str(), "{failed}");
+
+    // The owner lets go of the query's tasks and reservations and stops
+    // counting on the lost member.
+    let start = Instant::now();
+    while !worker_idle(&client, &nodes[0]).await {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "the owner kept the failed query's work: {}",
+            pool_status(&client, &nodes[0]).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        sample(
+            &scrape(&client, &nodes[0]).await,
+            "sql_running_queries",
+            &[]
+        ),
+        Some(0.0)
+    );
+    wait_until_ready(&client, &[&nodes[0]], 1).await;
+
+    // The same identity and ports: a new incarnation rejoins, and the same
+    // query streams over both processes again.
+    nodes[1] = Node::spawn("node-1", &data_dir, &ports[1].0, &ports[1].1, &pool);
+    nodes[1].wait_healthy(&client).await;
+    wait_until_ready(&client, &[&nodes[0], &nodes[1]], 2).await;
+    let after_restart = pool_status(&client, &nodes[0]).await;
+    let new_instance = after_restart["members"][1]["instance_id"]
+        .as_str()
+        .expect("ready workers report a process identity");
+    assert_ne!(new_instance, old_instance);
+    let started = Instant::now();
+    let (submitted, actual) = run(&client, &nodes[0], HEAVY_STREAMING, "streaming").await;
+    eprintln!("streaming after restart: {:?}", started.elapsed());
+    assert_eq!(submitted["execution"]["mode"], "streaming", "{submitted}");
+    assert_ran_distributed(&actual);
+    assert_eq!(actual["rows"], expected["rows"]);
+    assert_eq!(actual["row_count"], expected["row_count"]);
+    for node in &nodes {
+        let start = Instant::now();
+        while !worker_idle(&client, node).await {
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "{} kept work after the query: {}",
+                node.id,
+                pool_status(&client, node).await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 /// Only indexes disappear: data objects remain, so recovery must check both.
 #[cfg(feature = "sql-fault-injection")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
