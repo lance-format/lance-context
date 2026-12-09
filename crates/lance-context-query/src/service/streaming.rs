@@ -87,6 +87,14 @@ pub struct StreamingConfig {
     /// Send the build side of small hash joins to every probe task instead
     /// of shuffling both sides.
     pub broadcast_joins: bool,
+    /// Aggregate rows again above each hash repartition that feeds a network
+    /// shuffle, so that a grouping that reduces its input shuffles fewer rows
+    /// (DataFusion Distributed's partial reduce). It costs a pass over the
+    /// rows when the grouping does not reduce them.
+    pub partial_reduce: bool,
+    /// Rows per batch that worker stages produce, and so per shuffled
+    /// message; 0 means the query's batch size.
+    pub shuffle_batch_size: usize,
 }
 
 impl Default for StreamingConfig {
@@ -97,6 +105,8 @@ impl Default for StreamingConfig {
             compression: Compression::default(),
             connection_buffer_bytes: 64 * 1024 * 1024,
             broadcast_joins: true,
+            partial_reduce: false,
+            shuffle_batch_size: 0,
         }
     }
 }
@@ -206,7 +216,10 @@ impl PoolContext {
             .get::<RuntimeFilterOptions>()
             .cloned()
             .unwrap_or_default();
-        let batch_size = options.execution.batch_size;
+        let batch_size = match self.config.shuffle_batch_size {
+            0 => options.execution.batch_size,
+            rows => rows,
+        };
         let compression = match self.config.compression {
             Compression::Lz4 => Some(CompressionType::LZ4_FRAME),
             Compression::Zstd => Some(CompressionType::ZSTD),
@@ -230,7 +243,9 @@ impl PoolContext {
                 self.config.connection_buffer_bytes,
             )?
             .with_distributed_broadcast_joins(self.config.broadcast_joins)?
-            // Worker stages produce batches of the coordinator's size.
+            .with_distributed_partial_reduce(self.config.partial_reduce)?
+            // Worker stages produce batches of the coordinator's size unless
+            // the shuffle's batch size is set.
             .with_distributed_shuffle_batch_size(batch_size)?;
         builder
             .config()
