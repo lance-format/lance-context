@@ -898,9 +898,9 @@ mod tests {
             .unwrap();
         let prefix = cfg.etcd.prefix();
         let mut cache = list(store.etcd_client(), prefix).await.unwrap();
-        cache
-            .placement
-            .set_fallback_grace(Duration::from_millis(500));
+        // The delete and three relists below (16 range reads each) must finish
+        // within the grace. On a loaded CI runner they took longer than 500 ms.
+        cache.placement.set_fallback_grace(Duration::from_secs(5));
         assert!(!place(&publisher, prefix, &mut cache).await.unwrap());
         let due = cache
             .placement
@@ -1014,9 +1014,13 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires isolated ETCD_TEST_ENDPOINTS"]
     async fn returning_resident_capacity_wins_during_the_grace_window() {
-        for gap_ms in [70, 362] {
+        // Resident capacity returns at 14% and 72% of the grace. The late return
+        // must still grant a lease, start its keepalive, put its ticket and reach
+        // the controller's Watch before the grace ends; on a loaded CI runner
+        // that took longer than the rest of a 500 ms grace after 362 ms.
+        for gap_ms in [1_120, 5_792] {
             let (_dir, mut cfg, store, leader) = setup().await;
-            cfg.local_merge.resident_offer_grace_ms = 500;
+            cfg.local_merge.resident_offer_grace_ms = 8_000;
             let state = crate::state::MasterState::new(cfg.clone()).await.unwrap();
             let wanted = store
                 .enqueue(TaskKind::MergeWal, "wanted", vec![])
@@ -1036,7 +1040,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut local = None;
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 tokio::select! {
                     result = super::super::lead(&state, &leader) => panic!("controller exited: {result:?}"),
                     _ = async {
