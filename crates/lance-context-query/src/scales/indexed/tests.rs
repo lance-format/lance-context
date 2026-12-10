@@ -16,7 +16,10 @@ use object_store::ObjectStoreExt;
 use sha2::{Digest, Sha256};
 
 use super::super::storage::{AttemptId, ObjectCompression, PartitionObject, ScalesStorage};
-use super::{ShuffleConfig, ENTRY_BYTES, HEADER_BYTES, MAX_OUTPUT_PARTITIONS};
+use super::{
+    frame_read_bytes, index_read_bytes, ShuffleConfig, ENTRY_BYTES, HEADER_BYTES,
+    MAX_OUTPUT_PARTITIONS,
+};
 use crate::error::{ErrorCode, QueryError};
 
 fn schema() -> SchemaRef {
@@ -807,7 +810,9 @@ async fn frames_of_many_columns_are_charged_for_their_own_bytes() {
             pool(64 * 1024 * 1024),
         )
         .await;
-        let memory = pool(64 * 1024 * 1024);
+        // It reads within what a head starting a range charges for reading it.
+        let limit = index_read_bytes(1, 1) + frame_read_bytes(own, &schema, compression) + 4096;
+        let memory = pool(limit);
         let read = collect(storage.read_partition_with_memory(
             &objects[0],
             Arc::clone(&schema),
@@ -867,4 +872,107 @@ async fn uncompressed_frames_of_many_columns_can_be_read() {
         charged <= own + 1024,
         "a batch of {own} bytes was charged {charged}"
     );
+}
+
+#[tokio::test]
+async fn only_the_frames_holding_sampled_rows_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let memory = pool(32 * 1024 * 1024);
+    // Partition 1's frames hold its rows 0..2, 2..5 and 5..6, interleaved
+    // with partition 0's in the task's data object.
+    let frames = vec![
+        vec![batch(vec![Some(0)]), batch(vec![Some(1)])],
+        vec![
+            batch(vec![Some(10), Some(11)]),
+            batch(vec![Some(12), None, Some(14)]),
+            batch(vec![Some(15)]),
+        ],
+    ];
+    let objects = write(
+        &storage,
+        schema(),
+        frames,
+        ObjectCompression::None,
+        Arc::clone(&memory),
+    )
+    .await;
+    let read = |positions: Vec<u64>| {
+        let (storage, object, memory) = (&storage, objects[1].clone(), Arc::clone(&memory));
+        async move {
+            let mut read = Vec::new();
+            storage
+                .read_indexed_frames(object, schema(), memory, &positions, |frame| {
+                    let values = frame.column(0).as_any().downcast_ref::<Int32Array>();
+                    read.push(values.unwrap().iter().collect::<Vec<_>>());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            read
+        }
+    };
+    assert_eq!(
+        read(vec![0, 1, 5]).await,
+        [vec![Some(10), Some(11)], vec![Some(15)]]
+    );
+    assert_eq!(read(vec![4]).await, [vec![Some(12), None, Some(14)]]);
+    assert!(read(Vec::new()).await.is_empty());
+    assert_eq!(memory.reserved(), 0);
+}
+
+#[tokio::test]
+async fn reading_a_frame_takes_about_its_estimated_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i", DataType::Int32, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..100)),
+            Arc::new(StringArray::from_iter_values(
+                (0..100).map(|row| format!("{row:0>200}")),
+            )),
+        ],
+    )
+    .unwrap();
+    let decoded = batch.get_array_memory_size();
+    // The index of one frame, read in two buffers, and a word per partition.
+    let index = index_read_bytes(1, 1);
+    assert_eq!(index, 2 * (HEADER_BYTES + ENTRY_BYTES) + 8);
+    for compression in [
+        ObjectCompression::None,
+        ObjectCompression::Lz4,
+        ObjectCompression::Zstd,
+    ] {
+        let objects = write(
+            &storage,
+            Arc::clone(&schema),
+            vec![vec![batch.clone()]],
+            compression,
+            pool(64 * 1024 * 1024),
+        )
+        .await;
+        let read = |limit: usize| {
+            collect(storage.read_partition_with_memory(
+                &objects[0],
+                Arc::clone(&schema),
+                pool(limit),
+            ))
+        };
+        // The estimate, with a page for the frame's IPC messages, is enough.
+        let estimate = frame_read_bytes(decoded, &schema, compression);
+        let batches = read(index + estimate + 4096).await.unwrap();
+        assert_eq!(batches.len(), 1, "{compression:?}");
+        // Four times the batch is not: decoding alone reserves the codec's
+        // allowance, eight times the batch plus its workspace.
+        let error = read(index + 4 * decoded).await.unwrap_err().to_string();
+        assert!(
+            error.contains("ScalesShuffleDecode"),
+            "{compression:?}: {error}"
+        );
+    }
 }

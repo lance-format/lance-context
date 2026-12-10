@@ -51,6 +51,16 @@
 //! reported in [`ProgressSnapshot::decisions`] and
 //! [`ProgressSnapshot::joins`].
 //!
+//! With [`ScalesConfig::range_window_tasks`], a window without PARTITION BY
+//! that the head stage computes over the merged output of a sorted stage
+//! runs over ranges of its sort key in two more stages, with split points
+//! chosen from the sorted stage's committed outputs (see the `ranges`
+//! module); every choice is reported in [`ProgressSnapshot::ranges`], and
+//! a window kept as planned because the head could not start one range in
+//! its memory, and the planned head needs less, in
+//! [`ProgressSnapshot::kept_windows`] and on the `ScalesExec` line of
+//! EXPLAIN.
+//!
 //! When the query ends, however it ends, its intermediate objects are
 //! removed, and once more after
 //! [`LATE_WRITE_GRACE`]: attempts the query stopped waiting for (cancelled,
@@ -69,7 +79,7 @@ use std::time::Duration;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::error::DataFusionError;
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
@@ -115,6 +125,7 @@ mod adaptive;
 mod attempts;
 mod cached;
 mod manifests;
+mod ranges;
 mod recovery_errors;
 mod recovery_future;
 mod repair_inputs;
@@ -139,6 +150,7 @@ use attempts::AttemptCounters;
 use cached::StageCaching;
 pub use cached::{CacheOutcome, CachedStage};
 use manifests::ManifestIndex;
+pub use ranges::{KeptWindow, RangeDecision};
 use recovery_errors::RecoveryErrors;
 use recovery_future::AdmittedFuture;
 use repair_inputs::RepairInputs;
@@ -183,6 +195,11 @@ pub struct ScalesConfig {
     /// [`ScalesExec::with_stage_cache`]); disabled by default. Enabling it
     /// keys stages as exchange reuse does, so it reuses exchanges too.
     pub stage_cache: StageCacheConfig,
+    /// Ranges of its sort key, one task each, that a window without
+    /// PARTITION BY in the head of a staged query runs over (see
+    /// [`ScalesExec::with_range_windows`]); 0 (the default) or 1 keeps such
+    /// windows in the head.
+    pub range_window_tasks: usize,
     /// Faults to inject into staged execution on this node (tests and fault
     /// drills; see [`FaultInjector`]).
     pub faults: Option<Arc<dyn FaultInjector>>,
@@ -202,6 +219,7 @@ impl fmt::Debug for ScalesConfig {
             .field("adaptive", &self.adaptive)
             .field("reuse_exchanges", &self.reuse_exchanges)
             .field("stage_cache", &self.stage_cache)
+            .field("range_window_tasks", &self.range_window_tasks)
             .field("faults", &self.faults)
             .finish()
     }
@@ -221,6 +239,7 @@ impl ScalesConfig {
             adaptive: AdaptiveConfig::default(),
             reuse_exchanges: false,
             stage_cache: StageCacheConfig::disabled(),
+            range_window_tasks: 0,
             faults: None,
         }
     }
@@ -246,6 +265,12 @@ impl ScalesConfig {
             return Err(QueryError::invalid_request(
                 "the retention of intermediate outputs must be positive",
             ));
+        }
+        if self.range_window_tasks > super::MAX_OUTPUT_PARTITIONS {
+            return Err(QueryError::invalid_request(format!(
+                "a window runs over at most {} ranges",
+                super::MAX_OUTPUT_PARTITIONS
+            )));
         }
         self.stage_cache.validate()
     }
@@ -323,6 +348,14 @@ pub struct ProgressSnapshot {
     /// How the stage cache served each stage it may keep, by stage number
     /// (when the cache is enabled).
     pub cached: Vec<CachedStage>,
+    /// Where each stage that routes rows to the ranges of a window split
+    /// them, by stage number (when range windows are enabled).
+    pub ranges: Vec<RangeDecision>,
+    /// The windows that could run over ranges but run as planned, because
+    /// the head could not start one range in its memory and the planned
+    /// head needs less, as planning found (when range windows are
+    /// enabled).
+    pub kept_windows: Vec<KeptWindow>,
 }
 
 /// Progress of one staged query, shared with its handle.
@@ -410,6 +443,10 @@ impl ScalesProgress {
         self.lock().reused = reused.to_vec();
     }
 
+    fn kept_windows(&self, kept: &[KeptWindow]) {
+        self.lock().kept_windows = kept.to_vec();
+    }
+
     fn cached(&self, cached: CachedStage) {
         let mut progress = self.lock();
         progress.cached.retain(|known| known.stage != cached.stage);
@@ -424,6 +461,15 @@ impl ScalesProgress {
             .retain(|known| known.stage != decision.stage);
         progress.decisions.push(decision);
         progress.decisions.sort_by_key(|decision| decision.stage);
+    }
+
+    fn routed(&self, decision: RangeDecision) {
+        let mut progress = self.lock();
+        progress
+            .ranges
+            .retain(|known| known.stage != decision.stage);
+        progress.ranges.push(decision);
+        progress.ranges.sort_by_key(|decision| decision.stage);
     }
 
     fn joins_selected(&self, stage: usize, joins: Vec<JoinDecision>) {
@@ -477,6 +523,10 @@ struct StagePlan {
     /// enabled: every later run of it (retries, recomputation) keeps the same
     /// groups and plan, so its manifests and lineage stay consistent.
     adapted: OnceLock<StageAdaptation>,
+    /// The plan with the split points of its ranges, set once before the
+    /// stage first runs when it routes rows to ranges (see the `ranges`
+    /// module), so that every run of it routes rows alike.
+    routed: OnceLock<Arc<dyn ExecutionPlan>>,
     plan: Arc<dyn ExecutionPlan>,
     /// How the stage's consumer reads it.
     kind: ExchangeKind,
@@ -501,6 +551,7 @@ impl StagePlan {
             num,
             planned_tasks,
             adapted: OnceLock::new(),
+            routed: OnceLock::new(),
             plan,
             kind,
             inputs,
@@ -530,12 +581,19 @@ impl StagePlan {
         self.grouping().map(|grouping| &grouping.groups)
     }
 
-    /// The plan its tasks run: as planned, or with swapped joins.
+    /// The plan its tasks run: as planned (with its ranges' split points),
+    /// or with swapped joins.
     fn plan(&self) -> &Arc<dyn ExecutionPlan> {
         self.adapted
             .get()
             .and_then(|adapted| adapted.plan.as_ref())
-            .unwrap_or(&self.plan)
+            .unwrap_or_else(|| self.planned())
+    }
+
+    /// The plan adaptive execution decides from: as planned, with the split
+    /// points of its ranges once chosen.
+    fn planned(&self) -> &Arc<dyn ExecutionPlan> {
+        self.routed.get().unwrap_or(&self.plan)
     }
 }
 
@@ -1013,6 +1071,7 @@ impl Coordinator {
     ) -> BoxFuture<'a, Result<(), QueryError>> {
         async move {
             let stage = self.stage(num)?;
+            self.route(stage, context, storage).await?;
             self.adapt(stage, context)?;
             if self.read_cached(stage, context).await? {
                 return Ok(());
@@ -1110,14 +1169,16 @@ impl Coordinator {
         let config = self.config.adaptive;
         let mut decided = Decided::default();
         if config.skip_empty_stages
-            && adaptive::produces_no_rows(&stage.plan, &|input| Ok(self.manifest(input)?.rows()))?
+            && adaptive::produces_no_rows(stage.planned(), &|input| {
+                Ok(self.manifest(input)?.rows())
+            })?
         {
             decided.adaptation.empty = true;
             decided.decision = Some(AdaptiveDecision::empty(stage.num, stage.planned_tasks));
             return Ok(decided);
         }
         if config.swap_join_inputs {
-            let (plan, joins) = adaptive::select_joins(stage.num, &stage.plan, &|input| {
+            let (plan, joins) = adaptive::select_joins(stage.num, stage.planned(), &|input| {
                 Ok(self.manifest(input)?.bytes())
             })?;
             decided.adaptation.plan = plan;
@@ -1137,7 +1198,11 @@ impl Coordinator {
                     target,
                 }),
             };
-            let plan = decided.adaptation.plan.as_ref().unwrap_or(&stage.plan);
+            let plan = decided
+                .adaptation
+                .plan
+                .as_ref()
+                .unwrap_or_else(|| stage.planned());
             let metadata = MetadataBudget::new(context.memory_pool())?;
             let (decision, grouping) = adaptive::decide(
                 stage.num,
@@ -2023,6 +2088,10 @@ pub struct ScalesExec {
     executed: Arc<OnceLock<Arc<dyn ExecutionPlan>>>,
     /// The planned stages whose consumers read another stage's outputs.
     reused: Vec<ReusedStage>,
+    /// The windows that could run over ranges but run as planned, because
+    /// the head could not start one range in its memory and the planned
+    /// head needs less (see [`Self::with_range_windows`]).
+    kept_windows: Vec<KeptWindow>,
     /// The key of every stage that may be cached, by stage (see
     /// [`Self::with_exchange_reuse`]).
     keys: HashMap<usize, [u8; 32]>,
@@ -2069,6 +2138,7 @@ impl ScalesExec {
             head: Arc::clone(head),
             executed: Arc::default(),
             reused: Vec::new(),
+            kept_windows: Vec::new(),
             keys: HashMap::new(),
             cache: None,
             query: query.into(),
@@ -2082,6 +2152,53 @@ impl ScalesExec {
 
     pub fn progress(&self) -> &Arc<ScalesProgress> {
         &self.progress
+    }
+
+    /// This staged plan with each window without PARTITION BY that its head
+    /// stage computes over the merged output of a sorted stage, when the
+    /// window can, computed over `config.range_window_tasks` ranges of its
+    /// sort key instead: a stage routes the sorted stage's rows to the
+    /// ranges, a stage of one task per range computes the window over each,
+    /// and the head reads the ranges in order and fixes up the window's
+    /// columns. Split points are chosen from the routed rows once they are
+    /// committed. The window stage returns batches of `batch_size` rows,
+    /// the session's. Other windows, and all of them unless
+    /// `range_window_tasks` is at least 2, run as planned (see the `ranges`
+    /// module), and so does a window when, under `memory_limit`, the
+    /// query's, the head could not start even one range and the planned
+    /// head needs less to start: EXPLAIN shows why. Apply before
+    /// [`Self::with_exchange_reuse`].
+    pub fn with_range_windows(
+        mut self,
+        batch_size: usize,
+        memory_limit: MemoryLimit,
+    ) -> Result<Self> {
+        if self.config.range_window_tasks >= 2 {
+            let (head, kept) = ranges::route_windows(
+                &self.head,
+                self.config.range_window_tasks,
+                batch_size,
+                self.config.compression,
+                &memory_limit,
+            )?;
+            for window in &kept {
+                tracing::debug!(
+                    query = %self.query,
+                    stage = window.stage,
+                    ranges = window.ranges,
+                    one_range_bytes = window.one_range_bytes,
+                    planned_head_bytes = window.planned_head_bytes,
+                    share_bytes = window.share_bytes,
+                    "a window over the merged outputs of a stage runs as planned: the head \
+                     could not start one range in its share of the query's memory, and the \
+                     planned head needs less to start"
+                );
+            }
+            self.head = head;
+            self.progress.kept_windows(&kept);
+            self.kept_windows = kept;
+        }
+        Ok(self)
     }
 
     /// This staged plan with every stage that computes the same rows as a
@@ -2147,6 +2264,18 @@ impl DisplayAs for ScalesExec {
                 f,
                 ", reused stage {}=[stage {}]",
                 reused.stage, reused.reuses
+            )?;
+        }
+        for kept in &self.kept_windows {
+            write!(
+                f,
+                ", kept window over stage {}=[one_range_exceeds_memory, ranges={}, \
+                 one_range_bytes={}, planned_head_bytes={}, memory_share_bytes={}]",
+                kept.stage,
+                kept.ranges,
+                kept.one_range_bytes,
+                kept.planned_head_bytes,
+                kept.share_bytes
             )?;
         }
         // After execution (EXPLAIN ANALYZE), what the stages did.
@@ -2220,6 +2349,17 @@ impl DisplayAs for ScalesExec {
                 }
                 write!(f, "]")?;
             }
+            for decision in &progress.ranges {
+                write!(
+                    f,
+                    ", range stage {}=[ranges={}, split_points={}, sampled_rows={}{}]",
+                    decision.stage,
+                    decision.ranges,
+                    decision.split_points,
+                    decision.sampled_rows,
+                    if decision.failed { ", failed" } else { "" }
+                )?;
+            }
             for join in &progress.joins {
                 write!(
                     f,
@@ -2268,6 +2408,7 @@ impl ExecutionPlan for ScalesExec {
             head: children.remove(0),
             executed: Arc::default(),
             reused: self.reused.clone(),
+            kept_windows: self.kept_windows.clone(),
             keys: self.keys.clone(),
             cache: self.cache.clone(),
             query: self.query.clone(),

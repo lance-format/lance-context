@@ -48,6 +48,39 @@ impl ScalesStorage {
         Box::pin(RecordBatchStreamAdapter::new(output_schema, stream))
     }
 
+    /// Pass `each` the frames of indexed output `object` that hold its rows
+    /// at `positions` (ascending offsets among them), each once, as they
+    /// are read: the whole index is checked first, as for a full read, and
+    /// only those frames are fetched.
+    pub(in crate::scales) async fn read_indexed_frames(
+        &self,
+        object: PartitionObject,
+        schema: SchemaRef,
+        pool: Arc<dyn MemoryPool>,
+        positions: &[u64],
+        mut each: impl FnMut(RecordBatch) -> Result<()>,
+    ) -> Result<()> {
+        let mut read = Read::new(self.clone(), object, schema, pool).await?;
+        let mut positions = positions.iter().copied().peekable();
+        let mut first = 0;
+        while let Some(&position) = positions.peek() {
+            if read.consumed >= read.index.bytes {
+                break;
+            }
+            let entry = Entry::decode(&read.index_bytes().await?);
+            if !read.accept_entry(&entry)? {
+                continue;
+            }
+            let end = first + entry.rows;
+            if position < end {
+                each(read.frame(&entry).await?)?;
+                while positions.next_if(|position| *position < end).is_some() {}
+            }
+            first = end;
+        }
+        Ok(())
+    }
+
     async fn fetch(&self, object: &ObjectMeta, range: Range<u64>) -> Result<Bytes> {
         let path = &object.location;
         let expected = range.end - range.start;

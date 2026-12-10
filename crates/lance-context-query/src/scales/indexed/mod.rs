@@ -16,7 +16,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -167,12 +167,15 @@ fn exhausted(message: &str) -> DataFusionError {
 /// The source batch itself belongs to its source/operator pool; this admits
 /// the codec's copies, alignment, message metadata and compression workspace.
 fn codec_bytes(batch: &RecordBatch, compression: ObjectCompression) -> Result<usize> {
-    let workspace = match compression {
-        ObjectCompression::Zstd => 16 * 1024 * 1024,
-        _ => 64 * 1024,
-    };
-    let schema = batch.schema();
-    let schema_bytes = schema
+    let schema_bytes = schema_bytes(&batch.schema())
+        .ok_or_else(|| exhausted("shuffle schema working memory overflow"))?;
+    codec_allowance(batch.get_array_memory_size(), schema_bytes, compression)
+        .ok_or_else(|| exhausted("shuffle codec working memory overflow"))
+}
+
+/// The bytes of a schema, which every frame repeats.
+fn schema_bytes(schema: &Schema) -> Option<usize> {
+    schema
         .metadata
         .iter()
         .try_fold(schema.fields.size(), |bytes, (key, value)| {
@@ -181,13 +184,56 @@ fn codec_bytes(batch: &RecordBatch, compression: ObjectCompression) -> Result<us
                 .and_then(|bytes| bytes.checked_add(value.capacity()))
                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<(String, String)>()))
         })
-        .ok_or_else(|| exhausted("shuffle schema working memory overflow"))?;
-    batch
-        .get_array_memory_size()
-        .checked_add(schema_bytes)
-        .and_then(|bytes| bytes.checked_mul(8))
-        .and_then(|bytes| bytes.checked_add(workspace))
-        .ok_or_else(|| exhausted("shuffle codec working memory overflow"))
+}
+
+/// `codec_bytes` of a batch of `decoded` bytes.
+fn codec_allowance(
+    decoded: usize,
+    schema_bytes: usize,
+    compression: ObjectCompression,
+) -> Option<usize> {
+    let workspace = match compression {
+        ObjectCompression::Zstd => 16 * 1024 * 1024,
+        _ => 64 * 1024,
+    };
+    decoded
+        .checked_add(schema_bytes)?
+        .checked_mul(8)?
+        .checked_add(workspace)
+}
+
+/// What a reader charges, about, to read and decode a frame of a batch of
+/// `decoded` bytes with `schema` that a task wrote with `compression`: the
+/// encoded frame, taken to be no larger than the batch and its schema, the
+/// two buffers it is read in, and the frame's codec allowance (see
+/// `codec_bytes`), which covers the decoded batch. It grows by the same for
+/// every decoded byte.
+pub(in crate::scales) fn frame_read_bytes(
+    decoded: usize,
+    schema: &Schema,
+    compression: ObjectCompression,
+) -> usize {
+    schema_bytes(schema)
+        .and_then(|schema_bytes| {
+            let allowance = codec_allowance(decoded, schema_bytes, compression)?;
+            decoded
+                .checked_add(schema_bytes)?
+                .checked_mul(3)?
+                .checked_add(allowance)
+        })
+        .unwrap_or(usize::MAX)
+}
+
+/// What a reader holds, at most, to read the index of an output of
+/// `partitions` partitions written in `frames` frames: two buffers of the
+/// index (it reads the index in chunks of at most its whole size) and a
+/// sequence number per partition. It grows by the same for every frame.
+pub(in crate::scales) fn index_read_bytes(frames: usize, partitions: usize) -> usize {
+    frames
+        .saturating_mul(ENTRY_BYTES)
+        .saturating_add(HEADER_BYTES)
+        .saturating_mul(2)
+        .saturating_add(partitions.saturating_mul(std::mem::size_of::<u64>()))
 }
 
 /// Bound the encoder's output before a Vec can grow past its admission.

@@ -15,7 +15,10 @@
 //! RANGE or GROUPS units, covers all of the earlier ranges plus exactly
 //! what the same frame covers within the row's range alone. The last
 //! output of the earlier ranges is thus the function over all their rows,
-//! which the fix-ups combine with each range's own output.
+//! which the fix-ups combine with each range's own output. Only the order
+//! among peers, which SQL leaves open, can differ from one partition's:
+//! `row_number` and ROWS frames, which tell peers apart, count them in the
+//! order the range's sort leaves them.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -23,11 +26,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, PrimitiveArray, RecordBatch,
+    RecordBatchOptions,
 };
+use datafusion::arrow::compute::interleave_record_batch;
 use datafusion::arrow::compute::kernels::cmp::{gt, lt};
 use datafusion::arrow::compute::kernels::zip::zip;
 use datafusion::arrow::datatypes::{
-    DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, Int64Type, UInt64Type,
+    DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, Int64Type, SchemaRef,
+    UInt64Type,
 };
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::{internal_err, plan_err, Result, ScalarValue};
@@ -42,7 +48,7 @@ use datafusion::functions_window::row_number::RowNumber;
 use datafusion::logical_expr::WindowFrameBound;
 use datafusion::physical_expr::{Partitioning, PhysicalSortExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
-use datafusion::physical_plan::execution_plan::EmissionType;
+use datafusion::physical_plan::execution_plan::Boundedness;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::windows::{
     BoundedWindowAggExec, PlainAggregateWindowExpr, StandardWindowExpr, WindowExpr, WindowUDFExpr,
@@ -50,7 +56,7 @@ use datafusion::physical_plan::windows::{
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 /// How one window output column, computed over a single range, becomes the
 /// output over all rows: each value is combined with the rows or the last
@@ -285,15 +291,36 @@ fn fixup(expr: &dyn WindowExpr) -> Option<Fixup> {
 ///
 /// Input partition `i` is the window over range `i` alone, its rows sorted
 /// as the window requires; the window's output columns are the input's last
-/// columns, one per fix-up. Before emitting anything, the output polls the
-/// first batch of every range together and holds them, so that a range
-/// that cannot start fails the output before its first batch; then it
-/// streams the ranges one after another.
+/// columns, one per fix-up. The input must be bounded: each range is read
+/// to its end before the next. The output is sorted as the window's input,
+/// which its equivalence properties advertise; it does not maintain any
+/// other order of its input, so a sort above is never pushed into the
+/// ranges, where it would sort each range alone.
+///
+/// Before emitting anything, the output polls every range until its first
+/// rows (its first batch that has any) or its end, and holds those batches
+/// in its memory reservation, so that a range that cannot start fails the
+/// output before its first row: a staged query's head, which reads the
+/// ranges' committed outputs, can then still start again. The ranges are
+/// polled together, so that they all start at once (ranges that one
+/// [`RangeRouteExec`](super::RangeRouteExec) feeds directly must be, or it
+/// stalls), unless [`Self::with_ranges_at_once`] bounds how many: then they
+/// start in order, that many at a time, each polled until its first rows
+/// or its end before the next starts in its place (a staged query's head
+/// reads its ranges so, as committed outputs that need not be read
+/// together, and so reads only that many first batches at once). Then the
+/// output streams the ranges one after another. The memory held thus grows
+/// with the ranges that have rows, one batch each, besides what reading
+/// their first batches takes; whoever chooses the ranges keeps them few
+/// enough for that (staged queries cap the ranges that receive rows by the
+/// query's memory limit when they choose the split points).
 #[derive(Debug)]
 pub struct RangeConcatExec {
     input: Arc<dyn ExecutionPlan>,
     fixups: Vec<Fixup>,
     properties: Arc<PlanProperties>,
+    /// Ranges started at once, at most, in order; all of them when `None`.
+    at_once: Option<usize>,
 }
 
 impl RangeConcatExec {
@@ -315,21 +342,37 @@ impl RangeConcatExec {
                 );
             }
         }
+        // A range that never ends would hold back every later range.
+        if input.boundedness().is_unbounded() {
+            return plan_err!(
+                "the ranges of a RangeConcatExec must end, but its input is unbounded"
+            );
+        }
         // The ranges in order keep every range's ordering, but a constant
         // of each range need not be the same in all.
         let mut equivalences = input.equivalence_properties().clone();
         equivalences.clear_per_partition_constants();
+        // It emits as its input does, once every range has started.
         let properties = Arc::new(PlanProperties::new(
             equivalences,
             Partitioning::UnknownPartitioning(1),
-            EmissionType::Incremental,
-            input.boundedness(),
+            input.pipeline_behavior(),
+            Boundedness::Bounded,
         ));
         Ok(Self {
             input,
             fixups,
             properties,
+            at_once: None,
         })
+    }
+
+    /// This output with at most `ranges` ranges (at least one) started at
+    /// once, in order: only that many first batches are read at once. The
+    /// ranges must not need to be read together.
+    pub fn with_ranges_at_once(mut self, ranges: usize) -> Self {
+        self.at_once = Some(ranges.max(1));
+        self
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -338,6 +381,11 @@ impl RangeConcatExec {
 
     pub fn fixups(&self) -> &[Fixup] {
         &self.fixups
+    }
+
+    /// Ranges started at once, at most; all of them when `None`.
+    pub fn ranges_at_once(&self) -> Option<usize> {
+        self.at_once
     }
 }
 
@@ -367,7 +415,9 @@ impl ExecutionPlan for RangeConcatExec {
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
+        // Only the window's own ordering, which routed the rows to the
+        // ranges, holds across them (see the equivalence properties).
+        vec![false]
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -381,10 +431,9 @@ impl ExecutionPlan for RangeConcatExec {
         if children.len() != 1 {
             return internal_err!("RangeConcatExec has one child, got {}", children.len());
         }
-        Ok(Arc::new(Self::try_new(
-            children.remove(0),
-            self.fixups.clone(),
-        )?))
+        let mut concat = Self::try_new(children.remove(0), self.fixups.clone())?;
+        concat.at_once = self.at_once;
+        Ok(Arc::new(concat))
     }
 
     fn execute(
@@ -416,6 +465,7 @@ impl ExecutionPlan for RangeConcatExec {
             .collect::<Result<Vec<_>>>()?;
         let concat = Concat {
             unopened: Some(streams),
+            at_once: self.at_once,
             ranges: VecDeque::new(),
             columns,
             rows_before: 0,
@@ -450,8 +500,10 @@ struct Range {
 
 /// The output of a [`RangeConcatExec`].
 struct Concat {
-    /// Every range's stream, until their first batches are polled.
+    /// Every range's stream, until the ranges are opened.
     unopened: Option<Vec<SendableRecordBatchStream>>,
+    /// Ranges opened at once, at most; all of them when `None`.
+    at_once: Option<usize>,
     /// The ranges with rows not yet read to their end, in order.
     ranges: VecDeque<Range>,
     columns: Vec<Column>,
@@ -470,7 +522,7 @@ impl Concat {
             return None;
         }
         if let Some(streams) = self.unopened.take() {
-            match open(streams, &self.reservation).await {
+            match open(streams, self.at_once, &self.reservation).await {
                 Ok(ranges) => self.ranges = ranges,
                 Err(error) => return Some(Err(self.fail(error))),
             }
@@ -536,25 +588,238 @@ impl Concat {
     }
 }
 
-/// Poll the first batch of every range together, holding them in
-/// `reservation`: the ranges that have any, in order.
+/// Poll every range until its first rows or its end, holding its first
+/// batch with rows in `reservation`: the ranges that have rows, in order.
+/// The ranges are polled together, or `at_once` at a time in order. An
+/// empty batch does not start a range: a range that fails after one has not
+/// shown that it can return rows.
 async fn open(
     streams: Vec<SendableRecordBatchStream>,
+    at_once: Option<usize>,
     reservation: &MemoryReservation,
 ) -> Result<VecDeque<Range>> {
-    let ranges = futures::future::try_join_all(streams.into_iter().map(|mut stream| async move {
-        let Some(first) = stream.next().await.transpose()? else {
-            return Ok(None);
-        };
-        let size = first.get_array_memory_size();
-        reservation.try_grow(size)?;
-        Ok::<_, DataFusionError>(Some(Range {
-            stream,
-            first: Some((first, size)),
-        }))
-    }))
-    .await?;
+    let starts: Vec<_> = streams
+        .into_iter()
+        .map(|stream| start(stream, reservation))
+        .collect();
+    let ranges = match at_once {
+        None => futures::future::try_join_all(starts).await?,
+        Some(at_once) => {
+            futures::stream::iter(starts)
+                .buffered(at_once)
+                .try_collect::<Vec<_>>()
+                .await?
+        }
+    };
     Ok(ranges.into_iter().flatten().collect())
+}
+
+/// `stream` polled until its first rows, held in `reservation`, or its end.
+async fn start(
+    mut stream: SendableRecordBatchStream,
+    reservation: &MemoryReservation,
+) -> Result<Option<Range>> {
+    let first = loop {
+        match stream.next().await.transpose()? {
+            Some(batch) if batch.num_rows() == 0 => continue,
+            first => break first,
+        }
+    };
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let size = first.get_array_memory_size();
+    reservation.try_grow(size)?;
+    Ok(Some(Range {
+        stream,
+        first: Some((first, size)),
+    }))
+}
+
+/// Its input's rows, in order, in batches of `rows` rows each (the last of
+/// each partition fewer) that own their buffers: larger input batches are
+/// split and smaller ones combined, and every batch is copied, so that its
+/// memory size follows its rows (a slice of a batch counts all of the
+/// batch's buffers, and so does a view of a string). Dictionaries keep
+/// their values.
+///
+/// The window stage of a window over ranges returns its rows through it:
+/// a window returns the rows of a run of peers together, however many, and
+/// as slices of the input it buffered, while the frames the stage writes,
+/// which the head reads, must hold no more rows, nor charge more to read,
+/// than the ranges' decision allows for (see the coordinator's `ranges`
+/// module).
+#[derive(Debug)]
+pub struct CompactBatchesExec {
+    input: Arc<dyn ExecutionPlan>,
+    rows: usize,
+}
+
+impl CompactBatchesExec {
+    pub fn try_new(input: Arc<dyn ExecutionPlan>, rows: usize) -> Result<Self> {
+        if rows == 0 {
+            return plan_err!("CompactBatchesExec needs batches of at least one row");
+        }
+        Ok(Self { input, rows })
+    }
+
+    pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.input
+    }
+
+    /// Rows of a batch, at most.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+}
+
+impl DisplayAs for CompactBatchesExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CompactBatchesExec: rows={}", self.rows)
+    }
+}
+
+impl ExecutionPlan for CompactBatchesExec {
+    fn name(&self) -> &str {
+        "CompactBatchesExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return internal_err!("CompactBatchesExec has one child, got {}", children.len());
+        }
+        Ok(Arc::new(Self::try_new(children.remove(0), self.rows)?))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = self.schema();
+        let compact = Compact {
+            input: self.input.execute(partition, context)?,
+            schema: Arc::clone(&schema),
+            rows: self.rows,
+            pending: VecDeque::new(),
+            pending_rows: 0,
+            ended: false,
+        };
+        let batches = futures::stream::unfold(compact, |mut compact| async move {
+            let next = compact.next().await?;
+            Some((next, compact))
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
+    }
+}
+
+/// The output of a [`CompactBatchesExec`].
+struct Compact {
+    input: SendableRecordBatchStream,
+    schema: SchemaRef,
+    rows: usize,
+    /// Input rows not yet returned, in order.
+    pending: VecDeque<RecordBatch>,
+    pending_rows: usize,
+    /// Whether the input ended.
+    ended: bool,
+}
+
+impl Compact {
+    async fn next(&mut self) -> Option<Result<RecordBatch>> {
+        while !self.ended && self.pending_rows < self.rows {
+            match self.input.next().await {
+                Some(Ok(batch)) if batch.num_rows() == 0 => {}
+                Some(Ok(batch)) => {
+                    self.pending_rows += batch.num_rows();
+                    self.pending.push_back(batch);
+                }
+                Some(Err(error)) => {
+                    self.ended = true;
+                    self.pending.clear();
+                    self.pending_rows = 0;
+                    return Some(Err(error));
+                }
+                None => self.ended = true,
+            }
+        }
+        if self.pending_rows == 0 {
+            return None;
+        }
+        let rows = self.rows.min(self.pending_rows);
+        Some(self.take(rows))
+    }
+
+    /// The first `rows` pending rows (at most those pending), copied.
+    fn take(&mut self, rows: usize) -> Result<RecordBatch> {
+        // The rows come from the first `used` pending batches, the last of
+        // them perhaps only in part.
+        let mut indices = Vec::with_capacity(rows);
+        let (mut used, mut taken) = (0, 0);
+        while indices.len() < rows {
+            let batch = &self.pending[used];
+            taken = batch.num_rows().min(rows - indices.len());
+            indices.extend((0..taken).map(|row| (used, row)));
+            used += 1;
+        }
+        let batch = if self.schema.fields().is_empty() {
+            let options = RecordBatchOptions::new().with_row_count(Some(rows));
+            RecordBatch::try_new_with_options(Arc::clone(&self.schema), Vec::new(), &options)?
+        } else {
+            let batches: Vec<&RecordBatch> = self.pending.range(..used).collect();
+            compact_views(interleave_record_batch(&batches, &indices)?)?
+        };
+        let last = &self.pending[used - 1];
+        if taken < last.num_rows() {
+            self.pending[used - 1] = last.slice(taken, last.num_rows() - taken);
+            used -= 1;
+        }
+        self.pending.drain(..used);
+        self.pending_rows -= rows;
+        Ok(batch)
+    }
+}
+
+/// `batch` with the buffers of its views of strings and bytes copied to
+/// hold only the values it has.
+fn compact_views(batch: RecordBatch) -> Result<RecordBatch> {
+    if !batch.columns().iter().any(|column| {
+        matches!(
+            column.data_type(),
+            DataType::Utf8View | DataType::BinaryView
+        )
+    }) {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| match column.data_type() {
+            DataType::Utf8View => Arc::new(column.as_string_view().gc()) as ArrayRef,
+            DataType::BinaryView => Arc::new(column.as_binary_view().gc()),
+            _ => Arc::clone(column),
+        })
+        .collect();
+    Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
 
 #[cfg(test)]

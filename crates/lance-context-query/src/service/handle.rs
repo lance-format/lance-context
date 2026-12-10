@@ -155,6 +155,16 @@ pub struct QueryStats {
     /// may keep, when the cache is enabled.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cached_stages: Vec<CachedStageStats>,
+    /// Where each stage of a staged query that routes the rows of a window
+    /// to ranges of its sort key split them, when range windows are enabled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub range_stages: Vec<RangeStageStats>,
+    /// The windows of a staged query that could have run over ranges of
+    /// their sort key but ran as planned, because the owner could not start
+    /// one range in its memory and the planned window needs less to start,
+    /// when range windows are enabled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept_range_windows: Vec<KeptRangeWindowStats>,
     /// The most memory the query's operators held at once in this node's
     /// pool (for a distributed query, its part on the owner). For a racing
     /// query it counts both attempts and their race buffers, whichever won.
@@ -270,6 +280,44 @@ pub struct CachedStageStats {
     pub waited: bool,
 }
 
+/// Where a stage that routes the rows of a window to ranges of its sort
+/// key split them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RangeStageStats {
+    pub stage: usize,
+    /// The ranges, each computed by one task of the stage that reads it.
+    pub ranges: usize,
+    /// Split points chosen from a sample of its committed input: fewer than
+    /// `ranges - 1` when the sampled keys repeat or are few, or when the
+    /// owner could not hold the first batches of that many ranges in the
+    /// query's memory (some ranges are then empty); none when choosing them
+    /// failed.
+    pub split_points: usize,
+    /// Rows of its committed input whose keys were sampled.
+    pub sampled_rows: u64,
+    /// Whether choosing split points failed, so that every row went to the
+    /// first range.
+    pub failed: bool,
+}
+
+/// A window that could have run over ranges of its sort key, run as planned
+/// because the owner could not start one range in half the query's memory
+/// limit and the planned window needs less to start, as estimated when the
+/// query was planned.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct KeptRangeWindowStats {
+    /// The sorted stage whose merged outputs the window reads.
+    pub stage: usize,
+    /// The ranges it would have run over.
+    pub ranges: usize,
+    /// What the owner would hold to start one range.
+    pub one_range_bytes: usize,
+    /// What the planned window holds to start, estimated alike.
+    pub planned_head_bytes: usize,
+    /// Half the query's memory limit.
+    pub memory_share_bytes: usize,
+}
+
 /// Where a query's tasks ran and what they exchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionCounters {
@@ -285,6 +333,8 @@ pub struct ExecutionCounters {
     pub adaptive_joins: Vec<AdaptiveJoinStats>,
     pub reused_stages: Vec<ReusedStageStats>,
     pub cached_stages: Vec<CachedStageStats>,
+    pub range_stages: Vec<RangeStageStats>,
+    pub kept_range_windows: Vec<KeptRangeWindowStats>,
 }
 
 impl ExecutionCounters {
@@ -613,6 +663,8 @@ impl QueryHandle {
             adaptive_joins: progress.counters.adaptive_joins.clone(),
             reused_stages: progress.counters.reused_stages.clone(),
             cached_stages: progress.counters.cached_stages.clone(),
+            range_stages: progress.counters.range_stages.clone(),
+            kept_range_windows: progress.counters.kept_range_windows.clone(),
             peak_memory_bytes: self.meta.memory.peak() as u64,
         };
         QueryInfo {

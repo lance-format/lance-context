@@ -15,6 +15,7 @@
 //! NaN after every number), as the Arrow row format encodes them.
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt32Array};
@@ -39,7 +40,7 @@ use super::indexed::MAX_OUTPUT_PARTITIONS;
 
 mod window;
 
-pub use window::{range_window, Fixup, RangeConcatExec, RangeWindow};
+pub use window::{range_window, CompactBatchesExec, Fixup, RangeConcatExec, RangeWindow};
 
 /// Batches each range's channel holds before its producers wait.
 const CHANNEL_BATCHES: usize = 2;
@@ -53,6 +54,12 @@ const CHANNEL_BATCHES: usize = 2;
 /// together, as a stage reads all its output partitions: reading one range
 /// to its end before executing the others stalls once the other channels
 /// fill.
+///
+/// A range ends once every producer has routed all of its input partition.
+/// A producer that fails ends every range with its error, and so does one
+/// that stops early without an error (it panicked or was cancelled): the
+/// rows it did not route would otherwise be missing from ranges that seem
+/// complete.
 #[derive(Debug)]
 pub struct RangeRouteExec {
     input: Arc<dyn ExecutionPlan>,
@@ -161,6 +168,7 @@ impl RangeRouteExec {
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..self.ranges)
             .map(|_| mpsc::channel(CHANNEL_BATCHES))
             .unzip();
+        let routed = Arc::new(AtomicUsize::new(0));
         let mut producers = Vec::new();
         for partition in 0..self.input.output_partitioning().partition_count() {
             let stream = self.input.execute(partition, Arc::clone(context))?;
@@ -168,6 +176,7 @@ impl RangeRouteExec {
                 stream,
                 Arc::clone(&splitter),
                 senders.clone(),
+                Arc::clone(&routed),
             )));
         }
         let started = Arc::new(Router {
@@ -175,7 +184,8 @@ impl RangeRouteExec {
                 .into_iter()
                 .map(|receiver| Mutex::new(Some(receiver)))
                 .collect(),
-            _producers: producers,
+            routed,
+            producers,
         });
         *router = Some(Arc::clone(&started));
         Ok(started)
@@ -261,7 +271,7 @@ impl ExecutionPlan for RangeRouteExec {
             ),
             reservation,
             finished: false,
-            _router: router,
+            router,
         };
         let batches = futures::stream::unfold(state, |mut state| async move {
             let next = state.next().await?;
@@ -276,7 +286,9 @@ impl ExecutionPlan for RangeRouteExec {
 /// Dropping the last reference stops the producers.
 struct Router {
     receivers: Vec<Mutex<Option<mpsc::Receiver<Result<RecordBatch>>>>>,
-    _producers: Vec<SpawnedTask<()>>,
+    /// How many producers routed all of their input partition.
+    routed: Arc<AtomicUsize>,
+    producers: Vec<SpawnedTask<()>>,
 }
 
 impl fmt::Debug for Router {
@@ -295,7 +307,7 @@ struct RangeOutput {
     /// The pieces held until a batch is complete.
     reservation: MemoryReservation,
     finished: bool,
-    _router: Arc<Router>,
+    router: Arc<Router>,
 }
 
 impl RangeOutput {
@@ -314,6 +326,17 @@ impl RangeOutput {
                 Some(Ok(piece)) => piece,
                 Some(Err(error)) => return Some(Err(self.fail(error))),
                 None => {
+                    // Every producer stopped, and the channel's closing
+                    // orders their counts before this check. One that
+                    // panicked or was cancelled did not count its input.
+                    let routed = self.router.routed.load(Ordering::Acquire);
+                    if routed < self.router.producers.len() {
+                        return Some(Err(self.fail(DataFusionError::Execution(format!(
+                            "RangeRouteExec routed only {routed} of its {} input partitions \
+                             to their end: the other producers panicked or were cancelled",
+                            self.router.producers.len()
+                        )))));
+                    }
                     // Every producer finished: flush what is left.
                     self.finished = true;
                     if let Err(error) = self.coalescer.finish_buffered_batch() {
@@ -340,11 +363,13 @@ impl RangeOutput {
     }
 }
 
-/// Read one input partition and send each row to its range.
+/// Read one input partition and send each row to its range, then count the
+/// partition in `routed`.
 async fn route(
     mut stream: SendableRecordBatchStream,
     splitter: Arc<Splitter>,
     senders: Vec<mpsc::Sender<Result<RecordBatch>>>,
+    routed: Arc<AtomicUsize>,
 ) {
     while let Some(batch) = stream.next().await {
         let pieces = batch.and_then(|batch| splitter.split(&batch));
@@ -369,6 +394,8 @@ async fn route(
             return;
         }
     }
+    // Before the senders drop, which can close the channels.
+    routed.fetch_add(1, Ordering::Release);
 }
 
 /// Finds the range of every row of a batch.

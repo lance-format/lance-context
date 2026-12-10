@@ -344,6 +344,8 @@ mod tests {
                 adaptive_joins: Vec::new(),
                 reused_stages: Vec::new(),
                 cached_stages: Vec::new(),
+                range_stages: Vec::new(),
+                kept_range_windows: Vec::new(),
             };
             query_finished(
                 Backend::Streaming,

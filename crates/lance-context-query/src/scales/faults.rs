@@ -5,7 +5,8 @@
 //! slow), while and after it writes its outputs, when a consumer reads a
 //! committed object, after a stage commits (its outputs can be lost), when
 //! an attempt is dispatched (it can be duplicated) and when the coordinator
-//! adapts a stage to its inputs' committed outputs (the decision can fail).
+//! adapts a stage to its inputs' committed outputs or chooses where the
+//! ranges a stage routes rows to split (either decision can fail).
 //! Members consult the injector of their own
 //! [`ScalesRuntime`](super::ScalesRuntime); none is set unless a test or a
 //! fault drill sets one.
@@ -82,6 +83,14 @@ pub trait FaultInjector: fmt::Debug + Send + Sync {
     fn while_adapting(&self, _query: &str, _stage: usize) -> Option<QueryError> {
         None
     }
+
+    /// After the coordinator chose, from the committed outputs of its input,
+    /// where the ranges that stage `stage` of `query` routes rows to split,
+    /// before it applies the choice: an error fails the decision, and every
+    /// row goes to the first range.
+    fn while_routing(&self, _query: &str, _stage: usize) -> Option<QueryError> {
+        None
+    }
 }
 
 /// The points [`SeededFaults`] injects at, with the fraction of chances at
@@ -99,7 +108,8 @@ pub struct FaultRates {
     /// Fraction of committed tasks whose shared partition index is lost.
     pub lose_index: f64,
     pub duplicate: f64,
-    /// Fraction of adaptive stage decisions that fail.
+    /// Fraction of adaptive stage decisions, and of choices of where a
+    /// stage's ranges split, that fail (each drawn on its own).
     pub adapt: f64,
 }
 
@@ -113,6 +123,7 @@ pub struct InjectedFaults {
     pub before_read: u64,
     pub lost: u64,
     pub duplicates: u64,
+    /// Failed adaptive decisions and choices of split points.
     pub adapt: u64,
 }
 
@@ -275,6 +286,25 @@ impl SeededFaults {
         draw < rate
     }
 
+    /// A failure, at the `adapt` rate, of the decision named by `point`
+    /// about stage `stage` of `query`.
+    fn decision_fault(
+        &self,
+        point: &str,
+        doing: &str,
+        query: &str,
+        stage: usize,
+    ) -> Option<QueryError> {
+        if !self.hit(self.rates.adapt, (point, query, stage)) {
+            return None;
+        }
+        self.adapt.fetch_add(1, Ordering::Relaxed);
+        Some(QueryError::new(
+            ErrorCode::IntermediateUnavailable,
+            format!("injected fault while {doing} stage {stage} of {query}"),
+        ))
+    }
+
     fn task_fault(
         &self,
         point: &str,
@@ -404,15 +434,16 @@ impl FaultInjector for SeededFaults {
     }
 
     fn while_adapting(&self, query: &str, stage: usize) -> Option<QueryError> {
-        // A stage adapts once per query, so each decision fails at most once.
-        if !self.hit(self.rates.adapt, ("adapt", query, stage)) {
-            return None;
-        }
-        self.adapt.fetch_add(1, Ordering::Relaxed);
-        Some(QueryError::new(
-            ErrorCode::IntermediateUnavailable,
-            format!("injected fault while adapting stage {stage} of {query}"),
-        ))
+        // A stage adapts once per query, so its adaptive decision fails at
+        // most once.
+        self.decision_fault("adapt", "adapting", query, stage)
+    }
+
+    fn while_routing(&self, query: &str, stage: usize) -> Option<QueryError> {
+        // A stage's split points are chosen once per query, so their choice
+        // fails at most once too; its key differs from the adaptive
+        // decision's, so a stage that also adapts draws for each apart.
+        self.decision_fault("route", "choosing the split points of", query, stage)
     }
 }
 
@@ -522,6 +553,41 @@ mod tests {
         assert!(error.message.contains("stage 3 of q"), "{}", error.message);
         assert!(SeededFaults::new(1, FaultRates::default(), 1)
             .while_adapting("q", 0)
+            .is_none());
+    }
+
+    #[test]
+    fn split_points_fail_apart_from_adaptive_decisions() {
+        let faults = SeededFaults::new(
+            1,
+            FaultRates {
+                adapt: 0.5,
+                ..FaultRates::default()
+            },
+            1,
+        );
+        let failed = |decide: &dyn Fn(usize) -> bool| -> Vec<usize> {
+            (0..64).filter(|stage| decide(*stage)).collect()
+        };
+        let adapted = failed(&|stage| faults.while_adapting("q", stage).is_some());
+        let routed = failed(&|stage| faults.while_routing("q", stage).is_some());
+        // A stage that adapts and routes draws for each decision apart, and
+        // every failed decision counts once.
+        assert_ne!(adapted, routed);
+        assert!(
+            (16..=48).contains(&routed.len()),
+            "{routed:?} of 64 at rate 0.5"
+        );
+        assert_eq!(
+            faults.injected().adapt,
+            (adapted.len() + routed.len()) as u64
+        );
+        let error = faults.while_routing("q", routed[0]).unwrap();
+        assert_eq!(error.code, ErrorCode::IntermediateUnavailable);
+        let stage = format!("split points of stage {} of q", routed[0]);
+        assert!(error.message.contains(&stage), "{}", error.message);
+        assert!(SeededFaults::new(1, FaultRates::default(), 1)
+            .while_routing("q", 0)
             .is_none());
     }
 
