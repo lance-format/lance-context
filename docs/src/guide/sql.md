@@ -1193,8 +1193,9 @@ the new stages with `RangeRouteExec`, `CompactBatchesExec` and
 `RangeConcatExec` (split points are chosen when the query runs), and
 `stats.range_stages` and the `ScalesExec` line of `EXPLAIN ANALYZE` (`range
 stage <stage>=[ranges=<n>, split_points=<n>, sampled_rows=<n>[, failed]]`)
-report each decision; the `ScalesExec` line of `EXPLAIN` shows a window kept
-as planned for the owner's memory as `kept window over stage
+report each decision. A window kept as planned for the owner's memory has no
+such stage: `stats.kept_range_windows` lists it, with both estimates, and
+the `ScalesExec` line of `EXPLAIN` shows it as `kept window over stage
 <stage>=[one_range_exceeds_memory, ranges=<n>, one_range_bytes=<n>,
 planned_head_bytes=<n>, memory_share_bytes=<n>]`. Streaming queries compute
 such windows on one task, as planned.
@@ -1524,6 +1525,7 @@ produced and delivered, and where the query ran:
 | `reused_stages` | For a staged query with exchange reuse enabled, each planned stage that ran no tasks because it computes the same rows as another stage: `stage` and the stage it `reuses`. Absent when none. |
 | `cached_stages` | For a staged query on a node with a stage cache, each stage the cache may keep: `stage`, how the cache served it (`outcome`: `hit`, `built`, `not_cached`, `adapted` or `uncached`) and whether the query `waited` for another query's build (see [Stage cache](#stage-cache)). Absent otherwise. |
 | `range_stages` | For a staged query with range windows enabled, each stage that routes the rows of a window to ranges: `stage`, `ranges`, the `split_points` chosen, `sampled_rows` and whether choosing them `failed` (see [Range windows](#range-windows)). Absent otherwise. |
+| `kept_range_windows` | For a staged query with range windows enabled, each window that could run over ranges but ran as planned, because under its memory limit the owner could not start one range in half the limit and the planned window needs less to start: the sorted `stage` it reads, the `ranges` it would have run over, and the estimates `one_range_bytes` and `planned_head_bytes`, with `memory_share_bytes`, half the limit (see [Range windows](#range-windows)). Absent when none. |
 
 A streaming stage of one task runs on the owner. A larger stage places its
 tasks round-robin over the ready members, starting one member further for each

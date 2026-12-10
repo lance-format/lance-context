@@ -37,7 +37,7 @@ use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 use super::admission::memory_budget;
 use super::handle::{
     AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, CachedStageStats, ExecutionCounters,
-    RangeStageStats, ReusedStageStats, StageStats,
+    KeptRangeWindowStats, RangeStageStats, ReusedStageStats, StageStats,
 };
 use super::streaming::{self, TaskPlacements};
 use crate::codec::window_filter;
@@ -356,6 +356,17 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
                 split_points: decision.split_points,
                 sampled_rows: decision.sampled_rows,
                 failed: decision.failed,
+            })
+            .collect(),
+        kept_range_windows: progress
+            .kept_windows
+            .iter()
+            .map(|kept| KeptRangeWindowStats {
+                stage: kept.stage,
+                ranges: kept.ranges,
+                one_range_bytes: kept.one_range_bytes,
+                planned_head_bytes: kept.planned_head_bytes,
+                memory_share_bytes: kept.share_bytes,
             })
             .collect(),
     }

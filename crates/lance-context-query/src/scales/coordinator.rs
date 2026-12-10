@@ -57,7 +57,8 @@
 //! chosen from the sorted stage's committed outputs (see the `ranges`
 //! module); every choice is reported in [`ProgressSnapshot::ranges`], and
 //! a window kept as planned because the head could not start one range in
-//! its memory, and the planned head needs less, on the `ScalesExec` line of
+//! its memory, and the planned head needs less, in
+//! [`ProgressSnapshot::kept_windows`] and on the `ScalesExec` line of
 //! EXPLAIN.
 //!
 //! When the query ends, however it ends, its intermediate objects are
@@ -149,7 +150,7 @@ use attempts::AttemptCounters;
 use cached::StageCaching;
 pub use cached::{CacheOutcome, CachedStage};
 use manifests::ManifestIndex;
-pub use ranges::RangeDecision;
+pub use ranges::{KeptWindow, RangeDecision};
 use recovery_errors::RecoveryErrors;
 use recovery_future::AdmittedFuture;
 use repair_inputs::RepairInputs;
@@ -350,6 +351,11 @@ pub struct ProgressSnapshot {
     /// Where each stage that routes rows to the ranges of a window split
     /// them, by stage number (when range windows are enabled).
     pub ranges: Vec<RangeDecision>,
+    /// The windows that could run over ranges but run as planned, because
+    /// the head could not start one range in its memory and the planned
+    /// head needs less, as planning found (when range windows are
+    /// enabled).
+    pub kept_windows: Vec<KeptWindow>,
 }
 
 /// Progress of one staged query, shared with its handle.
@@ -435,6 +441,10 @@ impl ScalesProgress {
 
     fn reused(&self, reused: &[ReusedStage]) {
         self.lock().reused = reused.to_vec();
+    }
+
+    fn kept_windows(&self, kept: &[KeptWindow]) {
+        self.lock().kept_windows = kept.to_vec();
     }
 
     fn cached(&self, cached: CachedStage) {
@@ -2081,7 +2091,7 @@ pub struct ScalesExec {
     /// The windows that could run over ranges but run as planned, because
     /// the head could not start one range in its memory and the planned
     /// head needs less (see [`Self::with_range_windows`]).
-    kept_windows: Vec<ranges::KeptWindow>,
+    kept_windows: Vec<KeptWindow>,
     /// The key of every stage that may be cached, by stage (see
     /// [`Self::with_exchange_reuse`]).
     keys: HashMap<usize, [u8; 32]>,
@@ -2185,6 +2195,7 @@ impl ScalesExec {
                 );
             }
             self.head = head;
+            self.progress.kept_windows(&kept);
             self.kept_windows = kept;
         }
         Ok(self)

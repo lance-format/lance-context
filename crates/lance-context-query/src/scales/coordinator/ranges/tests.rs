@@ -469,10 +469,11 @@ async fn windows_whose_planned_head_needs_more_than_one_range_run_over_ranges() 
     }
 }
 
-/// The `ScalesExec` line of EXPLAIN says why a window that could run over
-/// ranges runs as planned.
+/// The `ScalesExec` line of EXPLAIN, and the query's progress (which its
+/// stats report), say why a window that could run over ranges runs as
+/// planned.
 #[tokio::test]
-async fn explain_says_why_a_window_runs_as_planned() {
+async fn explain_and_progress_say_why_a_window_runs_as_planned() {
     #[derive(Debug)]
     struct Local(Url);
 
@@ -514,9 +515,20 @@ async fn explain_says_why_a_window_runs_as_planned() {
         )),
         "{line}"
     );
+    assert_eq!(
+        kept.progress().snapshot().kept_windows,
+        [KeptWindow {
+            stage: 1,
+            ranges: 3,
+            one_range_bytes: one_range,
+            planned_head_bytes: planned,
+            share_bytes: one_range - 1,
+        }]
+    );
     let routed = under(2 * one_range);
     let line = displayable(&routed).one_line().to_string();
     assert!(!line.contains("kept window"), "{line}");
+    assert!(routed.progress().snapshot().kept_windows.is_empty());
 }
 
 /// A window stage of `id` and `s`, routed, and `rn`, `c`, `d` and `m`,

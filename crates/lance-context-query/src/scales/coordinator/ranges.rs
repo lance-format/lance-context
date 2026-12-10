@@ -163,20 +163,20 @@ pub struct RangeDecision {
 /// every column as narrow as its type allows (see the module
 /// documentation).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct KeptWindow {
+pub struct KeptWindow {
     /// The sorted stage whose merged outputs the window reads.
-    pub(super) stage: usize,
+    pub stage: usize,
     /// The ranges it would have run over.
-    pub(super) ranges: usize,
+    pub ranges: usize,
     /// What the head would hold to start one range whose first batch is
     /// full.
-    pub(super) one_range_bytes: usize,
+    pub one_range_bytes: usize,
     /// What the planned head holds to start merging a full first batch of
     /// every partition of the sorted stage: less than `one_range_bytes`.
-    pub(super) planned_head_bytes: usize,
+    pub planned_head_bytes: usize,
     /// The head's share of the query's memory limit: less than
     /// `one_range_bytes`.
-    pub(super) share_bytes: usize,
+    pub share_bytes: usize,
 }
 
 /// `head`, a staged plan's head stage, with every window it can compute
