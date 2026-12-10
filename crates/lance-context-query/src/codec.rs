@@ -1098,4 +1098,44 @@ mod tests {
             .collect();
         assert_eq!(rows, [30, 30, 30, 10]);
     }
+
+    /// A node refuses a plan node of another plan format, older or newer,
+    /// instead of reading it as its own.
+    #[test]
+    fn plan_nodes_of_another_format_are_refused() {
+        use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+
+        let ctx = SessionContext::new();
+        let inputs = [keys((0..10).collect())];
+        let compact = Arc::new(CompactBatchesExec::try_new(Arc::clone(&inputs[0]), 4).unwrap());
+        let codec = LanceQueryCodec::new(Arc::new(LanceDatasetOpener::new(
+            DatasetOpenerConfig::default(),
+        )));
+        let mut bytes = Vec::new();
+        codec.try_encode(compact, &mut bytes).unwrap();
+        let envelope = QueryPlanNodeProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(envelope.format_version, PLAN_FORMAT_VERSION);
+        let decoded = codec.try_decode(&bytes, &inputs, &ctx.task_ctx()).unwrap();
+        assert_eq!(
+            decoded.downcast_ref::<CompactBatchesExec>().unwrap().rows(),
+            4
+        );
+        for version in [0, PLAN_FORMAT_VERSION - 1, PLAN_FORMAT_VERSION + 1] {
+            let other = QueryPlanNodeProto {
+                format_version: version,
+                ..envelope.clone()
+            };
+            let err = codec
+                .try_decode(&other.encode_to_vec(), &inputs, &ctx.task_ctx())
+                .unwrap_err();
+            assert!(
+                matches!(&err, DataFusionError::Plan(message) if message
+                == &format!(
+                    "incompatible lance-context-query plan format {version} \
+                     (this node supports {PLAN_FORMAT_VERSION})"
+                )),
+                "{version}: {err}"
+            );
+        }
+    }
 }

@@ -903,10 +903,10 @@ qualified, the committed bytes its shuffle reads select in total and for its
 largest task. A coalesced stage's `stats.stages` entry carries
 `planned_tasks` next to the `tasks` it ran as, and the `ScalesExec` line of
 `EXPLAIN ANALYZE` shows both. Staged readers carry their groups (and the
-producer ranges of [skew splits](#skew-splits)) in plan format 3 and later
-(`codec/4` in the worker version, whether or not adaptive execution is
-enabled), so members of earlier versions and this one refuse each other's
-tasks instead of reading the wrong partitions.
+producer ranges of [skew splits](#skew-splits)) in plan format 4 (`codec/4`
+in the worker version, whether or not adaptive execution is enabled), so
+members of earlier versions and this one refuse each other's tasks instead
+of reading the wrong partitions.
 
 #### Empty stages
 
