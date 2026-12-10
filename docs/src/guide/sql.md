@@ -24,8 +24,8 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_THREADS` | one per CPU | Threads of the dedicated query runtime. Query work never runs on the threads that serve the other routes. |
 | `SQL_TARGET_PARTITIONS` | `SQL_THREADS` | Parallelism of query plans. |
 | `SQL_BATCH_SIZE` | `8192` | Target rows per batch. |
-| `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill do so at the limit; others fail with `resources_exhausted`. |
-| `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory one query may hold in this node's DataFusion pool, shared by its coordinator and all worker tasks on the node; it spills, or fails with `resources_exhausted`, at this limit too. |
+| `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill do so before they take its last eighth, which stays for those that cannot (see **Memory** below); others fail with `resources_exhausted` at the limit. |
+| `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory one query may hold in this node's DataFusion pool, shared by its coordinator and all worker tasks on the node; within it, too, operators that can spill leave the last eighth to those that cannot, and the query fails with `resources_exhausted` at the limit. |
 | `SQL_NATIVE_MEMORY_LIMIT_BYTES` | 12.5% of the effective memory limit | Separate admission for Lance read, decode and index allocations across this node's SQL queries and worker tasks; `0` selects the default. Required allocations fail with `resources_exhausted` when they do not fit. |
 | `SQL_SCAN_IO_BUFFER_BYTES` | a share of the native budget, 8-512 MiB | Bytes each Lance scan stream reads ahead of decoding. `0` uses `LANCE_DEFAULT_IO_BUFFER_SIZE` when set, otherwise gives each stream an equal share of half of `SQL_NATIVE_MEMORY_LIMIT_BYTES` for four concurrent scans of `SQL_TARGET_PARTITIONS` streams (see below). |
 | `SQL_SPILL_DIR` / `SQL_SPILL_LIMIT_BYTES` | OS temp dir / 10 GiB | Spill location and budget across all queries; `0` disables spilling. |
@@ -67,6 +67,20 @@ pool is a quarter of the memory limit. A hash join's build side cannot spill:
 a query whose build sides together exceed the pool fails with
 `resources_exhausted`, while aggregations and sorts spill to `SQL_SPILL_DIR`.
 
+Operators that can spill (sorts, aggregations, repartitions), once they hold
+memory, spill before they take the last eighth of the pool, or of a query's
+`SQL_QUERY_MEMORY_LIMIT_BYTES`. That eighth stays for reservations that cannot
+spill: a sort's merge before it spills, hash join build sides, and the buffers
+of a distributed query's exchanges, of which each worker connection holds at
+most a sixteenth of the query's memory (`SQL_EXCHANGE_BUFFER_BYTES`). Without
+it, a sort could hold the whole limit just when an exchange buffer of the same
+query needs more, and the query would fail although the sort could have
+spilled. An operator that holds nothing still takes whatever fits, so it can
+always make progress. Reservations that cannot spill and need more than the
+eighth while spilling operators hold the rest still fail the query. With
+spilling disabled (`SQL_SPILL_LIMIT_BYTES` set to `0`), spilling operators fail
+instead of spilling, so they may use the whole limit.
+
 A sort can still fail with `resources_exhausted` instead of spilling. Before
 each spill, a sorting partition merges the runs it buffered, and that merge
 cannot spill: it holds a batch of every run along with that batch's sort keys.
@@ -77,12 +91,13 @@ rows, the keys take more memory in DataFusion's row format than the rows
 themselves, so the merge needs more than the runs held: with keys a fifth
 larger than the rows, a partition that buffered roughly 100 MiB before
 spilling fails even alone. Other spilling operators on the node, such as the
-query's other sorting partitions, can also take what a merge needs, or the
-10 MiB a partition sets aside again after spilling. The pool's equal shares
-among spilling operators limit how much one partition takes.
-`SQL_QUERY_MEMORY_LIMIT_BYTES` defaults to `0`, the whole pool; set below the
-pool, it has no shares of its own, so within it one sorting partition can take
-all that another's merge needs.
+query's other sorting partitions, can also take what a merge needs beyond the
+eighth they leave, or the 10 MiB a partition sets aside again after spilling.
+The pool's equal shares among spilling operators limit how much one partition
+takes. `SQL_QUERY_MEMORY_LIMIT_BYTES` defaults to `0`, the whole pool; set
+below the pool, it has no shares of its own, so within it one sorting
+partition can take all but the last eighth, which can be less than another's
+merge needs.
 
 On Linux, the effective limit is the smaller of physical memory and the
 process's cgroup memory limits. The engine resolves the process's cgroup
@@ -367,7 +382,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
 | `SQL_SCAN_CPU_ROWS_PER_TASK` | `0` | Optional pre-filter live rows per scan task as a CPU-work target, including when projected byte sizes are known. The larger byte/row estimate requests tasks, subject to fragment and stage limits. When both statistics are known, assignment balances each fragment's larger normalized byte/row weight. Zero preserves byte-first sizing. This is a work proxy, not measured CPU time or a memory guarantee; whole fragments remain indivisible. |
 | `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
-| `SQL_EXCHANGE_BUFFER_BYTES` | 64 MiB | Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted. |
+| `SQL_EXCHANGE_BUFFER_BYTES` | 64 MiB | Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted. A query's connections buffer at most a sixteenth of the memory the query may hold on the node (its `SQL_QUERY_MEMORY_LIMIT_BYTES`, or the pool), half the eighth that spilling operators leave (see **Memory**), and at least one byte. |
 | `SQL_BROADCAST_JOINS` | `true` | Send the build input of a collected hash join (see `SQL_JOIN_COLLECT_MAX_BYTES`) to every task of the stage that probes it; with `false`, that stage runs as one task that reads the whole build input. |
 | `SQL_PARTIAL_REDUCE` | `false` | Aggregate again above each hash repartition that feeds a network shuffle, so a grouping that reduces its input shuffles fewer rows, at the cost of a pass when it does not. |
 | `SQL_SHUFFLE_BATCH_SIZE` | `0` | Rows per batch that the worker stages of a streaming query produce, and so per shuffled message; `0` uses `SQL_BATCH_SIZE`. |
@@ -1934,7 +1949,9 @@ estimates hold; queries that hold no such state, such as scans, filters and
 aggregations, which spill, never wait for memory. The last eighth of the pool
 stays for the operators that spill, which need memory to spill too (an
 aggregation sorts its state before writing it out), and for estimates that
-fall short. The first heavy query waiting for memory holds its place:
+fall short. (While queries run, the pool also keeps an eighth the other way:
+operators that spill leave it to reservations that cannot; see **Memory**.)
+The first heavy query waiting for memory holds its place:
 interactive queries are admitted next to it only within what it leaves. A
 query estimated to need more than those seven eighths runs when nothing else
 does. Estimates can be wrong, so the pool itself still enforces its limit, and

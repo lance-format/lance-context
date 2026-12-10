@@ -80,10 +80,7 @@ impl QueryMemoryRegistry {
             match pools.get(query_id).and_then(Weak::upgrade) {
                 Some(memory) => memory,
                 None => {
-                    let memory = Arc::new(QueryMemoryPool::new(
-                        Arc::clone(&self.node.memory_pool),
-                        self.limit,
-                    ));
+                    let memory = Arc::new(QueryMemoryPool::for_runtime(&self.node, self.limit));
                     pools.insert(query_id.to_string(), Arc::downgrade(&memory));
                     memory
                 }
