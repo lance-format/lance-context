@@ -20,6 +20,9 @@ registry, where a server started on `--data-dir /data` with SQL enabled
 resolves `lineitem`, `orders`, ... unqualified. A server already running on
 the directory sees them at once. Registering replaces entries of the same
 names: one TPC-H fixture per data directory is visible at a time.
+`--no-register` writes the tables without registering them. Generation fails
+when a table already exists at the location; `--overwrite` replaces existing
+tables instead.
 
 - **Rows** come from [`tpchgen`](https://crates.io/crates/tpchgen) 4.0.0
   (pinned), a Rust port of TPC-H `dbgen` whose output is identical to
@@ -29,8 +32,9 @@ names: one TPC-H fixture per data directory is visible at a time.
   `Int32`, decimals `Decimal128(15, 2)`, dates `Date32`, text `Utf8`, no
   NULLs.
 - **Layout**: each table is generated in parts of `--rows-per-fragment` rows
-  (default 1,048,576), in parallel (`--concurrency`); every part is one
-  fragment, in part order, so `orders` and `lineitem` stay ordered by order
+  (default 1,048,576) and record batches of `--batch-rows` rows (default
+  8,192), in parallel (`--concurrency`); every part is one fragment, in part
+  order, so `orders` and `lineitem` stay ordered by order
   key. All parts are committed together: version 1 creates the empty table
   and version 2 holds every row. `--data-storage-version` picks the Lance
   file format; compression is Lance's default and no index is built.
@@ -38,10 +42,10 @@ names: one TPC-H fixture per data directory is visible at a time.
   `--storage-option key=value` passes credentials and endpoints.
 
 The manifest records the generator and its version, the scale factor, the
-layout (rows per fragment, file format version, order, compression,
-indexes), and for each table its URI, committed version, rows, fragments,
-stored bytes per column and generation time. Runs pin every query to the
-manifest's versions.
+layout (rows per fragment, batch rows, file format version, order,
+compression, indexes), and for each table its URI, committed version, rows,
+fragments, stored bytes per column and generation time. Runs pin every query to
+the manifest's versions.
 
 ## Running the queries
 
@@ -238,7 +242,7 @@ deciding.
 ## Calibrating routing
 
 `auto` compares each query's estimated time on a reference node with its
-thresholds (see [Running SQL](sql.md#query-pools)). Every query's metadata
+thresholds (see [Routing](sql.md#routing)). Every query's metadata
 reports where that estimate goes, `execution.estimate.breakdown` (seconds
 of scan, compute, serial work, spill, exchange, stages and output), next to
 the measured `stats.execution_ms`, so runs measure how far the reference
@@ -257,7 +261,9 @@ measured time, with a pull of each multiplier toward 1 (`--ridge`, 0.1 by
 default) that keeps parts few queries exercise near the reference.
 Exchanges and stage overheads are fitted separately for streaming (network,
 starting stages) and staged execution (intermediate storage, committing
-stages), from runs in those modes. It prints the multipliers, how well the
+stages), from runs in those modes. `--modes` keeps only the runs that ran in
+the modes it lists (`--modes single,streaming`), counting an `auto` run as the
+mode it chose. It prints the multipliers, how well the
 runs' own estimates, the fitted ones, and fits that leave each query out
 predict the measured times (the median and largest factor between predicted
 and measured time, and the share within a factor of two), and every
