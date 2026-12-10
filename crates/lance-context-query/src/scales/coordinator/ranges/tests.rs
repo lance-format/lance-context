@@ -1,5 +1,6 @@
 use datafusion::arrow::array::{
-    ArrayRef, Decimal128Array, Float64Array, Int64Array, StringArray, StringViewArray, UInt64Array,
+    ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray,
+    StringViewArray, UInt64Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
@@ -321,38 +322,68 @@ async fn windows_above_a_routed_window_stay_in_the_head() {
         .is_some());
 }
 
-/// A window over the merged outputs of a stage of two tasks, as [`staged`]
-/// plans it: its window stage's rows are `k`, `v` and two window columns,
-/// each eight bytes wide.
-const KEPT_SQL: &str =
-    "SELECT v, row_number() OVER (ORDER BY k, v), count(*) OVER (ORDER BY k, v) FROM t";
+/// A window over the merged outputs of a stage, as [`staged`] plans it,
+/// with ten window columns of eight bytes over `k` and `v`: its window
+/// stage's rows are six times as wide as its sorted stage's.
+fn wide_sql() -> String {
+    let columns: Vec<String> = [
+        "row_number()",
+        "rank()",
+        "dense_rank()",
+        "count(*)",
+        "count(k)",
+        "sum(v)",
+        "min(v)",
+        "max(v)",
+        "sum(k)",
+        "max(k)",
+    ]
+    .iter()
+    .map(|function| format!("{function} OVER (ORDER BY k, v)"))
+    .collect();
+    format!("SELECT v, {} FROM t", columns.join(", "))
+}
 
-/// What the head holds to start one range of `head`'s window over `ranges`
-/// ranges, whose first batch is full, with every column as wide as its
-/// type alone, as planning estimates it.
-fn one_range_bytes(
+/// What planning estimates, every column as narrow as its type allows,
+/// that the head holds to start one range of `head`'s window over `ranges`
+/// ranges, whose first batch is full; and that the planned head holds to
+/// start merging the sorted stage's partitions, with a full first batch
+/// each: each held twice, every first frame read at once, and each task's
+/// index.
+fn startup_bytes(
     head: &Arc<dyn ExecutionPlan>,
     ranges: usize,
     compression: ObjectCompression,
-) -> usize {
-    let schema = merged_window(head).schema();
-    let first = FirstBatches::new(Arc::clone(&schema), 0, 0, &[], BATCH_ROWS, compression);
-    // Four columns of a value and a validity byte.
-    assert_eq!(
-        first.decoded(BATCH_ROWS, 1),
-        BATCH_ROWS * 4 * 9 + frame_bytes(&schema)
-    );
-    first.charge(ranges, 1, BATCH_ROWS)
+) -> (usize, usize) {
+    let range = FirstBatches::at_least(merged_window(head).schema(), BATCH_ROWS, compression);
+    // `k`, a validity bit, `v`, five window columns that are never NULL
+    // and five that may be.
+    assert_eq!(range.row_bytes, (65 + 64 + 5 * 64 + 5 * 65) / 8);
+    let (tasks, sorted) = stage(head, 1);
+    let partitions = sorted.properties().partitioning.partition_count();
+    let frames = FirstBatches::at_least(sorted.schema(), BATCH_ROWS, compression);
+    assert_eq!(frames.row_bytes, (65 + 64) / 8);
+    let decoded = frames.decoded(BATCH_ROWS, 1);
+    let start = 2 * decoded
+        + frame_read_bytes(decoded, &sorted.schema(), compression)
+        + index_read_bytes(partitions, partitions);
+    (
+        range.charge(ranges, 1, BATCH_ROWS),
+        tasks * partitions * start,
+    )
 }
 
-/// A window stays as planned when half the query's memory limit cannot hold
-/// what the head would to start one range whose first batch is full, every
-/// column as wide as its type; it runs over ranges when half the limit
-/// can, or with no limit.
+/// Under a memory limit, a window stays as planned when half the limit
+/// cannot hold what the head would to start one range whose first batch
+/// is full, and the planned head needs less to start (here, merging the
+/// four partitions of a sorted stage six times narrower than the window
+/// stage); it runs over ranges when half the limit can hold one range, or
+/// with no limit.
 #[tokio::test]
-async fn windows_the_head_cannot_start_one_range_of_stay_planned() {
-    let head = staged(KEPT_SQL, 2).await;
-    let one_range = one_range_bytes(&head, 3, ObjectCompression::Lz4);
+async fn windows_whose_planned_head_needs_less_than_one_range_stay_planned() {
+    let head = staged(&wide_sql(), 2).await;
+    let (one_range, planned) = startup_bytes(&head, 3, ObjectCompression::Lz4);
+    assert!(planned < one_range, "{planned} {one_range}");
     let route = |limit: MemoryLimit| {
         route_windows(&head, 3, BATCH_ROWS, ObjectCompression::Lz4, &limit).unwrap()
     };
@@ -365,19 +396,45 @@ async fn windows_the_head_cannot_start_one_range_of_stay_planned() {
         assert!(kept.is_empty(), "{kept:?}");
         assert!(head_operators(&routed).contains(&"RangeConcatExec".into()));
     }
-    let (planned, kept) = route(MemoryLimit::Finite(2 * one_range - 1));
-    assert_eq!(shown(&planned), shown(&head));
+    let (as_planned, kept) = route(MemoryLimit::Finite(2 * one_range - 1));
+    assert_eq!(shown(&as_planned), shown(&head));
     assert_eq!(
         kept,
         [KeptWindow {
             stage: 1,
             ranges: 3,
             one_range_bytes: one_range,
+            planned_head_bytes: planned,
             share_bytes: one_range - 1,
         }]
     );
-    // Reading a frame written with zstd reserves its workspace too.
-    assert!(one_range_bytes(&head, 3, ObjectCompression::Zstd) > one_range + (15 << 20));
+}
+
+/// The planned head pays a frame read's fixed cost, the codec's workspace,
+/// for every partition of the sorted stage it merges, where one range pays
+/// it once. With zstd's workspace (16 MiB), or with more partitions, the
+/// planned head needs more than one range, and the window runs over ranges
+/// even when half the limit cannot hold one: the decision then gives one
+/// range every row.
+#[tokio::test]
+async fn windows_whose_planned_head_needs_more_than_one_range_run_over_ranges() {
+    for (tasks, compression) in [
+        (2, ObjectCompression::Zstd),
+        (8, ObjectCompression::Lz4),
+        (8, ObjectCompression::Zstd),
+    ] {
+        let head = staged(&wide_sql(), tasks).await;
+        let (one_range, planned) = startup_bytes(&head, 3, compression);
+        let context = format!("{tasks} tasks, {compression:?}: {one_range} {planned}");
+        assert!(planned >= one_range, "{context}");
+        let limit = MemoryLimit::Finite(2 * one_range - 1);
+        let (routed, kept) = route_windows(&head, 3, BATCH_ROWS, compression, &limit).unwrap();
+        assert!(kept.is_empty(), "{context}: {kept:?}");
+        assert!(
+            head_operators(&routed).contains(&"RangeConcatExec".into()),
+            "{context}"
+        );
+    }
 }
 
 /// The `ScalesExec` line of EXPLAIN says why a window that could run over
@@ -397,11 +454,11 @@ async fn explain_says_why_a_window_runs_as_planned() {
         }
     }
 
-    let head = staged(KEPT_SQL, 2).await;
+    let head = staged(&wide_sql(), 2).await;
     let plan: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(Arc::clone(&head)));
     let mut config = ScalesConfig::new("memory:///ranges");
     config.range_window_tasks = 3;
-    let one_range = one_range_bytes(&head, 3, config.compression);
+    let (one_range, planned) = startup_bytes(&head, 3, config.compression);
     let under = |limit: usize| {
         ScalesExec::try_new(
             &plan,
@@ -419,7 +476,8 @@ async fn explain_says_why_a_window_runs_as_planned() {
     assert!(
         line.contains(&format!(
             ", kept window over stage 1=[one_range_exceeds_memory, ranges=3, \
-             one_range_bytes={one_range}, memory_share_bytes={}]",
+             one_range_bytes={one_range}, planned_head_bytes={planned}, \
+             memory_share_bytes={}]",
             one_range - 1
         )),
         "{line}"
@@ -571,6 +629,68 @@ fn window_columns_are_as_wide_as_their_type_or_longest_value() {
     let views = StringViewArray::from(vec![Some("a".repeat(40)), None, Some("b".into())]);
     assert_eq!(longest_value(&views), 40);
     assert_eq!(longest_value(&Int64Array::from(vec![1, 2])), 0);
+}
+
+/// Before any row is known, a column counts as narrow as its type and
+/// nullability allow: a boolean or validity takes a bit, validity only
+/// where NULLs may be, strings and bytes their offsets or views, and types
+/// of no fixed width nothing more. So planning counts narrow routed rows
+/// as the decision does once it has sampled them, or fewer bytes: fifty
+/// booleans under a row number take 14 bytes a row, where a byte for
+/// every boolean and every validity bitmap would take 109.
+#[test]
+fn planning_counts_columns_as_narrow_as_their_type_allows() {
+    let bits = |data_type: DataType, nullable: bool| {
+        least_column_bits(&Field::new("c", data_type, nullable))
+    };
+    assert_eq!(bits(DataType::Boolean, false), 1);
+    assert_eq!(bits(DataType::Boolean, true), 2);
+    assert_eq!(bits(DataType::Int8, false), 8);
+    assert_eq!(bits(DataType::Int64, true), 65);
+    assert_eq!(bits(DataType::Decimal128(38, 10), false), 128);
+    assert_eq!(bits(DataType::FixedSizeBinary(5), false), 40);
+    assert_eq!(bits(DataType::Utf8, true), 33);
+    assert_eq!(bits(DataType::LargeBinary, false), 64);
+    assert_eq!(bits(DataType::Utf8View, false), 128);
+    assert_eq!(bits(DataType::new_list(DataType::Int64, true), true), 1);
+
+    let mut fields: Vec<Field> = (0..50)
+        .map(|column| Field::new(format!("b{column}"), DataType::Boolean, false))
+        .collect();
+    fields.push(Field::new("rn", DataType::UInt64, false));
+    let schema = Arc::new(Schema::new(fields));
+    let planning = FirstBatches::at_least(Arc::clone(&schema), BATCH_ROWS, ObjectCompression::Lz4);
+    assert_eq!(planning.row_bytes, (50 + 64) / 8);
+    // The decision samples the routed booleans' frames, decoded.
+    let routed = RecordBatch::try_new(
+        Arc::new(schema.project(&(0..50).collect::<Vec<_>>()).unwrap()),
+        (0..50)
+            .map(|column| {
+                let values: Vec<bool> =
+                    (0..BATCH_ROWS).map(|row| (row + column) % 3 == 0).collect();
+                Arc::new(BooleanArray::from(values)) as ArrayRef
+            })
+            .collect(),
+    )
+    .unwrap();
+    let sampled = decoded(&routed)
+        .get_array_memory_size()
+        .div_ceil(BATCH_ROWS);
+    let decision = FirstBatches::new(
+        Arc::clone(&schema),
+        50,
+        sampled,
+        &[],
+        BATCH_ROWS,
+        ObjectCompression::Lz4,
+    );
+    assert!(
+        planning.row_bytes <= decision.row_bytes,
+        "{} {}",
+        planning.row_bytes,
+        decision.row_bytes
+    );
+    assert!(planning.charge(16, 1, BATCH_ROWS) <= decision.charge(16, 1, BATCH_ROWS));
 }
 
 /// What `first` charges to start `ranges` ranges that share `rows` rows,

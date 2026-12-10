@@ -658,8 +658,11 @@ pub struct SqlArgs {
     /// this many ranges of its sort key, one task each, when its functions
     /// and frames allow (row_number, rank, dense_rank, and running count,
     /// integer or decimal sum, min and max, without DISTINCT, IGNORE NULLS
-    /// or FILTER); 0 or 1 computes such windows on the owner. Keep it
-    /// modest: every range is a task, and the owner opens every range.
+    /// or FILTER); 0 or 1 computes such windows on the owner. Under a query
+    /// memory limit, such a window also runs on the owner as planned when
+    /// the owner could not start even one range in half the limit and the
+    /// planned window needs less to start. Keep it modest: every range is a
+    /// task, and the owner opens every range.
     #[arg(
         long = "sql-scales-range-window-tasks",
         env = "SQL_SCALES_RANGE_WINDOW_TASKS",

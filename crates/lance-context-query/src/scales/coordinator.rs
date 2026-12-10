@@ -57,7 +57,8 @@
 //! chosen from the sorted stage's committed outputs (see the `ranges`
 //! module); every choice is reported in [`ProgressSnapshot::ranges`], and
 //! a window kept as planned because the head could not start one range in
-//! its memory on the `ScalesExec` line of EXPLAIN.
+//! its memory, and the planned head needs less, on the `ScalesExec` line of
+//! EXPLAIN.
 //!
 //! When the query ends, however it ends, its intermediate objects are
 //! removed, and once more after
@@ -2078,8 +2079,8 @@ pub struct ScalesExec {
     /// The planned stages whose consumers read another stage's outputs.
     reused: Vec<ReusedStage>,
     /// The windows that could run over ranges but run as planned, because
-    /// the head could not start one range in its memory (see
-    /// [`Self::with_range_windows`]).
+    /// the head could not start one range in its memory and the planned
+    /// head needs less (see [`Self::with_range_windows`]).
     kept_windows: Vec<ranges::KeptWindow>,
     /// The key of every stage that may be cached, by stage (see
     /// [`Self::with_exchange_reuse`]).
@@ -2154,8 +2155,9 @@ impl ScalesExec {
     /// the session's. Other windows, and all of them unless
     /// `range_window_tasks` is at least 2, run as planned (see the `ranges`
     /// module), and so does a window when, under `memory_limit`, the
-    /// query's, the head could not start even one range: EXPLAIN shows
-    /// why. Apply before [`Self::with_exchange_reuse`].
+    /// query's, the head could not start even one range and the planned
+    /// head needs less to start: EXPLAIN shows why. Apply before
+    /// [`Self::with_exchange_reuse`].
     pub fn with_range_windows(
         mut self,
         batch_size: usize,
@@ -2175,9 +2177,11 @@ impl ScalesExec {
                     stage = window.stage,
                     ranges = window.ranges,
                     one_range_bytes = window.one_range_bytes,
+                    planned_head_bytes = window.planned_head_bytes,
                     share_bytes = window.share_bytes,
                     "a window over the merged outputs of a stage runs as planned: the head \
-                     could not start one range in its share of the query's memory"
+                     could not start one range in its share of the query's memory, and the \
+                     planned head needs less to start"
                 );
             }
             self.head = head;
@@ -2255,8 +2259,12 @@ impl DisplayAs for ScalesExec {
             write!(
                 f,
                 ", kept window over stage {}=[one_range_exceeds_memory, ranges={}, \
-                 one_range_bytes={}, memory_share_bytes={}]",
-                kept.stage, kept.ranges, kept.one_range_bytes, kept.share_bytes
+                 one_range_bytes={}, planned_head_bytes={}, memory_share_bytes={}]",
+                kept.stage,
+                kept.ranges,
+                kept.one_range_bytes,
+                kept.planned_head_bytes,
+                kept.share_bytes
             )?;
         }
         // After execution (EXPLAIN ANALYZE), what the stages did.

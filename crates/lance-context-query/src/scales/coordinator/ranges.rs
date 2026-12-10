@@ -45,19 +45,27 @@
 //! frame reserves up to about eleven times its size, plus the codec's
 //! workspace.
 //!
-//! Even one range can be too much: the head reads W's frames, which carry
-//! the window's columns, where the planned window reads S's narrower ones.
-//! So, before any row is known, [`route_windows`] keeps a window as planned
-//! when the head could not start one range whose first batch is full in
-//! half the query's memory limit, estimated with every column of W as wide
-//! as its type alone (strings and bytes as wide as their offsets); the
-//! `ScalesExec` line of EXPLAIN reports it ([`KeptWindow`]). Widths that
-//! only the rows show escape that check: when wide strings or bytes make
-//! even one range too much, the decision still gives one range every row.
-//! The decision's estimate has its limits too: routed strings and bytes
-//! count at their average width sampled, so a range of rows wider than the
-//! average holds more than it is charged (the other half of the limit
-//! absorbs some of it), and dictionaries, which W's batches can carry
+//! Even one range can be too much. The head reads W's frames, which carry
+//! the window's columns, where the planned head reads S's narrower ones;
+//! but it reads one W frame at a time, where the planned head merges every
+//! partition of S at once and pays a frame read's fixed cost, the codec's
+//! workspace, for each. So, under a finite memory limit and before any row
+//! is known, [`route_windows`] estimates both with every column as narrow
+//! as its type and nullability allow (a boolean or validity as a bit,
+//! validity only where NULLs may be, strings and bytes as their offsets):
+//! what the head holds to start one range whose first batch is full, and
+//! what the planned head holds to start merging a full first batch of every
+//! partition of S. When one range does not fit in half the limit and the
+//! planned head needs less, the window stays as planned, and the
+//! `ScalesExec` line of EXPLAIN reports it ([`KeptWindow`]); otherwise it
+//! runs over ranges, and the decision gives one range every row when that
+//! is all the head can start. Widths that only the rows show escape that
+//! check: when wide strings or bytes make even one range too much, the
+//! decision still gives one range every row, whatever the planned head
+//! would need. The decision's estimate has its limits too: routed strings
+//! and bytes count at their average width sampled, so a range of rows wider
+//! than the average holds more than it is charged (the other half of the
+//! limit absorbs some of it), and dictionaries, which W's batches can carry
 //! larger than S's frames, are not counted.
 //!
 //! A window stays in the head, as planned, unless the result stays exact
@@ -77,7 +85,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::take;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::execution::memory_pool::{
@@ -147,18 +155,24 @@ pub struct RangeDecision {
 
 /// A window that ranges of its sort key could compute, kept in the head as
 /// planned because the head could not start even one range in its share
-/// of the query's memory limit ([`FIRST_BATCHES_SHARE`]), by what it would
-/// hold for one range of full batches of the window stage with every
-/// column as wide as its type alone (see the module documentation).
+/// of the query's memory limit ([`FIRST_BATCHES_SHARE`]), and the planned
+/// head needs less to start, as estimated before any row is known with
+/// every column as narrow as its type allows (see the module
+/// documentation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KeptWindow {
     /// The sorted stage whose merged outputs the window reads.
     pub(super) stage: usize,
     /// The ranges it would have run over.
     pub(super) ranges: usize,
-    /// What the head would hold to start one range, so estimated.
+    /// What the head would hold to start one range whose first batch is
+    /// full.
     pub(super) one_range_bytes: usize,
-    /// The head's share of the query's memory limit.
+    /// What the planned head holds to start merging a full first batch of
+    /// every partition of the sorted stage: less than `one_range_bytes`.
+    pub(super) planned_head_bytes: usize,
+    /// The head's share of the query's memory limit: less than
+    /// `one_range_bytes`.
     pub(super) share_bytes: usize,
 }
 
@@ -167,8 +181,9 @@ pub(super) struct KeptWindow {
 /// documentation), over `ranges` ranges, each returning batches of
 /// `batch_rows` rows, which it writes with `compression`; new stages are
 /// numbered after the plan's. Under a finite memory `limit`, the query's,
-/// a window the head could not start one range of stays as planned, and
-/// is returned with the plan ([`KeptWindow`]).
+/// a window the head could not start one range of, and whose planned head
+/// needs less to start, stays as planned, and is returned with the plan
+/// ([`KeptWindow`]).
 pub(super) fn route_windows(
     head: &Arc<dyn ExecutionPlan>,
     ranges: usize,
@@ -244,8 +259,8 @@ fn last_stage(plan: &Arc<dyn ExecutionPlan>) -> usize {
 }
 
 /// `node` computed over `planning.ranges` ranges by stages `num` (R) and
-/// `num + 1` (W), when it is a window that can be and the head can start
-/// one range.
+/// `num + 1` (W), when it is a window that can be, unless the head could
+/// not start one range and the planned head needs less to start.
 fn routed(node: &Arc<dyn ExecutionPlan>, planning: &Planning, num: usize) -> Result<Routing> {
     let &Planning {
         ranges,
@@ -278,22 +293,33 @@ fn routed(node: &Arc<dyn ExecutionPlan>, planning: &Planning, num: usize) -> Res
     if merge.fetch().is_some() || sorted.tasks < 2 || !prefix || filters_rows(window) {
         return Ok(Routing::Planned);
     }
-    // Before any row is known, the head must be able to start one range
-    // whose first batch is full, every column of W as wide as its type
-    // alone (strings and bytes as their offsets). When even that does not
-    // fit in its share of the memory limit, the decision could give every
-    // row to one range, whose frames the head reads wider than the S frames
-    // the planned window reads: the window stays as planned.
+    // Before any row is known, estimate what the head holds to start one
+    // range whose first batch is full, every column of W as narrow as its
+    // type allows. When that does not fit in its share of the memory limit,
+    // the decision would give every row to one range, which reads W's wide
+    // frames one at a time; the planned head merges S's narrower frames,
+    // but every partition's at once, and pays a frame read's fixed cost
+    // (the codec's workspace) for each. The window stays as planned only
+    // when the planned head, estimated alike, needs less.
     if let Some(share) = share {
-        let first = FirstBatches::new(node.schema(), 0, 0, &[], batch_rows, compression);
+        let first = FirstBatches::at_least(node.schema(), batch_rows, compression);
         let one_range_bytes = first.charge(ranges, 1, batch_rows);
         if one_range_bytes > share {
-            return Ok(Routing::Kept(KeptWindow {
-                stage: sorted.num,
-                ranges,
-                one_range_bytes,
-                share_bytes: share,
-            }));
+            let sorted_frames =
+                FirstBatches::at_least(merge.input().schema(), batch_rows, compression);
+            let planned_head_bytes = sorted_frames.merging(
+                merge.input().properties().partitioning.partition_count(),
+                sorted.plan.properties().partitioning.partition_count(),
+            );
+            if planned_head_bytes < one_range_bytes {
+                return Ok(Routing::Kept(KeptWindow {
+                    stage: sorted.num,
+                    ranges,
+                    one_range_bytes,
+                    planned_head_bytes,
+                    share_bytes: share,
+                }));
+            }
         }
     }
     // W sorts each range, so S's tasks need not.
@@ -607,6 +633,20 @@ fn window_column_bytes(data_type: &DataType, longest: usize) -> usize {
     value.saturating_add(1)
 }
 
+/// Decoded bits of a value of a column of `field`, at least: a boolean's
+/// bit, the offset or view of a string or bytes, a fixed-width type's
+/// width, none for other types, and a validity bit when it may be NULL.
+fn least_column_bits(field: &Field) -> usize {
+    let value = match field.data_type() {
+        DataType::Boolean => 1,
+        DataType::Utf8 | DataType::Binary => 32,
+        DataType::LargeUtf8 | DataType::LargeBinary => 64,
+        DataType::Utf8View | DataType::BinaryView => 128,
+        data_type => fixed_width(data_type).map_or(0, |bytes| bytes.saturating_mul(8)),
+    };
+    value.saturating_add(usize::from(field.is_nullable()))
+}
+
 /// Decoded bytes of a frame of `schema` besides its rows': each column's
 /// array, and the least of its buffers (a one-row array of NULLs has them).
 fn frame_bytes(schema: &Schema) -> usize {
@@ -688,6 +728,25 @@ impl FirstBatches {
         }
     }
 
+    /// Estimated for frames of `schema` of `frame_rows` rows, written with
+    /// `compression`, before any row is known: every column as narrow as
+    /// its type and nullability allow ([`least_column_bits`]), so that
+    /// rows count no more than [`Self::new`] counts them once sampled.
+    fn at_least(schema: SchemaRef, frame_rows: usize, compression: ObjectCompression) -> Self {
+        let row_bits = schema
+            .fields()
+            .iter()
+            .map(|field| least_column_bits(field))
+            .fold(0, usize::saturating_add);
+        Self {
+            frame_rows: frame_rows.max(1),
+            row_bytes: row_bits / 8,
+            frame_bytes: frame_bytes(&schema),
+            schema,
+            compression,
+        }
+    }
+
     /// Decoded bytes of `frames` frames of `rows` rows in all.
     fn decoded(&self, rows: usize, frames: usize) -> usize {
         rows.saturating_mul(self.row_bytes)
@@ -724,6 +783,22 @@ impl FirstBatches {
         let indexes = index_read_bytes(frames, 1)
             .saturating_add(index_read_bytes(0, 1).saturating_mul(ranges.saturating_sub(1)));
         held.saturating_add(reading).saturating_add(indexes)
+    }
+
+    /// What a head that merges `inputs` outputs written in these frames
+    /// holds, at most about, to start, estimated as [`Self::charge`]
+    /// estimates one range's start: the first batch of each input, full,
+    /// twice (its reader keeps the decoded batch, and the merge charges it
+    /// until it has merged it), every first frame read at once, and the
+    /// index each reader holds, of an output of `partitions` partitions of
+    /// a frame each.
+    fn merging(&self, inputs: usize, partitions: usize) -> usize {
+        let held = self.decoded(self.frame_rows, 1).saturating_mul(2);
+        let reading = self.read(self.frame_rows, 1);
+        let index = index_read_bytes(partitions, partitions);
+        held.saturating_add(reading)
+            .saturating_add(index)
+            .saturating_mul(inputs)
     }
 }
 
