@@ -88,6 +88,9 @@ hooks and flags as `run.py`. This script itself is a trimmed version of that loo
   `RolloutStore.cleanup_wal()` after each step when the installed lance-context has it
   ([#1300](https://github.com/lance-format/lance-context/pull/1300)). The buffer and signals tables are plain
   LanceDB tables and readable by any Lance reader today.
+- Without `cleanup_wal()`, `rollout_log` also gets slower every step: checking which rows already exist takes one
+  `RolloutStore.get()` per row, and each scans every unmerged step (64 rows: 0.2 s after one step, 3 s after twelve,
+  on an M1 Pro). With it, the check is one LanceDB query after the merge, about 50–70 ms per step out to 100 steps.
 - `lance_miles.verify` assumes one training GPU: each sample's signals must cover its whole response on one rank.
   With context parallelism the ranks' positions have to be joined first.
 - Scope: single-turn text GRPO. Multi-turn samples, MoE routing replay and multimodal inputs stay in the pickled

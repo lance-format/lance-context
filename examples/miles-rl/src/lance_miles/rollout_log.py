@@ -14,6 +14,7 @@ from dataclasses import asdict
 import json
 import math
 import os
+import posixpath
 import struct
 
 from lance_context import RolloutStore
@@ -131,25 +132,51 @@ def to_records(run_id, step, samples, reward_key=None):
     return records
 
 
-def write(store, records):
-    """Skip rows that are already stored. Refuse duplicates within a batch or content conflicts."""
-    seen_ids = set()
+def _stored(store, uri, ids):
+    """The rows already stored under these ids.
+
+    With RolloutStore.cleanup_wal() (lance-context#1300) everything is merged first and one LanceDB query reads them:
+    about 20 ms for 64 ids whatever the table holds. Without it, one store.get() per id, and every get scans every
+    unmerged step written so far: 64 ids took 0.2 s after one step and 3 s after twelve.
+    """
+    if uri is None or not hasattr(store, "cleanup_wal"):
+        return {rid: row for rid in ids if (row := store.get(rid)) is not None}
+    store.cleanup_wal()
+    import lancedb
+
+    parent, name = posixpath.split(uri.rstrip("/"))
+    db = lancedb.connect(parent or ".")
+    name = name.removesuffix(".lance")
+    if name not in db.list_tables().tables:
+        return {}
+    quoted = ", ".join("'" + rid.replace("'", "''") + "'" for rid in ids)
+    rows = (db.open_table(name).search().where(f"id IN ({quoted})").select(["id", "metadata"])
+            .limit(len(ids) + 1).to_list())
+    return {r["id"]: {**r, "metadata": json.loads(r["metadata"]) if r["metadata"] else None} for r in rows}
+
+
+def write(store, records, uri=None):
+    """Skip rows that are already stored. Refuse duplicates within a batch or content conflicts.
+
+    uri: where store was opened; lets the lookup of existing rows be one query (see _stored)."""
+    ids = [record["id"] for record in records]
+    duplicates = sorted(rid for rid, n in Counter(ids).items() if n > 1)
+    if duplicates:
+        raise ValueError(f"{duplicates[0]}: duplicate record id within batch")
+    stored = _stored(store, uri, ids)
     new = []
-    for record in records:  # Known limit: one lookup per row; batch them if this shows up in a profile.
+    for record in records:
         rid = record["id"]
-        if rid in seen_ids:
-            raise ValueError(f"{rid}: duplicate record id within batch")
-        seen_ids.add(rid)
         new_meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
         expected_sha = new_meta.get("content_sha256") or record_content_sha256(record)
-        old = store.get(rid)
+        old = stored.get(rid)
         if old is None:
             new.append(record)
         else:
             old_meta = old.get("metadata") if isinstance(old.get("metadata"), dict) else {}
             old_sha = old_meta.get("content_sha256")
             if old_sha is None:
-                old_sha = record_content_sha256(_fetch_full_row(store, rid, old))
+                old_sha = record_content_sha256(_fetch_full_row(store, rid, store.get(rid)))
             if old_sha != expected_sha:
                 raise ValueError(f"{rid} already exists with different content; use a new LANCE_RUN_ID")
     if new:
@@ -163,7 +190,7 @@ def log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_t
     if uri not in _stores:
         _stores[uri] = RolloutStore.open(uri)
     store = _stores[uri]
-    write(store, to_records(require_env("LANCE_RUN_ID"), rollout_id, samples, getattr(args, "reward_key", None)))
+    write(store, to_records(require_env("LANCE_RUN_ID"), rollout_id, samples, getattr(args, "reward_key", None)), uri)
     # Merge this step's MemWAL generations so LanceDB/pylance see the rows (lance-context#1297). Older
     # lance-context releases have no cleanup_wal(); there only RolloutStore itself can read the table.
     if hasattr(store, "cleanup_wal"):

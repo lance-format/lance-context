@@ -138,6 +138,23 @@ class Buffer(unittest.TestCase):
         rows = to_records("r2", 0, [x for e in served for x in e.group], reward_key="score")
         self.assertTrue(check_buffer(self.uri, rows, "r2", steps=1, groups_per_step=2)["archived_rows_match_served_content"])
 
+    def test_rollout_log_skips_rows_already_stored_and_refuses_changed_ones(self):
+        from lance_context import RolloutStore
+        from lance_miles.rollout_log import record_content_sha256, to_records, write
+        uri = os.path.join(self.dir.name, "rollouts.lance")
+        store = RolloutStore.open(uri)
+        records = to_records("r1", 0, make_group(self.Sample, 0) + make_group(self.Sample, 1))
+        self.assertEqual(write(store, records, uri), 4)
+        self.assertEqual(write(store, records, uri), 0)
+        self.assertEqual(write(store, records + to_records("r1", 1, make_group(self.Sample, 2)), uri), 2)
+        self.assertEqual(len(store.list()), 6)
+        changed = [dict(records[0], content="other")]
+        changed[0]["metadata"] = dict(changed[0]["metadata"], content_sha256=record_content_sha256(changed[0]))
+        with self.assertRaisesRegex(ValueError, "different content"):
+            write(store, changed, uri)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            write(store, records[:1] * 2, uri)
+
     def test_check_buffer_catches_archived_rows_that_differ_from_served_groups(self):
         from lance_miles.rollout_log import record_content_sha256, to_records
         from lance_miles.verify import check_buffer
