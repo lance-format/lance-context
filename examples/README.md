@@ -10,6 +10,7 @@ and work down.
 | [`multi-session`](./multi-session) | Concurrent, multi-bot writes with **MemWAL** sharding and per-session isolation. | PyPI install only |
 | [`eval-quality`](./eval-quality) | Measure retrieval quality with the built-in eval harness (`evaluate` / `evaluate_versions`): labeled query sets, recall/precision/MRR/nDCG, and A/B-ing a change. Fully offline. | PyPI install only |
 | [`mcp-claude-code`](./mcp-claude-code) | Expose a context store to an agent over **MCP** and drive it from Claude Code, with a bundled skill and end-to-end tests. | MCP client (e.g. Claude Code) |
+| [`miles-rl`](./miles-rl) | RL training with Miles where the training batches are written to and read back from Lance, and the trainer's per-token signals are written back. Plugs in through Miles' extension points, no fork. | Miles from source, 2 GPUs (CPU tests need only a Miles checkout) |
 
 ## Running an example
 
