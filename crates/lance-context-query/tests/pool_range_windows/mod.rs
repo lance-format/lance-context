@@ -2,12 +2,14 @@
 //! in its head runs over ranges of its sort key, one task per range, and
 //! returns the reference's rows in every mode, with adaptive execution (the
 //! window stage partly coalesced too) and the stage cache, under small
-//! query memory limits (all those the planned window runs under, as planned
-//! where the owner could not start one range), and through faults.
+//! query memory limits (in the form planning chose for the owner's memory,
+//! which runs wherever the planned window or one range runs), and through
+//! faults.
 
 use super::common::Compare::{Approximate, Multiset, Ordered};
 use super::*;
-use lance_context_query::service::RangeStageStats;
+use lance_context_query::scales::ObjectCompression;
+use lance_context_query::service::{KeptRangeWindowStats, RangeStageStats};
 
 /// Ranges of the tests' windows: more than their sorted stages' tasks.
 const RANGES: usize = 3;
@@ -494,16 +496,107 @@ async fn only_ranges_whose_first_batches_fit_the_owner_receive_rows() {
     pool.wait_until_idle().await;
 }
 
+/// The window that EXPLAIN's first line shows kept as planned for the
+/// owner's memory, if any, as its stats report it.
+fn kept_window(line: &str) -> Option<KeptRangeWindowStats> {
+    let (_, kept) = line.split_once("kept window over stage ")?;
+    let (stage, kept) = kept.split_once("=[one_range_exceeds_memory, ")?;
+    let (fields, _) = kept.split_once(']')?;
+    let value = |name: &str| -> usize {
+        fields
+            .split(", ")
+            .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("no {name}: {line}"))
+            .parse()
+            .unwrap()
+    };
+    Some(KeptRangeWindowStats {
+        stage: stage.parse().unwrap(),
+        ranges: value("ranges"),
+        one_range_bytes: value("one_range_bytes"),
+        planned_head_bytes: value("planned_head_bytes"),
+        memory_share_bytes: value("memory_share_bytes"),
+    })
+}
+
+/// How a window ran under a limit: as planned, with range windows off or
+/// kept as planned with them on, or over ranges with these split points
+/// (none when the decision failed); with the owner's peak memory, or the
+/// error.
+#[derive(Debug)]
+enum Ran {
+    Planned {
+        peak: u64,
+    },
+    Kept {
+        peak: u64,
+    },
+    Routed {
+        split_points: usize,
+        failed: bool,
+        peak: u64,
+    },
+    Failed(String),
+}
+
+impl Ran {
+    /// The form it ran in and the owner's peak memory, or the error.
+    fn summary(&self) -> String {
+        match self {
+            Ran::Planned { peak } => format!("as planned, peak {peak} B"),
+            Ran::Kept { peak } => format!("kept as planned, peak {peak} B"),
+            Ran::Routed {
+                split_points,
+                failed,
+                peak,
+            } => format!(
+                "over {} ranges{}, peak {peak} B",
+                split_points + 1,
+                if *failed { " (decision failed)" } else { "" }
+            ),
+            Ran::Failed(error) => format!("failed: {error}"),
+        }
+    }
+}
+
 /// Narrow keys under many window columns: 18 window columns over a key of
 /// one integer make the window stage's frames many times as wide as the
-/// routed rows. Under each of these limits the planned window runs on the
-/// limited owner, and so must the window with range windows on: the
-/// decision charges the owner for the window stage's frames, and lets fewer
-/// ranges receive rows under the smaller limits, down to one; under the
-/// smallest, where the owner could not start even one range, the window
-/// runs as planned, and EXPLAIN says why.
+/// routed rows. With range windows on, planning keeps such a window as
+/// planned when the owner could not start one range in half its limit and
+/// the planned window needs less to start (EXPLAIN and
+/// `stats.kept_range_windows` say why); otherwise the decision lets as many
+/// ranges receive rows as the owner can start, down to one. The form it
+/// chooses runs wherever the planned window (range windows off) or one
+/// routed range runs:
+///
+/// - With lz4 and the sorted stage's 4 partitions (2 tasks of 2), one range
+///   fails under 448 KiB and less, where the planned window runs: the
+///   window stays as planned up to 640 KiB, and runs over more ranges as
+///   the limit grows from 768 KiB.
+/// - With lz4 and 16 partitions (target_partitions 8), the planned window
+///   starts 16 first reads at once, each reserving lz4's 64 KiB workspace,
+///   and fails under 512 KiB, where one range runs: the window runs over
+///   ranges.
+/// - With zstd, every first read reserves zstd's 16 MiB workspace, and the
+///   planned window starts four at once: it fails under 24 MiB, where one
+///   range runs, and the window runs over ranges.
+///
+/// Over 16 partitions and with zstd, under the smallest limits, the
+/// decision's sample (up to eight reads at once, each reserving the codec's
+/// workspace) may not fit either: the decision then fails and routes every
+/// row to the first range, which is one range too.
+///
+/// Over 4 partitions the planned window's first reads always overlap: it
+/// peaks on the owner at about 325 KB with lz4 (322,838 to 325,526 B
+/// measured: it fails under 304 KiB and runs under 320 KiB by under 5 KB,
+/// so the smallest limit here is 384 KiB) and at 67.2 MB with zstd. Over
+/// 16, how many overlap depends on timing (it failed under 640 KiB once in
+/// four runs, and peaked between 0.55 and 1 MB). So the planned window's
+/// outcome is asserted only from limits where all its first reads fit with
+/// room, and reported under the others. One routed range peaks at
+/// 472,184 B with lz4 and 17,171,000 B with zstd.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn windows_over_ranges_run_under_the_limits_the_planned_window_runs_under() {
+async fn range_windows_run_wherever_the_planned_window_or_one_range_runs() {
     let ranges = 16;
     let mut columns = vec![
         "row_number() OVER (ORDER BY id)".to_string(),
@@ -519,109 +612,198 @@ async fn windows_over_ranges_run_under_the_limits_the_planned_window_runs_under(
     }
     let sql = format!("SELECT id, {} FROM t", columns.join(", "));
     let expected = reference(&sql).await;
-    // Under each limit, the split points of the window with range windows
-    // on, or None where it ran as planned; and every run that failed.
+    // The compression of staged outputs, target_partitions, the limits, and
+    // the smallest of them from which the planned window must run.
+    let cases: [(ObjectCompression, usize, &[usize], Option<usize>); 3] = [
+        (
+            ObjectCompression::Lz4,
+            2,
+            &[
+                384 << 10,
+                448 << 10,
+                512 << 10,
+                640 << 10,
+                768 << 10,
+                1 << 20,
+                3 << 19,
+                2 << 20,
+                3 << 20,
+                4 << 20,
+                6 << 20,
+            ],
+            Some(384 << 10),
+        ),
+        (
+            ObjectCompression::Lz4,
+            8,
+            &[512 << 10, 640 << 10, 768 << 10, 3 << 19],
+            Some(3 << 19),
+        ),
+        (
+            ObjectCompression::Zstd,
+            2,
+            &[24 << 20, 96 << 20],
+            Some(96 << 20),
+        ),
+    ];
+    // Per case and limit: how the planned window ran, then the window with
+    // range windows on.
     let mut outcomes = Vec::new();
-    let mut failed = Vec::new();
-    for limit in [
-        320 << 10,
-        384 << 10,
-        448 << 10,
-        512 << 10,
-        640 << 10,
-        768 << 10,
-        1 << 20,
-        3 << 19,
-        2 << 20,
-        3 << 20,
-        4 << 20,
-        6 << 20,
-    ] {
-        // The planned window (range windows off), then range windows on,
-        // owned by the node with the limit.
-        let mut planned_stages = String::new();
-        for range_window_tasks in [0, ranges] {
-            let intermediate = tempfile::tempdir().unwrap();
-            let pool = Pool::start(PoolOptions {
-                query_memory_limits: vec![None, Some(limit)],
-                scales: Some(ScalesConfig {
-                    range_window_tasks,
-                    ..scales_config(intermediate.path())
-                }),
-                ..Default::default()
-            })
-            .await;
-            let owner = &pool.nodes[1];
-            let context = format!("{range_window_tasks} ranges under {limit} bytes");
-            let (line, stages) = explained_parts(owner, &sql).await;
-            let kept = line.contains("kept window over stage ");
-            if range_window_tasks == 0 {
-                assert!(!kept, "{context}: {line}");
-                planned_stages = stages;
-            } else if kept {
-                // The owner could not start one range in half its limit:
-                // EXPLAIN says so, and shows the planned window's stages.
-                assert!(
-                    line.contains(&format!("=[one_range_exceeds_memory, ranges={ranges}, "))
-                        && line.contains(&format!(", memory_share_bytes={}]", limit / 2)),
-                    "{context}: {line}"
+    for (compression, target_partitions, limits, _) in cases {
+        for &limit in limits {
+            let mut planned_stages = String::new();
+            let mut ran = Vec::new();
+            for range_window_tasks in [0, ranges] {
+                let intermediate = tempfile::tempdir().unwrap();
+                let pool = Pool::start(PoolOptions {
+                    target_partitions,
+                    query_memory_limits: vec![None, Some(limit)],
+                    scales: Some(ScalesConfig {
+                        range_window_tasks,
+                        compression,
+                        ..scales_config(intermediate.path())
+                    }),
+                    ..Default::default()
+                })
+                .await;
+                let owner = &pool.nodes[1];
+                let context = format!(
+                    "{compression:?}, target_partitions {target_partitions}, \
+                     {range_window_tasks} ranges under {limit} bytes"
                 );
-                assert_eq!(stages, planned_stages, "{context}");
-                let decision = &line[line.find("kept window over stage ").unwrap()..];
-                println!("{context}: {decision}");
-            }
-            match run(owner, &sql, ExecutionMode::Scales).await {
-                Err(error) => failed.push(format!("{context}: {error:?}")),
-                Ok((info, rows)) => {
-                    common::assert_same_rows(Multiset, &rows, &expected, &context);
-                    if range_window_tasks == 0 || kept {
-                        assert!(
-                            info.stats.range_stages.is_empty(),
-                            "{context}: {:?}",
-                            info.stats
-                        );
-                        if kept {
-                            outcomes.push((limit, None));
-                        }
-                    } else {
-                        let decision = checked_ranges(&context, &info, ranges);
-                        assert!(!decision.failed, "{context}: {decision:?}");
-                        outcomes.push((limit, Some(decision.split_points)));
-                    }
+                let (line, stages) = explained_parts(owner, &sql).await;
+                let kept = kept_window(&line);
+                if range_window_tasks == 0 {
+                    assert!(kept.is_none(), "{context}: {line}");
+                    planned_stages = stages;
+                } else if let Some(kept) = &kept {
+                    // The owner could not start one range in half its
+                    // limit, and the planned window needs less: EXPLAIN
+                    // says so, and shows the planned window's stages.
+                    assert_eq!(kept.ranges, ranges, "{context}: {line}");
+                    assert_eq!(kept.memory_share_bytes, limit / 2, "{context}: {line}");
+                    assert!(
+                        kept.memory_share_bytes < kept.one_range_bytes
+                            && kept.planned_head_bytes < kept.one_range_bytes,
+                        "{context}: {line}"
+                    );
+                    assert_eq!(stages, planned_stages, "{context}");
                 }
+                let outcome = match run(owner, &sql, ExecutionMode::Scales).await {
+                    Err(error) => Ran::Failed(format!("{error:?}")),
+                    Ok((info, rows)) => {
+                        common::assert_same_rows(Multiset, &rows, &expected, &context);
+                        let stats = &info.stats;
+                        let peak = stats.peak_memory_bytes;
+                        assert!(peak <= limit as u64, "{context}: {peak}");
+                        // The stats report the window kept as EXPLAIN does.
+                        assert_eq!(
+                            stats.kept_range_windows,
+                            kept.iter().cloned().collect::<Vec<_>>(),
+                            "{context}"
+                        );
+                        if range_window_tasks == 0 || kept.is_some() {
+                            assert!(stats.range_stages.is_empty(), "{context}: {stats:?}");
+                            if kept.is_some() {
+                                Ran::Kept { peak }
+                            } else {
+                                Ran::Planned { peak }
+                            }
+                        } else {
+                            let decision = checked_ranges(&context, &info, ranges);
+                            Ran::Routed {
+                                split_points: decision.split_points,
+                                failed: decision.failed,
+                                peak,
+                            }
+                        }
+                    }
+                };
+                ran.push(outcome);
+                wait_until_removed(intermediate.path()).await;
+                pool.wait_until_idle().await;
             }
-            wait_until_removed(intermediate.path()).await;
-            pool.wait_until_idle().await;
+            let [planned, chosen] = <[Ran; 2]>::try_from(ran).unwrap();
+            println!(
+                "{compression:?}, target_partitions {target_partitions}, {limit} bytes: \
+                 range windows off: {}; on: {}",
+                planned.summary(),
+                chosen.summary()
+            );
+            outcomes.push((compression, target_partitions, limit, planned, chosen));
         }
     }
-    println!("(limit, split points, None as planned): {outcomes:?}");
-    // Both run under every limit.
+    // With range windows on, the window runs under every limit: each is
+    // one where the planned window or one routed range runs.
+    let failed: Vec<_> = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome.4, Ran::Failed(_)))
+        .collect();
     assert!(failed.is_empty(), "{sql}: {failed:#?}");
-    // The window runs as planned under the smallest limits only, and over
-    // more ranges under larger ones: one under the smallest of those (reading
-    // two first batches at once would not fit in half of it), some but not
-    // all in between, and every range under the largest.
-    let as_planned = outcomes
-        .iter()
-        .take_while(|(_, points)| points.is_none())
-        .count();
-    assert!(as_planned > 0, "{outcomes:?}");
-    let split_points = outcomes[as_planned..]
-        .iter()
-        .map(|&(limit, points)| points.unwrap_or_else(|| panic!("{limit}: {outcomes:?}")))
-        .collect::<Vec<_>>();
-    assert!(
-        split_points.windows(2).all(|pair| pair[0] <= pair[1]),
-        "{outcomes:?}"
-    );
-    assert_eq!(split_points.first(), Some(&0), "{outcomes:?}");
-    assert!(
-        split_points
+    for (compression, target_partitions, _, planned_runs_from) in cases {
+        let case: Vec<_> = outcomes
             .iter()
-            .any(|&points| 0 < points && points < ranges - 1),
-        "{outcomes:?}"
-    );
-    assert_eq!(split_points.last(), Some(&(ranges - 1)), "{outcomes:?}");
+            .filter(|outcome| (outcome.0, outcome.1) == (compression, target_partitions))
+            .collect();
+        let context = format!("{compression:?}, target_partitions {target_partitions}");
+        // The planned window runs where all its first reads fit with room.
+        let failed: Vec<_> = case
+            .iter()
+            .filter(|outcome| {
+                planned_runs_from.is_some_and(|from| outcome.2 >= from)
+                    && matches!(outcome.3, Ran::Failed(_))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{context}: {failed:#?}");
+        // As planned under the smallest limits only, and over more ranges
+        // under larger ones.
+        let as_planned = case
+            .iter()
+            .take_while(|outcome| matches!(outcome.4, Ran::Kept { .. }))
+            .count();
+        let split_points: Vec<usize> = case[as_planned..]
+            .iter()
+            .map(|outcome| match outcome.4 {
+                Ran::Routed { split_points, .. } => split_points,
+                _ => panic!("{context}: {case:#?}"),
+            })
+            .collect();
+        assert!(
+            split_points.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{context}: {case:#?}"
+        );
+        if compression == ObjectCompression::Lz4 && target_partitions == 2 {
+            // One range fails under the smallest limits, where the planned
+            // window runs; one range only under the smallest of the others
+            // (reading two first batches at once would not fit in half of
+            // it), some but not all in between, and every range under the
+            // largest. Every decision samples the routed rows.
+            assert!(as_planned > 0, "{context}: {case:#?}");
+            assert!(
+                !case
+                    .iter()
+                    .any(|outcome| matches!(outcome.4, Ran::Routed { failed: true, .. })),
+                "{context}: {case:#?}"
+            );
+            assert_eq!(split_points.first(), Some(&0), "{context}: {case:#?}");
+            assert!(
+                split_points
+                    .iter()
+                    .any(|&points| 0 < points && points < ranges - 1),
+                "{context}: {case:#?}"
+            );
+            assert_eq!(
+                split_points.last(),
+                Some(&(ranges - 1)),
+                "{context}: {case:#?}"
+            );
+        } else {
+            // The planned window needs more to start than one range: never
+            // kept, and one range under the smallest limit.
+            assert_eq!(as_planned, 0, "{context}: {case:#?}");
+            assert_eq!(split_points.first(), Some(&0), "{context}: {case:#?}");
+        }
+    }
 }
 
 /// Loses the committed outputs of every task of the stages numbered from
