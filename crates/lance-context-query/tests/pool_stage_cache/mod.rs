@@ -140,7 +140,7 @@ fn lose_data_objects(dir: &std::path::Path) -> usize {
 }
 
 /// Clear `node`'s stage cache over HTTP; returns how many entries it held.
-async fn clear(pool: &Pool, node: &str) -> u64 {
+pub(super) async fn clear(pool: &Pool, node: &str) -> u64 {
     let response = pool
         .client
         .delete(pool.url(node, "/api/v1/sql/cache"))
