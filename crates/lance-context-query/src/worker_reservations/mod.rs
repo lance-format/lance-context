@@ -3,7 +3,10 @@
 //! An unused reservation owns real task permits. Registration transfers one
 //! permit to the task's coordinator stream, so releasing or expiring a lease
 //! never frees capacity still used by a running task. A bounded, monotonic
-//! lease reclaims unused permits when the owner disappears.
+//! lease reclaims unused permits when the owner disappears. A renewal of a
+//! lease that expired or was released is refused as `Unavailable` marked
+//! with [`RESERVATION_ENDED_HEADER`], so that the owner can tell this answer
+//! apart from a renewal that did not reach the worker.
 
 mod admission;
 mod transport;
@@ -25,6 +28,12 @@ use admission::TaskQueue;
 pub(crate) use transport::{reservation_call, ProstCodec, ReservationServer};
 
 pub(crate) const RESERVATION_HEADER: &str = "x-lance-query-reservation";
+/// Marks the worker's own answer that the reservation a call names no longer
+/// exists: its lease expired or was released. A call that did not reach the
+/// worker, or did not end in time, never carries it, and neither does the
+/// answer of a worker built before it (which the owner then treats as such a
+/// call).
+pub(crate) const RESERVATION_ENDED_HEADER: &str = "x-lance-query-reservation-ended";
 pub(crate) const QUERY_ID_HEADER: &str = "x-datafusion-distributed-config-lance_query.query_id";
 pub(crate) const MAX_QUEUE_WAIT: Duration = Duration::from_secs(300);
 
@@ -396,7 +405,19 @@ fn no_capacity() -> Status {
 }
 
 fn expired() -> Status {
-    Status::unavailable("the pipeline reservation expired or was released")
+    let mut status = Status::unavailable("the pipeline reservation expired or was released");
+    status.metadata_mut().insert(
+        RESERVATION_ENDED_HEADER,
+        tonic::metadata::MetadataValue::from_static("1"),
+    );
+    status
+}
+
+/// Whether a reservation call's error is the worker's answer that the
+/// reservation expired or was released (see [`RESERVATION_ENDED_HEADER`]).
+pub(crate) fn reservation_ended(status: &Status) -> bool {
+    status.code() == tonic::Code::Unavailable
+        && status.metadata().contains_key(RESERVATION_ENDED_HEADER)
 }
 
 #[cfg(test)]
@@ -545,10 +566,12 @@ mod tests {
             .unwrap();
         assert_eq!(worker.queue.available(), 1);
         assert!(worker.claim(&token, Some("query-a")).is_err());
-        assert!(worker
-            .request(control(Operation::Renew, &token))
-            .await
-            .is_err());
+        assert!(reservation_ended(
+            &worker
+                .request(control(Operation::Renew, &token))
+                .await
+                .unwrap_err()
+        ));
         drop(task);
         assert_eq!(worker.queue.available(), 2);
     }
@@ -560,10 +583,12 @@ mod tests {
         let task = worker.claim(&token, Some("query-a")).unwrap();
         WorkerReservations::expire_at(&mut worker.state().entries, Instant::now() + worker.lease);
         assert_eq!(worker.queue.available(), 1);
-        assert!(worker
-            .request(control(Operation::Renew, &token))
-            .await
-            .is_err());
+        assert!(reservation_ended(
+            &worker
+                .request(control(Operation::Renew, &token))
+                .await
+                .unwrap_err()
+        ));
         let replacement = worker.request(reserve(1)).await.unwrap();
         assert_ne!(token, replacement.token);
         worker

@@ -1317,6 +1317,22 @@ impl PoolChannels {
         *current = Arc::new(allowed);
     }
 
+    /// Replace the members' worker addresses with `allowed`, as a new
+    /// membership without the other members does. Each keeps its node id.
+    #[cfg(test)]
+    pub(crate) fn set_allowed(&self, allowed: HashSet<Url>) {
+        let names = self
+            .inner
+            .allowed
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(url, _)| allowed.contains(*url))
+            .map(|(url, node)| (url.clone(), node.clone()))
+            .collect();
+        self.replace_allowed(names);
+    }
+
     /// The `authorization` value calls carry, when the pool has a secret.
     pub(crate) fn authorization(&self) -> Option<&http::HeaderValue> {
         self.inner.authorization.as_ref()
@@ -1560,7 +1576,7 @@ impl PoolChannels {
     /// query started with (a member that left since); a worker outside both
     /// is named by its address alone. A member that took over a departed
     /// member's address is named as itself.
-    fn worker_name(&self, url: &Url) -> String {
+    pub(crate) fn worker_name(&self, url: &Url) -> String {
         let address = split_worker_url(url).map_or_else(|_| url.clone(), |(address, _)| address);
         let host = &address[url::Position::BeforeHost..url::Position::AfterPort];
         let node = self
