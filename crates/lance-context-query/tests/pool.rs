@@ -245,6 +245,8 @@ struct PoolOptions {
     time_zones: Vec<&'static str>,
     /// Which `auto` queries race two modes (none by default).
     race: RaceConfig,
+    /// How often members probe each other, when not the harness's 100 ms.
+    probe_interval: Option<Duration>,
 }
 
 impl Default for PoolOptions {
@@ -274,6 +276,7 @@ impl Default for PoolOptions {
             shuffle_batch_size: 0,
             time_zones: Vec::new(),
             race: RaceConfig::default(),
+            probe_interval: None,
         }
     }
 }
@@ -527,6 +530,9 @@ async fn start_node(
     let opener = Arc::new(CountingOpener::new());
     let secret = options.secrets.get(index).copied();
     let mut config = pool_config(members, secret);
+    if let Some(interval) = options.probe_interval {
+        config.probe_interval = interval;
+    }
     if let Some(registry) = &options.registry {
         config.members = vec![members[index].clone()];
         let mut registration =
@@ -2516,6 +2522,68 @@ async fn a_draining_member_finishes_its_queries_and_gets_no_new_tasks() {
     .await
     .expect("nothing is open");
     assert_eq!(draining.service.state(), NodeState::Stopped);
+}
+
+/// A member that drains after the owner's last probe refuses the streaming
+/// pipeline's reservation before any task starts. The owner places the
+/// pipeline on the other ready members instead of failing the query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_draining_before_the_owner_probes_it_gets_no_streaming_task() {
+    // The members probe each other only when the test does.
+    let pool = Pool::start_unconverged(PoolOptions {
+        nodes: 3,
+        probe_interval: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    })
+    .await;
+    let start = Instant::now();
+    loop {
+        for node in &pool.nodes {
+            node.service.pool().unwrap().probe().await;
+        }
+        if pool
+            .nodes
+            .iter()
+            .all(|node| node.service.pool().unwrap().ready_workers().len() == 3)
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            pool.nodes[0].service.pool_status()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let draining = &pool.nodes[2];
+    assert!(draining.service.begin_drain());
+    assert_eq!(
+        pool.nodes[0].service.pool().unwrap().ready_workers().len(),
+        3
+    );
+
+    // Every scan stage plans a task for each of the three members.
+    let sql = "SELECT k, count(*) FROM t GROUP BY k";
+    let expected = common::row_multiset(&reference(sql).await);
+    let opens = draining.opener.opens();
+    let admitted = draining.service.worker_stats().unwrap().tasks_admitted;
+    let (info, actual) = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap();
+    assert_eq!(info.execution.mode, Backend::Streaming);
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    assert!(
+        distribution.stages.iter().any(|stage| stage.tasks == 3),
+        "{distribution:?}"
+    );
+    assert_eq!(common::row_multiset(&actual), expected);
+    assert!(info.stats.remote_execution_tasks > 0, "{:?}", info.stats);
+    // The draining member got no task and holds no reservation.
+    assert_eq!(draining.opener.opens(), opens);
+    let stats = draining.service.worker_stats().unwrap();
+    assert_eq!(stats.tasks_admitted, admitted, "{stats:?}");
+    assert_eq!(stats.reservations, 0, "{stats:?}");
+    pool.wait_until_idle().await;
 }
 
 /// A node that drains stops once the intermediate outputs of the staged

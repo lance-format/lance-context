@@ -335,6 +335,7 @@ mod tests {
                 execution_tasks: 6,
                 remote_execution_tasks: 3,
                 task_retries: 2,
+                placement_waits: 0,
                 recomputed_tasks: 3,
                 shuffle_bytes: Some(17_931),
                 charged_output_bytes: None,

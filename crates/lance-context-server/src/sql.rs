@@ -588,7 +588,7 @@ pub struct SqlArgs {
     )]
     pub sql_scales_task_attempts: u32,
     /// Tasks of one staged query running at once; 0 means one per ready
-    /// member.
+    /// member when the query starts, or one per member if none is ready then.
     #[arg(
         long = "sql-scales-max-running-tasks",
         env = "SQL_SCALES_MAX_RUNNING_TASKS",

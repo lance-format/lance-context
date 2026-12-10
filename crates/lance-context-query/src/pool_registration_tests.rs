@@ -303,3 +303,115 @@ async fn registered_process_protocol_and_membership_must_match_the_actual_worker
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_change_is_probed_at_once_and_wakes_waiting_placements() {
+    use crate::catalog::StaticDirectory;
+    use crate::engine::{EngineConfig, QueryEngine};
+    use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+    use crate::worker::{NodeWorker, WorkerConfig};
+    use datafusion::execution::runtime_env::RuntimeEnv;
+
+    // b runs a real worker; nothing listens for a (this node) or c.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = record("a", 1000);
+    let mut b = record("b", 2000);
+    b.member.worker_url =
+        Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let engine = QueryEngine::new(
+        EngineConfig::default(),
+        Arc::new(StaticDirectory::new()),
+        Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+        Arc::new(RuntimeEnv::default()),
+    );
+    let remote_pool = pool(&b);
+    let worker = NodeWorker::new(
+        &engine,
+        Some(remote_pool.channels()),
+        WorkerConfig::default(),
+    )
+    .unwrap();
+    b.instance_id = worker.instance_id();
+    remote_pool
+        .apply_registration(&b, snapshot(1, vec![a.clone(), b.clone()]), Instant::now())
+        .unwrap();
+    let stop = CancellationToken::new();
+    let serving = worker.clone();
+    let shutdown = stop.clone();
+    let server = tokio::spawn(async move {
+        serving.serve(listener, shutdown.cancelled()).await.unwrap();
+    });
+
+    // This node's probe loop runs on its own only once an hour.
+    let mut config = PoolConfig::new(vec![a.member.clone()]);
+    config.probe_interval = Duration::from_secs(3600);
+    let mut registration = RegistrationConfig::new(Arc::new(UnusedRegistry));
+    registration.max_members = 3;
+    config.registration = Some(registration);
+    let pool = NodePool::new("a", PROTOCOL_VERSION, config).unwrap();
+    pool.apply_registration(&a, snapshot(1, vec![a.clone(), b.clone()]), Instant::now())
+        .unwrap();
+    let probing = tokio::spawn(pool.probe_forever());
+    let ready = pool.wait_ready_workers(Duration::from_secs(10)).await;
+    assert_eq!(ready.len(), 1, "{:?}", pool.status());
+
+    // c joins. The change is probed at once, not an hour later, and b,
+    // which has not observed it yet, is not ready until it has.
+    let c = record("c", 3000);
+    pool.apply_registration(
+        &a,
+        snapshot(2, vec![a.clone(), b.clone(), c.clone()]),
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(pool.ready_workers().is_empty());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.status()[1].state != MemberState::Synchronizing {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the membership change was not probed at once");
+    assert!(pool.ready_workers().is_empty());
+
+    // A placement waiting for a ready member gets b once b observed the
+    // change and the loop's next, sooner probe saw that.
+    let waiting = {
+        let pool = Arc::clone(&pool);
+        tokio::spawn(async move { pool.wait_ready_workers(Duration::from_secs(60)).await })
+    };
+    remote_pool
+        .apply_registration(
+            &b,
+            snapshot(2, vec![a.clone(), b.clone(), c.clone()]),
+            Instant::now(),
+        )
+        .unwrap();
+    let ready_again = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the waiting placement was not woken")
+        .unwrap();
+    assert_eq!(ready_again, ready);
+    assert_eq!(pool.status()[1].state, MemberState::Ready);
+
+    // When no member becomes ready, the wait ends at its bound.
+    pool.apply_registration(
+        &a,
+        snapshot(3, vec![a.clone(), b.clone(), record("c", 3500)]),
+        Instant::now(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    assert!(pool
+        .wait_ready_workers(Duration::from_millis(300))
+        .await
+        .is_empty());
+    assert!(started.elapsed() >= Duration::from_millis(300));
+
+    probing.abort();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
+}

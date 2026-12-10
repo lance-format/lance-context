@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{DistributedExec, RouteTasksEvent, RouteTasksEventResponse};
+use futures::future::BoxFuture;
 use url::Url;
 
 use super::routing::{Backend, ExecutionBackend, PlannedExecution};
@@ -48,6 +49,14 @@ impl TaskPlacement for PoolPlacement {
 
     fn ready_workers(&self) -> Vec<Url> {
         self.pool.ready_workers()
+    }
+
+    fn wait_ready_workers(&self) -> BoxFuture<'_, Vec<Url>> {
+        Box::pin(self.pool.wait_ready_workers(self.pool.placement_wait()))
+    }
+
+    fn members(&self) -> usize {
+        self.pool.size()
     }
 }
 

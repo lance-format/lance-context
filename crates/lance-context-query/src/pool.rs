@@ -12,7 +12,9 @@
 //! cannot register or execute an old task. A member that stops answering is left out of new plans
 //! until it answers again, and so is a member that answers it is draining
 //! while it finishes the tasks it has. Broken required streaming exchanges
-//! fail explicitly; staged execution may retry eligible tasks.
+//! fail explicitly; staged execution may retry eligible tasks. A changed
+//! leased membership is probed at once, and again soon while a member has
+//! not observed it.
 //!
 //! Worker connections are only made to member addresses. A plan received from
 //! another node cannot make this node connect anywhere else. With a pool
@@ -38,6 +40,7 @@ use futures::future::join_all;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
+use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 use tonic::codegen::{http, BoxFuture, Context, Poll, Service};
 use tonic::transport::{Channel, Endpoint};
@@ -70,6 +73,19 @@ pub const PROTOCOL_VERSION: &str = concat!(
     " worker/13 codec/3 datafusion-distributed/3.0.0",
     " datafusion/54.1.0 arrow/58.3.0 lance/14.0.3"
 );
+
+/// After a membership change, the probe loop probes again this soon while a
+/// member's worker has not observed the change (it is `Synchronizing`),
+/// doubling the delay each round until it reaches the probe interval.
+/// Members observe a change at their next registry refresh.
+const SETTLING_PROBE_DELAY: Duration = Duration::from_millis(200);
+
+/// `at + delay`, or when that cannot be represented (a huge configured probe
+/// interval), about 30 years after `at`, as tokio's own timers do.
+fn later(at: tokio::time::Instant, delay: Duration) -> tokio::time::Instant {
+    at.checked_add(delay)
+        .unwrap_or_else(|| at + Duration::from_secs(30 * 365 * 24 * 60 * 60))
+}
 
 /// One node of the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +305,11 @@ pub struct NodePool {
     registry_error: Mutex<Option<String>>,
     probes: RwLock<BTreeMap<String, Probe>>,
     next_probe: AtomicU64,
+    /// Wakes the probe loop when the membership changed.
+    membership_changed: Arc<Notify>,
+    /// Sent after every probe round and registry snapshot, when members may
+    /// have become ready. Tasks waiting for a ready member subscribe.
+    readiness: watch::Sender<()>,
     channels: PoolChannels,
 }
 
@@ -372,6 +393,8 @@ impl NodePool {
             registry_error: Mutex::new(None),
             probes: RwLock::new(BTreeMap::new()),
             next_probe: AtomicU64::new(1),
+            membership_changed: Arc::new(Notify::new()),
+            readiness: watch::channel(()).0,
             channels,
         }))
     }
@@ -504,6 +527,52 @@ impl NodePool {
             .collect()
     }
 
+    /// [`Self::ready_workers`], waiting at most `timeout` for a member to
+    /// become ready when none is: each probe round and registry snapshot
+    /// looks again. Empty when none became ready in time.
+    pub async fn wait_ready_workers(&self, timeout: Duration) -> Vec<Url> {
+        let deadline = later(tokio::time::Instant::now(), timeout);
+        // Subscribed before the first look, so a round that completes in
+        // between is not missed.
+        let mut readiness = self.readiness.subscribe();
+        loop {
+            let ready = self.ready_workers();
+            if !ready.is_empty() {
+                return ready;
+            }
+            match tokio::time::timeout_at(deadline, readiness.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return self.ready_workers(),
+            }
+        }
+    }
+
+    /// How long a staged task waits for a ready member when none is: the
+    /// heartbeat lifetime, by which this node has probed every member again
+    /// (immediately after a membership change), and with leased discovery
+    /// also a registry refresh and its request timeout, by which every live
+    /// member has observed a change and can be probed ready.
+    pub(crate) fn placement_wait(&self) -> Duration {
+        let refresh = self
+            .config
+            .registration
+            .as_ref()
+            .map_or(Duration::ZERO, |config| {
+                config
+                    .refresh_interval
+                    .saturating_add(config.request_timeout)
+            });
+        self.heartbeat_lifetime().saturating_add(refresh)
+    }
+
+    /// Whether a member's worker answered the last probe without having
+    /// observed the current membership.
+    fn synchronizing(&self) -> bool {
+        self.probes()
+            .values()
+            .any(|probe| probe.state == MemberState::Synchronizing)
+    }
+
     /// Every member's last probe.
     pub fn status(&self) -> Vec<MemberStatus> {
         let membership = self.membership();
@@ -559,12 +628,28 @@ impl NodePool {
     /// Probe every member once, concurrently. A slower earlier probe cannot
     /// replace a result from a later round.
     pub async fn probe(&self) {
+        self.probe_members(|_| true).await;
+    }
+
+    /// Probe at once the member whose worker `url` addresses (pinned to a
+    /// process or not), as after it refused work this node's last probe let
+    /// a placement give it: it may be draining, or a new process may have
+    /// replaced the one that probe saw, which a placement can then pin.
+    pub(crate) async fn probe_worker(&self, url: &Url) {
+        if let Ok((address, _)) = split_worker_url(url) {
+            self.probe_members(|member| member.worker_url == address)
+                .await;
+        }
+    }
+
+    async fn probe_members(&self, selected: impl Fn(&PoolMember) -> bool) {
         let revision = self.next_probe.fetch_add(1, Ordering::Relaxed);
         let members: Vec<_> = {
             let membership = self.membership();
             membership
                 .members
                 .values()
+                .filter(|member| selected(member))
                 .map(|member| {
                     (
                         member.clone(),
@@ -693,31 +778,66 @@ impl NodePool {
         }
         drop(probes);
         drop(membership);
+        self.readiness.send_replace(());
         telemetry::pool_probed(self.ready_workers().len());
     }
 
-    /// Probe every `probe_interval` until the returned task is dropped.
+    /// Probe every `probe_interval` until the returned task is dropped. A
+    /// membership change starts a round at once; while a member's worker has
+    /// not observed it yet, rounds follow after [`SETTLING_PROBE_DELAY`],
+    /// doubling up to the interval.
     pub fn probe_forever(
         self: &Arc<Self>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let pool = Arc::downgrade(self);
         let interval = self.config.probe_interval;
+        let changed = Arc::clone(&self.membership_changed);
         async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut next = tokio::time::Instant::now();
+            // The next delay while the members settle after a change.
+            let mut settling = None;
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = changed.notified() => settling = Some(SETTLING_PROBE_DELAY),
+                    _ = tokio::time::sleep_until(next) => {},
+                }
                 let Some(pool) = pool.upgrade() else {
                     return;
                 };
+                // The delay runs from a round's start, not its end, so a
+                // slow round does not let the heartbeats expire.
+                let started = tokio::time::Instant::now();
                 pool.probe().await;
+                let delay = match settling {
+                    Some(delay) if delay < interval && pool.synchronizing() => {
+                        settling = Some(delay.saturating_mul(2));
+                        delay
+                    }
+                    _ => {
+                        settling = None;
+                        interval
+                    }
+                };
+                next = later(started, delay);
             }
         }
     }
 
-    /// Apply a complete registry snapshot atomically. Keep heartbeat state
-    /// only for unchanged records; endpoints never acquire an old incarnation's
-    /// readiness. Existing transports are owned by their active task streams.
+    /// Apply a complete registry snapshot atomically. Existing transports
+    /// are owned by their active task streams.
+    ///
+    /// A snapshot with other records than the current ones (a member joined
+    /// or left, or registered another process or protocol) discards the
+    /// probes of every member, not only of the changed records: a member is
+    /// ready again only once a probe shows that its worker observed the new
+    /// membership's fingerprint, and until then it is `Synchronizing`. This
+    /// fences placement. A worker that has not observed a joining member
+    /// still refuses to connect to it (its outbound allowlist is the old
+    /// membership's), so it must not receive a task graph that names that
+    /// member; and a replaced endpoint never inherits its predecessor's
+    /// readiness. The probe loop is woken to confirm the members at once. A
+    /// snapshot with the same records keeps every probe.
     fn apply_registration(
         &self,
         local: &WorkerRegistration,
@@ -808,7 +928,8 @@ impl NodePool {
         }
         let fingerprint = membership_fingerprint(&registrations);
         let mut probes = self.probes.write().unwrap_or_else(|p| p.into_inner());
-        if current.fingerprint.as_ref() != Some(&fingerprint) {
+        let changed = current.fingerprint.as_ref() != Some(&fingerprint);
+        if changed {
             probes.clear();
         }
         self.channels.replace_allowed(worker_names(&members));
@@ -826,6 +947,13 @@ impl NodePool {
             .registry_error
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
+        drop(probes);
+        drop(current);
+        if changed {
+            self.membership_changed.notify_one();
+        }
+        // Registration may be ready again with the probes it kept.
+        self.readiness.send_replace(());
         Ok(())
     }
 
@@ -980,6 +1108,67 @@ fn worker_names(members: &BTreeMap<String, PoolMember>) -> WorkerNames {
 }
 
 pub(crate) type ReservationTokens = Arc<Mutex<HashMap<Url, http::HeaderValue>>>;
+
+/// Why a worker capacity reservation call failed.
+#[derive(Debug)]
+pub(crate) enum ReservationFailure {
+    /// The worker, or the transport to it, answered with `status`. `worker`
+    /// names the worker, as the pool's failures do.
+    Refused {
+        status: tonic::Status,
+        worker: String,
+    },
+    /// The call could not be made, or did not end in time.
+    Failed(QueryError),
+}
+
+impl ReservationFailure {
+    /// Whether other workers may take the worker's share: the worker answered
+    /// `Unavailable` (it is draining, stopping, or has lost its registration
+    /// or process), or the call failed in this node's transport, whatever the
+    /// status code. tonic keeps the transport error as the source of such a
+    /// status. The transport fails a call when it cannot connect
+    /// (`Unavailable`), and when the cached connection to a process that
+    /// stopped or was replaced at the same address closes with the call
+    /// queued on it (`Cancelled`) or already written to it. The worker then
+    /// reserved nothing, or granted slots that no one renews, which its lease
+    /// frees. Any other answer from the worker, a `Cancelled` one included,
+    /// fails the query; the query's own cancellation drops the call instead
+    /// of failing it.
+    pub(crate) fn unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused { status, .. }
+                if status.code() == tonic::Code::Unavailable
+                    || std::error::Error::source(status).is_some()
+        )
+    }
+}
+
+impl From<QueryError> for ReservationFailure {
+    fn from(error: QueryError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ReservationFailure> for QueryError {
+    fn from(failure: ReservationFailure) -> Self {
+        match failure {
+            ReservationFailure::Failed(error) => error,
+            ReservationFailure::Refused { status, worker } => QueryError::new(
+                if status.code() == tonic::Code::ResourceExhausted {
+                    ErrorCode::ResourcesExhausted
+                } else {
+                    ErrorCode::ExecutionFailed
+                },
+                format!(
+                    "worker capacity reservation failed on query worker {worker}: {}",
+                    status.message()
+                ),
+            ),
+        }
+    }
+}
 
 struct ChannelsInner {
     control_runtime: RwLock<Weak<QueryRuntime>>,
@@ -1146,6 +1335,18 @@ impl PoolChannels {
         url: &Url,
         request: ReservationRequest,
     ) -> Result<ReservationReply, QueryError> {
+        self.try_reservation(url, request)
+            .await
+            .map_err(QueryError::from)
+    }
+
+    /// [`Self::reservation`], keeping the worker's refusal apart from a call
+    /// that could not be made or did not end in time.
+    pub(crate) async fn try_reservation(
+        &self,
+        url: &Url,
+        request: ReservationRequest,
+    ) -> Result<ReservationReply, ReservationFailure> {
         let channel = self.control_channel(url).map_err(QueryError::from)?;
         let transport = self
             .transport(url, None, channel)
@@ -1169,19 +1370,9 @@ impl PoolChannels {
                     ),
                 )
             })?;
-        result.map_err(|status| {
-            QueryError::new(
-                if status.code() == tonic::Code::ResourceExhausted {
-                    ErrorCode::ResourcesExhausted
-                } else {
-                    ErrorCode::ExecutionFailed
-                },
-                format!(
-                    "worker capacity reservation failed on query worker {}: {}",
-                    self.worker_name(url),
-                    status.message()
-                ),
-            )
+        result.map_err(|status| ReservationFailure::Refused {
+            status,
+            worker: self.worker_name(url),
         })
     }
 
@@ -1620,6 +1811,57 @@ mod tests {
         assert_eq!(authorization, "Bearer 0123456789abcdef");
     }
 
+    #[test]
+    fn transport_failures_and_unavailable_answers_let_other_workers_take_a_share() {
+        // tonic builds a status from the transport's error and keeps that
+        // error as its source. A call queued on a connection that closed
+        // fails as hyper's cancellation (`Cancelled`) the same way.
+        let raised = |error: Box<dyn std::error::Error + Send + Sync>, code| {
+            let status = tonic::Status::from_error(error);
+            assert_eq!(status.code(), code);
+            assert!(std::error::Error::source(&status).is_some());
+            status
+        };
+        let refusal = |status| ReservationFailure::Refused {
+            status,
+            worker: "b at 127.0.0.1:1".to_string(),
+        };
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        for status in [
+            tonic::Status::unavailable("the worker is draining"),
+            raised(
+                Box::new(tonic::ConnectError(Box::new(refused))),
+                tonic::Code::Unavailable,
+            ),
+            raised(Box::new(tonic::TimeoutExpired(())), tonic::Code::Cancelled),
+            raised(
+                Box::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+                tonic::Code::Unknown,
+            ),
+        ] {
+            let failure = refusal(status);
+            assert!(failure.unavailable(), "{failure:?}");
+        }
+        // The worker's answers, and failures outside the transport.
+        for failure in [
+            refusal(tonic::Status::cancelled("cancelled")),
+            refusal(tonic::Status::resource_exhausted(
+                "the worker capacity queue is full",
+            )),
+            refusal(tonic::Status::internal("invalid reservation")),
+            ReservationFailure::Failed(QueryError::new(
+                ErrorCode::Cancelled,
+                "the query was cancelled",
+            )),
+            ReservationFailure::Failed(QueryError::new(
+                ErrorCode::ExecutionFailed,
+                "worker capacity reservation timed out",
+            )),
+        ] {
+            assert!(!failure.unavailable(), "{failure:?}");
+        }
+    }
+
     #[tokio::test]
     async fn unreachable_members_are_not_ready_and_others_are_refused() {
         // Nothing listens on these ports.
@@ -1851,6 +2093,41 @@ mod tests {
         assert_eq!(started.worker_name(&pinned(&a)), "a at 127.0.0.1:7");
         let outside = Url::parse("http://127.0.0.1:5/").unwrap();
         assert_eq!(started.worker_name(&outside), "at 127.0.0.1:5");
+    }
+
+    #[tokio::test]
+    async fn a_huge_probe_interval_or_wait_does_not_overflow_the_clock() {
+        // Nothing listens on these ports.
+        let mut config = PoolConfig::new(vec![member("a=http://127.0.0.1:9,http://127.0.0.1:1")]);
+        config.probe_interval = Duration::MAX;
+        config.probe_timeout = Duration::from_millis(500);
+        config.connect_timeout = Duration::from_millis(200);
+        let pool = NodePool::new("a", "v", config).unwrap();
+        let mut probing = tokio::spawn(pool.probe_forever());
+        // The first round runs at once, and the next one is decades away.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.status()[0].state == MemberState::Unknown {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut probing)
+                .await
+                .is_err(),
+            "the probe loop ended"
+        );
+        // A wait for a ready member lasts as long as asked.
+        for wait in [Duration::MAX, pool.placement_wait()] {
+            assert!(tokio::time::timeout(
+                Duration::from_millis(100),
+                pool.wait_ready_workers(wait)
+            )
+            .await
+            .is_err());
+        }
+        probing.abort();
     }
 }
 
