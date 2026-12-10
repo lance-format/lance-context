@@ -94,6 +94,10 @@ pub fn runtime_env(config: &ResourceConfig) -> Result<Arc<RuntimeEnv>, QueryErro
         })
 }
 
+/// Operators that can spill leave `1 / SPILL_HEADROOM_DIVISOR` of a memory
+/// limit to reservations that cannot (see [`QueryMemoryPool`]).
+pub(crate) const SPILL_HEADROOM_DIVISOR: usize = 8;
+
 /// One query's view of the node's memory pool.
 ///
 /// Every reservation is made in the node's pool, so the node's limit, and
@@ -102,21 +106,45 @@ pub fn runtime_env(config: &ResourceConfig) -> Result<Arc<RuntimeEnv>, QueryErro
 /// and their peak is recorded for the query's statistics. Operators that
 /// can spill do so at either limit; others fail the query with
 /// `resources_exhausted`.
+///
+/// On a node that can spill ([`QueryMemoryPool::for_runtime`]), an operator
+/// that can spill and already holds memory spills before it takes the last
+/// eighth of the query's limit or of the node's pool. That eighth is left to
+/// reservations that cannot spill, such as a sort's merge before it spills,
+/// network receive buffers and hash join build sides. Without it, a sort can
+/// hold the whole limit when one of them asks for more, and the query fails
+/// although the sort could have spilled. An operator that holds nothing has
+/// nothing to spill, so it still takes whatever fits.
 #[derive(Debug)]
 pub struct QueryMemoryPool {
     node: Arc<dyn MemoryPool>,
     limit: Option<usize>,
+    /// Whether operators that can spill leave the headroom.
+    spill_headroom: bool,
     reserved: AtomicUsize,
     peak: AtomicUsize,
 }
 
 impl QueryMemoryPool {
+    /// A view of `node` without the spill headroom, for pools whose
+    /// operators never spill; queries use [`QueryMemoryPool::for_runtime`].
     pub fn new(node: Arc<dyn MemoryPool>, limit: Option<usize>) -> Self {
         Self {
             node,
             limit,
+            spill_headroom: false,
             reserved: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+        }
+    }
+
+    /// A query's view of `runtime`'s pool. Operators that can spill leave
+    /// the headroom when `runtime` can write spill files; without them, such
+    /// an operator fails where it would spill, so it may use the whole limit.
+    pub fn for_runtime(runtime: &RuntimeEnv, limit: Option<usize>) -> Self {
+        Self {
+            spill_headroom: runtime.disk_manager.tmp_files_enabled(),
+            ..Self::new(Arc::clone(&runtime.memory_pool), limit)
         }
     }
 
@@ -144,6 +172,60 @@ impl QueryMemoryPool {
             }
         }
     }
+
+    /// Refuse a reservation of an operator that can spill when it would
+    /// leave the node's pool less than the headroom. Other queries can
+    /// reserve between this check and the node's admission, which still
+    /// enforces the pool's limit, so across queries the headroom is
+    /// approximate.
+    fn check_node_headroom(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> DfResult<()> {
+        let MemoryLimit::Finite(limit) = self.node.memory_limit() else {
+            return Ok(());
+        };
+        let headroom = limit / SPILL_HEADROOM_DIVISOR;
+        let reserved = self.node.reserved();
+        if reserved.saturating_add(additional) > limit - headroom {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "cannot reserve {additional} more bytes for {}: the node's pool \
+                 holds {reserved} bytes, and an operator that can spill leaves \
+                 the last {headroom} bytes of its {limit}-byte limit to \
+                 reservations that cannot (SQL_MEMORY_LIMIT_BYTES)",
+                reservation.consumer().name()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The query cap's refusal of `additional` bytes for `reservation` while the
+/// query holds `current`, `headroom` bytes of `limit` being left to
+/// reservations that cannot spill.
+fn query_limit_refusal(
+    reservation: &MemoryReservation,
+    additional: usize,
+    current: usize,
+    limit: usize,
+    headroom: usize,
+) -> DataFusionError {
+    let consumer = reservation.consumer().name();
+    DataFusionError::ResourcesExhausted(if headroom == 0 {
+        format!(
+            "cannot reserve {additional} more bytes for {consumer}: the query \
+             holds {current} bytes and its memory limit is {limit} \
+             (SQL_QUERY_MEMORY_LIMIT_BYTES)"
+        )
+    } else {
+        format!(
+            "cannot reserve {additional} more bytes for {consumer}: the query \
+             holds {current} bytes, and an operator that can spill leaves the \
+             last {headroom} bytes of its memory limit {limit} to reservations \
+             that cannot (SQL_QUERY_MEMORY_LIMIT_BYTES)"
+        )
+    })
 }
 
 impl std::fmt::Display for QueryMemoryPool {
@@ -186,18 +268,30 @@ impl MemoryPool for QueryMemoryPool {
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
+        // Only an operator with something to spill leaves the headroom.
+        let leaves_headroom =
+            self.spill_headroom && reservation.consumer().can_spill() && reservation.size() > 0;
+        if leaves_headroom {
+            self.check_node_headroom(reservation, additional)?;
+        }
         let reserved = match self.limit {
             Some(limit) => {
+                let headroom = if leaves_headroom {
+                    limit / SPILL_HEADROOM_DIVISOR
+                } else {
+                    0
+                };
                 let mut current = self.reserved.load(Ordering::Acquire);
                 loop {
                     let next = current.saturating_add(additional);
-                    if next > limit {
-                        return Err(DataFusionError::ResourcesExhausted(format!(
-                            "cannot reserve {additional} more bytes for {}: the query \
-                             holds {current} bytes and its memory limit is {limit} \
-                             (SQL_QUERY_MEMORY_LIMIT_BYTES)",
-                            reservation.consumer().name()
-                        )));
+                    if next > limit - headroom {
+                        return Err(query_limit_refusal(
+                            reservation,
+                            additional,
+                            current,
+                            limit,
+                            headroom,
+                        ));
                     }
                     match self.reserved.compare_exchange_weak(
                         current,
@@ -282,6 +376,104 @@ mod tests {
         assert_eq!(node.reserved(), 800);
         assert!(matches!(capped.memory_limit(), MemoryLimit::Finite(600)));
         assert!(matches!(free.memory_limit(), MemoryLimit::Finite(1000)));
+    }
+
+    fn node_runtime(memory_limit: usize, spill_limit: u64) -> Arc<RuntimeEnv> {
+        runtime_env(&ResourceConfig {
+            memory_limit,
+            spill_dirs: Vec::new(),
+            spill_limit,
+        })
+        .unwrap()
+    }
+
+    /// A consumer that can spill, like a sort's buffered batches.
+    fn spilling(name: &str, pool: &Arc<dyn MemoryPool>) -> MemoryReservation {
+        MemoryConsumer::new(name)
+            .with_can_spill(true)
+            .register(pool)
+    }
+
+    /// Grow `sort` 100 bytes at a time until it is refused, as a sorter
+    /// buffers batches until it must spill; returns the refusal.
+    fn fill(sort: &MemoryReservation) -> String {
+        loop {
+            if let Err(error) = sort.try_grow(100) {
+                return error.to_string();
+            }
+        }
+    }
+
+    #[test]
+    fn operators_that_spill_leave_an_eighth_of_the_query_limit() {
+        // The node's pool is larger, so only the query's limit binds.
+        let runtime = node_runtime(10_000, 1 << 20);
+        let query = Arc::new(QueryMemoryPool::for_runtime(&runtime, Some(800)));
+        let pool: Arc<dyn MemoryPool> = query.clone();
+        let sort = spilling("ExternalSorter[0]", &pool);
+        let network = MemoryConsumer::new("WorkerConnection").register(&pool);
+        let refusal = fill(&sort);
+        // A network buffer of the same query, which cannot spill, still
+        // fits, up to the limit: the sort spills before the last 100 bytes.
+        network.try_grow(100).unwrap();
+        let error = network.try_grow(1).unwrap_err().to_string();
+        assert!(error.contains("its memory limit is 800"), "{error}");
+        assert_eq!(sort.size(), 700);
+        assert!(
+            refusal.contains("leaves the last 100 bytes of its memory limit 800"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("SQL_QUERY_MEMORY_LIMIT_BYTES"),
+            "{refusal}"
+        );
+        // Having spilled, the sort holds nothing and takes whatever fits,
+        // the headroom included, so it can make progress.
+        sort.free();
+        assert!(sort.try_grow(701).is_err());
+        sort.try_grow(700).unwrap();
+        assert_eq!(query.reserved(), 800);
+        assert_eq!(query.peak(), 800);
+    }
+
+    #[test]
+    fn operators_that_spill_leave_an_eighth_of_the_node_pool() {
+        // Without query limits, two queries share the node's pool.
+        let runtime = node_runtime(800, 1 << 20);
+        let a: Arc<dyn MemoryPool> = Arc::new(QueryMemoryPool::for_runtime(&runtime, None));
+        let b: Arc<dyn MemoryPool> = Arc::new(QueryMemoryPool::for_runtime(&runtime, None));
+        let sort = spilling("ExternalSorter[0]", &a);
+        let refusal = fill(&sort);
+        // The other query's reservation that cannot spill takes the rest.
+        let build = MemoryConsumer::new("HashJoinInput").register(&b);
+        build.try_grow(100).unwrap();
+        assert!(build.try_grow(1).is_err());
+        assert_eq!(sort.size(), 700);
+        assert!(
+            refusal.contains("leaves the last 100 bytes of its 800-byte limit"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("SQL_MEMORY_LIMIT_BYTES"), "{refusal}");
+        assert_eq!(runtime.memory_pool.reserved(), 800);
+    }
+
+    #[test]
+    fn without_spill_files_operators_that_spill_may_use_the_whole_limit() {
+        // Such an operator fails where it would spill, so a headroom would
+        // only make it fail sooner.
+        let runtime = node_runtime(10_000, 0);
+        let pools = [
+            QueryMemoryPool::for_runtime(&runtime, Some(800)),
+            // A pool made with `new` never keeps the headroom.
+            QueryMemoryPool::new(Arc::clone(&runtime.memory_pool), Some(800)),
+        ];
+        for query in pools {
+            let pool: Arc<dyn MemoryPool> = Arc::new(query);
+            let sort = spilling("ExternalSorter[0]", &pool);
+            sort.try_grow(400).unwrap();
+            sort.try_grow(400).unwrap();
+            assert!(sort.try_grow(1).is_err());
+        }
     }
 
     #[test]

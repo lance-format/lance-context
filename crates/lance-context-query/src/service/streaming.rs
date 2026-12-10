@@ -25,6 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::context::QueryPlanner;
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
@@ -46,6 +47,7 @@ use crate::distributed::{
 use crate::engine::PreparedQuery;
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::NodePool;
+use crate::resources::SPILL_HEADROOM_DIVISOR;
 use crate::source::RuntimeFilterOptions;
 use crate::worker::NodeWorker;
 
@@ -83,6 +85,8 @@ pub struct StreamingConfig {
     pub compression: Compression,
     /// Bytes a worker connection buffers before it stops pulling more
     /// (a soft limit: one message larger than the budget is still admitted).
+    /// A query's connections buffer at most a sixteenth of the memory it may
+    /// hold on the node, when that is less ([`connection_buffer_budget`]).
     pub connection_buffer_bytes: usize,
     /// Send the build side of small hash joins to every probe task instead
     /// of shuffling both sides.
@@ -109,6 +113,23 @@ impl Default for StreamingConfig {
             shuffle_batch_size: 0,
         }
     }
+}
+
+/// Bytes each worker connection of a query buffers: `configured`, and at
+/// most a sixteenth of `memory`, the most the query may hold on the node.
+/// Connection buffers cannot spill, and operators that can leave an eighth of
+/// that memory to such reservations ([`crate::resources::QueryMemoryPool`]),
+/// so under a small limit two connections' buffers fit beside a query's
+/// spilling operators instead of one of them failing the query. The budget
+/// is at least one byte: a connection that holds its budget waits for its
+/// reader, so with none it would wait forever, while one byte still admits
+/// a message of any size whenever the connection holds nothing.
+fn connection_buffer_budget(configured: usize, memory: MemoryLimit) -> usize {
+    let budget = match memory {
+        MemoryLimit::Finite(limit) => configured.min(limit / (2 * SPILL_HEADROOM_DIVISOR)),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => configured,
+    };
+    budget.max(1)
 }
 
 /// Returns the plan it was created with, so DFD distributes exactly the plan
@@ -242,9 +263,10 @@ impl PoolContext {
             .with_distributed_option_extension(runtime_filters)
             .with_distributed_max_tasks_per_stage(self.config.max_tasks_per_stage)?
             .with_distributed_compression(compression)?
-            .with_distributed_worker_connection_buffer_budget_bytes(
+            .with_distributed_worker_connection_buffer_budget_bytes(connection_buffer_budget(
                 self.config.connection_buffer_bytes,
-            )?
+                prepared.memory().memory_limit(),
+            ))?
             .with_distributed_broadcast_joins(self.config.broadcast_joins)?
             .with_distributed_partial_reduce(self.config.partial_reduce)?
             // Worker stages produce batches of the coordinator's size unless
@@ -647,6 +669,30 @@ mod tests {
         let counter = Count::new();
         counter.add(count);
         MetricValue::OutputRows(counter)
+    }
+
+    #[test]
+    fn connections_buffer_at_most_a_sixteenth_of_the_query_memory() {
+        const MIB: usize = 1024 * 1024;
+        let finite = MemoryLimit::Finite;
+        assert_eq!(
+            connection_buffer_budget(64 * MIB, finite(64 * MIB)),
+            4 * MIB
+        );
+        // The configured budget, when it is the smaller one or the memory
+        // is unbounded.
+        assert_eq!(connection_buffer_budget(MIB, finite(64 * MIB)), MIB);
+        assert_eq!(
+            connection_buffer_budget(64 * MIB, finite(6 * 1024 * MIB)),
+            64 * MIB
+        );
+        assert_eq!(
+            connection_buffer_budget(64 * MIB, MemoryLimit::Infinite),
+            64 * MIB
+        );
+        // Never zero, which would stop every connection.
+        assert_eq!(connection_buffer_budget(64 * MIB, finite(15)), 1);
+        assert_eq!(connection_buffer_budget(0, MemoryLimit::Infinite), 1);
     }
 
     #[test]

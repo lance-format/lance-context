@@ -355,8 +355,8 @@ impl QueryEngine {
             Arc::clone(&bindings),
             self.config.scan.clone(),
         ));
-        let memory = Arc::new(QueryMemoryPool::new(
-            Arc::clone(&self.runtime.memory_pool),
+        let memory = Arc::new(QueryMemoryPool::for_runtime(
+            &self.runtime,
             self.config.query_memory_limit,
         ));
         let runtime = query_runtime_env(&self.runtime, Arc::clone(&memory))?;
