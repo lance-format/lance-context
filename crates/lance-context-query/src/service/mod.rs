@@ -853,6 +853,8 @@ impl QueryService {
             }
             planned.attach_history(recorder);
         }
+        // `queued_ms` counts waiting for a slot, not the history write.
+        handle.start_queue_clock();
         {
             let mut registry = inner.registry();
             // Checked again under the lock so shutdown sees every query.
