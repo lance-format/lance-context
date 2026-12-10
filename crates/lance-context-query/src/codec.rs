@@ -886,7 +886,8 @@ mod tests {
         let codec = LanceQueryCodec::new(Arc::new(LanceDatasetOpener::new(
             DatasetOpenerConfig::default(),
         )));
-        let bytes = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&route), &codec)
+        // As staged execution encodes the plans of its tasks.
+        let bytes = encode_plan(Arc::clone(&route), &codec)
             .unwrap()
             .encode_to_vec();
         let decoded = PhysicalPlanNode::try_decode(&bytes)
@@ -1076,7 +1077,8 @@ mod tests {
         let codec = LanceQueryCodec::new(Arc::new(LanceDatasetOpener::new(
             DatasetOpenerConfig::default(),
         )));
-        let bytes = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&compact), &codec)
+        // As staged execution encodes the plans of its tasks.
+        let bytes = encode_plan(Arc::clone(&compact), &codec)
             .unwrap()
             .encode_to_vec();
         let decoded = PhysicalPlanNode::try_decode(&bytes)

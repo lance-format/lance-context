@@ -870,7 +870,9 @@ async fn routed_stages_keep_their_plans_once_encoded() {
     );
     let windows = reading(&stage(&routed, 3).1, &runtime);
     for plan in [route, windows] {
-        let bytes = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)
+        // As staged execution encodes the plans of its tasks: through the
+        // encoder that refuses windows it would compute wrongly.
+        let bytes = crate::codec::encode_plan(Arc::clone(&plan), &codec)
             .unwrap()
             .encode_to_vec();
         let decoded = PhysicalPlanNode::try_decode(&bytes)
