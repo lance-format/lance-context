@@ -398,6 +398,93 @@ async fn only_exact_filters_are_pushed_into_the_scan() {
     assert_eq!(common::row_multiset(&rows), common::row_multiset(&expected));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn float_ranges_stay_above_the_scan() {
+    // `fz` has a ZoneMap index on `x`, and its last fragment holds only NaN
+    // and -NaN. Lance's ZoneMap orders NaN unlike DataFusion: answering a
+    // range over `x`, it would skip that fragment, and for a -NaN lower
+    // bound every other one too. Ranges over floats stay above the scan;
+    // equality and lists still run in Lance, which answers them as
+    // DataFusion does.
+    let dir = tempfile::tempdir().unwrap();
+    common::build_float_keys(dir.path()).await;
+    let uri = dir.path().join("fz.lance").to_str().unwrap().to_string();
+    let lance = SessionContext::new();
+    let provider = LanceSqlTableProvider::new(
+        "lance.test.fz",
+        bind(&uri, None).await,
+        opener(),
+        ScanConfig::default(),
+    );
+    lance.register_table("fz", Arc::new(provider)).unwrap();
+    let reference = common::reference_context(TABLE);
+    // (query, whether Lance gets a filter, whether a filter stays above)
+    for (sql, pushed, above) in [
+        ("SELECT id FROM fz WHERE x > 50", false, true),
+        (
+            "SELECT id FROM fz WHERE CAST('NaN' AS DOUBLE) > x",
+            false,
+            true,
+        ),
+        (
+            "SELECT id FROM fz WHERE x <= CAST('NaN' AS DOUBLE)",
+            false,
+            true,
+        ),
+        (
+            "SELECT id FROM fz WHERE x >= -CAST('NaN' AS DOUBLE)",
+            false,
+            true,
+        ),
+        (
+            "SELECT id FROM fz WHERE x BETWEEN -CAST('NaN' AS DOUBLE) AND 0",
+            false,
+            true,
+        ),
+        ("SELECT id FROM fz WHERE id >= 200 AND x < 0", true, true),
+        (
+            "SELECT id FROM fz WHERE x = CAST('NaN' AS DOUBLE)",
+            true,
+            false,
+        ),
+        (
+            "SELECT id FROM fz WHERE x IN (1.5, -CAST('NaN' AS DOUBLE))",
+            true,
+            false,
+        ),
+    ] {
+        let plan = lance
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let scan = find_scan(&plan).expect("plan contains a Lance scan");
+        let filter = scan
+            .downcast_ref::<LanceScanExec>()
+            .unwrap()
+            .spec()
+            .filter
+            .clone();
+        let mut has_filter_exec = false;
+        plan.apply(|node| {
+            has_filter_exec |= node.name() == "FilterExec";
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(filter.is_some(), pushed, "{sql}: {filter:?}");
+        assert_eq!(has_filter_exec, above, "{sql}");
+        let rows = run(&lance, sql).await.unwrap();
+        let expected = run(&reference, sql).await.unwrap();
+        assert_eq!(
+            common::row_multiset(&rows),
+            common::row_multiset(&expected),
+            "{sql}"
+        );
+    }
+}
+
 fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     let mut found = None;
     plan.apply(|node| {
@@ -442,12 +529,14 @@ async fn task_variants_cover_the_input_exactly_once() {
     let lance = context_for(bind(&uri, None).await, opener());
     let reference = common::reference_context(TABLE);
 
+    // The scan applies each filter itself. Ranges over floats stay above it
+    // (`float_ranges_stay_above_the_scan`), so the range here is over integers.
     for filter in [
         "true",
         "k = 7",
         "k != 7",
         "k IS NULL",
-        "k IN (3, 4) OR v > 500",
+        "k IN (3, 4) OR id > 1000",
         "s = 's5'",
         "id < 0",
     ] {
@@ -511,9 +600,10 @@ async fn row_sized_task_variants_keep_snapshot_coverage_across_the_codec() {
     let codec = LanceQueryCodec::new(opener.clone());
     let lance = context_for(bound, opener);
     let reference = common::reference_context(TABLE);
+    // Ranges over floats stay above the scan, so the range here is over integers.
     for sql in [
         "SELECT id FROM t WHERE k IS NULL OR k < 10",
-        "SELECT id FROM t WHERE s LIKE 's1%' OR v > 500",
+        "SELECT id FROM t WHERE s LIKE 's1%' OR id > 1000",
         "SELECT id FROM t WHERE id < 0",
     ] {
         let expected = run(&reference, sql).await.unwrap();

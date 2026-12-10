@@ -12,7 +12,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, Result, ScalarValue, Statistics};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, Volatility};
+use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, Volatility};
 use datafusion::physical_plan::ExecutionPlan;
 
 use super::binding::{BoundDataset, DatasetOpener};
@@ -130,7 +130,8 @@ impl LanceSqlTableProvider {
 /// indexes that cover a subset of fragments, rechecking unindexed fragments),
 /// so any deterministic, self-contained predicate over this table's columns
 /// qualifies. Subqueries, outer references, unbound parameters, aggregates,
-/// windows and volatile functions are left to DataFusion.
+/// windows and volatile functions are left to DataFusion, and so are ranges
+/// over floating-point values ([`float_range`]).
 fn exact_pushdown(expr: &Expr, schema: &SchemaRef) -> bool {
     let mut pushable = true;
     let _ = expr.apply(|node| {
@@ -151,7 +152,7 @@ fn exact_pushdown(expr: &Expr, schema: &SchemaRef) -> bool {
             Expr::ScalarFunction(function) => {
                 function.func.signature().volatility != Volatility::Volatile
             }
-            _ => true,
+            node => !float_range(node, schema),
         };
         if ok {
             Ok(TreeNodeRecursion::Continue)
@@ -161,6 +162,43 @@ fn exact_pushdown(expr: &Expr, schema: &SchemaRef) -> bool {
         }
     });
     pushable
+}
+
+/// Whether `expr` orders floating-point values: `<`, `<=`, `>` or `>=` with
+/// a floating-point column, constant or cast on either side, or BETWEEN
+/// over one.
+///
+/// DataFusion orders floats totally: -NaN before every other value, NaN
+/// after, -0.0 before 0.0. Lance's ZoneMap index leaves NaN out of a zone's
+/// bounds: a range it answers skips every zone holding only NaN, and with a
+/// NaN lower bound of either sign keeps only zones holding a NaN. So it
+/// loses rows the range keeps: `x > 1.0` loses the rows of zones holding
+/// only NaN, and `x >= -NaN` those of every zone without a NaN too. Such
+/// ranges therefore never reach Lance, here or in runtime filters
+/// (`to_lance` in runtime_filter.rs). Equality and lists agree with
+/// DataFusion and still do.
+fn float_range(expr: &Expr, schema: &SchemaRef) -> bool {
+    let floating = |expr: &Expr| match expr {
+        Expr::Column(column) => schema
+            .field_with_name(&column.name)
+            .is_ok_and(|field| field.data_type().is_floating()),
+        Expr::Literal(value, _) => value.data_type().is_floating(),
+        Expr::Cast(cast) => cast.field.data_type().is_floating(),
+        Expr::TryCast(cast) => cast.field.data_type().is_floating(),
+        _ => false,
+    };
+    match expr {
+        Expr::BinaryExpr(binary) => {
+            matches!(
+                binary.op,
+                Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+            ) && (floating(&binary.left) || floating(&binary.right))
+        }
+        Expr::Between(between) => {
+            floating(&between.expr) || floating(&between.low) || floating(&between.high)
+        }
+        _ => false,
+    }
 }
 
 /// Strip table qualifiers: Lance resolves columns against its own schema.

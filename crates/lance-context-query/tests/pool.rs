@@ -159,6 +159,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         common::build(dir.path().join("t.lance").to_str().unwrap()).await;
         common::build_dim(dir.path().join("dim.lance").to_str().unwrap()).await;
+        common::build_float_keys(dir.path()).await;
         Self { dir }
     }
 
@@ -174,7 +175,9 @@ impl Fixture {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
             .with_table("generic", "t", path("t.lance"))
-            .with_table("generic", "dim", path("dim.lance"));
+            .with_table("generic", "dim", path("dim.lance"))
+            .with_table("generic", "fk", path("fk.lance"))
+            .with_table("generic", "fz", path("fz.lance"));
         let mut config = EngineConfig {
             batch_size: 100,
             target_partitions,
@@ -2826,6 +2829,76 @@ async fn workers_filter_the_scans_of_their_tasks_at_runtime() {
         assert_eq!(common::row_multiset(&rows), expected);
         pool.wait_until_idle().await;
     }
+}
+
+/// `fz` has a ZoneMap index on `x`, and its last fragment holds only NaN
+/// and -NaN. Lance's ZoneMap orders NaN unlike DataFusion, so a range over
+/// floats it answered would skip that fragment, and a -NaN lower bound
+/// every other one. Neither the joins' runtime filters over these float
+/// keys nor static ranges may lose those rows: every query matches the
+/// reference in every mode, with collected and with partitioned joins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn float_keys_over_a_zone_map_keep_every_row_in_every_mode() {
+    let mut queries = Vec::new();
+    // Build sides with every key (bounds from -NaN to NaN), with NaN and
+    // 1.5, with -NaN and 1.5, and with NaN and -NaN.
+    for build in [
+        "fk",
+        "(SELECT id, x FROM fk WHERE id IN (0, 4))",
+        "(SELECT id, x FROM fk WHERE id IN (1, 4))",
+        "(SELECT id, x FROM fk WHERE id IN (0, 1))",
+    ] {
+        queries.push(format!(
+            "SELECT z.id, k.id FROM fz z JOIN {build} k ON z.x = k.x"
+        ));
+        queries.push(format!(
+            "SELECT id FROM fz WHERE x IN (SELECT x FROM {build} k)"
+        ));
+    }
+    queries.extend(
+        [
+            "SELECT z.id, k.id FROM fz z RIGHT JOIN fk k ON z.x = k.x",
+            "SELECT k.id, count(z.id) FROM fk k LEFT JOIN fz z ON k.x = z.x GROUP BY k.id",
+            "SELECT id FROM fz WHERE x > 50",
+            "SELECT id FROM fz WHERE x <= CAST('NaN' AS DOUBLE)",
+            "SELECT id FROM fz WHERE x BETWEEN -CAST('NaN' AS DOUBLE) AND 0",
+        ]
+        .map(str::to_string),
+    );
+    let mut mismatches = Vec::new();
+    for partition_joins in [false, true] {
+        let intermediate = tempfile::tempdir().unwrap();
+        let pool = Pool::start(PoolOptions {
+            partition_joins,
+            scales: Some(scales_config(intermediate.path())),
+            ..Default::default()
+        })
+        .await;
+        for sql in &queries {
+            let expected = common::row_multiset(&reference(sql).await);
+            for mode in [
+                ExecutionMode::Single,
+                ExecutionMode::Streaming,
+                ExecutionMode::Scales,
+            ] {
+                let context = format!("partition_joins {partition_joins}, {mode:?}: {sql}");
+                let (_, rows) = run(&pool.nodes[1], sql, mode)
+                    .await
+                    .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+                let rows = common::row_multiset(&rows);
+                if rows != expected {
+                    mismatches.push(format!(
+                        "{context}: {} rows, expected {}",
+                        rows.len(),
+                        expected.len()
+                    ));
+                }
+            }
+        }
+        wait_until_removed(intermediate.path()).await;
+        pool.wait_until_idle().await;
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
 /// Staged execution with its intermediate outputs in `dir`.

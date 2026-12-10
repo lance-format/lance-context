@@ -328,7 +328,10 @@ fn constant(expr: &Arc<dyn PhysicalExpr>) -> Option<bool> {
 
 /// A conjunct as a Lance filter: a comparison of one of the scan's columns
 /// with a non-null constant of the column's type, or a list of such
-/// constants. Anything else stays residual.
+/// constants. Anything else stays residual, and so do ranges over
+/// floating-point columns: Lance's ZoneMap index orders NaN unlike
+/// DataFusion (see `float_range` in provider.rs), while equality and lists
+/// agree.
 fn to_lance(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> Option<Expr> {
     let column_of = |expr: &Arc<dyn PhysicalExpr>| -> Option<(String, DataType)> {
         let column = expr.downcast_ref::<Column>()?;
@@ -353,6 +356,9 @@ fn to_lance(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> Option<Expr> {
                 (name, value, flip(*binary.op())?)
             }
         };
+        if op != Operator::Eq && value.data_type().is_floating() {
+            return None;
+        }
         let column = column_expr(name);
         let value = Expr::Literal(value, None);
         return Some(match op {
@@ -1152,6 +1158,43 @@ mod tests {
             opened.residual[1].filter.to_string(),
             arithmetic.to_string()
         );
+    }
+
+    #[test]
+    fn float_bounds_stay_residual_and_their_lists_go_to_lance() {
+        // Lance's ZoneMap index orders NaN unlike DataFusion (`float_range`
+        // in provider.rs): a join's bounds over float keys stay with the
+        // scan, while its list and equalities still go to Lance.
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, true)]));
+        let x = column("x", 0);
+        let negative_nan = f64::from_bits(f64::NAN.to_bits() | (1 << 63));
+        let lower = binary(Arc::clone(&x), Operator::GtEq, lit(negative_nan));
+        let upper = binary(lit(f64::NAN), Operator::GtEq, Arc::clone(&x));
+        let members = in_list(
+            Arc::clone(&x),
+            vec![lit(f64::NAN), lit(1.5f64)],
+            &false,
+            &schema,
+        )
+        .unwrap();
+        let equal = binary(Arc::clone(&x), Operator::Eq, lit(1.5f64));
+        let current = [Arc::clone(&lower), Arc::clone(&upper), members, equal]
+            .into_iter()
+            .reduce(|a, b| binary(a, Operator::And, b))
+            .unwrap();
+        let filter: Arc<dyn PhysicalExpr> = dynamic(current, vec![Arc::clone(&x)], true);
+        let opened = open(&[filter], &HashMap::new(), &schema).unwrap();
+        assert_eq!(
+            opened.lance.as_ref().unwrap().to_string(),
+            "x IN ([Float64(NaN), Float64(1.5)]) AND x = Float64(1.5)"
+        );
+        let residual: Vec<String> = opened
+            .residual
+            .iter()
+            .map(|part| part.filter.to_string())
+            .collect();
+        assert_eq!(residual, vec![lower.to_string(), upper.to_string()]);
     }
 
     #[test]
