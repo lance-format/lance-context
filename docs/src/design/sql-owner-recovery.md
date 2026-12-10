@@ -16,8 +16,9 @@ plans the query, routes it, coordinates its tasks across the pool and holds
 its results. The query's id names that node and process instance
 (`<node>.<instance>.<token>`). When the owner stops:
 
-- Its queries end. A shutdown cancels them with `shutting_down`; a crash
-  ends them with the process.
+- Its queries end. A shutdown first drains: the node admits nothing new
+  and lets open queries finish for up to `SQL_DRAIN_TIMEOUT_MS`, then
+  cancels the rest with `shutting_down`. A crash ends them with the process.
 - Tasks other members run for those queries see their streams or calls
   break, and stop.
 - Requests for those queries fail explicitly: `owner_lost` (410) once the
@@ -38,7 +39,7 @@ What the owner holds, and whether it outlives the owner:
 | Lineage of `scales` stages (which tasks produced what, generations) | Owner memory, partly in the manifests | Partly |
 | Diagnostic query/stage/task history, when `SQL_HISTORY_DIR` is configured | Bounded, optionally redacted snapshots on node-local disk | Survives a restart on the same retained directory; not an executable query record |
 | Results not yet delivered (JSON buffer, NDJSON stream position) | Owner memory | No |
-| Replayable client results | Not implemented; there is no `replayable` request option or result spool | No |
+| Replayable client results (`"replayable": true`) | The owner's node-local result spool (`SQL_RESULT_SPOOL_DIR`): bounded, expiring, with a committed manifest per result | No: the node's next process removes it, and requests for the query get `owner_lost` |
 | Admission slot, memory reservation, task slots | Owner and workers | Released when it stops |
 
 ## What a takeover needs
@@ -147,11 +148,14 @@ been published to a client, no other attempt's rows may follow them. So:
   the old owner. The new owner cannot continue it, so the query fails with
   `owner_lost`, unless the query is replayable from a shared spool (next
   point).
-- **Replayable queries:** a separately bounded shared result spool would
-  be required, with expiry and a result manifest committed
-  under the owner epoch (chunks, row counts, offsets). A new owner could then
-  serve `?offset=N` from the committed chunks, and continue a query whose
-  results were partially spooled only if its last stage is reproducible.
+- **Replayable queries:** the owner already writes them to its result
+  spool, bounded and expiring, with a manifest committed after the data is
+  synced (frames with checksums and row counts) and read from any offset
+  ([result spool](sql-result-spool.md)). The spool is node-local and the next
+  process of the node removes it. For a new owner to serve `?offset=N`, the
+  spool would have to live in shared storage, with the result manifest
+  committed under the owner epoch; a query whose results were partially
+  spooled could then be continued only if its last stage is reproducible.
 - **JSON results already fetched:** their delivery is not recorded durably,
   so a new owner cannot tell whether the client got them. Either record
   delivery in the record (one more conditional write per query), or answer
@@ -174,7 +178,8 @@ cover `scales` queries only.
   adoption), the worker protocol (epoch on every task, rejection of stale
   epochs), the service (records, leases, claims at start and on requests,
   fenced delivery), routing and forwarding, admission of adopted queries,
-  and, for replay across owners, a shared result spool.
+  and, for replay across owners, moving the result spool to shared storage
+  under the owner epoch.
 - **Tests:** the fault-injection harness would need to kill or pause the
   owner at each step: before and after the record, mid-stage, between a
   task's write and its commit, during the last stage, after the first
@@ -192,10 +197,11 @@ an individual development benchmark as a current performance guarantee:
   a reference node, and only with `SQL_AUTO_SCALES`, which is off by
   default until `scales` is validated at scale. Estimates and individual
   SF100 runs do not establish the frequency or cost of production owner loss.
-- Planned restarts can be handled by a drain without durable query state:
-  stop admitting queries, let running ones finish within their deadlines,
-  then stop. Today a shutdown
-  cancels running queries with `shutting_down` at once.
+- Planned restarts are handled by a drain without durable query state: on
+  SIGTERM a node stops admitting queries, lets open ones finish for up to
+  `SQL_DRAIN_TIMEOUT_MS`, then stops (the SQL guide's
+  [Draining](../guide/sql.md#draining)). Queries longer than the drain still
+  end with `shutting_down`.
 
 Revisit owner recovery when all of these hold:
 
@@ -213,8 +219,8 @@ clients resubmit, and the sweep removes what a stopped owner left.
 
 ## Order of work, when the conditions hold
 
-1. **Drain** (independent of recovery, and worth doing first): a stopping
-   node admits nothing new, waits for its running queries up to a bound,
+1. **Drain** (independent of recovery; done): a stopping node admits
+   nothing new, waits for its open queries up to `SQL_DRAIN_TIMEOUT_MS`,
    then cancels the rest with `shutting_down`.
 2. **Records and epochs without takeover**: write the record, renew the
    lease, scope manifests by epoch. On `owner_lost`, report how far the
@@ -224,4 +230,6 @@ clients resubmit, and the sweep removes what a stopped owner left.
    at start and on requests, adoption, fenced tasks and delivery, with the
    fault-injection cases above.
 4. **A shared result spool**, so replayable queries can be read from any
-   offset after a takeover.
+   offset after a takeover. Replayable results exist today on the owner's
+   node-local spool; this step moves them to shared storage under the owner
+   epoch.
