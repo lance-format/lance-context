@@ -469,13 +469,13 @@ impl Publisher {
                 descriptors,
             });
         }
-        stage_measure(
+        let prepared = stage_measure(
             self.authority.table,
             Stage::Apply,
             self.record_preparation(self.prepared_attempt.as_ref().unwrap().clone()),
         )
         .await?;
-        Ok(self.state().await?.progress.prepared)
+        Ok(Some(prepared))
     }
     fn maintenance_group(&self) -> Result<u64> {
         if matches!(
