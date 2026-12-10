@@ -456,8 +456,20 @@ pub(super) async fn prepare(
                 *page = next;
                 payloads = fetch_page(page.entries.clone(), parallelism);
                 local_end = at_end;
-                // One empty response ends this window, even if it advances
-                // past control/foreign records. Do not poll for future writes.
+                // A bounded WAL metadata scan (4096 records) can return no
+                // entries for this bucket while committed records for it
+                // remain further on: one WAL group interleaves every table
+                // and bucket. Keep reading until the observed applied end
+                // instead of sealing a tiny window (live: ~437 keys/lookup
+                // with hundreds of committed records still queued per bucket).
+                // Only the local end or the replay cut ends the window; this
+                // never polls for future writes.
+                if page.entries.is_empty()
+                    && !at_end
+                    && replay_cut.is_none_or(|cut| page.through < cut)
+                {
+                    continue;
+                }
             }
             let Some((index, meta)) = page.entries.first().cloned() else {
                 break PrefetchStop::PageExhausted;
