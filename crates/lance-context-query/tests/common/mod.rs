@@ -15,7 +15,7 @@ use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
-use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_index::IndexType;
 
 pub fn schema() -> SchemaRef {
@@ -598,6 +598,92 @@ pub async fn build_dim(uri: &str) -> Dataset {
     write(uri, dim_batch(), WriteMode::Create, 1024).await
 }
 
+/// A NaN with its sign bit set, which DataFusion orders before every other
+/// value (and a plain NaN after every other value).
+pub fn negative_nan() -> f64 {
+    f64::from_bits(f64::NAN.to_bits() | (1 << 63))
+}
+
+pub fn float_key_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("x", DataType::Float64, false),
+    ]))
+}
+
+fn float_key_batch(values: Vec<f64>) -> RecordBatch {
+    let ids: Vec<i64> = (0..values.len() as i64).collect();
+    RecordBatch::try_new(
+        float_key_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)) as ArrayRef,
+            Arc::new(Float64Array::from(values)),
+        ],
+    )
+    .unwrap()
+}
+
+/// `fk`: one row per float key DataFusion orders specially, and one that
+/// `fz` lacks (ids 0 NaN, 1 -NaN, 2 -0.0, 3 0.0, 4 1.5, 5 -2.5, 6 inf,
+/// 7 -inf, 8 7.25, 9 42.0).
+pub fn float_keys_batch() -> RecordBatch {
+    float_key_batch(vec![
+        f64::NAN,
+        negative_nan(),
+        -0.0,
+        0.0,
+        1.5,
+        -2.5,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        7.25,
+        42.0,
+    ])
+}
+
+/// `fz`: twelve classes of 20 rows (ids `20c..20c+20` are class `c`) in
+/// fragments of 40, so that the last fragment holds only NaN and -NaN.
+pub fn zoned_batch() -> RecordBatch {
+    let classes = [
+        1.5,
+        -2.5,
+        -0.0,
+        0.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        3.0,
+        100.0,
+        -100.0,
+        7.25,
+        f64::NAN,
+        negative_nan(),
+    ];
+    float_key_batch((0..240).map(|id| classes[id / 20]).collect())
+}
+
+/// Write `fk` and `fz` into `dir`, with a ZoneMap index on `fz.x`: Lance
+/// answers ranges over `x` from zones of whole fragments, one of which
+/// holds only NaN.
+pub async fn build_float_keys(dir: &std::path::Path) {
+    let uri = |name: &str| {
+        dir.join(format!("{name}.lance"))
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    write(&uri("fk"), float_keys_batch(), WriteMode::Create, 1024).await;
+    let mut zoned = write(&uri("fz"), zoned_batch(), WriteMode::Create, 40).await;
+    zoned
+        .create_index_builder(
+            &["x"],
+            IndexType::ZoneMap,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+        )
+        .name("x_zones".to_string())
+        .await
+        .unwrap();
+}
+
 /// The fixture's live rows as an in-memory reference table.
 pub fn reference_batches() -> Vec<RecordBatch> {
     let all = rows(0, TOTAL_IDS as usize);
@@ -607,9 +693,9 @@ pub fn reference_batches() -> Vec<RecordBatch> {
 }
 
 /// An in-memory reference: the fixture's live rows as `table`, plus `dim`,
-/// with the engine's replacements for DataFusion functions that DataFusion 54
-/// gets wrong (`lance_context_query::functions`, which its own tests check
-/// against literal results).
+/// `fk` and `fz`, with the engine's replacements for DataFusion functions
+/// that DataFusion 54 gets wrong (`lance_context_query::functions`, which
+/// its own tests check against literal results).
 pub fn reference_context(table: &str) -> SessionContext {
     let ctx = SessionContext::new();
     for function in lance_context_query::functions::replacements() {
@@ -619,6 +705,10 @@ pub fn reference_context(table: &str) -> SessionContext {
     ctx.register_table(table, Arc::new(table_provider)).unwrap();
     let dim = MemTable::try_new(dim_schema(), vec![vec![dim_batch()]]).unwrap();
     ctx.register_table("dim", Arc::new(dim)).unwrap();
+    for (name, batch) in [("fk", float_keys_batch()), ("fz", zoned_batch())] {
+        let table = MemTable::try_new(float_key_schema(), vec![vec![batch]]).unwrap();
+        ctx.register_table(name, Arc::new(table)).unwrap();
+    }
     ctx
 }
 

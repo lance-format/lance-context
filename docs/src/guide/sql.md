@@ -217,7 +217,13 @@ most 150, otherwise a lookup in the table). With `SQL_RUNTIME_FILTERS` (the
 default) the join hands that filter to the Lance scans below its other
 input, which apply it before the rows go further: comparisons with constants
 and lists of keys join the scan's own Lance filter, so Lance decodes the
-scan's other columns only for the rows that pass. The rest (lookups in the
+scan's other columns only for the rows that pass. Bounds over floating-point
+keys are the exception: Lance's ZoneMap index orders NaN unlike DataFusion,
+which puts -NaN before and NaN after every other value, so it could skip
+rows they keep. They are evaluated on the scan's batches instead, and for
+the same reason a query's own ranges over floating-point columns (`<`, `<=`,
+`>`, `>=`, `BETWEEN`) run above the scan rather than in Lance. Equality and
+lists of floating-point keys still run in Lance. The rest (lookups in the
 join's table) is evaluated on each batch the scan returns, one filter at a
 time on the rows the ones before it kept, and only while it pays. A scan
 judges a filter on each 65,536 rows it evaluates: if the rows it removed
