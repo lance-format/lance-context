@@ -448,7 +448,8 @@ pub struct RoutingPolicy {
     /// candidates; below it (and at or above the single threshold),
     /// `streaming` candidates.
     pub streaming_max_estimated_seconds: f64,
-    /// The backend auto selects when the estimate is unknown.
+    /// The backend auto selects when the estimate is unknown. A node
+    /// without intermediate storage streams instead of `scales`.
     pub unknown_estimate: Backend,
     /// Whether auto runs `scales` candidates in `scales` mode (three-way
     /// routing). Otherwise they stream, and the decision says so.
@@ -708,19 +709,37 @@ pub fn route(
                 return Ok(decision);
             }
             let Some(expected) = costed.estimate.single_node_seconds else {
-                return Ok(decision(
-                    policy.unknown_estimate,
-                    format!(
-                        "auto: the single-node estimate is unknown (a scan's stored size or row \
-                         count is missing), so the configured fallback {} is used",
-                        policy.unknown_estimate
-                    ),
-                ));
+                let (mode, reason) = unknown_estimate(&capacity, policy);
+                return Ok(decision(mode, reason));
             };
             let (mode, reason) = costed.auto(expected, &capacity, policy, remaining);
             Ok(decision(mode, reason))
         }
     }
+}
+
+/// The auto decision for a query that is not estimated, on a node with a
+/// pool of at least two ready members: the configured fallback, unless it
+/// is scales and this node has no intermediate storage. The query then
+/// streams, as an estimated scales candidate does on such a node.
+fn unknown_estimate(capacity: &Capacity, policy: &RoutingPolicy) -> (Backend, String) {
+    let unknown = "auto: the single-node estimate is unknown (a scan's stored size or row count \
+                   is missing)";
+    let fallback = policy.unknown_estimate;
+    if fallback == Backend::Scales && !capacity.scales {
+        return (
+            Backend::Streaming,
+            format!(
+                "{unknown}; the configured fallback {fallback} would be used, but this node has \
+                 no intermediate storage, so the query runs in {} mode",
+                Backend::Streaming
+            ),
+        );
+    }
+    (
+        fallback,
+        format!("{unknown}, so the configured fallback {fallback} is used"),
+    )
 }
 
 /// A query's estimates in every mode this node could run it in.
@@ -1375,6 +1394,45 @@ mod tests {
             error.message.contains("output_bytes_per_second"),
             "{}",
             error.message
+        );
+    }
+
+    #[test]
+    fn unknown_estimates_use_a_fallback_this_node_can_run() {
+        let unknown = "auto: the single-node estimate is unknown (a scan's stored size or row \
+                       count is missing)";
+        let mut policy = RoutingPolicy {
+            auto_scales: true,
+            ..Default::default()
+        };
+        let staged = capacity();
+        let unstaged = Capacity {
+            scales: false,
+            ..capacity()
+        };
+        for fallback in [Backend::Single, Backend::Streaming, Backend::Scales] {
+            policy.unknown_estimate = fallback;
+            assert!(policy.validate().is_ok());
+            let configured = (
+                fallback,
+                format!("{unknown}, so the configured fallback {fallback} is used"),
+            );
+            assert_eq!(unknown_estimate(&staged, &policy), configured);
+            if fallback != Backend::Scales {
+                assert_eq!(unknown_estimate(&unstaged, &policy), configured);
+            }
+        }
+        // Scales needs intermediate storage: without it, the query streams
+        // and the reason says why.
+        assert_eq!(
+            unknown_estimate(&unstaged, &policy),
+            (
+                Backend::Streaming,
+                format!(
+                    "{unknown}; the configured fallback scales would be used, but this node has \
+                     no intermediate storage, so the query runs in streaming mode"
+                )
+            )
         );
     }
 

@@ -31,6 +31,9 @@ mod timestamps;
 #[path = "pool_contract_matrix/mod.rs"]
 mod contract_matrix;
 
+#[path = "pool_fallback/mod.rs"]
+mod fallback;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -75,7 +78,8 @@ const ENDLESS: &str = "SELECT value FROM generate_series(1, 1000000000000)";
 
 /// Counts the dataset versions a node opens to scan: one per executed,
 /// non-empty scan partition. Can be told to refuse every open, to fail the
-/// next opens as a worker out of memory would, or to delay opens.
+/// next opens as a worker out of memory would, to delay opens, or to bind
+/// versions whose manifests record no data file sizes.
 #[derive(Debug)]
 struct CountingOpener {
     inner: LanceDatasetOpener,
@@ -83,6 +87,10 @@ struct CountingOpener {
     fail: AtomicBool,
     exhausted: AtomicUsize,
     delay_ms: AtomicU64,
+    /// Bind versions as a manifest without stored file sizes describes
+    /// them: the planned scans' sizes, and the query's estimate, are
+    /// unknown. Scans read the same data.
+    sizeless: AtomicBool,
 }
 
 impl CountingOpener {
@@ -93,6 +101,7 @@ impl CountingOpener {
             fail: AtomicBool::new(false),
             exhausted: AtomicUsize::new(0),
             delay_ms: AtomicU64::new(0),
+            sizeless: AtomicBool::new(false),
         }
     }
 
@@ -142,12 +151,46 @@ impl DatasetOpener for CountingOpener {
     }
 
     async fn bind(&self, table: &str, uri: &str, version: Option<u64>) -> Result<BoundDataset> {
-        self.inner.bind(table, uri, version).await
+        let bound = self.inner.bind(table, uri, version).await?;
+        if !self.sizeless.load(Ordering::SeqCst) {
+            return Ok(bound);
+        }
+        Ok(BoundDataset::new(
+            uri,
+            Arc::new(without_file_sizes(uri, &bound.dataset).await),
+        ))
     }
 
     fn scan_io_buffer_bytes(&self) -> Option<u64> {
         self.inner.scan_io_buffer_bytes()
     }
+}
+
+/// `dataset`'s version as a manifest that records no data file sizes (as
+/// Lance wrote before it stored them) describes it.
+async fn without_file_sizes(uri: &str, dataset: &Dataset) -> Dataset {
+    use prost::Message;
+    let mut manifest = dataset.manifest().clone();
+    manifest.fragments = Arc::new(
+        manifest
+            .fragments
+            .iter()
+            .map(|fragment| {
+                let mut fragment = fragment.clone();
+                for file in &mut fragment.files {
+                    file.file_size_bytes = lance_io::utils::CachedFileSize::unknown();
+                }
+                fragment
+            })
+            .collect(),
+    );
+    let encoded = lance_table::format::pb::Manifest::from(&manifest).encode_to_vec();
+    lance::dataset::builder::DatasetBuilder::from_uri(uri)
+        .with_serialized_manifest(&encoded)
+        .unwrap()
+        .load()
+        .await
+        .unwrap()
 }
 
 struct Fixture {
@@ -247,6 +290,9 @@ struct PoolOptions {
     race: RaceConfig,
     /// How often members probe each other, when not the harness's 100 ms.
     probe_interval: Option<Duration>,
+    /// The mode auto selects for queries it cannot estimate; the routing
+    /// default (single) when `None`.
+    unknown_estimate: Option<Backend>,
 }
 
 impl Default for PoolOptions {
@@ -277,6 +323,7 @@ impl Default for PoolOptions {
             time_zones: Vec::new(),
             race: RaceConfig::default(),
             probe_interval: None,
+            unknown_estimate: None,
         }
     }
 }
@@ -314,6 +361,9 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
         .streaming_max_estimated_seconds
         .unwrap_or(options.single_max_estimated_seconds * 10.0);
     config.routing.auto_scales = options.auto_scales;
+    if let Some(fallback) = options.unknown_estimate {
+        config.routing.unknown_estimate = fallback;
+    }
     // Tiny reference throughputs make the fixture's scans "large".
     config.routing.reference.scan_bytes_per_second = 1.0;
     config.routing.reference.operator_rows_per_second = 1.0;
