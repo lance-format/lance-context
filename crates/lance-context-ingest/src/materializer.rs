@@ -469,13 +469,13 @@ impl Publisher {
                 descriptors,
             });
         }
-        stage_measure(
+        let prepared = stage_measure(
             self.authority.table,
             Stage::Apply,
             self.record_preparation(self.prepared_attempt.as_ref().unwrap().clone()),
         )
         .await?;
-        Ok(self.state().await?.progress.prepared)
+        Ok(Some(prepared))
     }
     fn maintenance_group(&self) -> Result<u64> {
         if matches!(
@@ -697,8 +697,26 @@ impl Publisher {
             .progress
             .published
             .context("publication has not been confirmed")?;
-        let published = &published;
-        let pending = &pending;
+        self.close_and_advance(&pending, &published).await.map(Some)
+    }
+    /// Finish the publication this publisher just confirmed from its plan and
+    /// Confirm receipt, without re-reading state. ClosePermit still checks the
+    /// selected plan and publication; Advance still checks authority.
+    pub(crate) async fn finish_published(
+        &self,
+        pending: &p::PendingPlan,
+        published: &p::Published,
+    ) -> Result<Arc<p::Advanced>> {
+        self.phases
+            .clone()
+            .measure(Phase::Retire, self.close_and_advance(pending, published))
+            .await
+    }
+    async fn close_and_advance(
+        &self,
+        pending: &p::PendingPlan,
+        published: &p::Published,
+    ) -> Result<Arc<p::Advanced>> {
         let proofs = stream::iter(
             pending
                 .plan
@@ -759,7 +777,7 @@ impl Publisher {
                 .sum(),
             pending.plan.source_bytes().unwrap_or(0),
         );
-        Ok(Some(advanced))
+        Ok(advanced)
     }
     pub async fn run_once(&mut self) -> Result<Option<Arc<p::Advanced>>> {
         if self.prepare_next().await?.is_none() {
