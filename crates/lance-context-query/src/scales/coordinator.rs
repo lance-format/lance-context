@@ -74,7 +74,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
@@ -311,6 +311,17 @@ pub struct StageSummary {
     pub max_task_rows: u64,
     /// Bytes the stage wrote to the intermediate storage.
     pub bytes: u64,
+    /// Operator time of the committed attempts this query ran, in whole
+    /// milliseconds: in total and for the tasks with the least and the most,
+    /// over the attempts whose worker reported it.
+    pub task_compute_ms: Option<u64>,
+    pub min_task_compute_ms: Option<u64>,
+    pub max_task_compute_ms: Option<u64>,
+    /// Wall time of the shortest and the longest committed attempt this
+    /// query ran, in whole milliseconds from its start to the owner
+    /// receiving its output. Absent for outputs read from the stage cache.
+    pub min_task_ms: Option<u64>,
+    pub max_task_ms: Option<u64>,
 }
 
 /// What a staged query has done so far.
@@ -364,6 +375,18 @@ pub struct ScalesProgress {
     inner: Mutex<ProgressSnapshot>,
     history: Mutex<Option<Weak<Recorder>>>,
     output_budget: Mutex<Option<Arc<StorageBudget>>>,
+    /// How long each attempt that returned its output took, by stage, task
+    /// and attempt, so a commit can summarize the attempts it keeps.
+    /// Outside the snapshot, which status requests clone.
+    timings: Mutex<HashMap<(usize, usize, u32), AttemptTiming>>,
+}
+
+/// How long an attempt took: its wall time on the owner, and the operator
+/// time its worker reported (nanoseconds), when it measured it.
+#[derive(Debug, Clone, Copy)]
+struct AttemptTiming {
+    wall: Duration,
+    compute_nanos: Option<u64>,
 }
 
 impl ScalesProgress {
@@ -418,6 +441,21 @@ impl ScalesProgress {
         if let Some(history) = self.recorder() {
             history.event(EventKind::TaskRetried, Some(stage), Some(task), None, None);
         }
+    }
+
+    /// An attempt returned its output after `wall`, its worker reporting
+    /// `compute_nanos` of operator time when it measured them.
+    fn attempt_finished(&self, attempt: &AttemptId, wall: Duration, compute_nanos: Option<u64>) {
+        self.timings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (attempt.stage, attempt.task, attempt.attempt),
+                AttemptTiming {
+                    wall,
+                    compute_nanos,
+                },
+            );
     }
 
     fn retried_tasks(&self, tasks: usize) {
@@ -487,6 +525,22 @@ impl ScalesProgress {
             .iter()
             .map(|task| task.partitions.iter().map(|object| object.rows).sum())
             .collect();
+        let (walls, computes): (Vec<u64>, Vec<Option<u64>>) = {
+            let timings = self.timings.lock().unwrap_or_else(|e| e.into_inner());
+            manifest
+                .tasks
+                .iter()
+                .filter_map(|task| timings.get(&(manifest.stage, task.task, task.attempt)))
+                .map(|timing| {
+                    (
+                        u64::try_from(timing.wall.as_millis()).unwrap_or(u64::MAX),
+                        timing.compute_nanos,
+                    )
+                })
+                .unzip()
+        };
+        let computes: Vec<u64> = computes.into_iter().flatten().collect();
+        let compute_ms = |nanos: u64| nanos / 1_000_000;
         let summary = StageSummary {
             stage: manifest.stage,
             tasks: manifest.tasks.len(),
@@ -495,6 +549,12 @@ impl ScalesProgress {
             min_task_rows: rows.iter().copied().min().unwrap_or(0),
             max_task_rows: rows.iter().copied().max().unwrap_or(0),
             bytes: manifest.bytes(),
+            task_compute_ms: (!computes.is_empty())
+                .then(|| compute_ms(computes.iter().fold(0_u64, |a, b| a.saturating_add(*b)))),
+            min_task_compute_ms: computes.iter().copied().min().map(compute_ms),
+            max_task_compute_ms: computes.iter().copied().max().map(compute_ms),
+            min_task_ms: walls.iter().copied().min(),
+            max_task_ms: walls.iter().copied().max(),
         };
         let mut progress = self.lock();
         progress.stages.retain(|stage| stage.stage != summary.stage);
@@ -1739,6 +1799,7 @@ impl Coordinator {
             ),
         };
         let mut prepared = false;
+        let mut wall = None;
         let result = async {
             let task_plan::AdmittedPlan {
                 bytes,
@@ -1749,16 +1810,21 @@ impl Coordinator {
                 .map_err(QueryError::into_datafusion)?;
             let report =
                 task_report::TaskReport::admit(expected_partitions, context.memory_pool())?;
+            // Every attempt reports its operator time (a bounded walk of its
+            // plan's metrics): the stage statistics summarize it, and the
+            // history keeps it per task when it records.
             let head = MaterializeExec::encoded(bytes, spec, Arc::clone(&self.runtime))
-                .with_metrics_capture(self.progress.recorder().is_some())
+                .with_metrics_capture(true)
                 .with_worker(worker.clone());
             let query = one_task_query(head)?;
             prepared = true;
             self.progress
                 .attempt_started(&worker != self.placement.owner(), &attempt);
+            let started = Instant::now();
             let report = report
                 .collect(execute_stream(query, Arc::clone(context))?)
                 .await?;
+            wall = Some(started.elapsed());
             let mut memory = metadata.allocation();
             let output = written_output_with_memory(report.batches(), &mut memory)
                 .map_err(QueryError::into_datafusion)?;
@@ -1807,6 +1873,13 @@ impl Coordinator {
         match result {
             Ok(output) => {
                 let partitions = &output.partitions;
+                if let Some(wall) = wall {
+                    self.progress.attempt_finished(
+                        &attempt,
+                        wall,
+                        output.measurements.compute_nanos,
+                    );
+                }
                 if let Some(history) = self.progress.recorder() {
                     history.task_profile(
                         TaskProfile {
@@ -2315,9 +2388,20 @@ impl DisplayAs for ScalesExec {
                 }
                 write!(
                     f,
-                    ", rows={}, task_rows={}..{}, bytes={}]",
+                    ", rows={}, task_rows={}..{}, bytes={}",
                     stage.rows, stage.min_task_rows, stage.max_task_rows, stage.bytes
                 )?;
+                if let (Some(min), Some(max)) = (stage.min_task_ms, stage.max_task_ms) {
+                    write!(f, ", task_ms={min}..{max}")?;
+                }
+                if let (Some(total), Some(min), Some(max)) = (
+                    stage.task_compute_ms,
+                    stage.min_task_compute_ms,
+                    stage.max_task_compute_ms,
+                ) {
+                    write!(f, ", compute_ms={total}, task_compute_ms={min}..{max}")?;
+                }
+                write!(f, "]")?;
             }
             for decision in &progress.decisions {
                 write!(

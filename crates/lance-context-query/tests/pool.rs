@@ -73,7 +73,7 @@ use lance_context_query::scales::{
 use lance_context_query::service::{
     new_instance_id, Backend, ExecutionMode, NodeState, PoolSetup, QueryId, QueryInfo,
     QueryRuntime, QueryService, QueryState, RaceConfig, RaceMode, RaceState, ServiceConfig,
-    StreamingConfig, SubmitRequest,
+    StageStats, StreamingConfig, SubmitRequest,
 };
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
@@ -857,6 +857,45 @@ fn assert_ran_distributed(info: &QueryInfo) {
     for stage in &stats.stages {
         assert!(stage.min_task_rows <= stage.max_task_rows, "{stage:?}");
         assert!(stage.max_task_rows <= stage.output_rows, "{stage:?}");
+        assert_task_times(stage);
+        // Streaming tasks are streams the owner does not time.
+        assert_eq!(
+            (stage.min_task_ms, stage.max_task_ms),
+            (None, None),
+            "{stage:?}"
+        );
+    }
+    // The tasks' metrics arrived, with the time their operators took.
+    assert!(
+        stats
+            .stages
+            .iter()
+            .any(|stage| stage.task_compute_ms.is_some()),
+        "{stats:?}"
+    );
+}
+
+/// A stage's task times are consistent: operator times are reported in
+/// total and for the least and the busiest task, or not at all, and the
+/// busiest task's time is within the total; the shortest task took no
+/// longer than the longest.
+fn assert_task_times(stage: &StageStats) {
+    match (
+        stage.task_compute_ms,
+        stage.min_task_compute_ms,
+        stage.max_task_compute_ms,
+    ) {
+        (Some(total), Some(min), Some(max)) => {
+            assert!(min <= max, "{stage:?}");
+            assert!(max <= total, "{stage:?}");
+        }
+        (None, None, None) => {}
+        _ => panic!("operator times reported in part: {stage:?}"),
+    }
+    match (stage.min_task_ms, stage.max_task_ms) {
+        (Some(min), Some(max)) => assert!(min <= max, "{stage:?}"),
+        (None, None) => {}
+        _ => panic!("task times reported in part: {stage:?}"),
     }
 }
 
@@ -931,9 +970,11 @@ async fn small_queries_stay_local_and_large_ones_distribute_from_any_node() {
         );
         assert_ran_distributed(&info);
         // Every stage (scans with partial aggregates, then final aggregates)
-        // produced rows on each of its tasks.
+        // produced rows on each of its tasks, and reported the time its
+        // operators took.
         for stage in &info.stats.stages {
             assert!(stage.min_task_rows > 0, "{stage:?}");
+            assert!(stage.task_compute_ms.is_some(), "{stage:?}");
         }
         assert_eq!(
             common::row_multiset(&actual),
@@ -3038,7 +3079,18 @@ fn assert_ran_staged(info: &QueryInfo) {
     for stage in &stats.stages {
         assert!(stage.min_task_rows <= stage.max_task_rows, "{stage:?}");
         assert!(stage.max_task_rows <= stage.output_rows, "{stage:?}");
+        assert_task_times(stage);
+        // The query ran every task it committed, timed by its owner.
+        assert!(stage.min_task_ms.is_some(), "{stage:?}");
     }
+    // Workers reported the time the operators of their tasks took.
+    assert!(
+        stats
+            .stages
+            .iter()
+            .any(|stage| stage.task_compute_ms.is_some()),
+        "{stats:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4648,6 +4700,10 @@ async fn explain_describes_staged_plans() {
     .unwrap();
     assert_eq!(info.execution.mode, Backend::Scales);
     assert_ran_staged(&info);
+    // Every stage aggregates, and its operators report the time they took.
+    for stage in &info.stats.stages {
+        assert!(stage.task_compute_ms.is_some(), "{stage:?}");
+    }
     let rows = explain_rows(&batches);
     let (plan_type, routing) = rows.last().unwrap();
     assert_eq!(plan_type, "routing", "{rows:?}");
@@ -4659,6 +4715,8 @@ async fn explain_describes_staged_plans() {
         .join("\n");
     assert!(analyzed.contains("ScalesExec"), "{analyzed}");
     assert!(analyzed.contains("attempts="), "{analyzed}");
+    assert!(analyzed.contains("task_ms="), "{analyzed}");
+    assert!(analyzed.contains("task_compute_ms="), "{analyzed}");
     assert!(analyzed.contains("MaterializedReadExec"), "{analyzed}");
     assert!(analyzed.contains("output_rows"), "{analyzed}");
     wait_until_removed(intermediate.path()).await;

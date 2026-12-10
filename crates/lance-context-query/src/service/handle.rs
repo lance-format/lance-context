@@ -189,6 +189,25 @@ pub struct StageStats {
     /// Bytes the stage's consumers read from it over the network, or in
     /// staged execution the bytes it wrote to the intermediate storage.
     pub shuffle_bytes: u64,
+    /// Operator time of the stage's tasks in whole milliseconds: DataFusion's
+    /// `elapsed_compute` summed over each task's operators and partitions,
+    /// in total and for the tasks with the least and the most, over the
+    /// tasks that reported it. Absent when none did. Operator times can
+    /// overlap; this is neither CPU nor wall time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_compute_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_task_compute_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_task_compute_ms: Option<u64>,
+    /// Staged execution only: wall time of the shortest and the longest
+    /// task in whole milliseconds, from the start of the attempt the stage
+    /// committed to the owner receiving its output, over the tasks the
+    /// query ran (absent for a stage read from the stage cache).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_task_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_task_ms: Option<u64>,
 }
 
 /// What adaptive staged execution decided for one stage, and why.
