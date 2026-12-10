@@ -1133,8 +1133,10 @@ are recomputed) are left out of the sample, which only makes the ranges less
 even. Repeated keys give fewer split points, and some ranges stay empty. The
 owner holds the first batch of every range that has rows before it returns
 the first row, so that a range that cannot start fails while the query can
-still start its last stage again. It reads those batches two ranges at a
-time, in order, and the window stage returns its rows in batches of the
+still start its last stage again. Under a memory limit it reads those
+batches two ranges at a time, in order (with none, it starts every range at
+once, and `SQL_SCALES_MAX_FETCHES` bounds how many read at a time), and the
+window stage returns its rows in batches of the
 session's batch size however many rows tie. Only as many ranges receive rows
 as the owner can start in half the query's memory limit, at least one, and
 the others stay empty too: the owner holds each first batch twice (as read,

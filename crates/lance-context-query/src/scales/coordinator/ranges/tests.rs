@@ -181,9 +181,9 @@ async fn windows_over_merged_sorted_stages_run_over_ranges() {
             .unwrap();
         let concat = concat.unwrap_or_else(|| panic!("no RangeConcatExec: {context}"));
         assert_eq!(concat.schema(), window.schema(), "{context}");
-        // It starts the ranges a few at a time.
+        // With no memory limit, it starts every range at once.
         let starts = concat.downcast_ref::<RangeConcatExec>().unwrap();
-        assert_eq!(starts.ranges_at_once(), Some(FIRST_READS), "{context}");
+        assert_eq!(starts.ranges_at_once(), None, "{context}");
         let exprs = window.downcast_ref::<BoundedWindowAggExec>().unwrap();
         assert_eq!(fixups.len(), exprs.window_expr().len(), "{context}");
         // Stage 3: one task per range sorts it and computes the window,
@@ -233,6 +233,38 @@ async fn windows_over_merged_sorted_stages_run_over_ranges() {
             ],
             "{context}"
         );
+    }
+}
+
+/// Under a memory limit the head starts the ranges a few at a time, as the
+/// decision charges it for; without one, it starts them all at once, as it
+/// did before the decision charged it, and the node's fetch governor bounds
+/// how many read at a time.
+#[tokio::test]
+async fn ranges_start_a_few_at_a_time_only_under_a_memory_limit() {
+    let head = staged("SELECT v, row_number() OVER (ORDER BY k, v) FROM t", 2).await;
+    for (name, limit, at_once) in [
+        ("no limit", MemoryLimit::Infinite, None),
+        ("an unknown limit", MemoryLimit::Unknown, None),
+        (
+            "a limit",
+            MemoryLimit::Finite(usize::MAX),
+            Some(FIRST_READS),
+        ),
+    ] {
+        let (routed, kept) =
+            route_windows(&head, 3, BATCH_ROWS, ObjectCompression::Lz4, &limit).unwrap();
+        assert!(kept.is_empty(), "{name}: {kept:?}");
+        let mut starts = Vec::new();
+        routed
+            .apply(|node| {
+                if let Some(concat) = node.downcast_ref::<RangeConcatExec>() {
+                    starts.push(concat.ranges_at_once());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(starts, [at_once], "{name}");
     }
 }
 

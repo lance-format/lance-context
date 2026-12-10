@@ -27,18 +27,20 @@
 //!
 //! The head holds the first batch of every range that has rows before it
 //! returns a row (so that a range that cannot start fails while the head
-//! can still start again). It starts the ranges in order, [`FIRST_READS`]
-//! at a time, so that it reads only that many first batches at once. W
-//! returns its rows in batches of the session's batch size that own their
-//! buffers ([`CompactBatchesExec`]), and writes a frame of each, so its
-//! frames hold that many rows at most, however long a run of peers the
-//! window returns at once. So that the first batches and the reads fit, the
-//! decision lets only as many ranges receive rows as the head can start in
-//! half the query's memory limit, at least one; the other ranges stay
-//! empty. It estimates W's frames from W's output schema: a row is as wide
-//! as the sampled rows decode to, plus each window column's width by its
-//! type (a `min` or `max` of strings or bytes as wide as the longest value
-//! its argument takes in the sampled frames), and every frame adds each
+//! can still start again). Under a memory limit it starts the ranges in
+//! order, [`FIRST_READS`] at a time, so that it reads only that many first
+//! batches at once; with none, it starts them all at once, and the node's
+//! fetch governor bounds how many read at a time. W returns its rows in
+//! batches of the session's batch size that own their buffers
+//! ([`CompactBatchesExec`]), and writes a frame of each, so its frames hold
+//! that many rows at most, however long a run of peers the window returns
+//! at once. So that the first batches and the reads fit, the decision lets
+//! only as many ranges receive rows as the head can start in half the
+//! query's memory limit, at least one; the other ranges stay empty. It
+//! estimates W's frames from W's output schema: a row is as wide as the
+//! sampled rows decode to, plus each window column's width by its type (a
+//! `min` or `max` of strings or bytes as wide as the longest value its
+//! argument takes in the sampled frames), and every frame adds each
 //! column's array and the least of its buffers. The head holds each first
 //! batch twice (its reader keeps the decoded batch, and the head charges it
 //! until it returns it), and the indexes of the ranges' outputs; reading a
@@ -131,7 +133,8 @@ const SAMPLE_READS: usize = 8;
 /// batches at once. The rest covers the rest of the head.
 const FIRST_BATCHES_SHARE: usize = 2;
 
-/// Ranges whose first batches the head reads at once, at most, in order.
+/// Ranges whose first batches the head reads at once, at most, in order,
+/// under a memory limit.
 const FIRST_READS: usize = 2;
 
 /// Where a stage that routes the rows of a window to ranges of its sort key
@@ -359,8 +362,14 @@ fn routed(node: &Arc<dyn ExecutionPlan>, planning: &Planning, num: usize) -> Res
         Arc::new(CompactBatchesExec::try_new(windows, batch_rows)?);
     let windows = NetworkCoalesceExec::try_new(windows, ranges, 1)?;
     let windows = numbered(&windows, query, num + 1, None)?;
-    // W's committed outputs need not be read together.
-    let concat = RangeConcatExec::try_new(windows, fixups)?.with_ranges_at_once(FIRST_READS);
+    // W's committed outputs need not be read together. Under a memory
+    // limit, the head starts the ranges a few at a time, as the decision
+    // charges it for; without one, it starts them all at once.
+    let concat = RangeConcatExec::try_new(windows, fixups)?;
+    let concat = match share {
+        Some(_) => concat.with_ranges_at_once(FIRST_READS),
+        None => concat,
+    };
     Ok(Routing::Routed(Arc::new(concat)))
 }
 
