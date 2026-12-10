@@ -115,6 +115,10 @@ pub(crate) const SPILL_HEADROOM_DIVISOR: usize = 8;
 /// hold the whole limit when one of them asks for more, and the query fails
 /// although the sort could have spilled. An operator that holds nothing has
 /// nothing to spill, so it still takes whatever fits.
+///
+/// A nested-loop join's build side never spills either: its refusal reaches
+/// the join as an error DataFusion does not fall back on (see
+/// [`builds_nested_loop_join`]).
 #[derive(Debug)]
 pub struct QueryMemoryPool {
     node: Arc<dyn MemoryPool>,
@@ -199,75 +203,10 @@ impl QueryMemoryPool {
         }
         Ok(())
     }
-}
 
-/// The query cap's refusal of `additional` bytes for `reservation` while the
-/// query holds `current`, `headroom` bytes of `limit` being left to
-/// reservations that cannot spill.
-fn query_limit_refusal(
-    reservation: &MemoryReservation,
-    additional: usize,
-    current: usize,
-    limit: usize,
-    headroom: usize,
-) -> DataFusionError {
-    let consumer = reservation.consumer().name();
-    DataFusionError::ResourcesExhausted(if headroom == 0 {
-        format!(
-            "cannot reserve {additional} more bytes for {consumer}: the query \
-             holds {current} bytes and its memory limit is {limit} \
-             (SQL_QUERY_MEMORY_LIMIT_BYTES)"
-        )
-    } else {
-        format!(
-            "cannot reserve {additional} more bytes for {consumer}: the query \
-             holds {current} bytes, and an operator that can spill leaves the \
-             last {headroom} bytes of its memory limit {limit} to reservations \
-             that cannot (SQL_QUERY_MEMORY_LIMIT_BYTES)"
-        )
-    })
-}
-
-impl std::fmt::Display for QueryMemoryPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "query memory: {} bytes reserved, peak {}",
-            self.reserved.load(Ordering::Relaxed),
-            self.peak()
-        )?;
-        if let Some(limit) = self.limit {
-            write!(f, ", limit {limit}")?;
-        }
-        write!(f, "; node: {}", self.node)
-    }
-}
-
-impl MemoryPool for QueryMemoryPool {
-    fn name(&self) -> &str {
-        "query"
-    }
-
-    fn register(&self, consumer: &MemoryConsumer) {
-        self.node.register(consumer);
-    }
-
-    fn unregister(&self, consumer: &MemoryConsumer) {
-        self.node.unregister(consumer);
-    }
-
-    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-        self.node.grow(reservation, additional);
-        let reserved = self.reserved.fetch_add(additional, Ordering::AcqRel) + additional;
-        self.peak.fetch_max(reserved, Ordering::Relaxed);
-    }
-
-    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-        self.node.shrink(reservation, shrink);
-        self.release(shrink);
-    }
-
-    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
+    /// Reserve `additional` bytes for `reservation` in the node's pool, within
+    /// the query's limit and, for operators that can spill, its headroom.
+    fn reserve(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
         // Only an operator with something to spill leaves the headroom.
         let leaves_headroom =
             self.spill_headroom && reservation.consumer().can_spill() && reservation.size() > 0;
@@ -316,6 +255,117 @@ impl MemoryPool for QueryMemoryPool {
         };
         self.peak.fetch_max(reserved, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+/// The query cap's refusal of `additional` bytes for `reservation` while the
+/// query holds `current`, `headroom` bytes of `limit` being left to
+/// reservations that cannot spill.
+fn query_limit_refusal(
+    reservation: &MemoryReservation,
+    additional: usize,
+    current: usize,
+    limit: usize,
+    headroom: usize,
+) -> DataFusionError {
+    let consumer = reservation.consumer().name();
+    DataFusionError::ResourcesExhausted(if headroom == 0 {
+        format!(
+            "cannot reserve {additional} more bytes for {consumer}: the query \
+             holds {current} bytes and its memory limit is {limit} \
+             (SQL_QUERY_MEMORY_LIMIT_BYTES)"
+        )
+    } else {
+        format!(
+            "cannot reserve {additional} more bytes for {consumer}: the query \
+             holds {current} bytes, and an operator that can spill leaves the \
+             last {headroom} bytes of its memory limit {limit} to reservations \
+             that cannot (SQL_QUERY_MEMORY_LIMIT_BYTES)"
+        )
+    })
+}
+
+/// Whether `reservation` holds the build side of a nested-loop join, as
+/// DataFusion 54 names it: `NestedLoopJoinLoad[<output partition>]`.
+///
+/// When that reservation is refused, DataFusion 54 falls back to loading the
+/// build side in chunks and reading the probe side again for each chunk.
+/// Each output partition then decides alone which build rows matched, so a
+/// join that emits build rows (LEFT, LEFT SEMI, LEFT ANTI and LEFT MARK) over
+/// several probe partitions returns some of them once per partition, and the
+/// first batch of every partition's chunk is taken beyond the query's limit.
+/// The engine keeps a build side in memory or fails the query with
+/// `resources_exhausted`, as for hash joins.
+fn builds_nested_loop_join(reservation: &MemoryReservation) -> bool {
+    reservation
+        .consumer()
+        .name()
+        .strip_prefix("NestedLoopJoinLoad[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|partition| partition.parse::<usize>().is_ok())
+}
+
+/// `error`, a refusal DataFusion falls back on (its root is
+/// `ResourcesExhausted`), as the query's `resources_exhausted` failure,
+/// which DataFusion does not fall back on.
+fn final_refusal(error: DataFusionError) -> DataFusionError {
+    if !matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
+        return error;
+    }
+    QueryError::new(
+        ErrorCode::ResourcesExhausted,
+        format!("{error}; a nested-loop join's build side must fit in memory"),
+    )
+    .into_datafusion()
+}
+
+impl std::fmt::Display for QueryMemoryPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "query memory: {} bytes reserved, peak {}",
+            self.reserved.load(Ordering::Relaxed),
+            self.peak()
+        )?;
+        if let Some(limit) = self.limit {
+            write!(f, ", limit {limit}")?;
+        }
+        write!(f, "; node: {}", self.node)
+    }
+}
+
+impl MemoryPool for QueryMemoryPool {
+    fn name(&self) -> &str {
+        "query"
+    }
+
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.node.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.node.unregister(consumer);
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.node.grow(reservation, additional);
+        let reserved = self.reserved.fetch_add(additional, Ordering::AcqRel) + additional;
+        self.peak.fetch_max(reserved, Ordering::Relaxed);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.node.shrink(reservation, shrink);
+        self.release(shrink);
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
+        self.reserve(reservation, additional).map_err(|error| {
+            if builds_nested_loop_join(reservation) {
+                final_refusal(error)
+            } else {
+                error
+            }
+        })
     }
 
     fn reserved(&self) -> usize {
@@ -376,6 +426,56 @@ mod tests {
         assert_eq!(node.reserved(), 800);
         assert!(matches!(capped.memory_limit(), MemoryLimit::Finite(600)));
         assert!(matches!(free.memory_limit(), MemoryLimit::Finite(1000)));
+    }
+
+    #[test]
+    fn refusals_of_nested_loop_join_build_sides_are_final() {
+        let refused_by_datafusion = |error: &DataFusionError| {
+            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
+        };
+        let node: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1000));
+        let capped: Arc<dyn MemoryPool> =
+            Arc::new(QueryMemoryPool::new(Arc::clone(&node), Some(600)));
+        let free: Arc<dyn MemoryPool> = Arc::new(QueryMemoryPool::new(Arc::clone(&node), None));
+        // DataFusion's nested-loop join falls back to a chunked build side on
+        // a refusal whose root is `ResourcesExhausted`. Refusals of its build
+        // side are the query's `resources_exhausted` failure instead, whether
+        // the query's limit or the node's pool refuses.
+        for (pool, bytes, setting) in [
+            (&capped, 700, "SQL_QUERY_MEMORY_LIMIT_BYTES"),
+            (&free, 2000, "Failed to allocate"),
+        ] {
+            let build = MemoryConsumer::new("NestedLoopJoinLoad[3]").register(pool);
+            let error = build.try_grow(bytes).unwrap_err();
+            assert!(!refused_by_datafusion(&error), "{error}");
+            let failure = QueryError::from_datafusion(&error);
+            assert_eq!(failure.code, ErrorCode::ResourcesExhausted, "{failure:?}");
+            assert!(failure.message.contains(setting), "{failure:?}");
+            assert!(
+                failure
+                    .message
+                    .contains("a nested-loop join's build side must fit in memory"),
+                "{failure:?}"
+            );
+            assert_eq!(build.size(), 0);
+        }
+        assert_eq!(node.reserved(), 0);
+        // Other reservations keep DataFusion's refusal, its fallback's own
+        // included.
+        for name in [
+            "NestedLoopJoinLoad[fallback]",
+            "NestedLoopJoinLoad[]",
+            "HashJoinInput[0]",
+            "CrossJoinExec",
+        ] {
+            let other = MemoryConsumer::new(name).register(&capped);
+            let error = other.try_grow(700).unwrap_err();
+            assert!(refused_by_datafusion(&error), "{name}: {error}");
+        }
+        // A build side that fits is reserved as any other.
+        let build = MemoryConsumer::new("NestedLoopJoinLoad[0]").register(&capped);
+        build.try_grow(600).unwrap();
+        assert_eq!(node.reserved(), 600);
     }
 
     fn node_runtime(memory_limit: usize, spill_limit: u64) -> Arc<RuntimeEnv> {

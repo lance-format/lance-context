@@ -6,6 +6,9 @@ mod accounting;
 #[path = "spill/distributed.rs"]
 mod distributed;
 
+#[path = "spill/nested_loop.rs"]
+mod nested_loop;
+
 use std::sync::Arc;
 use std::time::Duration;
 

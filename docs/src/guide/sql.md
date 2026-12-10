@@ -66,6 +66,13 @@ scans, caches and the allocator need room besides. That is why the default
 pool is a quarter of the memory limit. A hash join's build side cannot spill:
 a query whose build sides together exceed the pool fails with
 `resources_exhausted`, while aggregations and sorts spill to `SQL_SPILL_DIR`.
+Nested-loop joins (the plan for a join without an equality condition, such as
+`ON a.x < b.y`) and cross joins hold their build side the same way. DataFusion
+54 can instead run a nested-loop join whose build side does not fit in chunks,
+reading its other side again for each chunk, but over several partitions that
+returns wrong rows for LEFT, LEFT SEMI, LEFT ANTI and LEFT MARK joins and takes
+memory beyond the query's limit, so the engine fails such a query with
+`resources_exhausted` instead.
 
 Operators that can spill (sorts, aggregations, repartitions), once they hold
 memory, spill before they take the last eighth of the pool, or of a query's
