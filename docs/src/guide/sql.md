@@ -1888,8 +1888,11 @@ count and bytes. Only this store's validated record/temporary names are
 managed. Corrupt records and unsupported format versions fail explicitly;
 they are not silently treated as missing queries.
 
-With history enabled, successful JSON or NDJSON completion waits for a
-durable snapshot, within the query deadline and a five-second I/O wait bound.
+With history enabled, submitting a query also waits for its first durable
+record (a synced catalog update and a synced record), and successful JSON or
+NDJSON completion waits for a durable snapshot; each wait is within the query
+deadline and a five-second I/O wait bound. The first record's wait is part of
+the submit request: the query's `queued_ms` starts after it.
 Recording failure prevents a successful result completion; an NDJSON stream
 ends with `error`, even if rows have already been sent. A storage failure also
 makes readiness return 503 with `history: "unavailable"` and refuses new SQL

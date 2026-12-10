@@ -469,7 +469,8 @@ struct Progress {
     /// is being synced, before a terminal result is returned to the caller.
     finalizing: bool,
     last_activity: Instant,
-    /// When the query was admitted and started waiting for a slot.
+    /// When the query started waiting for a slot: once it was admitted and,
+    /// with durable history, recorded (see [`QueryHandle::start_queue_clock`]).
     queued: Instant,
     started: Option<Instant>,
     first_batch: Option<Instant>,
@@ -758,6 +759,13 @@ impl QueryHandle {
                 self.meta.timeout.as_millis()
             ),
         )
+    }
+
+    /// Start the queue clock again, before the query is registered: the
+    /// durable history's first record of the query, which submitting waits
+    /// for, is part of submitting it, not of waiting for a slot.
+    pub(crate) fn start_queue_clock(&self) {
+        self.progress().queued = Instant::now();
     }
 
     /// Move from queued to running; false if the query already ended.
@@ -1689,6 +1697,69 @@ mod history_tests {
         let history = service.query_history(&submitted.query_id).await.unwrap();
         assert_eq!(history.summary.outcome, Outcome::Cancelled);
         assert_eq!(history.summary.delivery, "discarded");
+        service.shutdown();
+    }
+
+    /// With durable history, submitting waits for the query's first record;
+    /// `queued_ms` counts only the wait for a slot after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_time_starts_after_the_history_records_the_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = QueryEngine::new(
+            EngineConfig::default(),
+            Arc::new(StaticDirectory::new().with_kind("generic")),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        );
+        let mut config = ServiceConfig::new("history-queue");
+        config.history = Some(HistoryConfig::new(dir.path()));
+        let service = QueryService::new(
+            engine,
+            QueryRuntime::dedicated("history-queue", 2).unwrap(),
+            config,
+        )
+        .unwrap();
+        // Hold the history writer, so that submitting waits for it.
+        let resume = service.history().unwrap().pause_for_test().await;
+        let submitting = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .submit(SubmitRequest {
+                        query: QueryRequest {
+                            sql: "SELECT 1".into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !submitting.is_finished(),
+            "submitting waits for the history"
+        );
+        let resumed = Instant::now();
+        resume.send(()).unwrap();
+        let submitted = submitting.await.unwrap().unwrap();
+        let queued = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match service.status(&submitted.query_id).unwrap().stats.queued_ms {
+                    Some(queued) => break queued,
+                    None => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // The queue clock started after the writer resumed, so it cannot
+        // include the 200 ms the history held the submission.
+        let since_resumed = ms(resumed.elapsed());
+        assert!(
+            queued <= since_resumed,
+            "queued for {queued} ms, but the history resumed {since_resumed} ms ago"
+        );
         service.shutdown();
     }
 }
