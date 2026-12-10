@@ -1,0 +1,139 @@
+"""CPU tests. The buffer tests run Miles' real DefaultDataBuffer: set MILES_SRC to a Miles checkout.
+
+    MILES_SRC=/path/to/miles uv run --extra tests pytest
+"""
+import asyncio
+from argparse import Namespace
+import os
+import sys
+import tempfile
+import unittest
+
+if os.environ.get("MILES_SRC"):
+    sys.path.insert(0, os.environ["MILES_SRC"])
+
+needs_miles = unittest.skipUnless(os.environ.get("MILES_SRC"), "needs a Miles checkout (MILES_SRC)")
+ARGS = Namespace(async_data_buffer_capacity_factor=1000.0, async_data_buffer_selection="fifo",
+                 dynamic_sampling_filter_path=None, enable_sample_ownership_checker=False, max_weight_staleness=None,
+                 reward_key=None, rollout_batch_size=2, rollout_seed=0, use_output_store=False)
+
+
+class Task(unittest.TestCase):
+    def test_reward(self):
+        from lance_miles.example.task import score
+        self.assertEqual(score("<answer>12</answer>", "12"), 1.1)
+        self.assertEqual(score("<answer>13</answer>", "12"), 0.1)
+        self.assertEqual(score("12", "12"), 0.0)
+
+    def test_eval_prompts_are_never_trained_on(self):
+        from lance_miles.example.task import prompt_rows
+        eval_rows, train_rows = prompt_rows()
+        self.assertFalse({r["id"] for r in eval_rows} & {r["id"] for r in train_rows})
+
+    def test_observer_is_registered_and_off_without_its_env_var(self):
+        from importlib.metadata import entry_points
+        from lance_miles.observer import LanceObserver
+        found = {e.name: e.value for e in entry_points(group="miles.observers")}
+        self.assertEqual(found.get("lance"), "lance_miles.observer:LanceObserver")
+        os.environ.pop("LANCE_SIGNALS_URI", None)
+        self.assertFalse(LanceObserver().enabled())
+
+
+def make_group(Sample, i, size=2, rewards=None):
+    rewards = rewards or [[0.1, 1.1][(i + j) % 2] for j in range(size)]
+    return [Sample(group_index=i, index=i * 10 + j, prompt=f"p{i}", response="<answer>1</answer>",
+                   tokens=[1, 2, 3, 4 + j], response_length=2, reward=rewards[j], rollout_log_probs=[-0.5, -0.5],
+                   loss_mask=[1, 1], status=Sample.Status.COMPLETED, label="1",
+                   metadata={"task_id": f"t{i}", "prompt_table_version": 1}) for j in range(size)]
+
+
+def serve(buffer, groups, steps, per_step):
+    from miles.rollout.fully_async_data_buffer import DataBufferInput
+
+    async def go():
+        for g in groups:
+            await buffer.put(DataBufferInput(prompt_group=g, group=g))
+        return [await buffer.get(num_groups=per_step, current_version=1) for _ in range(steps)]
+    return asyncio.run(go())
+
+
+def fake_train_tokens(served):
+    """What Miles' FSDP actor reports for GRPO: reward minus the group mean, as the advantage on every token."""
+    import numpy as np
+    rows = []
+    for entry in served:
+        mean = sum(s.reward for s in entry.group) / len(entry.group)
+        for s in entry.group:
+            n = s.response_length
+            rows.append({"sample_index": s.index, "rank": 0, "response_length": n, "total_length": len(s.tokens),
+                         "reward": s.reward - mean, "truncated": False, "loss_mask": np.ones(n, dtype=np.int64),
+                         "positions": np.arange(n), "log_probs": np.full(n, -0.5, dtype=np.float32),
+                         "rollout_log_probs": None, "ref_log_probs": None, "entropy": None, "ref_entropy": None,
+                         "advantages": np.full(n, s.reward - mean, dtype=np.float32), "returns": None})
+    return rows
+
+
+@needs_miles
+class Buffer(unittest.TestCase):
+    def setUp(self):
+        from miles.rollout.fully_async_data_buffer import DataBufferConstructorInput
+        from miles.utils.types import Sample
+        from lance_miles.buffer import LanceDataBuffer
+        self.Sample = Sample
+        self.dir = tempfile.TemporaryDirectory()
+        self.uri = os.path.join(self.dir.name, "buffer.lancedb")
+        os.environ.update(LANCE_BUFFER_URI=self.uri, LANCE_RUN_ID="r1",
+                          LANCE_SIGNALS_URI=os.path.join(self.dir.name, "signals.lancedb"))
+        self.buffer = LanceDataBuffer(DataBufferConstructorInput(args=ARGS, unused_handler_fn=lambda *a: None))
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_trainer_gets_groups_read_back_from_lance_and_tampering_stops_it(self):
+        import lancedb
+        originals = [make_group(self.Sample, i) for i in range(3)]
+        (served,) = serve(self.buffer, originals, steps=1, per_step=2)
+        self.assertIsNot(served[0].group[0], originals[0][0])  # Unpickled from Lance, not the in-memory object.
+        self.assertEqual(served[0].group[0].tokens, [1, 2, 3, 4])
+        groups = lancedb.connect(self.uri).open_table("groups")
+        row = groups.to_arrow().to_pylist()[1]
+        self.assertEqual((row["sample_indices"], row["tokens"]), ([10, 11], [[1, 2, 3, 4], [1, 2, 3, 5]]))
+        groups.update(where="task_id = 't2'", values={"payload_sha256": "0" * 64})
+        self.buffer._tables.clear()
+        with self.assertRaises(RuntimeError):
+            serve(self.buffer, [], steps=1, per_step=1)
+
+    def test_check_buffer_catches_archived_rows_that_differ_from_served_groups(self):
+        from lance_miles.rollout_log import record_content_sha256, to_records
+        from lance_miles.verify import check_buffer
+        served = serve(self.buffer, [make_group(self.Sample, i) for i in range(5)], steps=2, per_step=2)
+        rows = [r for step, s in enumerate(served) for r in to_records("r1", step, [x for e in s for x in e.group])]
+        result = check_buffer(self.uri, rows, "r1", steps=2, groups_per_step=2)
+        self.assertTrue(result["archived_rows_match_served_content"])
+        self.assertEqual(result["groups_written_not_served"], 1)
+        # Change one archived row and recompute its own digest: the content check still catches it.
+        rows[0]["input_tokens"] = [999999]
+        rows[0]["metadata"]["content_sha256"] = record_content_sha256(rows[0])
+        with self.assertRaises(RuntimeError):
+            check_buffer(self.uri, rows, "r1", steps=2, groups_per_step=2)
+
+    def test_training_signals_match_served_samples(self):
+        from lance_miles.observer import LanceObserver
+        from lance_miles.verify import check_signals
+        observer = LanceObserver()
+        observer.start_process({"role": "train", "node": "x", "rank": 0, "gpus": [0]})
+        groups = [make_group(self.Sample, i) for i in range(3)] + [make_group(self.Sample, 3, rewards=[1.1, 1.1])]
+        for step, served in enumerate(serve(self.buffer, groups, steps=2, per_step=2)):
+            observer.train_tokens(step, rows=fake_train_tokens(served))
+            observer.metrics({"train/loss": 0.1}, step_key="train/step", step=step)
+        signals_uri = os.environ["LANCE_SIGNALS_URI"]
+        result = check_signals(self.uri, signals_uri, "r1")
+        self.assertEqual((result["rows"], result["groups_with_zero_advantage"]), (8, 1))
+        self.assertEqual((result["samples_advantage_not_reward"], result["metric_rows"]), (0, 2))
+        observer.train_tokens(1, rows=[{**fake_train_tokens(served)[0], "sample_index": 999}])
+        with self.assertRaises(RuntimeError):  # A sample Lance never served.
+            check_signals(self.uri, signals_uri, "r1")
+
+
+if __name__ == "__main__":
+    unittest.main()
