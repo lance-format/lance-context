@@ -34,6 +34,15 @@ mod contract_matrix;
 #[path = "pool_fallback/mod.rs"]
 mod fallback;
 
+#[path = "pool_session/mod.rs"]
+mod session;
+
+#[path = "pool_routing/mod.rs"]
+mod routing;
+
+#[path = "pool_source_cleanup/mod.rs"]
+mod source_cleanup;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

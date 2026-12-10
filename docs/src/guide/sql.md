@@ -642,8 +642,11 @@ are ready, and for metadata statements. A query whose scans do not all know
 their stored size and rows is not estimated: `auto` uses the fallback mode,
 `single`. An explicitly requested mode is never replaced; when the estimates
 expect it to run out of memory or spill space, or to pass its deadline, the
-decision carries warnings instead. `streaming` always distributes (on a node
-with a pool). The response's `execution` reports the decision: its reason,
+decision carries warnings instead. `streaming` always distributes on a node
+with a pool and at least two ready members. With fewer, an explicitly
+requested `streaming` or `scales` keeps its mode and runs as one task on its
+owner, and the decision (and `EXPLAIN`) warns that the mode needs at least two
+ready members. The response's `execution` reports the decision: its reason,
 the estimate with its range, breakdown and memory, every candidate with its
 estimate and feasibility, warnings and, for distributed modes, the stages and
 their task counts.
