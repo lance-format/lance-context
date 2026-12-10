@@ -1,8 +1,9 @@
 //! The REST SQL API end to end, over a real TCP listener with an ordinary HTTP
-//! client: submission, status, JSON and NDJSON results, single consumption,
-//! JSON bounds, error codes and HTTP statuses, owner checks, cancellation,
-//! client disconnects, deadlines, idle expiry, admission limits, readiness,
-//! draining and shutdown, and replayable results.
+//! client: submission, request catalog and schema defaults, status, JSON and
+//! NDJSON results, single consumption, JSON bounds, error codes and HTTP
+//! statuses, owner checks, cancellation, client disconnects, deadlines, idle
+//! expiry, admission limits, readiness, draining and shutdown, and replayable
+//! results.
 
 mod common;
 
@@ -55,6 +56,11 @@ impl Fixture {
                 "rollout",
                 "missing",
                 self.dir.path().join("missing.lance").to_str().unwrap(),
+            )
+            .with_table(
+                "rollout",
+                "Exp-1",
+                self.dir.path().join("dim.lance").to_str().unwrap(),
             );
         let config = EngineConfig {
             batch_size: 100,
@@ -539,6 +545,57 @@ async fn submit_status_and_json_results() {
     let (code, cancelled) = server.delete(&location).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(cancelled["state"], "succeeded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_override_the_default_catalog_and_schema() {
+    let server = Server::start(config()).await;
+    let sql = "SELECT k, label FROM \"Exp-1\" ORDER BY k";
+    // The server's default schema (generic) has no such table.
+    let (status, body) = server.post(json!({"sql": sql})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "invalid_sql");
+
+    // rollout."Exp-1" is registered over the dim dataset.
+    let qualified = server
+        .submit(json!({"sql": "SELECT k, label FROM lance.generic.dim ORDER BY k"}))
+        .await;
+    let (status, expected) = server.get(qualified["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{expected}");
+    assert_eq!(expected["row_count"], 60, "{expected}");
+
+    // An unqualified name resolves in the request's default schema, with or
+    // without the (only) catalog named explicitly.
+    for request in [
+        json!({"sql": sql, "default_schema": "rollout"}),
+        json!({"sql": sql, "default_catalog": "lance", "default_schema": "rollout"}),
+    ] {
+        let submitted = server.submit(request.clone()).await;
+        let bindings = submitted["bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 1, "{submitted}");
+        assert_eq!(bindings[0]["catalog"], "lance", "{submitted}");
+        assert_eq!(bindings[0]["schema"], "rollout", "{submitted}");
+        assert_eq!(bindings[0]["table"], "Exp-1", "{submitted}");
+        let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{request}: {body}");
+        assert_eq!(body["rows"], expected["rows"], "{request}");
+    }
+
+    // A qualified name keeps its own schema whatever the request's default.
+    let submitted = server
+        .submit(json!({"sql": "SELECT count(*) FROM generic.t", "default_schema": "rollout"}))
+        .await;
+    assert_eq!(submitted["bindings"][0]["schema"], "generic", "{submitted}");
+    let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([[common::live_count().to_string()]]));
+
+    // Another catalog is refused, not ignored.
+    let (status, body) = server
+        .post(json!({"sql": sql, "default_catalog": "datafusion", "default_schema": "rollout"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "invalid_request");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
