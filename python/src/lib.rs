@@ -2542,6 +2542,12 @@ impl RolloutStore {
             .map_err(to_py_err)
     }
 
+    /// Merge pending WAL generations into the base table (embedded stores only).
+    fn cleanup_wal(&mut self, py: Python<'_>) -> PyResult<usize> {
+        py.allow_threads(|| self.runtime.block_on(self.store.cleanup_wal()))
+            .map_err(to_py_err)
+    }
+
     /// Append rollout rows given as a JSON array of `AddRolloutRequest` objects.
     /// Returns a dict `{version, ids, count}`.
     fn add(&mut self, py: Python<'_>, records_json: &str) -> PyResult<PyObject> {

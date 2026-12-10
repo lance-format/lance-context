@@ -138,6 +138,25 @@ def test_reopen_sees_prior_rows(store_uri):
     assert rows[0]["id"] == "row-0"
 
 
+def test_cleanup_wal_makes_rows_visible_to_lance_readers(store_uri):
+    lance = pytest.importorskip("lance")
+    store = RolloutStore.open(store_uri)
+    for step in range(3):  # one add + flush per training step
+        store.add(
+            [
+                {"id": f"s{step}-{i}", "rollout_id": f"r{step}", "sequence_order": i}
+                for i in range(4)
+            ]
+        )
+        store.flush()
+    assert lance.dataset(store_uri).count_rows() == 0
+
+    assert store.cleanup_wal() == 3
+    assert lance.dataset(store_uri).count_rows() == 12
+    assert len(store.list()) == 12
+    assert store.cleanup_wal() == 0
+
+
 def test_list_filters_before_pagination(store_uri):
     store = RolloutStore.open(store_uri)
     store.add(
