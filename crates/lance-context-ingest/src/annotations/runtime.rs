@@ -908,14 +908,14 @@ impl Publisher {
                 })
                 .await?,
         );
-        let selected = self.resolve_prepared(&view).await?;
+        let (selected, published) = self.resolve_prepared(&view).await?;
         self.service.install_published(&prepared, selected).await?;
         // The confirmed selected base now owns recovery and read visibility.
         // Release this publisher's dirty-value/workspace permits before waiting
         // on source retirement RPCs; held readers retain their own references.
         drop(prepared);
         drop(frozen);
-        self.catalog.finish_pending().await?;
+        self.catalog.finish_published(pending, &published).await?;
         Ok(())
     }
 
@@ -923,7 +923,10 @@ impl Publisher {
     /// transaction. Upload completion alone is never evidence of publication.
     /// An exclusive borrow keeps the future Send: the collector's retained LIST
     /// stream is Send but need not be Sync.
-    async fn resolve_prepared(&mut self, view: &p::Table) -> Result<Arc<Dataset>> {
+    async fn resolve_prepared(
+        &mut self,
+        view: &p::Table,
+    ) -> Result<(Arc<Dataset>, Arc<p::Published>)> {
         self.service
             .shared
             .phases
@@ -940,7 +943,10 @@ impl Publisher {
             .await
     }
 
-    async fn resolve_prepared_inner(&mut self, view: &p::Table) -> Result<Arc<Dataset>> {
+    async fn resolve_prepared_inner(
+        &mut self,
+        view: &p::Table,
+    ) -> Result<(Arc<Dataset>, Arc<p::Published>)> {
         let pending = view
             .progress
             .pending
@@ -1086,7 +1092,7 @@ impl Publisher {
                 Ok::<_, anyhow::Error>((selected, record.identity))
             })
             .await?;
-        phases
+        let published = phases
             .measure(
                 Phase::AnnotationCommitConfirm,
                 self.catalog.confirm_publication(p::ConfirmPublication {
@@ -1101,7 +1107,7 @@ impl Publisher {
                 }),
             )
             .await?;
-        Ok(selected)
+        Ok((selected, published))
     }
 }
 

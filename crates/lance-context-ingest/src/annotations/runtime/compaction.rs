@@ -316,7 +316,7 @@ impl Publisher {
 
     async fn finish_compaction(&mut self) -> Result<bool> {
         let ready = self.catalog.state().await?;
-        let selected = self.resolve_prepared(&ready).await?;
+        let (selected, _) = self.resolve_prepared(&ready).await?;
         let transaction = selected
             .read_transaction()
             .await?
