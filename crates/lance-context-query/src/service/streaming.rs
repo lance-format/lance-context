@@ -520,14 +520,14 @@ pub(crate) async fn exchanged(
         let read = node.metrics().unwrap_or_default();
         let bytes: u64 = per_task(&read, bytes_transferred).values().sum();
         let stats = stages.entry(stage.num()).or_insert_with(|| {
-            let mut rows = node
-                .children()
-                .first()
-                .map(|head| produced_rows(head))
+            let children = node.children();
+            let head = children.first().copied();
+            let mut rows = head.map(produced_rows).unwrap_or_default();
+            let compute = head
+                .map(|head| stage_metric(head, "elapsed_compute"))
                 .unwrap_or_default();
             if task_limit > 0 {
-                if let Some(head) = node.children().first() {
-                    let compute = stage_metric(head, "elapsed_compute");
+                if let Some(head) = head {
                     let spill = stage_metric(head, "spilled_bytes");
                     let captured = stage
                         .task_count()
@@ -552,6 +552,7 @@ pub(crate) async fn exchanged(
             for task in 0..stage.task_count() {
                 rows.entry(task.to_string()).or_insert(0);
             }
+            let compute_ms = |nanos: u64| nanos / 1_000_000;
             StageStats {
                 stage: stage.num(),
                 tasks: stage.task_count(),
@@ -560,6 +561,13 @@ pub(crate) async fn exchanged(
                 min_task_rows: rows.values().copied().min().unwrap_or(0),
                 max_task_rows: rows.values().copied().max().unwrap_or(0),
                 shuffle_bytes: 0,
+                task_compute_ms: (!compute.is_empty())
+                    .then(|| compute_ms(compute.values().fold(0, |a, b| a.saturating_add(*b)))),
+                min_task_compute_ms: compute.values().copied().min().map(compute_ms),
+                max_task_compute_ms: compute.values().copied().max().map(compute_ms),
+                // Streaming tasks are streams the owner does not time.
+                min_task_ms: None,
+                max_task_ms: None,
             }
         });
         stats.shuffle_bytes += bytes;

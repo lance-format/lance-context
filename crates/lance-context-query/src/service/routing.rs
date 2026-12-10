@@ -283,6 +283,11 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
             min_task_rows: stage.min_task_rows,
             max_task_rows: stage.max_task_rows,
             shuffle_bytes: stage.bytes,
+            task_compute_ms: stage.task_compute_ms,
+            min_task_compute_ms: stage.min_task_compute_ms,
+            max_task_compute_ms: stage.max_task_compute_ms,
+            min_task_ms: stage.min_task_ms,
+            max_task_ms: stage.max_task_ms,
         })
         .collect();
     ExecutionCounters {
