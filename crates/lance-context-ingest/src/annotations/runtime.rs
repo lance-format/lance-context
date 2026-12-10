@@ -895,16 +895,20 @@ impl Publisher {
                 }
             })
             .await?;
-        self.catalog
-            .record_preparation(p::PrepareRequest {
-                authority: self.catalog.authority().clone(),
-                transaction: pending.plan.transaction,
-                plan_index: pending.index,
-                descriptors,
-            })
-            .await?;
-        let ready = self.catalog.state().await?;
-        let selected = self.resolve_prepared(&ready).await?;
+        // The committed reply binds these exact descriptors to their durable
+        // index. Only this authority mutates the table; retirement keeps the
+        // plan's read version, so the cycle's manifests still resolve it.
+        view.progress.prepared = Some(
+            self.catalog
+                .record_preparation(p::PrepareRequest {
+                    authority: self.catalog.authority().clone(),
+                    transaction: pending.plan.transaction,
+                    plan_index: pending.index,
+                    descriptors,
+                })
+                .await?,
+        );
+        let selected = self.resolve_prepared(&view).await?;
         self.service.install_published(&prepared, selected).await?;
         // The confirmed selected base now owns recovery and read visibility.
         // Release this publisher's dirty-value/workspace permits before waiting
