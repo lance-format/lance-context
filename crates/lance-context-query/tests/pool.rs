@@ -1139,6 +1139,21 @@ async fn racing_auto_queries_publish_one_attempt() {
         .await
         .unwrap();
     assert_eq!(info.race, None);
+    // Nor does a query with a window aggregate with FILTER: its distributed
+    // candidates are infeasible, so it runs locally alone.
+    for (compare, sql, _) in common::TASK_WINDOW_FILTERS
+        .iter()
+        .chain(common::OWNER_WINDOW_FILTERS)
+    {
+        let expected = reference(sql).await;
+        let (info, rows) = run(receiver, sql, ExecutionMode::Auto)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        common::assert_same_rows(*compare, &rows, &expected, sql);
+        assert_eq!(info.execution.mode, Backend::Single, "{sql}");
+        assert_eq!(info.race, None, "{sql}");
+        assert_ran_locally(&info);
+    }
 }
 
 /// A race ends when an attempt's result outgrows the race buffer, or when
@@ -2978,6 +2993,146 @@ async fn cross_stage_queries_match_the_reference_in_every_mode() {
         }
     }
     assert!(unexpected.is_empty(), "{unexpected:#?}");
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+/// A grouped aggregate with FILTER: `AggregateExec` encodes the clause, so
+/// its tasks keep it.
+const GROUPED_FILTERS: &str = "SELECT k, count(*) FILTER (WHERE v > 300), \
+                               min(v) FILTER (WHERE \"order\" = 1), \
+                               max(id) FILTER (WHERE s IS NOT NULL) FROM t GROUP BY k";
+
+/// Window aggregates with FILTER return the reference's rows in every mode
+/// that runs them and never run in a distributed task, whose plan encoding
+/// would drop the clause (`lance_context_query::codec::window_filter`):
+/// `auto` runs them locally, and `streaming` and `scales` refuse a query
+/// whose window with FILTER would run in a task but run one whose windows
+/// run on the owner. A grouped aggregate with FILTER still distributes in
+/// `auto`, `streaming` and `scales`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn window_aggregates_with_filter_never_run_in_distributed_tasks() {
+    let intermediate = tempfile::tempdir().unwrap();
+    let pool = Pool::start(PoolOptions {
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let receiver = &pool.nodes[1];
+    let distributed_modes = [
+        (ExecutionMode::Streaming, Backend::Streaming),
+        (ExecutionMode::Scales, Backend::Scales),
+    ];
+    let windows = common::TASK_WINDOW_FILTERS
+        .iter()
+        .map(|query| (query, true))
+        .chain(
+            common::OWNER_WINDOW_FILTERS
+                .iter()
+                .map(|query| (query, false)),
+        );
+    let mut distributed = Vec::new();
+    for ((compare, sql, window), in_tasks) in windows {
+        let expected = reference(sql).await;
+        for mode in [ExecutionMode::Single, ExecutionMode::Auto] {
+            let context = format!("{mode:?}: {sql}");
+            let (info, rows) = run(receiver, sql, mode)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            common::assert_same_rows(*compare, &rows, &expected, &context);
+            assert_eq!(info.execution.mode, Backend::Single, "{context}");
+            assert_ran_locally(&info);
+            if mode == ExecutionMode::Auto {
+                let reason = format!(
+                    "auto: the window aggregate {window} has a FILTER clause, which \
+                     distributed tasks cannot run, so the query runs locally"
+                );
+                assert_eq!(info.execution.reason, reason, "{context}");
+                // Every mode was weighed, and the distributed ones are
+                // reported unable to keep the clause.
+                let infeasible = format!(
+                    "cannot keep the FILTER clause of the window aggregate {window} in \
+                     distributed tasks"
+                );
+                let candidates: Vec<(Backend, Option<&str>)> = info
+                    .execution
+                    .candidates
+                    .iter()
+                    .map(|candidate| (candidate.mode, candidate.infeasible.as_deref()))
+                    .collect();
+                assert_eq!(
+                    candidates,
+                    [
+                        (Backend::Single, None),
+                        (Backend::Streaming, Some(infeasible.as_str())),
+                        (Backend::Scales, Some(infeasible.as_str())),
+                    ],
+                    "{context}"
+                );
+            }
+        }
+        for (mode, backend) in distributed_modes {
+            let context = format!("{backend}: {sql}");
+            let result = run(receiver, sql, mode).await;
+            if in_tasks {
+                let message = format!(
+                    "{backend} execution cannot run this query: the window aggregate {window} \
+                     would run in a distributed task, and DataFusion 54's plan encoding drops \
+                     the FILTER clause of a window aggregate; run the query in single or auto \
+                     mode"
+                );
+                assert_eq!(
+                    result.unwrap_err(),
+                    QueryError::new(ErrorCode::UnsupportedMode, message),
+                    "{context}"
+                );
+                continue;
+            }
+            let (info, rows) = result.unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            common::assert_same_rows(*compare, &rows, &expected, &context);
+            if !info.execution.distribution.as_ref().unwrap().distributed {
+                assert_ran_locally(&info);
+                continue;
+            }
+            distributed.push(context);
+            if mode == ExecutionMode::Streaming {
+                assert_ran_distributed(&info);
+            } else {
+                assert_ran_staged(&info);
+            }
+        }
+    }
+    // The windows over the aggregation run above every stage of a
+    // distributed plan in both modes.
+    let aggregation = common::OWNER_WINDOW_FILTERS[1].1;
+    assert_eq!(
+        distributed,
+        [
+            format!("streaming: {aggregation}"),
+            format!("scales: {aggregation}")
+        ]
+    );
+    let expected = reference(GROUPED_FILTERS).await;
+    for mode in [
+        ExecutionMode::Single,
+        ExecutionMode::Auto,
+        ExecutionMode::Streaming,
+        ExecutionMode::Scales,
+    ] {
+        let context = format!("{mode:?}: {GROUPED_FILTERS}");
+        let (info, rows) = run(receiver, GROUPED_FILTERS, mode)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+        common::assert_same_rows(common::Compare::Multiset, &rows, &expected, &context);
+        if mode == ExecutionMode::Single {
+            assert_ran_locally(&info);
+        } else if info.execution.mode == Backend::Streaming {
+            assert_ran_distributed(&info);
+        } else {
+            assert_eq!(info.execution.mode, Backend::Scales, "{context}");
+            assert_ran_staged(&info);
+        }
+    }
     wait_until_removed(intermediate.path()).await;
     pool.wait_until_idle().await;
 }

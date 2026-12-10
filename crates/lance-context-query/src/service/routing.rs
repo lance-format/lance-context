@@ -21,7 +21,9 @@
 //! deadline is preferred to one that is not. Every estimate has a plausible
 //! range; `uncertainty` says which end of it auto routes on. Decisions
 //! report the estimates, every candidate with its feasibility, the reasons
-//! and warnings.
+//! and warnings. Auto runs a query with a window aggregate with FILTER
+//! locally: distributed tasks run decoded plans, which lose the clause
+//! ([`crate::codec::window_filter`]).
 
 use std::fmt;
 use std::sync::Arc;
@@ -38,6 +40,7 @@ use super::handle::{
     ReusedStageStats, StageStats,
 };
 use super::streaming::{self, TaskPlacements};
+use crate::codec::window_filter;
 pub use crate::cost::ReferenceBudget;
 use crate::cost::{Basis, Execution, MemoryEstimate, ModeCost, PlanCost, TimeBreakdown};
 use crate::engine::PreparedQuery;
@@ -679,6 +682,29 @@ pub fn route(
                         capacity.ready_workers
                     ),
                 ));
+            }
+            // Tasks run decoded plans, which lose the FILTER clauses of
+            // window aggregates (see `crate::codec::window_filter`). The
+            // distributed candidates are reported infeasible too, so a race
+            // never starts the query in one of them
+            // (`super::race::alternative`).
+            if let Some(window) = window_filter(prepared.physical_plan()) {
+                let mut decision = decision(
+                    Backend::Single,
+                    format!(
+                        "auto: the window aggregate {window} has a FILTER clause, which \
+                         distributed tasks cannot run, so the query runs locally"
+                    ),
+                );
+                for candidate in &mut decision.candidates {
+                    if candidate.mode != Backend::Single {
+                        candidate.infeasible = Some(format!(
+                            "cannot keep the FILTER clause of the window aggregate {window} \
+                             in distributed tasks"
+                        ));
+                    }
+                }
+                return Ok(decision);
             }
             let Some(expected) = costed.estimate.single_node_seconds else {
                 return Ok(decision(

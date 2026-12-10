@@ -39,7 +39,7 @@ use url::Url;
 use super::handle::{ExecutionCounters, StageStats};
 use super::pipeline::{PipelineAdmission, PipelineRoutes};
 use super::routing::{Backend, DistributionInfo, ExecutionBackend, PlannedExecution, StageInfo};
-use crate::codec::LanceQueryCodec;
+use crate::codec::{task_window_filter, LanceQueryCodec};
 use crate::distributed::{
     lance_desired_task_count, lance_scale_up_leaf_node, LanceDistributedConfig, LanceSessionOptions,
 };
@@ -256,13 +256,17 @@ impl PoolContext {
         Ok(builder.build())
     }
 
-    /// Distribute `prepared`'s plan in `state`.
+    /// Distribute `prepared`'s plan in `state` for `backend`. A plan whose
+    /// tasks would run a window aggregate with FILTER is refused: tasks run
+    /// decoded plans, and DataFusion's plan encoding drops the clause
+    /// ([`task_window_filter`]).
     pub(crate) async fn distribute(
         &self,
         prepared: &PreparedQuery,
         state: &SessionState,
+        backend: Backend,
     ) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
-        state
+        let plan = state
             .query_planner()
             .create_physical_plan(prepared.logical_plan(), state)
             .await
@@ -276,7 +280,19 @@ impl PoolContext {
                 } else {
                     error
                 }
-            })
+            })?;
+        if let Some(window) = task_window_filter(&plan) {
+            return Err(QueryError::new(
+                ErrorCode::UnsupportedMode,
+                format!(
+                    "{backend} execution cannot run this query: the window aggregate {window} \
+                     would run in a distributed task, and DataFusion 54's plan encoding drops \
+                     the FILTER clause of a window aggregate; run the query in single or auto \
+                     mode"
+                ),
+            ));
+        }
+        Ok(plan)
     }
 }
 
@@ -360,7 +376,10 @@ impl ExecutionBackend for StreamingBackend {
                 "streaming pipeline reservations require static stage task counts",
             ));
         }
-        let plan = self.context.distribute(prepared, &state).await?;
+        let plan = self
+            .context
+            .distribute(prepared, &state, Backend::Streaming)
+            .await?;
         let distribution = describe(&plan, ready_workers);
         let admission = if distribution.distributed {
             Some(Arc::new(PipelineAdmission::new(

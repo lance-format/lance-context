@@ -38,8 +38,7 @@ use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
 use datafusion_distributed::{DistributedCodec, DistributedLeafExec, NetworkBoundaryExt, Stage};
-use datafusion_proto::physical_plan::{AsExecutionPlan, ComposedPhysicalExtensionCodec};
-use datafusion_proto::protobuf::PhysicalPlanNode;
+use datafusion_proto::physical_plan::ComposedPhysicalExtensionCodec;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
@@ -208,9 +207,10 @@ impl Rewriter<'_> {
     }
 
     /// The key of a stage with this plan (its boundaries already read the
-    /// stages that run), or `None` when the codecs cannot encode it or a
-    /// stage it reads has no key. Each boundary is encoded as the key of the
-    /// stage it reads, so equal stages have equal keys in every query.
+    /// stages that run), or `None` when the codecs cannot encode it
+    /// faithfully or a stage it reads has no key. Each boundary is encoded as
+    /// the key of the stage it reads, so equal stages have equal keys in
+    /// every query.
     fn key(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
@@ -264,8 +264,9 @@ impl Rewriter<'_> {
         if unkeyed {
             return Ok(None);
         }
-        let Ok(node) = PhysicalPlanNode::try_from_physical_plan(comparable.data, &self.codec)
-        else {
+        // A plan the encoding would change (a window aggregate with FILTER)
+        // is not encoded, so equal keys always mean equal plans.
+        let Ok(node) = crate::codec::encode_plan(comparable.data, &self.codec) else {
             return Ok(None);
         };
         let plan_bytes = node.encoded_len();
