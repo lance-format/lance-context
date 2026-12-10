@@ -20,6 +20,14 @@ def _f32(value):
     return struct.unpack("<f", struct.pack("<f", float(value)))[0]
 
 
+def scalar_reward(reward, reward_key=None):
+    """The reward a sample was scored with, as the buffer and the archive both record it: a dict reward
+    (Miles' --reward-key) gives reward[reward_key], or None when no key is set."""
+    if isinstance(reward, dict):
+        return reward[reward_key] if reward_key else None
+    return reward
+
+
 def sample_fingerprint(prompt, tokens, response_length, reward, logprobs, loss_mask):
     """What a trained sample is made of: prompt, tokens, response length, reward, rollout logprobs, loss mask."""
     return digest({

@@ -3,9 +3,9 @@
     export LANCE_ROLLOUT_URI=/data/rollouts.lance LANCE_RUN_ID=g0_attempt1
     python train_async.py ... --custom-rollout-log-function-path lance_miles.rollout_log.log_rollout_data
 
-The variables must reach the Ray process that runs the rollout executor. Use a new LANCE_RUN_ID for
-every attempt: embedded RolloutStore has a crash window between add() and flush() where unflushed
-WAL rows are invisible on reopen, and embedded multi-process writes can fence each other.
+The variables must reach the Ray process that runs the rollout executor (lance_miles.observer passes them on).
+Use a new LANCE_RUN_ID for every attempt: embedded RolloutStore has a crash window between add() and flush() where
+unflushed WAL rows are invisible on reopen, and embedded multi-process writes can fence each other.
 Writes are synchronous, and an error stops the rollout instead of losing data.
 Rewards are the values before normalization; advantages do not exist yet at this point.
 """
@@ -18,7 +18,8 @@ import struct
 
 from lance_context import RolloutStore
 
-from .fingerprint import digest
+from .fingerprint import digest, scalar_reward
+from .observer import require_env
 
 _stores = {}
 # Replay arrays can be far larger than the text. Record that they existed, but do not copy them.
@@ -95,9 +96,7 @@ def to_records(run_id, step, samples, reward_key=None):
             values = getattr(sample, name)
             if values is not None and len(values) != sample.response_length:
                 raise ValueError(f"{prefix}: {name} does not match response_length")
-        reward = sample.reward
-        if isinstance(reward, dict):
-            reward = reward[reward_key] if reward_key else None
+        reward = scalar_reward(sample.reward, reward_key)
         raw_reward = None if reward is None else _to_f32(reward, f"{prefix}: raw_reward")
         output_logprobs = (
             None if sample.rollout_log_probs is None
@@ -160,11 +159,11 @@ def write(store, records):
 
 
 def log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_time):
-    uri = os.environ["LANCE_ROLLOUT_URI"]
+    uri = require_env("LANCE_ROLLOUT_URI")
     if uri not in _stores:
         _stores[uri] = RolloutStore.open(uri)
     store = _stores[uri]
-    write(store, to_records(os.environ["LANCE_RUN_ID"], rollout_id, samples, getattr(args, "reward_key", None)))
+    write(store, to_records(require_env("LANCE_RUN_ID"), rollout_id, samples, getattr(args, "reward_key", None)))
     # Merge this step's MemWAL generations so LanceDB/pylance see the rows (lance-context#1297). Older
     # lance-context releases have no cleanup_wal(); there only RolloutStore itself can read the table.
     if hasattr(store, "cleanup_wal"):

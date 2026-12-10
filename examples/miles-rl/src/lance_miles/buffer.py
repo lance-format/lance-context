@@ -18,8 +18,8 @@ Scope: the training payload goes through Lance (written, read back, verified). Q
 backpressure are still Miles' in-memory logic, which also still holds the objects. "Served" means handed
 to the rollout executor, which converts it to tensors for the trainer; it is not a trainer receipt.
 
-Not resumable yet: _seq/_gets are not in state_dict, so resuming with the same LANCE_RUN_ID would reuse keys.
-Use a new run id per attempt.
+Fresh runs only: keys are LANCE_RUN_ID plus counters that start at 0, so the buffer refuses a run id that already has
+rows in the table, and refuses a Miles checkpoint restore (load_state_dict). Use a new run id per attempt.
 """
 import asyncio
 import hashlib
@@ -28,7 +28,8 @@ import pickle
 
 from miles.rollout.fully_async_data_buffer import DefaultDataBuffer, first_sample
 
-from .fingerprint import sample_fingerprint
+from .fingerprint import sample_fingerprint, scalar_reward
+from .observer import require_env
 
 KEY = "lance_buffer_key"
 
@@ -67,14 +68,23 @@ class LanceDataBuffer(DefaultDataBuffer):
         super().__init__(input)
         import lancedb
 
-        self._db = lancedb.connect(os.environ["LANCE_BUFFER_URI"])
-        self._run_id = os.environ["LANCE_RUN_ID"]
+        self._db = lancedb.connect(require_env("LANCE_BUFFER_URI"))
+        self._run_id = require_env("LANCE_RUN_ID")
+        quoted = self._run_id.replace("'", "''")
+        for name in set(self._db.list_tables().tables) & set(_schemas()):
+            if self._db.open_table(name).count_rows(f"run_id = '{quoted}'"):
+                raise RuntimeError(f"{name} already holds rows of LANCE_RUN_ID={self._run_id}; "
+                                   "this buffer only starts fresh runs, use a new run id")
         self._seq = 0
         self._gets = 0
         self._tables = {}
         # put() runs in Miles' producer task and get() in the drain task, on one event loop. Both hand table
         # IO to threads, so without this lock two threads could open, create or append at once.
         self._io = asyncio.Lock()
+
+    def load_state_dict(self, state):
+        # The groups a checkpoint holds came from an earlier process whose keys and counters this one does not have.
+        raise RuntimeError("LanceDataBuffer does not support checkpoint restore; start a new run with a new LANCE_RUN_ID")
 
     def _append(self, name, rows):
         if name not in self._tables:
@@ -96,16 +106,19 @@ class LanceDataBuffer(DefaultDataBuffer):
             sample.metadata[KEY] = key
         payload = pickle.dumps(input, protocol=pickle.HIGHEST_PROTOCOL)
         head = first_sample(input.group)
+        reward_key = getattr(self._args, "reward_key", None)
+        rewards = [scalar_reward(s.reward, reward_key) for s in _samples(input.group)]
+        rewards = [r if isinstance(r, (int, float)) else None for r in rewards]
         row = {
             "key": key, "run_id": self._run_id, "seq": self._seq - 1,
             "task_id": str(head.metadata.get("task_id", "")),
             "prompt_table_version": int(head.metadata.get("prompt_table_version", -1)),
-            "rewards": [float(s.reward) if isinstance(s.reward, (int, float)) else float("nan") for s in _samples(input.group)],
+            "rewards": [float("nan") if r is None else float(r) for r in rewards],
             "statuses": [s.status.value for s in _samples(input.group)],
             "weight_versions": sorted({str(v) for s in _samples(input.group) for v in _versions(s)}),
             "sample_fingerprints": [sample_fingerprint(
-                s.prompt, s.tokens, s.response_length, s.reward if isinstance(s.reward, (int, float)) else None,
-                s.rollout_log_probs, s.loss_mask) for s in _samples(input.group)],
+                s.prompt, s.tokens, s.response_length, r, s.rollout_log_probs, s.loss_mask)
+                for s, r in zip(_samples(input.group), rewards)],
             "sample_indices": [-1 if s.index is None else int(s.index) for s in _samples(input.group)],
             "tokens": [[int(t) for t in s.tokens] for s in _samples(input.group)],
             "response_lengths": [int(s.response_length) for s in _samples(input.group)],

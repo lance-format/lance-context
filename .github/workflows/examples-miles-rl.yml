@@ -1,0 +1,41 @@
+name: Example miles-rl
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - examples/miles-rl/**
+      - .github/workflows/examples-miles-rl.yml
+  pull_request:
+    paths:
+      - examples/miles-rl/**
+      - .github/workflows/examples-miles-rl.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # The Miles commit the example was run on (see examples/miles-rl/README.md).
+      MILES_SHA: c6facb7b8aa984e9f8b83488ac867b2e74f11ce5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out Miles
+        run: |
+          git init -q "$RUNNER_TEMP/miles"
+          cd "$RUNNER_TEMP/miles"
+          git remote add origin https://github.com/radixark/miles
+          git fetch -q --depth=1 origin "$MILES_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - uses: astral-sh/setup-uv@v3
+      - name: CPU tests (no GPU; Miles' real data buffer)
+        working-directory: examples/miles-rl
+        env:
+          # CPU-only torch: the tests never touch CUDA.
+          UV_INDEX: https://download.pytorch.org/whl/cpu
+          UV_INDEX_STRATEGY: unsafe-best-match
+        run: MILES_SRC="$RUNNER_TEMP/miles" uv run --python 3.12 --extra tests pytest -q

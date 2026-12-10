@@ -35,8 +35,21 @@ class Task(unittest.TestCase):
         from lance_miles.observer import LanceObserver
         found = {e.name: e.value for e in entry_points(group="miles.observers")}
         self.assertEqual(found.get("lance"), "lance_miles.observer:LanceObserver")
-        os.environ.pop("LANCE_SIGNALS_URI", None)
+        for name in ("LANCE_RUN_ID", "LANCE_BUFFER_URI", "LANCE_ROLLOUT_URI", "LANCE_SIGNALS_URI", "LANCE_EVAL_LOG"):
+            os.environ.pop(name, None)
         self.assertFalse(LanceObserver().enabled())
+
+    def test_observer_forwards_every_hook_variable_and_refuses_a_missing_one(self):
+        from unittest import mock
+        from lance_miles.observer import LanceObserver, RunRefusedError
+        args = {"custom_async_data_buffer_path": "lance_miles.buffer.LanceDataBuffer",
+                "custom_rollout_log_function_path": "lance_miles.rollout_log.log_rollout_data"}
+        env = {"LANCE_RUN_ID": "r1", "LANCE_BUFFER_URI": "/b", "LANCE_ROLLOUT_URI": "/r", "LANCE_SIGNALS_URI": "/s"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(LanceObserver().start_run({"args": args}), env)
+        with mock.patch.dict(os.environ, {**env, "LANCE_BUFFER_URI": ""}, clear=True):
+            with self.assertRaisesRegex(RunRefusedError, "LANCE_BUFFER_URI"):
+                LanceObserver().start_run({"args": args})
 
 
 def make_group(Sample, i, size=2, rewards=None):
@@ -103,6 +116,28 @@ class Buffer(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             serve(self.buffer, [], steps=1, per_step=1)
 
+    def test_refuses_a_run_id_that_already_has_rows_and_checkpoint_restore(self):
+        from miles.rollout.fully_async_data_buffer import DataBufferConstructorInput
+        from lance_miles.buffer import LanceDataBuffer
+        serve(self.buffer, [make_group(self.Sample, 0)], steps=1, per_step=1)
+        with self.assertRaisesRegex(RuntimeError, "already holds rows"):
+            LanceDataBuffer(DataBufferConstructorInput(args=ARGS, unused_handler_fn=lambda *a: None))
+        with self.assertRaisesRegex(RuntimeError, "checkpoint restore"):
+            self.buffer.load_state_dict([])
+
+    def test_dict_rewards_use_reward_key_in_buffer_and_archive_alike(self):
+        from miles.rollout.fully_async_data_buffer import DataBufferConstructorInput
+        from lance_miles.buffer import LanceDataBuffer
+        from lance_miles.rollout_log import to_records
+        from lance_miles.verify import check_buffer
+        args = Namespace(**{**vars(ARGS), "reward_key": "score"})
+        os.environ["LANCE_RUN_ID"] = "r2"
+        buffer = LanceDataBuffer(DataBufferConstructorInput(args=args, unused_handler_fn=lambda *a: None))
+        groups = [make_group(self.Sample, i, rewards=[{"score": 1.0}, {"score": 0.1}]) for i in range(2)]
+        (served,) = serve(buffer, groups, steps=1, per_step=2)
+        rows = to_records("r2", 0, [x for e in served for x in e.group], reward_key="score")
+        self.assertTrue(check_buffer(self.uri, rows, "r2", steps=1, groups_per_step=2)["archived_rows_match_served_content"])
+
     def test_check_buffer_catches_archived_rows_that_differ_from_served_groups(self):
         from lance_miles.rollout_log import record_content_sha256, to_records
         from lance_miles.verify import check_buffer
@@ -133,6 +168,25 @@ class Buffer(unittest.TestCase):
         observer.train_tokens(1, rows=[{**fake_train_tokens(served)[0], "sample_index": 999}])
         with self.assertRaises(RuntimeError):  # A sample Lance never served.
             check_signals(self.uri, signals_uri, "r1")
+
+    def test_check_signals_rejects_partial_or_non_finite_signals(self):
+        import numpy as np
+        from lance_miles.observer import LanceObserver
+        from lance_miles.verify import check_signals
+        empty = np.array([], dtype=np.float32)
+        cases = {"positions do not cover": {"positions": np.array([], dtype=np.int64), "advantages": empty, "log_probs": empty},
+                 "no advantages": {"advantages": None},
+                 "non-finite": {"advantages": np.array([0.5, np.nan], dtype=np.float32)}}
+        (served,) = serve(self.buffer, [make_group(self.Sample, 0)], steps=1, per_step=1)
+        for i, (message, change) in enumerate(cases.items()):
+            with self.subTest(message):
+                signals_uri = os.path.join(self.dir.name, f"signals{i}.lancedb")
+                os.environ["LANCE_SIGNALS_URI"] = signals_uri
+                rows = fake_train_tokens(served)
+                rows[0].update(change)
+                LanceObserver().train_tokens(0, rows=rows)
+                with self.assertRaisesRegex(RuntimeError, message):
+                    check_signals(self.uri, signals_uri, "r1")
 
 
 if __name__ == "__main__":

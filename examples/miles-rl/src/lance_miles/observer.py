@@ -14,19 +14,31 @@ Tables (append-only; one LanceDB directory per generation):
 Checkpoint manifests are not written here: Miles' FSDP save has no post-save hook, so a driver script has to publish
 them after the files are saved (see the README).
 
-Disabled (Miles runs as if it were not installed) unless LANCE_SIGNALS_URI is set. Miles isolates observer errors:
-a failing write is logged and training goes on, so check the row counts afterwards (lance_miles.verify).
+The observer also carries the configuration of every hook in this package to Miles' workers: start_run returns the
+LANCE_* variables, and Miles sets them in every worker it launches (on an already running Ray cluster, workers do not
+inherit the driver's environment). It refuses the run when a hook in this package is configured but its variable is
+missing, so a bad setup fails before any GPU work instead of in a worker.
+
+Disabled (Miles runs as if it were not installed) unless some LANCE_* variable below is set; writes signals only when
+LANCE_SIGNALS_URI is set. Miles isolates observer errors after start_run: a failing write is logged and training goes
+on, so check the row counts afterwards (lance_miles.verify).
 """
 import json
 import os
 import threading
 
 try:  # Miles' no-op defaults for every event we do not handle (it calls each method on each observer).
-    from miles.utils.observers import Observer as _Base
+    from miles.utils.observers import Observer as _Base, RunRefusedError
 except ImportError:  # Unit tests without Miles.
-    _Base = object
+    _Base, RunRefusedError = object, RuntimeError
 
 KEY = "LANCE_SIGNALS_URI"
+ENV = ("LANCE_RUN_ID", "LANCE_BUFFER_URI", "LANCE_ROLLOUT_URI", KEY, "LANCE_EVAL_LOG")
+# Which variable each hook of this package needs, by the Miles argument that turns the hook on.
+_HOOKS = {
+    "custom_async_data_buffer_path": ("lance_miles.buffer.", "LANCE_BUFFER_URI"),
+    "custom_rollout_log_function_path": ("lance_miles.rollout_log.", "LANCE_ROLLOUT_URI"),
+}
 _F32 = ("log_probs", "rollout_log_probs", "ref_log_probs", "entropy", "ref_entropy", "advantages", "returns")
 
 
@@ -48,6 +60,15 @@ def _schemas():
     }
 
 
+def require_env(name):
+    """A LANCE_* variable a hook cannot run without, with an error that says how to fix it."""
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"{name} is not set in this process ({os.getpid()}). Set it before starting Miles; "
+                           "with lance-miles-example installed, Miles passes LANCE_* variables on to its workers.")
+    return value
+
+
 def _list(values, cast):
     return None if values is None else [cast(x) for x in values.tolist()]
 
@@ -63,11 +84,16 @@ class LanceObserver(_Base):
         self._lock = threading.Lock()  # end_process may run on its own thread while an event is reported
 
     def enabled(self):
-        return bool(self._uri)
+        return any(os.environ.get(name) for name in ENV)
 
     def start_run(self, run):
-        # Workers the driver launches get these; they usually inherit them anyway.
-        return {KEY: self._uri, "LANCE_RUN_ID": self._run_id}
+        args = run.get("args") or {}
+        needed = {"LANCE_RUN_ID"} | {name for arg, (prefix, name) in _HOOKS.items()
+                                     if str(args.get(arg) or "").startswith(prefix)}
+        missing = sorted(n for n in needed if not os.environ.get(n))
+        if missing:
+            raise RunRefusedError(f"lance_miles hooks are configured but {missing} are not set")
+        return {name: os.environ[name] for name in ENV if os.environ.get(name)}
 
     def start_process(self, process):
         self._role, self._rank = process["role"], process["rank"]
@@ -88,6 +114,8 @@ class LanceObserver(_Base):
                     self._db.open_table(name).add(rows)
 
     def train_tokens(self, rollout_id, *, rows):
+        if not self._uri:
+            return
         self._append("training_signals", [{
             "run_id": self._run_id, "rollout_id": int(rollout_id), "sample_index": int(r["sample_index"]),
             "rank": int(r["rank"]), "response_length": int(r["response_length"]),
@@ -97,7 +125,8 @@ class LanceObserver(_Base):
         } for r in rows])
 
     def metrics(self, metrics, *, step_key, step):
-        if self._role != "train":  # The rollout manager logs rollout metrics; lance_miles.rollout_log archives rollouts.
+        # The rollout manager logs rollout metrics; lance_miles.rollout_log archives rollouts.
+        if not self._uri or self._role != "train":
             return
         self._append("train_metrics", [{
             "run_id": self._run_id, "role": self._role, "rank": int(self._rank), "step_key": step_key,
