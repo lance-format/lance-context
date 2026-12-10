@@ -17,7 +17,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `SQL_ENABLED` | `false` | Serve `/api/v1/sql` and `/api/v1/queries/...`. |
-| `SQL_NODE_ID` | `INSTANCE_ID` or `HOSTNAME` | This node's name in query ids. |
+| `SQL_NODE_ID` | `INSTANCE_ID`, else `HOSTNAME`, else `local` | This node's name in query ids. |
 | `SQL_CATALOG` | `lance` | SQL catalog name of the store registries. |
 | `SQL_DEFAULT_SCHEMA` | `generic` | Store kind that unqualified table names refer to. |
 | `SQL_TIME_ZONE` | `+00:00` | Session time zone of every query. |
@@ -32,7 +32,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_INDEX_CACHE_BYTES` / `SQL_METADATA_CACHE_BYTES` | 512 MiB / 256 MiB | Lance caches shared by all queries. |
 | `SQL_MAX_RUNNING_QUERIES` | CPUs, at most 8 | Queries executing at once. |
 | `SQL_MAX_QUEUED_QUERIES` | `64` | Admitted queries waiting for a slot; more are rejected with `503 overloaded`. |
-| `SQL_INTERACTIVE_SLOTS` | a quarter of the running slots, 1 or 2 | Running slots heavy queries leave to interactive ones (see [Admission](#admission)). |
+| `SQL_INTERACTIVE_SLOTS` | a quarter of the running slots, 1 or 2 (none with one running slot) | Running slots heavy queries leave to interactive ones (see [Admission](#admission)). |
 | `SQL_INTERACTIVE_MAX_ESTIMATED_SECONDS` | `10` | Queries estimated to run within this many seconds, in the mode they run in, are interactive; the rest, and queries without an estimate, are heavy. |
 | `SQL_MEMORY_ADMISSION` | `true` | Hold a query until seven eighths of the memory pool can take the state its estimate says cannot spill (see [Admission](#admission)); `false` admits by slots alone. |
 | `SQL_MAX_OPEN_QUERIES` | `256` | Queries holding state (queued, running, or with unread results); more are rejected. |
@@ -369,9 +369,10 @@ backpressure between encoded chunks. It retains the input batch until its slices
 are consumed; dictionary compaction and IPC/compression workspace remain outside
 the encoded-message admission described above.
 
-Worker protocol revision 12 includes the send/receive/decode-budget backports,
-incremental chunk encoding, staged attempt measurements and staged query output
-budget calls. Earlier revisions are refused
+Worker protocol revision 13 includes the send/receive/decode-budget backports,
+incremental chunk encoding, staged attempt measurements, staged query output
+budget calls and the engine's own `to_timestamp`, `to_date` and `to_unixtime`
+functions (see [Statements](#statements)). Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
 listener.
 The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/0885279beabebce3cecc6bcc0d93fbf17362a3ae/BACKPORT.md)
@@ -387,7 +388,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_POOL_MAX_MEMBERS` | `256` | Maximum members in a registered pool, from 1 to 4096. Use the same bound on every member. |
 | `SQL_REGISTRATION_LEASE_SECONDS` | `30` | Worker registration lease, from 10 to 300 seconds. A lost published lease requires a process restart. |
 | `SQL_WORKER_LISTEN` | `0.0.0.0:<port of this node's worker URL>` | Address of this node's worker endpoint. |
-| `SQL_POOL_SECRET` | unset | Secret every worker call between members carries (16 or more printable ASCII characters); calls without it are refused. |
+| `SQL_POOL_SECRET` | unset | Secret every worker call between members carries (16 or more printable ASCII characters, no spaces); calls without it are refused. |
 | `SQL_WORKER_MAX_TASKS` | `256` | Distributed tasks this node runs at once for all members' queries. |
 | `SQL_WORKER_MAX_QUEUED` | `64` | Waiting pipeline reservations and unreserved tasks per worker, at most 65536. Zero refuses occupied capacity immediately. |
 | `SQL_WORKER_QUEUE_WAIT_MS` | `30000` | Maximum worker capacity wait, from 1 to 300000 milliseconds. Queue overflow, impossible demand and wait expiry fail explicitly with `resources_exhausted`. |
@@ -406,7 +407,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_RACE` | `off` | Which `auto` queries also run in the other of `single` and `streaming` when their first mode has not finished after `SQL_RACE_DELAY_MS`: `off`, `uncertain` (queries whose plausible estimated range spans the single threshold) or `always`. See [Racing](#racing). |
 | `SQL_RACE_DELAY_MS` | `1000` | How long a racing query's first mode runs alone. |
 | `SQL_RACE_BUFFER_BYTES` | 64 MiB | Result bytes each attempt of a racing query may hold before one attempt's rows are published. |
-| `SQL_COST_PROFILE` | unset | A JSON file describing the reference node: `cores`, throughputs (`scan_bytes_per_second`, `operator_rows_per_second`, `spill_bytes_per_second`, `network_bytes_per_second`, `storage_bytes_per_second`, `output_bytes_per_second`), stage overheads (`streaming_stage_seconds`, `scales_stage_seconds`) and operator `weights`. Fields it leaves out keep their defaults. `lance-context-tpch calibrate` fits one to measured runs (see [Calibrating routing](sql-tpch.md#calibrating-routing)). |
+| `SQL_COST_PROFILE` | unset | A JSON file describing the reference node: a `description`, `cores`, throughputs (`scan_bytes_per_second`, `operator_rows_per_second`, `spill_bytes_per_second`, `network_bytes_per_second`, `storage_bytes_per_second`, `output_bytes_per_second`), stage overheads (`streaming_stage_seconds`, `scales_stage_seconds`) and operator `weights` (`filter`, `projection`, `hash_build`, `hash_probe`, `join_output`, `nested_loop_pair`, `aggregate`, `reduce`, `sort`, `top_k`, `window`, `repartition`, `merge`, `other`; their defaults are listed under [Routing](#routing)). Fields it leaves out keep their defaults; an unknown field prevents the server from starting. `lance-context-tpch calibrate` fits one to measured runs (see [Calibrating routing](sql-tpch.md#calibrating-routing)). |
 | `SQL_REFERENCE_SCAN_BYTES_PER_SECOND` / `SQL_REFERENCE_ROWS_PER_SECOND` | 1 GiB/s / 100 M rows/s | Throughputs of the reference node: stored bytes scanned, and rows probing a hash join (the unit of operator work). They override `SQL_COST_PROFILE`. |
 | `SQL_SCALES_STORAGE` | unset | Intermediate storage of staged (`scales`) execution: an object store URI (`s3://bucket/prefix`, ...) or a directory every member reads and writes, the same on every member and used by no other pool, opened with the member's storage credentials from its environment. Unset: `scales` is unavailable on this node. |
 | `SQL_SCALES_COMPRESSION` | `lz4` | Compression of intermediate outputs: `lz4`, `zstd` or `none`. |
@@ -427,6 +428,10 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_STAGE_CACHE_TTL_SECONDS` | `3600` | Cached stages are not read once this old. Plus twice `SQL_MAX_TIMEOUT_MS`, it must be less than `SQL_SCALES_RETENTION_SECONDS`. |
 | `SQL_SCALES_RETENTION_SECONDS` | `86400` | Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed `SQL_MAX_TIMEOUT_MS`. |
 | `SQL_SCALES_FAULTS` | unset | Fault drills and tests only, in servers built with the `sql-fault-injection` cargo feature (never in production builds): faults staged execution injects on this node, `seed=<n>[,attempts=<n>][,delay_ms=<n>],<point>=<rate>,...` with the points `slow` (the attempt waits `delay_ms`), `before_task`, `while_writing`, `after_write`, `before_read`, `lose` (a committed data object is deleted), `lose_index` (a committed shuffle index is deleted), `duplicate` (a second attempt races the first) and `adapt` (an adaptive stage decision, or the split points of a [range window](#range-windows), fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first `attempts` (default 1) attempts fail. |
+
+`SQL_POOL_REGISTRY`, `SQL_POOL_SECRET`, `SQL_WORKER_LISTEN` and
+`SQL_SCALES_STORAGE` need `SQL_POOL`: with one of them set and `SQL_POOL` empty,
+the server does not start. A pool may list only this node.
 
 A task can read anything the member's storage settings can open, so the worker
 endpoint must only be reachable from the pool's network (for example, a
@@ -475,7 +480,10 @@ share. A worker that granted slots before its connection failed, or that
 did not answer their release, may hold them until its lease expires. A
 restarted member takes part with its new process once that probe finds it
 ready. The query fails with the first refusal only when the remaining
-members cannot take the graph. Each worker uses one bounded FIFO
+members cannot take the graph. A worker that drops out of this node's view of a
+registered pool's membership after the graph is placed, before this node's
+reservation reaches it, is not placed around: the reservation fails, and so
+does the query. Each worker uses one bounded FIFO
 for complete pipeline reservations and individual staged tasks whose inputs
 are already committed. A large head request accumulates free slots; later
 small requests cannot take them first. Waiting occurs before task registration.
@@ -528,8 +536,12 @@ observers is also bounded. The worker wait limit applies independently of
 the query deadline, which covers all admission and execution and is never
 extended. The existing bounded owner queue still applies. Initial owner and
 streaming pipeline admission are included in `queued_ms`, before the query
-enters `running`; staged task waits occur within stage execution. Dynamic
-stage sizing remains separate work.
+enters `running`; staged task waits occur within stage execution. A streaming
+query keeps the task counts its stages were planned with, which its pipeline
+reservation needs before it starts (DataFusion Distributed's dynamic task
+count is not exposed). A staged query can run a stage as fewer or more tasks
+after its inputs commit (see [Adaptive coalescing](#adaptive-coalescing) and
+[Skew splits](#skew-splits)).
 
 Each worker startup gets a new process identity. Task registration and
 execution pin the identity selected by the coordinator, including when a
@@ -541,10 +553,10 @@ Configured worker URLs must not contain fragments; the engine adds its own
 process marker to internal task URLs. The REST API and configured network
 addresses are unchanged.
 
-Worker protocol revision 5 adds bounded capacity waiting to lifecycle,
-reservations and indexed task reports, and checks the wire
-version on every task call, not just during discovery. It includes the query
-crate, plan codec and pinned execution dependency versions. Older workers
+Worker protocol revision 5 added bounded capacity waiting to lifecycle,
+reservations and indexed task reports, and a check of the wire
+version on every task call, not just during discovery. The version includes the
+query crate, plan codec and pinned execution dependency versions. Older workers
 cannot participate in the same distributed query pool; update all members
 to a compatible version. Embedders that change codecs or function semantics
 must also assign a distinct worker protocol version. Standalone `single`
@@ -626,11 +638,14 @@ walks the final physical plan with the row estimates of
 - **scan**: stored bytes of the scanned columns;
 - **compute**: rows through every operator, weighted per operator (filters
   0.1, computed projections 0.05, hash builds 1.5, probes 1, join output 0.3,
-  grouped aggregation 1, aggregation without grouping 0.2, sorts 0.1 per row
-  and doubling, top-k 0.2, windows 1, hash repartitioning 0.2), on as many
-  cores as the operator has partitions;
+  nested-loop and cross joins 0.01 per pair of rows compared, grouped
+  aggregation 1, aggregation without grouping 0.2, sorts 0.1 per row and
+  doubling, top-k 0.2, windows 1, hash repartitioning 0.2, other operators 0.05
+  unless they only forward rows), on as many cores as the operator has
+  partitions;
 - **serial** work on one core: single-partition operators, a hash table
-  collected into one partition, merging sorted partitions;
+  collected into one partition, merging sorted partitions (0.2 per row and
+  doubling of the partitions merged);
 - **spill**: aggregation and sort state beyond the node's memory pool, written
   and read back once;
 - **output**: the result's bytes.
@@ -670,11 +685,14 @@ are ready, and for metadata statements. A query whose scans do not all know
 their stored size and rows is not estimated: `auto` uses the fallback mode,
 `single`. An explicitly requested mode is never replaced; when the estimates
 expect it to run out of memory or spill space, or to pass its deadline, the
-decision carries warnings instead. `streaming` always distributes on a node
-with a pool and at least two ready members. With fewer, an explicitly
-requested `streaming` or `scales` keeps its mode and runs as one task on its
-owner, and the decision (and `EXPLAIN`) warns that the mode needs at least two
-ready members. The response's `execution` reports the decision: its reason,
+decision carries warnings instead. On a node with a pool and at least two
+ready members, `streaming` plans with the distributed planner; a plan whose
+every stage fits one task runs as one task on its owner, and
+`execution.distribution.distributed` is `false`. With fewer ready members, an
+explicitly requested `streaming` or `scales` keeps its mode and runs as one task
+on its owner, and the decision (and `EXPLAIN`) warns that the mode needs at
+least two ready members.
+The response's `execution` reports the decision: its reason,
 the estimate with its range, breakdown and memory, every candidate with its
 estimate and feasibility, warnings and, for distributed modes, the stages and
 their task counts.
@@ -689,7 +707,9 @@ task. A window that runs above every stage, on the owner, keeps its `FILTER`,
 so such a query runs in either mode: a window over all rows of an aggregated
 subquery, for example.
 
-**Staged execution.** `scales` plans a query exactly as `streaming` does (the
+### Staged execution
+
+`scales` plans a query exactly as `streaming` does (the
 same stages, tasks and scan assignments) but runs the stages one after
 another instead of all at once: every task of a stage writes its output to the
 intermediate storage, the owner commits the stage once all its tasks
@@ -729,8 +749,8 @@ storage controls.
 `charged_output_bytes` reports these conservative charges, including manifests
 and failed writes; `shuffle_bytes` continues to report committed task outputs.
 EXPLAIN shows `query_output_limit_bytes`, and EXPLAIN ANALYZE includes the charged
-total. Pool members use worker protocol revision 12 so an older worker cannot
-silently omit the budget calls.
+total. Pool members use worker protocol revision 12 or later, so an older
+worker cannot silently omit the budget calls.
 
 One encoder drains all output partitions, keeping their individual order.
 The data and index uploads each hold one admitted part buffer and at most one
@@ -1243,9 +1263,11 @@ A window qualifies when its functions are `row_number`, `rank`,
 over a frame from `UNBOUNDED PRECEDING` to `CURRENT ROW` (in `ROWS`, `RANGE`
 or `GROUPS`) without `DISTINCT`, `IGNORE NULLS` or `FILTER`; it has no
 `PARTITION BY` and sort keys the Arrow row format can compare (not
-dictionaries); its input is exactly the merge of a sorted stage of two or
-more tasks; and nothing between it and the query's result stops reading
-early (`LIMIT`, top-k sorts). Other windows run as planned. `EXPLAIN` shows
+dictionaries); the query's last stage computes it, over exactly the merge of a
+sorted stage of two or more tasks; and nothing between it and the query's
+result stops reading early (`LIMIT`, top-k sorts). Other windows run as planned,
+including one that an earlier stage computes (in a subquery that a join reads,
+say). `EXPLAIN` shows
 the new stages with `RangeRouteExec`, `CompactBatchesExec` and
 `RangeConcatExec` (split points are chosen when the query runs), and
 `stats.range_stages` and the `ScalesExec` line of `EXPLAIN ANALYZE` (`range
@@ -1300,8 +1322,8 @@ empty directories; an already absent local directory counts as removed. Provider
 own allocation behavior; this is a bound on query-layer cleanup requests and
 retained keys, not a complete provider or process memory bound.
 
-**Upgrading the query pool:** worker protocol revision 12 carries the owner
-retention in materialization plans. Output directories use
+**Upgrading the query pool:** worker protocol revision 12 and later carry the
+owner retention in materialization plans. Output directories use
 `=v1=<seconds>=<nanoseconds>=<query-id>`; public IDs, Arrow/index objects, manifests
 and Lance dataset formats are unchanged. New automatic cleaners preserve legacy
 or unrecognized directories. An older cleaner can still delete new directories
@@ -1484,7 +1506,13 @@ as `TABLESAMPLE`, `FOR UPDATE` or `GROUP BY ... WITH ROLLUP`, are rejected with
 Functions are DataFusion's, except that `array_agg` and `string_agg` with
 `ORDER BY` always sort their own rows. DataFusion runs one of two aggregates
 whose orders are the reverse of each other in reverse, to share one sort, and
-its version 54 returns such an `array_agg` or `string_agg` out of order.
+its version 54 returns such an `array_agg` or `string_agg` out of order. The
+engine also wraps `to_timestamp`, `to_timestamp_seconds`, `to_timestamp_millis`,
+`to_timestamp_micros`, `to_timestamp_nanos`, `to_date` and `to_unixtime`,
+because DataFusion 54 fails some of their calls on strings with an internal
+error. Over a column of strings, the `to_timestamp` functions return timestamps
+in the session time zone; with formats, all seven return NULL for a NULL string
+literal or for formats that are all NULL literals.
 
 ## API
 
@@ -1497,7 +1525,7 @@ its version 54 returns such an `array_agg` or `string_agg` out of order.
 | `GET /api/v1/sql/ready` | Readiness: `200` while the node takes queries, `503` when registration is unavailable, once it drains or after it stops (see [Draining](#draining)). |
 | `GET /api/v1/sql/pool` | This node's state and the state of every query pool member (see [Query pools](#query-pools)). |
 | `GET /api/v1/sql/cache` | This node's stage cache: bounds, entries, bytes and counters (see [Stage cache](#stage-cache)); `400` with `unsupported_mode` when the node has none. |
-| `DELETE /api/v1/sql/cache` | Stop every entry of this node's stage cache from being read; each goes once no query reads it. Returns `{"cleared": <entries>}`. |
+| `DELETE /api/v1/sql/cache` | Stop every entry of this node's stage cache from being read; each goes once no query reads it. Returns `{"cleared": <entries>}`; `400` with `unsupported_mode` when the node has none. |
 
 ### Submitting
 
@@ -1517,7 +1545,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `parameters` | Typed values for `$1, $2, ...` (an array) or `$name` (an object), each `{"type": ..., "value": ...}`. Types are SQL names (`BIGINT`, `DOUBLE`, `VARCHAR`, `DATE`, `TIMESTAMP`, `DECIMAL(p, s)`, `BOOLEAN`, `BYTEA`) or the Arrow type names results report. Values convert exactly or fail: 64-bit integers may be strings, decimals and temporal values are strings, binary values are base64, `null` is a typed NULL. |
 | `format` | `json` (default) or `ndjson`: the results format when the results request does not choose. |
 | `replayable` | `true` keeps the complete result on the node's disk, readable again from any row until it expires (see [Replayable results](#replayable-results)). Needs `SQL_RESULT_SPOOL_DIR`; default `false`. |
-| `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#query-pools)); `auto` chooses one of them ([routing](#query-pools)). A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements or for a query whose window aggregate with `FILTER` would run in a distributed task, see [Routing](#routing)) fails with `unsupported_mode`; it is never replaced by another mode. |
+| `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#staged-execution)); `auto` chooses one of them ([routing](#routing)). A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements or for a query whose window aggregate with `FILTER` would run in a distributed task, see [Routing](#routing)) fails with `unsupported_mode`; it is never replaced by another mode. |
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
 | `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |
@@ -1576,8 +1604,8 @@ produced and delivered, and where the query ran:
 | `recomputed_tasks` | Staged tasks that ran again because committed intermediate outputs were lost: the tasks that wrote them, and consumer tasks whose inputs changed; `0` for other modes. |
 | `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. `0` for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived. |
 | `charged_output_bytes` | For staged queries, cumulative data, index and manifest bytes charged before writes across all workers and attempts. Includes failed/cancelled writes and remains charged after cleanup. This is the write budget's usage, not currently retained storage. |
-| `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks` (and `planned_tasks` when adaptive staged execution ran it as other tasks: fewer when it coalesced them, more when it split skewed ones), the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew), its `shuffle_bytes`, and the time its tasks took. `task_compute_ms` is DataFusion's operator time (`elapsed_compute`) of its tasks in whole milliseconds, with `min_task_compute_ms`/`max_task_compute_ms` for the tasks with the least and the most; operator times can overlap, so this is neither CPU nor wall time, and it is absent when no task reported it. For a staged query, `min_task_ms`/`max_task_ms` are the wall times of the shortest and the longest task, from the start of the attempt the stage committed to the owner receiving its output (absent for a stage read from the stage cache). |
-| `adaptive` | For a staged query with adaptive coalescing or empty-stage elimination enabled, per stage planned as several tasks and per stage run as no tasks: `stage`, `decision`, `planned_tasks`, `tasks` and, for stages that qualified, `input_bytes` and `max_task_input_bytes` (see [Adaptive coalescing](#adaptive-coalescing)). Absent otherwise. |
+| `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks` (and `planned_tasks` when adaptive execution ran it as a different number of tasks: fewer for coalescing or empty-stage elimination, more for skew splits), the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew), its `shuffle_bytes`, and the time its tasks took. `task_compute_ms` is DataFusion's operator time (`elapsed_compute`) of its tasks in whole milliseconds, with `min_task_compute_ms`/`max_task_compute_ms` for the tasks with the least and the most; operator times can overlap, so this is neither CPU nor wall time, and it is absent when no task reported it. For a staged query, `min_task_ms`/`max_task_ms` are the wall times of the shortest and the longest task, from the start of the attempt the stage committed to the owner receiving its output (absent for a stage read from the stage cache). |
+| `adaptive` | For a staged query with adaptive coalescing, skew splits or empty-stage elimination enabled, per stage planned as several tasks and per stage run as no tasks: `stage`, `decision`, `planned_tasks`, `tasks`, for stages that qualified `input_bytes` and `max_task_input_bytes`, and for stages that split skewed tasks their `splits` (see [Adaptive coalescing](#adaptive-coalescing) and [Skew splits](#skew-splits)). Absent otherwise. |
 | `adaptive_joins` | For a staged query with adaptive join selection enabled, per partitioned hash join: `stage`, `join`, `join_type`, `decision` and, when known, `build_bytes` and `probe_bytes` (see [Adaptive join selection](#adaptive-join-selection)). Absent otherwise. |
 | `reused_stages` | For a staged query with exchange reuse enabled, each planned stage that ran no tasks because it computes the same rows as another stage: `stage` and the stage it `reuses`. Absent when none. |
 | `cached_stages` | For a staged query on a node with a stage cache, each stage the cache may keep: `stage`, how the cache served it (`outcome`: `hit`, `built`, `not_cached`, `adapted` or `uncached`) and whether the query `waited` for another query's build (see [Stage cache](#stage-cache)). Absent otherwise. |
@@ -1784,7 +1812,11 @@ cancelled, passes its deadline, or its results go unread for
 `SQL_RESULT_IDLE_TIMEOUT_MS`. Execution pauses while its result buffer is full,
 so an unread query holds no more than a few batches. Cancelling, a client that
 disconnects from an NDJSON stream, and node shutdown all stop the query's scans
-and release its resources. Finished queries keep their final status for an
+and release its resources. A task notices a cancellation or deadline when it
+next yields to the runtime. A cross join or nested-loop join can run long
+without yielding, so each has a `CooperativeExec` above it, as does the probe
+side of a nested-loop join (`EXPLAIN` shows them); each makes the task yield
+after at most 128 batches. Finished queries keep their final status for an
 hour (up to 10 000 queries) so clients can still read it. A replayable query's
 committed result outlives the query until it expires or is deleted (see
 [Replayable results](#replayable-results)).
@@ -1854,8 +1886,10 @@ decoded Arrow or join-state memory. The task-specific committed-input API uses
 the execution mapping for shuffle, broadcast and unequal coalesces, including
 empty padding. Generic DataFusion statistics remain unknown without a bound
 task identity, and known counts do not bypass required-file reads or recovery.
-AQE decisions can be added as versioned events when AQE is implemented;
-history alone does not implement adaptive execution.
+The record's `stats` keep what adaptive staged execution decided (`adaptive`,
+`adaptive_joins`, `reused_stages`, `cached_stages`, `range_stages` and
+`kept_range_windows`; see [Submitting](#submitting)). History has no events of
+its own for those decisions, and it does not record the `race` object.
 
 Default redaction omits SQL text, parameter/result values, arbitrary error
 messages, dataset URIs, expression/output-column display names, metric labels,
