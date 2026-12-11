@@ -22,12 +22,13 @@ def _tables(uri, *names):
     return [db.open_table(n) if n in existing else None for n in names]
 
 
-def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step):
+def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step, first_step=0):
     """Every training row archived by lance_miles.rollout_log must be a sample of a group Lance served at that step,
     with the same content (fingerprints), and every served group must still match its stored digest.
 
     rows: this run's records from the RolloutStore. The rollout log hook runs after the buffer and before tensors are
-    built, so this proves what Lance served is what went into training conversion."""
+    built, so this proves what Lance served is what went into training conversion.
+    first_step: Miles' step of this run's first get; nonzero for a run resumed from a checkpoint."""
     from .buffer import KEY
     from .fingerprint import record_fingerprint
 
@@ -46,7 +47,7 @@ def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step):
             raise RuntimeError(f"{run_id}: served group {key} missing or corrupt in Lance")
     archived = defaultdict(list)
     for r in rows:
-        archived[(r["metadata"]["step"], r["metadata"]["sample"].get(KEY))].append(record_fingerprint(r))
+        archived[(r["metadata"]["step"] - first_step, r["metadata"]["sample"].get(KEY))].append(record_fingerprint(r))
     expected = {(c["get_index"], c["key"]): sorted(groups[c["key"]]["sample_fingerprints"]) for c in served}
     if {k: sorted(v) for k, v in archived.items()} != expected:
         bad = sorted(set(archived) ^ set(expected)) or [k for k in expected if sorted(archived[k]) != expected[k]]
@@ -63,12 +64,13 @@ def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step):
     }
 
 
-def check_signals(buffer_uri, signals_uri, run_id):
+def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
     """The samples the trainer reported (lance_miles.observer) must be exactly the samples Lance served at that step:
     one training_signals row each, none extra, each covering its whole response (positions 0..response_length-1,
     since this example trains on one GPU without context parallelism), with log_probs and advantages present, every
     per-token array as long as positions, and every value finite. Also summarizes GRPO shape: trained rewards per
-    group, zero-advantage groups. The GRPO shape is reported, not enforced (it depends on Miles' reward settings)."""
+    group, zero-advantage groups. The GRPO shape is reported, not enforced (it depends on Miles' reward settings).
+    first_step: as in check_buffer."""
     groups_t, served_t = _tables(buffer_uri, "groups", "served")
     (signals_t, metrics_t) = _tables(signals_uri, "training_signals", "train_metrics")
     if signals_t is None:
@@ -79,7 +81,7 @@ def check_signals(buffer_uri, signals_uri, run_id):
         if s["run_id"] == run_id:
             g = groups[s["key"]]
             for i, idx in enumerate(g["sample_indices"]):
-                expected[(s["get_index"], idx)] = (g, i)
+                expected[(s["get_index"] + first_step, idx)] = (g, i)
     sig = [r for r in signals_t.to_arrow().to_pylist() if r["run_id"] == run_id]
     got = Counter((r["rollout_id"], r["sample_index"]) for r in sig)
     if set(got) != set(expected) or any(n != 1 for n in got.values()):

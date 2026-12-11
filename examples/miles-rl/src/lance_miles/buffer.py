@@ -10,16 +10,20 @@ handed on are then read back from Lance, checked against the digest written at p
 The served group keys are appended to the `served` table with the get index.
 
 Besides the pickle (the cold, complete copy that get() unpickles so Miles' default converter runs
-unchanged), each group row has typed hot columns: per-sample Miles sample index, tokens, response length, loss mask,
-rollout logprobs. They are queryable without unpickling, and sample_indices joins training_signals (lance_miles.observer).
+unchanged), each group row has typed hot columns: per-sample Miles sample index, tokens, response length,
+rollout logprobs. No loss mask: Miles fills it in later, during conversion, so at put() time it is empty; the mask the
+trainer used is in training_signals. They are queryable without unpickling, and sample_indices joins training_signals (lance_miles.observer).
 Scope: single-turn text GRPO; not every Sample field is a column (multi-turn, MoE routing, multimodal stay in the pickle).
 
 Scope: the training payload goes through Lance (written, read back, verified). Queueing, selection and
 backpressure are still Miles' in-memory logic, which also still holds the objects. "Served" means handed
 to the rollout executor, which converts it to tensors for the trainer; it is not a trainer receipt.
 
-Fresh runs only: keys are LANCE_RUN_ID plus counters that start at 0, so the buffer refuses a run id that already has
-rows in the table, and refuses a Miles checkpoint restore (load_state_dict). Use a new run id per attempt.
+Keys are LANCE_RUN_ID plus counters that start at 0, so the buffer refuses a run id that already has rows: use a new
+run id per attempt. To resume from a Miles checkpoint, start the new attempt with a new LANCE_RUN_ID and Miles' --load.
+load_state_dict() writes the groups the checkpoint still held to the groups table again, under the new run's keys,
+with restored_from set to their key in the earlier run. served.get_index counts gets within one run id, so a resumed
+run starts it at 0 while Miles' step goes on; pass first_step to lance_miles.verify.
 """
 import asyncio
 import hashlib
@@ -44,8 +48,8 @@ def _schemas():
             ("statuses", pa.list_(pa.string())), ("weight_versions", pa.list_(pa.string())),
             ("sample_fingerprints", pa.list_(pa.string())),
             ("sample_indices", pa.list_(pa.int64())), ("tokens", pa.list_(pa.list_(pa.int64()))),
-            ("response_lengths", pa.list_(pa.int64())), ("loss_masks", pa.list_(pa.list_(pa.int8()))),
-            ("rollout_log_probs", pa.list_(pa.list_(pa.float32()))),
+            ("response_lengths", pa.list_(pa.int64())),
+            ("rollout_log_probs", pa.list_(pa.list_(pa.float32()))), ("restored_from", pa.string()),
             ("payload_sha256", pa.string()), ("payload", pa.large_binary()),
         ]),
         "served": pa.schema([
@@ -83,8 +87,10 @@ class LanceDataBuffer(DefaultDataBuffer):
         self._io = asyncio.Lock()
 
     def load_state_dict(self, state):
-        # The groups a checkpoint holds came from an earlier process whose keys and counters this one does not have.
-        raise RuntimeError("LanceDataBuffer does not support checkpoint restore; start a new run with a new LANCE_RUN_ID")
+        # Miles restores before the producer starts, so nothing else uses the tables yet.
+        super().load_state_dict(state)  # Miles' rules: some groups are dropped instead of restored.
+        if self._buffer:
+            self._append("groups", [self._row(entry, restored=True) for entry in self._buffer])
 
     def _append(self, name, rows):
         if name not in self._tables:
@@ -98,6 +104,15 @@ class LanceDataBuffer(DefaultDataBuffer):
     async def put(self, input):
         if not input.group:  # Nothing to archive; let Miles decide what an empty group means.
             return await super().put(input)
+        row = self._row(input)
+        async with self._io:
+            await asyncio.to_thread(self._append, "groups", [row])
+        await super().put(input)
+
+    def _row(self, input, restored=False):
+        """Key the group for this run (in its samples' metadata too) and build its groups row."""
+        head = first_sample(input.group)
+        restored_from = (head.metadata or {}).get(KEY) if restored else None
         key = f"{self._run_id}:{self._seq}"
         self._seq += 1
         for sample in _samples(input.group):
@@ -105,12 +120,11 @@ class LanceDataBuffer(DefaultDataBuffer):
                 sample.metadata = {}
             sample.metadata[KEY] = key
         payload = pickle.dumps(input, protocol=pickle.HIGHEST_PROTOCOL)
-        head = first_sample(input.group)
         reward_key = getattr(self._args, "reward_key", None)
         rewards = [scalar_reward(s.reward, reward_key) for s in _samples(input.group)]
         rewards = [r if isinstance(r, (int, float)) else None for r in rewards]
         row = {
-            "key": key, "run_id": self._run_id, "seq": self._seq - 1,
+            "key": key, "run_id": self._run_id, "seq": self._seq - 1, "restored_from": restored_from,
             "task_id": str(head.metadata.get("task_id", "")),
             "prompt_table_version": int(head.metadata.get("prompt_table_version", -1)),
             "rewards": [float("nan") if r is None else float(r) for r in rewards],
@@ -122,15 +136,12 @@ class LanceDataBuffer(DefaultDataBuffer):
             "sample_indices": [-1 if s.index is None else int(s.index) for s in _samples(input.group)],
             "tokens": [[int(t) for t in s.tokens] for s in _samples(input.group)],
             "response_lengths": [int(s.response_length) for s in _samples(input.group)],
-            "loss_masks": [None if s.loss_mask is None else [int(x) for x in s.loss_mask] for s in _samples(input.group)],
             "rollout_log_probs": [None if s.rollout_log_probs is None else [float(x) for x in s.rollout_log_probs]
                                   for s in _samples(input.group)],
             "payload_sha256": hashlib.sha256(payload).hexdigest(),
             "payload": payload,
         }
-        async with self._io:
-            await asyncio.to_thread(self._append, "groups", [row])
-        await super().put(input)
+        return row
 
     async def get(self, *, num_groups, **context):
         chosen = await super().get(num_groups=num_groups, **context)

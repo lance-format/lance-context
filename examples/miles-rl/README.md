@@ -15,7 +15,7 @@ trainer asks for a batch ─► LanceDataBuffer.get ◄────────�
 
 | Piece | Miles extension point | What it writes |
 |---|---|---|
-| `lance_miles.buffer.LanceDataBuffer` | `--custom-async-data-buffer-path` | `groups`: every generated group, with typed columns (sample index, tokens, response length, loss mask, rollout logprobs, rewards, weight versions) and a pickled payload + sha256. `served`: which groups each training step got. |
+| `lance_miles.buffer.LanceDataBuffer` | `--custom-async-data-buffer-path` | `groups`: every generated group, with typed columns (sample index, tokens, response length, rollout logprobs, rewards, weight versions) and a pickled payload + sha256. `served`: which groups each training step got. |
 | `lance_miles.rollout_log.log_rollout_data` | `--custom-rollout-log-function-path` | One `RolloutStore` row per sample that goes into training conversion, with a content hash. |
 | `lance_miles.observer.LanceObserver` | `miles.observers` entry point (installing this package registers it) | `training_signals`: per sample per step, the reward as trained on (after GRPO normalization), loss mask, and per-token log probs, advantages, etc. `train_metrics`: loss, grad norm, ... |
 | `lance_miles.verify` | — | Checks after a run: the samples that reached training are exactly the ones Lance served, by content; the trainer's signals cover exactly those samples. |
@@ -77,8 +77,11 @@ hooks and flags as `run.py`. This script itself is a trimmed version of that loo
 
 ## Limits
 
-- Fresh runs only: the buffer refuses a `LANCE_RUN_ID` that already has rows, and refuses Miles' checkpoint restore.
-  Use a new `LANCE_RUN_ID` per attempt.
+- One `LANCE_RUN_ID` per attempt: the buffer refuses a run id that already has rows. To resume from a Miles
+  checkpoint, start with a new `LANCE_RUN_ID` and Miles' `--load`. The buffer writes the groups the checkpoint still
+  held to `groups` again under the new run's keys (`restored_from` holds the old key). `served.get_index` restarts at
+  0 in the new run while Miles' step goes on, so pass `first_step` to `check_buffer` / `check_signals`. Tested on
+  CPU with Miles' real `DefaultDataBuffer`; a resumed GPU run has not been done with this buffer yet.
 - Selection is still Miles' (see above). Making Lance choose the batch needs a reserved → applied → durable state
   per group, tied to committed checkpoints, so a crash neither loses nor double-trains a group.
 - Checkpoint manifests (file hashes, parent, the batches trained) are not written by the plugin: Miles' FSDP save has

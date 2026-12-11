@@ -116,14 +116,39 @@ class Buffer(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             serve(self.buffer, [], steps=1, per_step=1)
 
-    def test_refuses_a_run_id_that_already_has_rows_and_checkpoint_restore(self):
+    def test_refuses_a_run_id_that_already_has_rows(self):
         from miles.rollout.fully_async_data_buffer import DataBufferConstructorInput
         from lance_miles.buffer import LanceDataBuffer
         serve(self.buffer, [make_group(self.Sample, 0)], steps=1, per_step=1)
         with self.assertRaisesRegex(RuntimeError, "already holds rows"):
             LanceDataBuffer(DataBufferConstructorInput(args=ARGS, unused_handler_fn=lambda *a: None))
-        with self.assertRaisesRegex(RuntimeError, "checkpoint restore"):
-            self.buffer.load_state_dict([])
+
+    def test_resume_from_a_checkpoint_under_a_new_run_id(self):
+        import pickle
+        import lancedb
+        from miles.rollout.fully_async_data_buffer import DataBufferConstructorInput
+        from lance_miles.buffer import LanceDataBuffer
+        from lance_miles.observer import LanceObserver
+        from lance_miles.rollout_log import to_records
+        from lance_miles.verify import check_buffer, check_signals
+        serve(self.buffer, [make_group(self.Sample, i) for i in range(3)], steps=1, per_step=2)
+        state = pickle.loads(pickle.dumps(self.buffer.state_dict()))  # Miles' checkpoint after step 0: t2 queued.
+        os.environ["LANCE_RUN_ID"] = "r1b"
+        resumed = LanceDataBuffer(DataBufferConstructorInput(args=ARGS, unused_handler_fn=lambda *a: None))
+        resumed.load_state_dict(state)
+        (served,) = serve(resumed, [make_group(self.Sample, 3)], steps=1, per_step=2)
+        self.assertEqual([e.group[0].metadata["task_id"] for e in served], ["t2", "t3"])
+        rows = [r for r in lancedb.connect(self.uri).open_table("groups").to_arrow().to_pylist() if r["run_id"] == "r1b"]
+        self.assertEqual([(r["key"], r["restored_from"]) for r in rows], [("r1b:0", "r1:2"), ("r1b:1", None)])
+        archived = to_records("r1b", 1, [x for e in served for x in e.group])  # Miles goes on at step 1.
+        self.assertTrue(check_buffer(self.uri, archived, "r1b", steps=1, groups_per_step=2,
+                                     first_step=1)["archived_rows_match_served_content"])
+        observer = LanceObserver()
+        observer.start_process({"role": "train", "node": "x", "rank": 0, "gpus": [0]})
+        observer.train_tokens(1, rows=fake_train_tokens(served))
+        self.assertEqual(check_signals(self.uri, os.environ["LANCE_SIGNALS_URI"], "r1b", first_step=1)["rows"], 4)
+        with self.assertRaises(RuntimeError):  # Without first_step the steps do not line up.
+            check_signals(self.uri, os.environ["LANCE_SIGNALS_URI"], "r1b")
 
     def test_dict_rewards_use_reward_key_in_buffer_and_archive_alike(self):
         from miles.rollout.fully_async_data_buffer import DataBufferConstructorInput
