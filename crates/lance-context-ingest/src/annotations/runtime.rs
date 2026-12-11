@@ -913,6 +913,10 @@ impl Publisher {
             .as_ref()
             .context("annotation manifests unavailable")?;
         if !manifests.versions.contains_key(&target) {
+            // Recovery and prepared maintenance can bypass new-plan retirement.
+            // Retire only old directory records; the catalog protects this
+            // plan's predecessor and leaves its prepared files unchanged.
+            self.catalog.retire_history(view).await?;
             let predecessor = manifests
                 .versions
                 .get(&pending.plan.read_version)
