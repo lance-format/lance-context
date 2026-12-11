@@ -42,27 +42,40 @@ impl ManagedManifest {
         }
 
         // The catalog checks authority, predecessor and prepared descriptors
-        // atomically. Both attempts carry exactly the same immutable object;
-        // whichever commits first selects it, and the other is idempotent.
-        let second = self.catalog.reserve_manifest(request.clone()).await;
-        diagnostic.second = diagnostics::reserve_outcome(&second);
-        if let Ok(Outcome::Committed(Applied::Publisher(super::super::Reply::ManifestReserved(
-            record,
-        )))) = &second
-        {
-            return self.reserved(request, record.clone());
+        // atomically. Every attempt carries exactly the same immutable object;
+        // whichever commits first selects it, and the others are idempotent.
+        loop {
+            // Keep the first exchange and the latest retry in the retained
+            // diagnostic. A missing read means this retry did not read yet.
+            diagnostic.second_read = serde_json::Value::Null;
+            let second = self.catalog.reserve_manifest(request.clone()).await;
+            diagnostic.second = diagnostics::reserve_outcome(&second);
+            if let Ok(Outcome::Committed(Applied::Publisher(super::super::Reply::ManifestReserved(
+                record,
+            )))) = &second
+            {
+                return self.reserved(request, record.clone());
+            }
+            // Even an explicit rejection of a later attempt cannot undo the
+            // first unknown outcome. Resolve that original reservation again.
+            if let Some(record) = self
+                .read_observed(Some(request.target), Some(&mut diagnostic.second_read))
+                .await?
+            {
+                return self.reserved(request, record);
+            }
+            #[cfg(feature = "peer-transport")]
+            if explicit_unknown(&second) {
+                // A validated absent target plus explicit Unknown is still
+                // unresolved. Retry only this request, retaining its uploaded
+                // object; the catalog rechecks authority and prepared identity.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            return Err(error(format!(
+                "manifest reservation outcome unknown; retain original publication: first={first:?}; second={second:?}"
+            )));
         }
-        // Even an explicit rejection of the second attempt cannot undo the
-        // first unknown outcome. Resolve that original reservation once more.
-        if let Some(record) = self
-            .read_observed(Some(request.target), Some(&mut diagnostic.second_read))
-            .await?
-        {
-            return self.reserved(request, record);
-        }
-        Err(error(format!(
-            "manifest reservation outcome unknown; retain original publication: first={first:?}; second={second:?}"
-        )))
     }
 
     fn reserved(
@@ -84,5 +97,21 @@ impl ManagedManifest {
             ));
         }
         Ok(record)
+    }
+}
+
+#[cfg(feature = "peer-transport")]
+fn explicit_unknown(result: &Result<Outcome>) -> bool {
+    match result {
+        Ok(Outcome::Unknown) => true,
+        Err(error) => error.chain().any(|cause| {
+            cause
+                .downcast_ref::<UnexpectedCatalogReply>()
+                .is_some_and(|reply| {
+                    reply.operation == "manifest reservation outcome unknown"
+                        && reply.variant == "unknown"
+                })
+        }),
+        _ => false,
     }
 }
