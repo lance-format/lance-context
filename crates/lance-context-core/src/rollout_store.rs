@@ -95,6 +95,7 @@ use crate::store_base::{
 #[allow(unused_imports)]
 pub use crate::store_base::{derive_shard_id, ListSource, PreparedMerge};
 
+#[cfg(test)]
 const CLAIM_CHECK_COLUMNS: [&str; 5] = [
     "model_input_string",
     "model_output_string",
@@ -1811,12 +1812,7 @@ impl RolloutStore {
         shard_snapshots: Vec<ShardSnapshot>,
     ) -> LanceResult<Option<RolloutRecord>> {
         let escaped_id = id.replace('\'', "''");
-        let columns = Self::non_blob_columns_for(&dataset)
-            .into_iter()
-            .filter(|column| {
-                source == ListSource::Fragments || !CLAIM_CHECK_COLUMNS.contains(&column.as_str())
-            })
-            .collect::<Vec<_>>();
+        let columns = Self::non_blob_columns_for(&dataset);
         let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
         let scanner = StorageBase::lsm_scanner_for_dataset(&dataset, "id", source, shard_snapshots)
             .project(&refs)?
@@ -8169,6 +8165,89 @@ mod tests {
             base.id.clone_from(&wal.id);
             assert_records_eq(&base, &wal);
             assert_eq!(base.binary_payload, wal.binary_payload);
+        });
+    }
+
+    fn record_with_claim_check_text(id: &str) -> RolloutRecord {
+        let mut record = assistant_record(id);
+        record.model_input_string = Some("input".to_string());
+        record.model_output_string = Some("output".to_string());
+        record.rationale = Some("reason".to_string());
+        record.problem_text = Some("problem".to_string());
+        record.user_metadata = Some("meta".to_string());
+        record
+    }
+
+    fn assert_claim_check_text(row: &RolloutRecord) {
+        assert_eq!(row.model_input_string.as_deref(), Some("input"));
+        assert_eq!(row.model_output_string.as_deref(), Some("output"));
+        assert_eq!(row.rationale.as_deref(), Some("reason"));
+        assert_eq!(row.problem_text.as_deref(), Some("problem"));
+        assert_eq!(row.user_metadata.as_deref(), Some("meta"));
+    }
+
+    /// An unmerged row must read the same through `get` as through `list`.
+    #[test]
+    fn get_by_id_returns_claim_check_text_for_unmerged_rows() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = TempDir::new().unwrap();
+            let uri = dir.path().to_string_lossy().to_string();
+            let store = RolloutStore::open(&uri).await.unwrap();
+            store
+                .add(&[record_with_claim_check_text("wal-row")])
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+            assert_eq!(flushed_generation_count(&store).await, 1);
+
+            for source in [ListSource::All, ListSource::Wal] {
+                let row = store
+                    .get_by_id_source("wal-row", source)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_claim_check_text(&row);
+            }
+            let (row, _) = store
+                .get_record_with_blob("wal-row")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_claim_check_text(&row);
+            assert!(store.get_by_id("missing").await.unwrap().is_none());
+        });
+    }
+
+    /// A pre-claim-check generation in the same snapshot must not blank the
+    /// columns of a newer generation's row.
+    #[test]
+    fn get_by_id_mixes_legacy_and_current_wal_generations() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (dir, _legacy) = store_with_legacy_base_and_wal(false).await;
+            let uri = dir.path().to_string_lossy().to_string();
+            let store = RolloutStore::open_with_options(
+                &uri,
+                RolloutStoreOptions {
+                    shard_id: Some("pre-claim-check".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            store
+                .add(&[record_with_claim_check_text("current-wal")])
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+            assert_eq!(flushed_generation_count(&store).await, 2);
+
+            let current = store.get_by_id("current-wal").await.unwrap().unwrap();
+            assert_claim_check_text(&current);
+            let legacy = store.get_by_id("legacy-wal").await.unwrap().unwrap();
+            assert!(legacy.model_input_string.is_none());
+            assert!(legacy.user_metadata.is_none());
         });
     }
 
