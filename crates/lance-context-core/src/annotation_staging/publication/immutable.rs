@@ -6,6 +6,13 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 /// Rows per streamed write group when writing one owner-batch fragment.
 const STREAM_ROWS_PER_GROUP: usize = 8192;
 
+/// Fixed encoder cache / page cap for the streamed owner write. Scaling it
+/// with the workspace (limit/8, ~512MiB) lets each column buffer hundreds of
+/// MiB and then encode+flush in one synchronous burst that stops input pulls.
+/// A small fixed cap flushes steadily instead. It does not split the file:
+/// one owner batch still produces exactly one fragment, in input order.
+const STREAM_WRITER_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 impl FrozenAnnotations {
     /// Prepare exactly the first-create rows exposed by `new_turns`, in their
     /// original schema. The caller validates their key/source ordinals when
@@ -149,7 +156,7 @@ impl FrozenAnnotations {
         }
         let reservation = workspace.reserve(workspace.limit() / 2).await;
         let generation = self.0.clone();
-        let maximum = workspace.limit();
+        let stream_cache_bytes = STREAM_WRITER_CACHE_BYTES.min(workspace.limit() / 8) as u64;
         let result = tokio::spawn(async move {
             let _source_owner = source_owner;
             let mut transaction = if rows == 0 {
@@ -190,8 +197,8 @@ impl FrozenAnnotations {
                         max_bytes_per_file: usize::MAX,
                         skip_auto_cleanup: true,
                         file_writer_options: Some(FileWriterOptions {
-                            data_cache_bytes: Some((maximum / 8) as u64),
-                            max_page_bytes: Some((maximum / 8) as u64),
+                            data_cache_bytes: Some(stream_cache_bytes),
+                            max_page_bytes: Some(stream_cache_bytes),
                             ..Default::default()
                         }),
                         ..Default::default()
