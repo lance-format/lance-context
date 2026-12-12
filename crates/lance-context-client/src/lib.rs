@@ -1401,8 +1401,10 @@ impl ContextClient {
     ) -> Result<DatagenRootItemStatusesResponse, ClientError> {
         let resp = self
             .http
-            .get(self.url(&format!("/datagen/{}/root-status", name)))
-            .query(&[("ids", root_item_ids.join(","))])
+            .post(self.url(&format!("/datagen/{}/root-status", name)))
+            .json(&DatagenRootItemStatusesRequest {
+                ids: root_item_ids.to_vec(),
+            })
             .send()
             .await?;
         Self::handle_response(resp).await
