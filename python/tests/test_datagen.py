@@ -140,21 +140,33 @@ def test_load_blob_by_field_name(tmp_path: Path) -> None:
     assert store.load_blob(folded, "missing") is None
 
 
-def test_item_failed_is_failure_lens_not_terminal(tmp_path: Path) -> None:
-    store = DatagenStore.open(str(tmp_path / "log"))
-    writer = store.open_stream("5", run_id="run-1", writer_epoch="writer-1")
+@pytest.mark.parametrize("item_id", ["root", "root/expand:0", "root ?#%'"])
+def test_item_failed_is_failure_lens_not_terminal(
+    history_store: DatagenStore, item_id: str
+) -> None:
+    store = history_store
+    writer = store.open_stream(item_id, **_CONTEXT)
     store.append(
-        [writer.item_failed(_leaf_position("gen", 0), "ValueError", error_dump="boom")]
+        [
+            writer.item_failed(
+                _leaf_position("gen", 0), "ValueError", error_dump=f"failed: {item_id}"
+            )
+        ]
     )
+    _wait_for_events(store, item_id, 2)
 
-    failures = store.item_failures("5")
+    failures = store.item_failures(item_id)
     assert len(failures) == 1
     assert failures[0]["error_type"] == "ValueError"
+    assert failures[0]["error_dump"] == f"failed: {item_id}"
 
     # FAILED does not terminate the item.
-    folded = store.fold_item("5")
+    folded = store.fold_item(item_id)
     assert folded is not None
+    assert folded["item_id"] == item_id
     assert folded["status"] == "running"
+    assert store.item_failures(f"missing-{item_id}") == []
+    assert store.fold_item(f"missing-{item_id}") is None
 
 
 @pytest.fixture(params=["embedded", "remote"])
@@ -295,11 +307,12 @@ def test_fold_rejects_mixed_append_codecs_but_raw_history_remains_readable(
         store.resume_stream("root", run_id="run-2", writer_epoch="writer-2")
 
 
+@pytest.mark.parametrize("item_id", ["root", "root/expand:0", "root ?#%'"])
 def test_historical_blobs_are_lazy_and_resolved_by_event_id(
-    history_store: DatagenStore,
+    history_store: DatagenStore, item_id: str
 ) -> None:
     store = history_store
-    writer = store.open_stream("root", **_CONTEXT)
+    writer = store.open_stream(item_id, **_CONTEXT)
     for index, payload in enumerate([b"old-image", b"new-image"]):
         field = {
             "name": "image",
@@ -311,7 +324,7 @@ def test_historical_blobs_are_lazy_and_resolved_by_event_id(
         store.append_checkpoint(
             writer.step_completed(_leaf_position("capture", index), [field])
         )
-    events = _wait_for_events(store, "root", 5)
+    events = _wait_for_events(store, item_id, 5)
     blobs = [row for row in events if row["field_name"] == "image"]
     assert len(blobs) == 2
     assert all(row["value"]["bytes"] is None for row in blobs)
@@ -320,8 +333,9 @@ def test_historical_blobs_are_lazy_and_resolved_by_event_id(
         b"new-image",
     ]
     for eager in [False, True]:
-        folded = store.fold_item("root", load_blobs=eager)
+        folded = store.fold_item(item_id, load_blobs=eager)
         assert folded is not None
+        assert folded["item_id"] == item_id
         field = folded["fields"]["image"]
         assert field["field_type"] == "image"
         assert field["codec_version"] == 7
