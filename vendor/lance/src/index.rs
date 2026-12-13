@@ -167,6 +167,7 @@ async fn remap_merged_segment_coverage(
     dataset: &Dataset,
     index_name: &str,
     segments: &mut [IndexMetadata],
+    coverage_sources: &[IndexMetadata],
     staged: Option<&frag_reuse::StagedRemappingPlans>,
 ) -> Result<Option<RoaringBitmap>> {
     // Under a tagged history the merge opens each source through the
@@ -255,7 +256,7 @@ async fn remap_merged_segment_coverage(
 
     // Coverage is kept, through compactions or not, only on fragments whose
     // indexed data is shown unchanged since the segments were built.
-    let fresh = fresh_fragments(dataset, &frag_reuse_index, segments).await?;
+    let fresh = fresh_fragments(dataset, &frag_reuse_index, coverage_sources).await?;
 
     let mut merged_coverage = staged_coverage.clone();
     frag_reuse_index.remap_fragment_bitmap(&mut merged_coverage)?;
@@ -587,6 +588,95 @@ async fn indexed_data_differs(
     revives_rows(before, after, then, now).await
 }
 
+/// Coverage already registered in this snapshot has survived the commit
+/// machinery's invalidation of rewritten columns and compacted overlays;
+/// restore also restores the matching index list. A native merge can retain
+/// an old address-space version while adding coverage of newer fragments, so
+/// that version is not a build snapshot for this committed coverage.
+///
+/// Use the current listing as its provenance, except for newer overlays which
+/// the query scanner still masks by version. This is only for validating
+/// coverage: readers must keep each source's original version to remap its
+/// stored addresses. Arbitrary staged metadata still needs historical checks.
+async fn btree_merge_coverage_sources(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> Result<Vec<IndexMetadata>> {
+    let registered = dataset.load_indices().await?;
+    let current = Snapshot::new(dataset.clone());
+    let mut sources = segments.to_vec();
+    for source in &mut sources {
+        let matches_registered = registered.iter().any(|entry| {
+            if entry.uuid != source.uuid {
+                return false;
+            }
+            let mut entry = entry.clone();
+            // Some callers round this informational timestamp to manifest
+            // precision. Every field affecting index identity must match.
+            entry.created_at = source.created_at;
+            entry == *source
+        });
+        if !matches_registered {
+            continue;
+        }
+        let indexed = indexed_field_ids(dataset, &source.fields)?;
+        source.fragment_bitmap = Some(
+            source
+                .fragment_bitmap
+                .iter()
+                .flatten()
+                .filter(|id| {
+                    current.fragment(*id).is_some_and(|fragment| {
+                        !has_overlay_newer_than(
+                            fragment,
+                            source.dataset_version,
+                            &indexed,
+                            dataset.schema(),
+                        )
+                    })
+                })
+                .collect(),
+        );
+        source.dataset_version = dataset.manifest.version;
+    }
+    Ok(sources)
+}
+
+/// A BTree merge writes new pages in the current address space. When no
+/// compaction mapping applies, validate each source's live coverage before
+/// advancing the output's version. Otherwise an old overlay or column value
+/// could become current merely because its index pages were consolidated.
+async fn prune_unmapped_btree_coverage(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+) -> Result<()> {
+    if segments
+        .iter()
+        .all(|segment| segment.dataset_version == dataset.manifest.version)
+    {
+        return Ok(());
+    }
+    let mut history = History::new(dataset).await?;
+    let current = history.current();
+    for segment in segments {
+        if segment.dataset_version == dataset.manifest.version {
+            continue;
+        }
+        let built_at = history.at(segment.dataset_version).await?;
+        let indexed = indexed_field_ids(dataset, &segment.fields)?;
+        let mut fresh = RoaringBitmap::new();
+        if let Some(built_at) = built_at {
+            for fragment in segment.fragment_bitmap.iter().flatten() {
+                if !indexed_data_differs(&built_at, &current, fragment, &indexed).await? {
+                    fresh.insert(fragment);
+                }
+            }
+        }
+        segment.fragment_bitmap = Some(fresh);
+    }
+    Ok(())
+}
+
 /// The fragments of a segment's build snapshot that the recorded rewrites
 /// chained into `fragment`, which compaction produced after the build at
 /// `version`: each source the snapshot does not hold is followed back to the
@@ -686,6 +776,16 @@ async fn fresh_fragments(
     frag_reuse_index: &CompactFragReuseIndex,
     segments: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
+    if segments
+        .iter()
+        .all(|segment| segment.dataset_version == dataset.manifest.version)
+    {
+        let coverage = segments
+            .iter()
+            .filter_map(|segment| segment.fragment_bitmap.as_ref())
+            .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap);
+        return Ok(coverage & dataset.fragment_bitmap.as_ref());
+    }
     let mut indexed = HashSet::new();
     for segment in segments {
         indexed.extend(indexed_field_ids(dataset, &segment.fields)?);
@@ -2889,10 +2989,21 @@ impl DatasetIndexExt for Dataset {
             .iter()
             .map(|segment| segment.fragment_bitmap.clone())
             .collect();
+        let mut coverage_sources = if all_btree {
+            btree_merge_coverage_sources(self, &source_segments).await?
+        } else {
+            source_segments.clone()
+        };
         let remapped_fragments = if !all_vector {
             let index_name = source_segments[0].name.clone();
-            remap_merged_segment_coverage(self, &index_name, &mut source_segments, staged.as_ref())
-                .await?
+            remap_merged_segment_coverage(
+                self,
+                &index_name,
+                &mut source_segments,
+                &coverage_sources,
+                staged.as_ref(),
+            )
+            .await?
         } else {
             None
         };
@@ -2918,7 +3029,17 @@ impl DatasetIndexExt for Dataset {
             }
         }
 
-        let merged_dataset_version = if all_rtree || has_remapped_source_coverage {
+        if all_btree && !has_remapped_source_coverage {
+            prune_unmapped_btree_coverage(self, &mut coverage_sources).await?;
+            for (source, checked) in source_segments.iter_mut().zip(coverage_sources) {
+                source.fragment_bitmap = checked.fragment_bitmap;
+            }
+        }
+
+        // BTree pages have been checked against this snapshot and are rewritten
+        // with current addresses. Keeping the oldest input stamp would make a
+        // later compaction look for appended fragments before they existed.
+        let merged_dataset_version = if all_btree || all_rtree || has_remapped_source_coverage {
             self.manifest.version
         } else {
             source_dataset_version
