@@ -141,8 +141,9 @@ class Buffer(unittest.TestCase):
         rows = [r for r in lancedb.connect(self.uri).open_table("groups").to_arrow().to_pylist() if r["run_id"] == "r1b"]
         self.assertEqual([(r["key"], r["restored_from"]) for r in rows], [("r1b:0", "r1:2"), ("r1b:1", None)])
         archived = to_records("r1b", 1, [x for e in served for x in e.group])  # Miles goes on at step 1.
-        self.assertTrue(check_buffer(self.uri, archived, "r1b", steps=1, groups_per_step=2,
-                                     first_step=1)["archived_rows_match_served_content"])
+        result = check_buffer(self.uri, archived, "r1b", steps=1, groups_per_step=2, first_step=1)
+        self.assertTrue(result["archived_rows_match_served_content"])
+        self.assertEqual(result["groups_written"], 2)  # r1's three groups in the same table are not counted.
         observer = LanceObserver()
         observer.start_process({"role": "train", "node": "x", "rank": 0, "gpus": [0]})
         observer.train_tokens(1, rows=fake_train_tokens(served))

@@ -64,7 +64,7 @@ def main():
     parser.add_argument("--miles-dir", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--run-id", default="run1", help="new id per attempt; the buffer is not resumable")
+    parser.add_argument("--run-id", default="run1", help="new id per attempt, including a resumed one")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)

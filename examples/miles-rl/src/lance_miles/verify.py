@@ -53,10 +53,11 @@ def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step, first_step=0)
         bad = sorted(set(archived) ^ set(expected)) or [k for k in expected if sorted(archived[k]) != expected[k]]
         raise RuntimeError(f"{run_id}: archived training rows differ from the groups Lance served: {bad[:3]}")
     trained = Counter(groups[c["key"]]["task_id"] for c in served)
+    written = sum(g["run_id"] == run_id for g in groups.values())  # A resumed run shares the table with earlier ones.
     return {
-        "groups_written": len(groups), "groups_served": len(keys),
+        "groups_written": written, "groups_served": len(keys),
         # Rejected by Miles' filters, dropped as stale, or still queued when training ended.
-        "groups_written_not_served": len(groups) - len(keys),
+        "groups_written_not_served": written - len(keys),
         "archived_rows_match_served_content": True,
         "tasks_served_twice_or_more": sorted(t for t, n in trained.items() if n > 1),
         "served_weight_versions_vs_current": sorted(

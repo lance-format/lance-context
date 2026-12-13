@@ -80,8 +80,10 @@ hooks and flags as `run.py`. This script itself is a trimmed version of that loo
 - One `LANCE_RUN_ID` per attempt: the buffer refuses a run id that already has rows. To resume from a Miles
   checkpoint, start with a new `LANCE_RUN_ID` and Miles' `--load`. The buffer writes the groups the checkpoint still
   held to `groups` again under the new run's keys (`restored_from` holds the old key). `served.get_index` restarts at
-  0 in the new run while Miles' step goes on, so pass `first_step` to `check_buffer` / `check_signals`. Tested on
-  CPU with Miles' real `DefaultDataBuffer`; a resumed GPU run has not been done with this buffer yet.
+  0 in the new run while Miles' step goes on, so pass `first_step` to `check_buffer` / `check_signals`. Resume
+  assumes Miles' default `--update-weights-interval 1`: with a larger interval, a step prefetched before the
+  checkpoint is replayed from the checkpoint without passing through this buffer. Tested on CPU with Miles' real
+  `DefaultDataBuffer`; a resumed GPU run has not been done with this buffer yet.
 - Selection is still Miles' (see above). Making Lance choose the batch needs a reserved → applied → durable state
   per group, tied to committed checkpoints, so a crash neither loses nor double-trains a group.
 - Checkpoint manifests (file hashes, parent, the batches trained) are not written by the plugin: Miles' FSDP save has

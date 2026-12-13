@@ -23,7 +23,9 @@ Keys are LANCE_RUN_ID plus counters that start at 0, so the buffer refuses a run
 run id per attempt. To resume from a Miles checkpoint, start the new attempt with a new LANCE_RUN_ID and Miles' --load.
 load_state_dict() writes the groups the checkpoint still held to the groups table again, under the new run's keys,
 with restored_from set to their key in the earlier run. served.get_index counts gets within one run id, so a resumed
-run starts it at 0 while Miles' step goes on; pass first_step to lance_miles.verify.
+run starts it at 0 while Miles' step goes on; pass first_step to lance_miles.verify. Resume assumes Miles'
+default --update-weights-interval 1: with a larger interval, a step prefetched before the checkpoint is replayed from
+Miles' checkpoint and never passes through this buffer (verify then fails on that step's training signals).
 """
 import asyncio
 import hashlib

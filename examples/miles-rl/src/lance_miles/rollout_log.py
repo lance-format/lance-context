@@ -139,9 +139,12 @@ def _stored(store, uri, ids):
     about 20 ms for 64 ids whatever the table holds. Without it, one store.get() per id, and every get scans every
     unmerged step written so far: 64 ids took 0.2 s after one step and 3 s after twelve.
     """
+    if not ids:  # "id IN ()" is not valid SQL.
+        return {}
     if uri is None or not hasattr(store, "cleanup_wal"):
         return {rid: row for rid in ids if (row := store.get(rid)) is not None}
-    store.cleanup_wal()
+    while store.cleanup_wal():  # One call merges at most 8 generations; rows left unmerged would be missed below.
+        pass
     import lancedb
 
     parent, name = posixpath.split(uri.rstrip("/"))
@@ -194,5 +197,6 @@ def log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_t
     # Merge this step's MemWAL generations so LanceDB/pylance see the rows (lance-context#1297). Older
     # lance-context releases have no cleanup_wal(); there only RolloutStore itself can read the table.
     if hasattr(store, "cleanup_wal"):
-        store.cleanup_wal()
+        while store.cleanup_wal():
+            pass
     return False  # Keep Miles' own metrics.
