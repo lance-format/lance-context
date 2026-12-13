@@ -67,7 +67,8 @@ def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step, first_step=0)
 
 def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
     """The samples the trainer reported (lance_miles.observer) must be exactly the samples Lance served at that step:
-    one training_signals row each, none extra, each covering its whole response (positions 0..response_length-1,
+    one training_signals row each, none extra, each the content Lance served under that sample index (total length,
+    and rollout logprobs when the trainer reports them), each covering its whole response (positions 0..response_length-1,
     since this example trains on one GPU without context parallelism), with log_probs and advantages present, every
     per-token array as long as positions, and every value finite. Also summarizes GRPO shape: trained rewards per
     group, zero-advantage groups. The GRPO shape is reported, not enforced (it depends on Miles' reward settings).
@@ -93,6 +94,11 @@ def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
         g, i = expected[(r["rollout_id"], r["sample_index"])]
         if len(r["loss_mask"]) != r["response_length"] or g["response_lengths"][i] != r["response_length"]:
             raise RuntimeError(f"{run_id}: sample {r['sample_index']} response length / loss mask mismatch")
+        stored, reported = g["rollout_log_probs"][i], r["rollout_log_probs"]
+        if len(g["tokens"][i]) != r["total_length"] or (stored is not None and reported is not None and (
+                len(stored) != len(reported) or any(abs(a - b) > 1e-6 for a, b in zip(stored, reported)))):
+            raise RuntimeError(f"{run_id}: sample {r['sample_index']} at step {r['rollout_id']} is not the content "
+                               "Lance served under that index")
         bad = _signal_problem(r)
         if bad:
             raise RuntimeError(f"{run_id}: sample {r['sample_index']} at step {r['rollout_id']}: {bad}")

@@ -81,7 +81,8 @@ def fake_train_tokens(served):
             rows.append({"sample_index": s.index, "rank": 0, "response_length": n, "total_length": len(s.tokens),
                          "reward": s.reward - mean, "truncated": False, "loss_mask": np.ones(n, dtype=np.int64),
                          "positions": np.arange(n), "log_probs": np.full(n, -0.5, dtype=np.float32),
-                         "rollout_log_probs": None, "ref_log_probs": None, "entropy": None, "ref_entropy": None,
+                         "rollout_log_probs": np.array(s.rollout_log_probs, dtype=np.float32),
+                         "ref_log_probs": None, "entropy": None, "ref_entropy": None,
                          "advantages": np.full(n, s.reward - mean, dtype=np.float32), "returns": None})
     return rows
 
@@ -219,7 +220,9 @@ class Buffer(unittest.TestCase):
         empty = np.array([], dtype=np.float32)
         cases = {"positions do not cover": {"positions": np.array([], dtype=np.int64), "advantages": empty, "log_probs": empty},
                  "no advantages": {"advantages": None},
-                 "non-finite": {"advantages": np.array([0.5, np.nan], dtype=np.float32)}}
+                 "non-finite": {"advantages": np.array([0.5, np.nan], dtype=np.float32)},
+                 # Another sample's content reported under this index (e.g. indices swapped within a group).
+                 "not the content": {"rollout_log_probs": np.array([-0.1, -0.9], dtype=np.float32)}}
         (served,) = serve(self.buffer, [make_group(self.Sample, 0)], steps=1, per_step=1)
         for i, (message, change) in enumerate(cases.items()):
             with self.subTest(message):
