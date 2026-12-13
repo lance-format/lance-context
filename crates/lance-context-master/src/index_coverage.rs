@@ -48,6 +48,83 @@ struct Coverage {
     max_version: Option<u64>,
 }
 
+/// A retained history is not proof that a particular index still needs a remap.
+/// Decode inline metadata only; never open external history or row-address maps.
+#[derive(serde::Serialize)]
+struct FragmentReuseHistory {
+    metadata_present: bool,
+    state: &'static str,
+    index_version: Option<i32>,
+    retained_steps: Option<usize>,
+    details_location: Option<&'static str>,
+    unknown_reason: Option<&'static str>,
+}
+
+fn fragment_reuse_history(indices: &[lance_table::format::IndexMetadata]) -> FragmentReuseHistory {
+    use lance_table::format::pb::{
+        fragment_reuse_index_details::Content, FragmentReuseIndexDetails,
+    };
+
+    let mut history = FragmentReuseHistory {
+        metadata_present: false,
+        state: "absent",
+        index_version: None,
+        retained_steps: Some(0),
+        details_location: None,
+        unknown_reason: None,
+    };
+    let mut entries = indices
+        .iter()
+        .filter(|index| index.name == lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
+    let Some(index) = entries.next() else {
+        return history;
+    };
+    history.metadata_present = true;
+    history.state = "unknown";
+    history.index_version = Some(index.index_version);
+    history.retained_steps = None;
+    if entries.next().is_some() {
+        history.unknown_reason = Some("multiple_metadata_entries");
+        return history;
+    }
+    if !matches!(index.index_version, 0 | 1) {
+        history.unknown_reason = Some("unsupported_format");
+        return history;
+    }
+    let Some(details) = &index.index_details else {
+        history.unknown_reason = Some("missing_details");
+        return history;
+    };
+    // Lance normally stores histories above 200 KiB externally. Keep malformed
+    // or unusually large inline metadata from adding unbounded decoding work.
+    if details.value.len() > 256 * 1024 {
+        history.unknown_reason = Some("inline_details_limit");
+        return history;
+    }
+    let Ok(details) = details.to_msg::<FragmentReuseIndexDetails>() else {
+        history.unknown_reason = Some("invalid_details");
+        return history;
+    };
+    match details.content {
+        Some(Content::Inline(content)) => {
+            history.details_location = Some("inline");
+            if index.index_version == 0 && !content.transitions.is_empty() {
+                history.unknown_reason = Some("inconsistent_format");
+                return history;
+            }
+            let steps = content.legacy_versions.len() + content.transitions.len();
+            history.retained_steps = Some(steps);
+            history.state = if steps == 0 { "empty" } else { "retained" };
+        }
+        Some(Content::External(_)) => {
+            history.details_location = Some("external");
+            history.unknown_reason = Some("external_details_not_loaded");
+        }
+        None => history.unknown_reason = Some("missing_history_content"),
+    }
+    history
+}
+
 async fn read(uri: &str) -> lance::Result<Value> {
     read_metadata(uri, Some("id")).await
 }
@@ -99,9 +176,11 @@ async fn read_metadata(uri: &str, column: Option<&str>) -> lance::Result<Value> 
         dataset.manifest(),
     )
     .await?;
-    let needs_translation = indices
-        .iter()
-        .any(|index| index.name == lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
+    let history = fragment_reuse_history(&indices);
+    // Cleanup can leave an empty system-index entry. Its presence alone must
+    // not hide otherwise known coverage. Retained/unknown history stays
+    // conservative: resolving its effect would require index reads.
+    let needs_translation = history.retained_steps != Some(0);
     // Union deltas, intersecting with this version's live fragments. Keep
     // differently keyed indexes separate even if their names are malformed.
     let mut groups: BTreeMap<(String, &'static str, Vec<i32>), Coverage> = BTreeMap::new();
@@ -211,6 +290,7 @@ async fn read_metadata(uri: &str, column: Option<&str>) -> lance::Result<Value> 
         "fragment_count": active.len(), "rows_from_manifest": rows,
         "columns": columns, "primary_key_columns": primary_key_columns,
         "fragment_reuse_translation_required": needs_translation,
+        "fragment_reuse_history": history,
         "scope": "base manifest and index metadata only; no row or WAL scan",
     });
     result[if column.is_some() {
@@ -225,6 +305,77 @@ async fn read_metadata(uri: &str, column: Option<&str>) -> lance::Result<Value> 
 mod tests {
     use super::*;
     use lance_context_core::{KeyIndexType, RolloutStore, RolloutStoreOptions};
+
+    #[tokio::test]
+    async fn metadata_coverage_recognizes_cleaned_inline_history() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut store = RolloutStore::open_with_options(
+            uri,
+            RolloutStoreOptions {
+                merge_after_generations: Some(0),
+                key_index_type: KeyIndexType::Btree,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for i in 0..3 {
+            let dto = serde_json::from_value(
+                json!({"id":format!("row-{i}"),"rollout_id":"r","content":"payload"}),
+            )
+            .unwrap();
+            store
+                .add(&[lance_context_core::rollout_record_from_add_request(&dto)])
+                .await
+                .unwrap();
+            store.cleanup_own_shard().await.unwrap();
+        }
+        store.create_id_key_index().await.unwrap();
+        let before = read(uri).await.unwrap();
+        assert_eq!(before["fragment_reuse_history"]["state"], "absent");
+        let metrics = store
+            .compact(Some(lance_context_core::CompactionConfig {
+                min_fragments: 2,
+                target_rows_per_fragment: 1024,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(metrics.fragments_removed > 0);
+        let retained = read(uri).await.unwrap();
+        assert_eq!(retained["fragment_reuse_history"]["state"], "retained");
+        assert!(
+            retained["fragment_reuse_history"]["retained_steps"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(retained["key_indices"][0]["coverage_known"], false);
+
+        // A real index refresh and cleanup can leave an empty FRI entry. The
+        // diagnostic must recognize it without query-facing index loading.
+        store.create_id_key_index().await.unwrap();
+        let mut dataset = lance::Dataset::open(uri).await.unwrap();
+        lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset)
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+        let cleared = read(uri).await.unwrap();
+        assert_eq!(cleared["fragment_reuse_history"]["metadata_present"], true);
+        assert_eq!(cleared["fragment_reuse_history"]["state"], "empty");
+        assert_eq!(cleared["fragment_reuse_history"]["retained_steps"], 0);
+        assert_eq!(cleared["fragment_reuse_translation_required"], false);
+        assert_eq!(cleared["key_indices"][0]["coverage_known"], true);
+        assert_eq!(cleared["key_indices"][0]["row_coverage_fraction"], 1.0);
+        assert_eq!(cleared["base_version"], version);
+        assert_eq!(
+            lance::Dataset::open(uri).await.unwrap().version().version,
+            version,
+            "the diagnostic must not publish metadata"
+        );
+        store.close().await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "requires ETCD_TEST_ENDPOINTS"]
@@ -486,6 +637,11 @@ mod tests {
                 .unwrap();
             let report = read(uri).await.unwrap();
             assert_eq!(report["fragment_reuse_translation_required"], true);
+            assert_eq!(report["fragment_reuse_history"]["state"], "unknown");
+            assert_eq!(
+                report["fragment_reuse_history"]["unknown_reason"],
+                "missing_details"
+            );
             assert_eq!(report["key_indices"][0]["coverage_known"], false);
             assert!(report["key_indices"][0]["covered_fragments"].is_null());
             assert!(
