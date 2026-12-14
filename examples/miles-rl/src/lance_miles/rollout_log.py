@@ -234,10 +234,8 @@ def write(store, records, uri=None):
     new = []
     for record in records:
         rid = record["id"]
-        new_meta = (
-            record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-        )
-        expected_sha = new_meta.get("content_sha256") or record_content_sha256(record)
+        # Recompute: a caller may have edited the record and left the old hash in metadata.
+        expected_sha = record_content_sha256(record)
         old = stored.get(rid)
         if old is None:
             new.append(record)

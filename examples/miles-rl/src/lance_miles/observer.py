@@ -16,8 +16,8 @@ them after the files are saved (see the README).
 
 The observer also carries the configuration of every hook in this package to Miles' workers: start_run returns the
 LANCE_* variables, and Miles sets them in every worker it launches (on an already running Ray cluster, workers do not
-inherit the driver's environment). It refuses the run when a hook in this package is configured but its variable is
-missing, so a bad setup fails before any GPU work instead of in a worker.
+inherit the driver's environment). It refuses the run without LANCE_RUN_ID; a hook whose own variable is missing
+raises when it starts in its worker.
 
 Disabled (Miles runs as if it were not installed) unless some LANCE_* variable below is set; writes signals only when
 LANCE_SIGNALS_URI is set. Miles isolates observer errors after start_run: a failing write is logged and training goes
@@ -36,14 +36,6 @@ except ImportError:  # Unit tests without Miles.
 
 KEY = "LANCE_SIGNALS_URI"
 ENV = ("LANCE_RUN_ID", "LANCE_BUFFER_URI", "LANCE_ROLLOUT_URI", KEY, "LANCE_EVAL_LOG")
-# Which variable each hook of this package needs, by the Miles argument that turns the hook on.
-_HOOKS = {
-    "custom_async_data_buffer_path": ("lance_miles.buffer.", "LANCE_BUFFER_URI"),
-    "custom_rollout_log_function_path": (
-        "lance_miles.rollout_log.",
-        "LANCE_ROLLOUT_URI",
-    ),
-}
 _F32 = (
     "log_probs",
     "rollout_log_probs",
@@ -118,17 +110,10 @@ class LanceObserver(_Base):
         return any(os.environ.get(name) for name in ENV)
 
     def start_run(self, run):
-        args = run.get("args") or {}
-        needed = {"LANCE_RUN_ID"} | {
-            name
-            for arg, (prefix, name) in _HOOKS.items()
-            if str(args.get(arg) or "").startswith(prefix)
-        }
-        missing = sorted(n for n in needed if not os.environ.get(n))
-        if missing:
-            raise RunRefusedError(
-                f"lance_miles hooks are configured but {missing} are not set"
-            )
+        # Miles passes only orchestrator args here, not which rollout hooks are set, so each hook checks its own
+        # variable when it starts (require_env). Every row is keyed by the run id, so that one is checked now.
+        if not os.environ.get("LANCE_RUN_ID"):
+            raise RunRefusedError("LANCE_RUN_ID is not set")
         return {name: os.environ[name] for name in ENV if os.environ.get(name)}
 
     def start_process(self, process):

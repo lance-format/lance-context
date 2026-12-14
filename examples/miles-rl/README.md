@@ -49,7 +49,7 @@ samples, plus a held-out eval set before and after. Afterwards `run1/summary.jso
 found. The environment variables that point the hooks at their tables (`LANCE_BUFFER_URI`, `LANCE_ROLLOUT_URI`,
 `LANCE_SIGNALS_URI`, `LANCE_RUN_ID`, `LANCE_EVAL_LOG`) are set for the driver; the observer returns them from
 `start_run`, so Miles sets them in every Ray worker it launches, also on a Ray cluster that was already running. It
-refuses the run if a configured hook's variable is missing. Workers Miles does not launch itself (a Kubernetes run's)
+refuses the run without `LANCE_RUN_ID`; a hook whose own variable is missing raises when it starts in its worker. Workers Miles does not launch itself (a Kubernetes run's)
 do not get them: set them in the pod spec.
 
 CPU tests (no GPU; the buffer tests use Miles' real `DefaultDataBuffer`):

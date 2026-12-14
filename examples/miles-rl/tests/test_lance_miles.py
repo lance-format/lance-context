@@ -68,15 +68,11 @@ class Task(unittest.TestCase):
             os.environ.pop(name, None)
         self.assertFalse(LanceObserver().enabled())
 
-    def test_observer_forwards_every_hook_variable_and_refuses_a_missing_one(self):
+    def test_observer_forwards_every_hook_variable_and_refuses_no_run_id(self):
         from unittest import mock
 
         from lance_miles.observer import LanceObserver, RunRefusedError
 
-        args = {
-            "custom_async_data_buffer_path": "lance_miles.buffer.LanceDataBuffer",
-            "custom_rollout_log_function_path": "lance_miles.rollout_log.log_rollout_data",
-        }
         env = {
             "LANCE_RUN_ID": "r1",
             "LANCE_BUFFER_URI": "/b",
@@ -84,10 +80,10 @@ class Task(unittest.TestCase):
             "LANCE_SIGNALS_URI": "/s",
         }
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual(LanceObserver().start_run({"args": args}), env)
-        with mock.patch.dict(os.environ, {**env, "LANCE_BUFFER_URI": ""}, clear=True):
-            with self.assertRaisesRegex(RunRefusedError, "LANCE_BUFFER_URI"):
-                LanceObserver().start_run({"args": args})
+            self.assertEqual(LanceObserver().start_run({"args": {}}), env)
+        with mock.patch.dict(os.environ, {**env, "LANCE_RUN_ID": ""}, clear=True):
+            with self.assertRaisesRegex(RunRefusedError, "LANCE_RUN_ID"):
+                LanceObserver().start_run({"args": {}})
 
 
 def make_group(Sample, i, size=2, rewards=None):
@@ -316,6 +312,9 @@ class Buffer(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "different content"):
             write(store, changed, uri)
+        # Edited, but the old hash left in metadata.
+        with self.assertRaisesRegex(ValueError, "different content"):
+            write(store, [dict(records[0], content="other")], uri)
         with self.assertRaisesRegex(ValueError, "duplicate"):
             write(store, records[:1] * 2, uri)
 
