@@ -67,9 +67,8 @@ def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step, first_step=0)
             f"{run_id}: archived training rows differ from the groups Lance served: {bad[:3]}"
         )
     trained = Counter(groups[c["key"]]["task_id"] for c in served)
-    written = sum(
-        g["run_id"] == run_id for g in groups.values()
-    )  # A resumed run shares the table with earlier ones.
+    # A resumed run shares the table with earlier ones.
+    written = sum(g["run_id"] == run_id for g in groups.values())
     return {
         "groups_written": written,
         "groups_served": len(keys),
@@ -89,7 +88,7 @@ def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step, first_step=0)
 def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
     """The samples the trainer reported (lance_miles.observer) must be exactly the samples Lance served at that step:
     one training_signals row each, none extra, each the content Lance served under that sample index (total length,
-    and rollout logprobs when the trainer reports them), each covering its whole response (positions 0..response_length-1,
+    and rollout logprobs), each covering its whole response (positions 0..response_length-1,
     since this example trains on one GPU without context parallelism), with log_probs and advantages present, every
     per-token array as long as positions, and every value finite. Also summarizes GRPO shape: trained rewards per
     group, zero-advantage groups. The GRPO shape is reported, not enforced (it depends on Miles' reward settings).
@@ -108,7 +107,12 @@ def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
         if s["run_id"] == run_id:
             g = groups[s["key"]]
             for i, idx in enumerate(g["sample_indices"]):
-                expected[(s["get_index"] + first_step, idx)] = (g, i)
+                k = (s["get_index"] + first_step, idx)
+                if k in expected:
+                    raise RuntimeError(
+                        f"{run_id}: sample index {idx} served twice at step {k[0]}"
+                    )
+                expected[k] = (g, i)
     sig = [r for r in signals_t.to_arrow().to_pylist() if r["run_id"] == run_id]
     got = Counter((r["rollout_id"], r["sample_index"]) for r in sig)
     if set(got) != set(expected) or any(n != 1 for n in got.values()):
@@ -127,13 +131,15 @@ def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
                 f"{run_id}: sample {r['sample_index']} response length / loss mask mismatch"
             )
         stored, reported = g["rollout_log_probs"][i], r["rollout_log_probs"]
-        if len(g["tokens"][i]) != r["total_length"] or (
-            stored is not None
-            and reported is not None
-            and (
-                len(stored) != len(reported)
-                or any(abs(a - b) > 1e-6 for a, b in zip(stored, reported))
+        # The example trains with --use-rollout-logprobs, so both sides must have them.
+        if stored is None or reported is None:
+            raise RuntimeError(
+                f"{run_id}: sample {r['sample_index']} at step {r['rollout_id']} has no rollout_log_probs"
             )
+        if (
+            len(g["tokens"][i]) != r["total_length"]
+            or len(stored) != len(reported)
+            or any(abs(a - b) > 1e-6 for a, b in zip(stored, reported))
         ):
             raise RuntimeError(
                 f"{run_id}: sample {r['sample_index']} at step {r['rollout_id']} is not the content "
@@ -147,7 +153,9 @@ def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
         advantage_not_reward += any(
             abs(a - r["reward"]) > 1e-4 for a in r["advantages"]
         )
-        by_group[(r["rollout_id"], g["key"])].append(r["reward"])
+        by_group[(r["rollout_id"], g["key"])].append(
+            max(map(abs, r["advantages"]), default=0.0)
+        )
     metrics = (
         [m for m in metrics_t.to_arrow().to_pylist() if m["run_id"] == run_id]
         if metrics_t is not None
@@ -168,7 +176,7 @@ def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
 
 def _signal_problem(r):
     """What is wrong with one training_signals row, or None."""
-    # ponytail: one rank per sample; with context parallelism, join the ranks' positions before this check.
+    # One rank per sample; with context parallelism, join the ranks' positions before this check.
     if r["positions"] != list(range(r["response_length"])):
         return "positions do not cover the whole response"
     for name in ("log_probs", "advantages"):

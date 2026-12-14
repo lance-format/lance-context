@@ -37,6 +37,14 @@ class Task(unittest.TestCase):
         self.assertEqual(score("<answer>13</answer>", "12"), 0.1)
         self.assertEqual(score("12", "12"), 0.0)
 
+    def test_fingerprint_treats_negative_zero_as_zero(self):
+        from lance_miles.fingerprint import sample_fingerprint
+
+        self.assertEqual(
+            sample_fingerprint("p", [1], 1, -0.0, [-0.0], [1]),
+            sample_fingerprint("p", [1], 1, 0.0, [0.0], [1]),
+        )
+
     def test_eval_prompts_are_never_trained_on(self):
         from lance_miles.example.task import prompt_rows
 
@@ -177,9 +185,8 @@ class Buffer(unittest.TestCase):
 
         originals = [make_group(self.Sample, i) for i in range(3)]
         (served,) = serve(self.buffer, originals, steps=1, per_step=2)
-        self.assertIsNot(
-            served[0].group[0], originals[0][0]
-        )  # Unpickled from Lance, not the in-memory object.
+        # Unpickled from Lance, not the in-memory object.
+        self.assertIsNot(served[0].group[0], originals[0][0])
         self.assertEqual(served[0].group[0].tokens, [1, 2, 3, 4])
         groups = lancedb.connect(self.uri).open_table("groups")
         row = groups.to_arrow().to_pylist()[1]
@@ -218,9 +225,8 @@ class Buffer(unittest.TestCase):
             steps=1,
             per_step=2,
         )
-        state = pickle.loads(
-            pickle.dumps(self.buffer.state_dict())
-        )  # Miles' checkpoint after step 0: t2 queued.
+        # Miles' checkpoint after step 0: t2 queued.
+        state = pickle.loads(pickle.dumps(self.buffer.state_dict()))
         os.environ["LANCE_RUN_ID"] = "r1b"
         resumed = LanceDataBuffer(
             DataBufferConstructorInput(args=ARGS, unused_handler_fn=lambda *a: None)
@@ -240,16 +246,14 @@ class Buffer(unittest.TestCase):
             [(r["key"], r["restored_from"]) for r in rows],
             [("r1b:0", "r1:2"), ("r1b:1", None)],
         )
-        archived = to_records(
-            "r1b", 1, [x for e in served for x in e.group]
-        )  # Miles goes on at step 1.
+        # Miles goes on at step 1.
+        archived = to_records("r1b", 1, [x for e in served for x in e.group])
         result = check_buffer(
             self.uri, archived, "r1b", steps=1, groups_per_step=2, first_step=1
         )
         self.assertTrue(result["archived_rows_match_served_content"])
-        self.assertEqual(
-            result["groups_written"], 2
-        )  # r1's three groups in the same table are not counted.
+        # r1's three groups in the same table are not counted.
+        self.assertEqual(result["groups_written"], 2)
         observer = LanceObserver()
         observer.start_process({"role": "train", "node": "x", "rank": 0, "gpus": [0]})
         observer.train_tokens(1, rows=fake_train_tokens(served))
@@ -259,9 +263,8 @@ class Buffer(unittest.TestCase):
             )["rows"],
             4,
         )
-        with self.assertRaises(
-            RuntimeError
-        ):  # Without first_step the steps do not line up.
+        # Without first_step the steps do not line up.
+        with self.assertRaises(RuntimeError):
             check_signals(self.uri, os.environ["LANCE_SIGNALS_URI"], "r1b")
 
     def test_dict_rewards_use_reward_key_in_buffer_and_archive_alike(self):
@@ -377,6 +380,7 @@ class Buffer(unittest.TestCase):
                 "log_probs": empty,
             },
             "no advantages": {"advantages": None},
+            "no rollout_log_probs": {"rollout_log_probs": None},
             "non-finite": {"advantages": np.array([0.5, np.nan], dtype=np.float32)},
             # Another sample's content reported under this index (e.g. indices swapped within a group).
             "not the content": {
@@ -395,6 +399,40 @@ class Buffer(unittest.TestCase):
                 LanceObserver().train_tokens(0, rows=rows)
                 with self.assertRaisesRegex(RuntimeError, message):
                     check_signals(self.uri, signals_uri, "r1")
+
+    def test_zero_advantage_groups_are_counted_from_advantages(self):
+        import numpy as np
+        from lance_miles.observer import LanceObserver
+        from lance_miles.verify import check_signals
+
+        (served,) = serve(
+            self.buffer, [make_group(self.Sample, 0)], steps=1, per_step=1
+        )
+        rows = [
+            {**r, "advantages": np.zeros(r["response_length"], dtype=np.float32)}
+            for r in fake_train_tokens(served)
+        ]
+        LanceObserver().train_tokens(0, rows=rows)
+        self.assertEqual(
+            check_signals(self.uri, os.environ["LANCE_SIGNALS_URI"], "r1")[
+                "groups_with_zero_advantage"
+            ],
+            1,
+        )
+
+    def test_check_signals_refuses_a_sample_index_served_twice_in_one_step(self):
+        from lance_miles.observer import LanceObserver
+        from lance_miles.verify import check_signals
+
+        (served,) = serve(
+            self.buffer,
+            [make_group(self.Sample, 0), make_group(self.Sample, 0)],
+            steps=1,
+            per_step=2,
+        )
+        LanceObserver().train_tokens(0, rows=fake_train_tokens(served)[:2])
+        with self.assertRaisesRegex(RuntimeError, "served twice"):
+            check_signals(self.uri, os.environ["LANCE_SIGNALS_URI"], "r1")
 
 
 if __name__ == "__main__":

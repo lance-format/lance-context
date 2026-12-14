@@ -8,6 +8,7 @@ and this package installed in the same environment. Writes under --out:
     buffer.lancedb     groups (every generated group: typed columns + verified payload) and served (per step)
     rollouts.lance     lance-context RolloutStore: every sample that went into training conversion
     signals.lancedb    training_signals (per sample, per token) and train_metrics, from the observer plugin
+    train-<run-id>.log Miles' output
     summary.json       what lance_miles.verify found
 """
 
@@ -168,7 +169,9 @@ def main():
         "LANCE_SIGNALS_URI": str(out / "signals.lancedb"),
         "LANCE_EVAL_LOG": str(out / "eval_results.jsonl"),
     }
-    with (out / "train.log").open("w") as log:
+    # A failed rerun must not leave the last run's summary.
+    (out / "summary.json").unlink(missing_ok=True)
+    with (out / f"train-{args.run_id}.log").open("w") as log:
         subprocess.run(
             command(sys.executable, out, args.model.resolve(), out / "eval.jsonl"),
             cwd=args.miles_dir,

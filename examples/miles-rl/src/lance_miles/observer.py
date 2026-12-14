@@ -111,9 +111,8 @@ class LanceObserver(_Base):
         self._run_id = os.environ.get("LANCE_RUN_ID", "")
         self._role, self._rank = "", -1
         self._db = None
-        self._lock = (
-            threading.Lock()
-        )  # end_process may run on its own thread while an event is reported
+        # end_process may run on its own thread while an event is reported
+        self._lock = threading.Lock()
 
     def enabled(self):
         return any(os.environ.get(name) for name in ENV)

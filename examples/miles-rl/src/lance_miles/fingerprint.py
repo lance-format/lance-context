@@ -24,7 +24,8 @@ def digest(value):
 
 
 def _f32(value):
-    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
+    # + 0.0 turns -0.0 into 0.0.
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0] + 0.0
 
 
 def scalar_reward(reward, reward_key=None):

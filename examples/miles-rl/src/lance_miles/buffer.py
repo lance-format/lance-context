@@ -1,31 +1,8 @@
 """Miles fully-async data buffer whose groups reach the trainer by way of a Lance table.
 
-    export LANCE_BUFFER_URI=/data/run/g0/buffer.lancedb LANCE_RUN_ID=g0-a1
-    python train_async.py --fully-async ... --custom-async-data-buffer-path lance_miles.buffer.LanceDataBuffer
-
-put(): every finished group is pickled and appended to the `groups` table before Miles' filters see it,
-so the table is an audit log of everything generated, including groups Miles later rejects or drops as stale.
-get(): Miles' default logic picks which groups to train on (filters, staleness, capacity); the groups
-handed on are then read back from Lance, checked against the digest written at put time, and unpickled.
-The served group keys are appended to the `served` table with the get index.
-
-Besides the pickle (the cold, complete copy that get() unpickles so Miles' default converter runs
-unchanged), each group row has typed hot columns: per-sample Miles sample index, tokens, response length,
-rollout logprobs. No loss mask: Miles fills it in later, during conversion, so at put() time it is empty; the mask the
-trainer used is in training_signals. They are queryable without unpickling, and sample_indices joins training_signals (lance_miles.observer).
-Scope: single-turn text GRPO; not every Sample field is a column (multi-turn, MoE routing, multimodal stay in the pickle).
-
-Scope: the training payload goes through Lance (written, read back, verified). Queueing, selection and
-backpressure are still Miles' in-memory logic, which also still holds the objects. "Served" means handed
-to the rollout executor, which converts it to tensors for the trainer; it is not a trainer receipt.
-
-Keys are LANCE_RUN_ID plus counters that start at 0, so the buffer refuses a run id that already has rows: use a new
-run id per attempt. To resume from a Miles checkpoint, start the new attempt with a new LANCE_RUN_ID and Miles' --load.
-load_state_dict() writes the groups the checkpoint still held to the groups table again, under the new run's keys,
-with restored_from set to their key in the earlier run. served.get_index counts gets within one run id, so a resumed
-run starts it at 0 while Miles' step goes on; pass first_step to lance_miles.verify. Resume assumes Miles'
-default --update-weights-interval 1: with a larger interval, a step prefetched before the checkpoint is replayed from
-Miles' checkpoint and never passes through this buffer (verify then fails on that step's training signals).
+put() appends every finished group to `groups` (typed columns + pickled payload + sha256) before Miles' filters
+run. get() lets Miles pick the groups, reads them back from Lance, checks the digest, and logs them to `served`.
+Setup, resume and limits: README.md.
 """
 
 import asyncio
@@ -109,9 +86,8 @@ class LanceDataBuffer(DefaultDataBuffer):
 
     def load_state_dict(self, state):
         # Miles restores before the producer starts, so nothing else uses the tables yet.
-        super().load_state_dict(
-            state
-        )  # Miles' rules: some groups are dropped instead of restored.
+        # Miles' rules: some groups are dropped instead of restored.
+        super().load_state_dict(state)
         if self._buffer:
             self._append(
                 "groups", [self._row(entry, restored=True) for entry in self._buffer]
@@ -129,9 +105,8 @@ class LanceDataBuffer(DefaultDataBuffer):
             self._tables[name].add(rows)
 
     async def put(self, input):
-        if (
-            not input.group
-        ):  # Nothing to archive; let Miles decide what an empty group means.
+        # Nothing to archive; let Miles decide what an empty group means.
+        if not input.group:
             return await super().put(input)
         row = self._row(input)
         async with self._io:
@@ -205,9 +180,8 @@ class LanceDataBuffer(DefaultDataBuffer):
             indices = [
                 -1 if s.index is None else int(s.index) for s in _samples(group.group)
             ]
-            if indices != list(
-                row["sample_indices"]
-            ):  # The hot columns must describe the payload served.
+            # The hot columns must describe the payload served.
+            if indices != list(row["sample_indices"]):
                 raise RuntimeError(
                     f"Lance buffer hot columns disagree with the payload for {key}"
                 )
@@ -228,9 +202,8 @@ class LanceDataBuffer(DefaultDataBuffer):
 
     def _read(self, keys):
         quoted = ", ".join("'" + k.replace("'", "''") + "'" for k in keys)
-        table = self._db.open_table(
-            "groups"
-        )  # Reopen: see the latest version, as another reader would.
+        # Reopen: see the latest version, as another reader would.
+        table = self._db.open_table("groups")
         rows = (
             table.search()
             .where(f"key IN ({quoted})")

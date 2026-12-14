@@ -21,7 +21,9 @@ trainer asks for a batch ─► LanceDataBuffer.get ◄────────�
 | `lance_miles.verify` | — | Checks after a run: the samples that reached training are exactly the ones Lance served, by content; the trainer's signals cover exactly those samples. |
 
 What stays in Miles: which groups to train on, staleness filtering and backpressure are Miles' in-memory logic. Lance
-holds and verifies the data, and records what was chosen.
+holds and verifies the data, and records what was chosen. "Served" means handed to Miles' rollout executor, which
+turns it into tensors for the trainer; it is not a trainer receipt (`training_signals` is). `groups` has no loss mask
+column: Miles fills the mask in during conversion, after `put`; the mask the trainer used is in `training_signals`.
 
 ## Run it
 
@@ -84,6 +86,7 @@ hooks and flags as `run.py`. This script itself is a trimmed version of that loo
   assumes Miles' default `--update-weights-interval 1`: with a larger interval, a step prefetched before the
   checkpoint is replayed from the checkpoint without passing through this buffer. Tested on CPU with Miles' real
   `DefaultDataBuffer`; a resumed GPU run has not been done with this buffer yet.
+- Single-turn text GRPO. Multi-turn, MoE routing and multimodal fields stay in the pickled payload, not in columns.
 - Selection is still Miles' (see above). Making Lance choose the batch needs a reserved → applied → durable state
   per group, tied to committed checkpoints, so a crash neither loses nor double-trains a group.
 - Checkpoint manifests (file hashes, parent, the batches trained) are not written by the plugin: Miles' FSDP save has
