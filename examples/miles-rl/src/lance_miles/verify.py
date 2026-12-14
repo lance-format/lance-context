@@ -7,9 +7,10 @@
 
 Both raise RuntimeError on a mismatch and return a summary dict otherwise.
 """
-from collections import Counter, defaultdict
+
 import hashlib
 import math
+from collections import Counter, defaultdict
 
 from .observer import _F32
 
@@ -37,31 +38,51 @@ def check_buffer(buffer_uri, rows, run_id, steps, groups_per_step, first_step=0)
     served = [s for s in served_t.to_arrow().to_pylist() if s["run_id"] == run_id]
     keys = [c["key"] for c in served]
     if len(keys) != len(set(keys)) or len(keys) != steps * groups_per_step:
-        raise RuntimeError(f"{run_id}: expected {steps * groups_per_step} distinct served groups, got {len(keys)}")
+        raise RuntimeError(
+            f"{run_id}: expected {steps * groups_per_step} distinct served groups, got {len(keys)}"
+        )
     per_get = Counter(c["get_index"] for c in served)
     if per_get != {i: groups_per_step for i in range(steps)}:
         raise RuntimeError(f"{run_id}: served groups per training step {dict(per_get)}")
     for key in keys:
         g = groups.get(key)
         if g is None or hashlib.sha256(g["payload"]).hexdigest() != g["payload_sha256"]:
-            raise RuntimeError(f"{run_id}: served group {key} missing or corrupt in Lance")
+            raise RuntimeError(
+                f"{run_id}: served group {key} missing or corrupt in Lance"
+            )
     archived = defaultdict(list)
     for r in rows:
-        archived[(r["metadata"]["step"] - first_step, r["metadata"]["sample"].get(KEY))].append(record_fingerprint(r))
-    expected = {(c["get_index"], c["key"]): sorted(groups[c["key"]]["sample_fingerprints"]) for c in served}
+        archived[
+            (r["metadata"]["step"] - first_step, r["metadata"]["sample"].get(KEY))
+        ].append(record_fingerprint(r))
+    expected = {
+        (c["get_index"], c["key"]): sorted(groups[c["key"]]["sample_fingerprints"])
+        for c in served
+    }
     if {k: sorted(v) for k, v in archived.items()} != expected:
-        bad = sorted(set(archived) ^ set(expected)) or [k for k in expected if sorted(archived[k]) != expected[k]]
-        raise RuntimeError(f"{run_id}: archived training rows differ from the groups Lance served: {bad[:3]}")
+        bad = sorted(set(archived) ^ set(expected)) or [
+            k for k in expected if sorted(archived[k]) != expected[k]
+        ]
+        raise RuntimeError(
+            f"{run_id}: archived training rows differ from the groups Lance served: {bad[:3]}"
+        )
     trained = Counter(groups[c["key"]]["task_id"] for c in served)
-    written = sum(g["run_id"] == run_id for g in groups.values())  # A resumed run shares the table with earlier ones.
+    written = sum(
+        g["run_id"] == run_id for g in groups.values()
+    )  # A resumed run shares the table with earlier ones.
     return {
-        "groups_written": written, "groups_served": len(keys),
+        "groups_written": written,
+        "groups_served": len(keys),
         # Rejected by Miles' filters, dropped as stale, or still queued when training ended.
         "groups_written_not_served": written - len(keys),
         "archived_rows_match_served_content": True,
         "tasks_served_twice_or_more": sorted(t for t, n in trained.items() if n > 1),
         "served_weight_versions_vs_current": sorted(
-            {(tuple(groups[c["key"]]["weight_versions"]), c["current_version"]) for c in served}),
+            {
+                (tuple(groups[c["key"]]["weight_versions"]), c["current_version"])
+                for c in served
+            }
+        ),
     }
 
 
@@ -76,8 +97,12 @@ def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
     groups_t, served_t = _tables(buffer_uri, "groups", "served")
     (signals_t, metrics_t) = _tables(signals_uri, "training_signals", "train_metrics")
     if signals_t is None:
-        raise RuntimeError(f"{run_id}: no training_signals table (is the observer installed and LANCE_SIGNALS_URI set?)")
-    groups = {r["key"]: r for r in groups_t.to_arrow().drop_columns(["payload"]).to_pylist()}
+        raise RuntimeError(
+            f"{run_id}: no training_signals table (is the observer installed and LANCE_SIGNALS_URI set?)"
+        )
+    groups = {
+        r["key"]: r for r in groups_t.to_arrow().drop_columns(["payload"]).to_pylist()
+    }
     expected = {}
     for s in served_t.to_arrow().to_pylist():
         if s["run_id"] == run_id:
@@ -87,29 +112,57 @@ def check_signals(buffer_uri, signals_uri, run_id, first_step=0):
     sig = [r for r in signals_t.to_arrow().to_pylist() if r["run_id"] == run_id]
     got = Counter((r["rollout_id"], r["sample_index"]) for r in sig)
     if set(got) != set(expected) or any(n != 1 for n in got.values()):
-        raise RuntimeError(f"{run_id}: training_signals != served samples; extra {sorted(set(got) - set(expected))[:3]}, "
-                           f"missing {sorted(set(expected) - set(got))[:3]}")
+        raise RuntimeError(
+            f"{run_id}: training_signals != served samples; extra {sorted(set(got) - set(expected))[:3]}, "
+            f"missing {sorted(set(expected) - set(got))[:3]}"
+        )
     by_group, advantage_not_reward = defaultdict(list), 0
     for r in sig:
         g, i = expected[(r["rollout_id"], r["sample_index"])]
-        if len(r["loss_mask"]) != r["response_length"] or g["response_lengths"][i] != r["response_length"]:
-            raise RuntimeError(f"{run_id}: sample {r['sample_index']} response length / loss mask mismatch")
+        if (
+            len(r["loss_mask"]) != r["response_length"]
+            or g["response_lengths"][i] != r["response_length"]
+        ):
+            raise RuntimeError(
+                f"{run_id}: sample {r['sample_index']} response length / loss mask mismatch"
+            )
         stored, reported = g["rollout_log_probs"][i], r["rollout_log_probs"]
-        if len(g["tokens"][i]) != r["total_length"] or (stored is not None and reported is not None and (
-                len(stored) != len(reported) or any(abs(a - b) > 1e-6 for a, b in zip(stored, reported)))):
-            raise RuntimeError(f"{run_id}: sample {r['sample_index']} at step {r['rollout_id']} is not the content "
-                               "Lance served under that index")
+        if len(g["tokens"][i]) != r["total_length"] or (
+            stored is not None
+            and reported is not None
+            and (
+                len(stored) != len(reported)
+                or any(abs(a - b) > 1e-6 for a, b in zip(stored, reported))
+            )
+        ):
+            raise RuntimeError(
+                f"{run_id}: sample {r['sample_index']} at step {r['rollout_id']} is not the content "
+                "Lance served under that index"
+            )
         bad = _signal_problem(r)
         if bad:
-            raise RuntimeError(f"{run_id}: sample {r['sample_index']} at step {r['rollout_id']}: {bad}")
-        advantage_not_reward += any(abs(a - r["reward"]) > 1e-4 for a in r["advantages"])
+            raise RuntimeError(
+                f"{run_id}: sample {r['sample_index']} at step {r['rollout_id']}: {bad}"
+            )
+        advantage_not_reward += any(
+            abs(a - r["reward"]) > 1e-4 for a in r["advantages"]
+        )
         by_group[(r["rollout_id"], g["key"])].append(r["reward"])
-    metrics = [m for m in metrics_t.to_arrow().to_pylist() if m["run_id"] == run_id] if metrics_t is not None else []
+    metrics = (
+        [m for m in metrics_t.to_arrow().to_pylist() if m["run_id"] == run_id]
+        if metrics_t is not None
+        else []
+    )
     return {
-        "rows": len(sig), "rows_per_step": dict(Counter(r["rollout_id"] for r in sig)),
-        "signals_version": signals_t.version, "groups": len(by_group),
-        "groups_with_zero_advantage": sum(all(abs(x) < 1e-6 for x in v) for v in by_group.values()),
-        "samples_advantage_not_reward": advantage_not_reward, "metric_rows": len(metrics),
+        "rows": len(sig),
+        "rows_per_step": dict(Counter(r["rollout_id"] for r in sig)),
+        "signals_version": signals_t.version,
+        "groups": len(by_group),
+        "groups_with_zero_advantage": sum(
+            all(abs(x) < 1e-6 for x in v) for v in by_group.values()
+        ),
+        "samples_advantage_not_reward": advantage_not_reward,
+        "metric_rows": len(metrics),
     }
 
 
@@ -123,7 +176,11 @@ def _signal_problem(r):
             return f"no {name}"
     for name in _F32:
         if r[name] is not None and len(r[name]) != len(r["positions"]):
-            return f"{name} has {len(r[name])} values for {len(r['positions'])} positions"
-    if not all(math.isfinite(x) for name in _F32 for x in r[name] or ()) or not math.isfinite(r["reward"]):
+            return (
+                f"{name} has {len(r[name])} values for {len(r['positions'])} positions"
+            )
+    if not all(
+        math.isfinite(x) for name in _F32 for x in r[name] or ()
+    ) or not math.isfinite(r["reward"]):
         return "non-finite value"
     return None

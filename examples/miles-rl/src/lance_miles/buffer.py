@@ -27,9 +27,9 @@ run starts it at 0 while Miles' step goes on; pass first_step to lance_miles.ver
 default --update-weights-interval 1: with a larger interval, a step prefetched before the checkpoint is replayed from
 Miles' checkpoint and never passes through this buffer (verify then fails on that step's training signals).
 """
+
 import asyncio
 import hashlib
-import os
 import pickle
 
 from miles.rollout.fully_async_data_buffer import DefaultDataBuffer, first_sample
@@ -44,19 +44,34 @@ def _schemas():
     import pyarrow as pa
 
     return {
-        "groups": pa.schema([
-            ("key", pa.string()), ("run_id", pa.string()), ("seq", pa.int64()), ("task_id", pa.string()),
-            ("prompt_table_version", pa.int64()), ("rewards", pa.list_(pa.float64())),
-            ("statuses", pa.list_(pa.string())), ("weight_versions", pa.list_(pa.string())),
-            ("sample_fingerprints", pa.list_(pa.string())),
-            ("sample_indices", pa.list_(pa.int64())), ("tokens", pa.list_(pa.list_(pa.int64()))),
-            ("response_lengths", pa.list_(pa.int64())),
-            ("rollout_log_probs", pa.list_(pa.list_(pa.float32()))), ("restored_from", pa.string()),
-            ("payload_sha256", pa.string()), ("payload", pa.large_binary()),
-        ]),
-        "served": pa.schema([
-            ("key", pa.string()), ("run_id", pa.string()), ("get_index", pa.int64()), ("current_version", pa.string()),
-        ]),
+        "groups": pa.schema(
+            [
+                ("key", pa.string()),
+                ("run_id", pa.string()),
+                ("seq", pa.int64()),
+                ("task_id", pa.string()),
+                ("prompt_table_version", pa.int64()),
+                ("rewards", pa.list_(pa.float64())),
+                ("statuses", pa.list_(pa.string())),
+                ("weight_versions", pa.list_(pa.string())),
+                ("sample_fingerprints", pa.list_(pa.string())),
+                ("sample_indices", pa.list_(pa.int64())),
+                ("tokens", pa.list_(pa.list_(pa.int64()))),
+                ("response_lengths", pa.list_(pa.int64())),
+                ("rollout_log_probs", pa.list_(pa.list_(pa.float32()))),
+                ("restored_from", pa.string()),
+                ("payload_sha256", pa.string()),
+                ("payload", pa.large_binary()),
+            ]
+        ),
+        "served": pa.schema(
+            [
+                ("key", pa.string()),
+                ("run_id", pa.string()),
+                ("get_index", pa.int64()),
+                ("current_version", pa.string()),
+            ]
+        ),
     }
 
 
@@ -66,7 +81,9 @@ def _samples(group):
 
 
 def _versions(sample):
-    return sorted({span.version for call in sample.weight_versions or [] for span in call.spans})
+    return sorted(
+        {span.version for call in sample.weight_versions or [] for span in call.spans}
+    )
 
 
 class LanceDataBuffer(DefaultDataBuffer):
@@ -79,8 +96,10 @@ class LanceDataBuffer(DefaultDataBuffer):
         quoted = self._run_id.replace("'", "''")
         for name in set(self._db.list_tables().tables) & set(_schemas()):
             if self._db.open_table(name).count_rows(f"run_id = '{quoted}'"):
-                raise RuntimeError(f"{name} already holds rows of LANCE_RUN_ID={self._run_id}; "
-                                   "this buffer only starts fresh runs, use a new run id")
+                raise RuntimeError(
+                    f"{name} already holds rows of LANCE_RUN_ID={self._run_id}; "
+                    "this buffer only starts fresh runs, use a new run id"
+                )
         self._seq = 0
         self._gets = 0
         self._tables = {}
@@ -90,21 +109,29 @@ class LanceDataBuffer(DefaultDataBuffer):
 
     def load_state_dict(self, state):
         # Miles restores before the producer starts, so nothing else uses the tables yet.
-        super().load_state_dict(state)  # Miles' rules: some groups are dropped instead of restored.
+        super().load_state_dict(
+            state
+        )  # Miles' rules: some groups are dropped instead of restored.
         if self._buffer:
-            self._append("groups", [self._row(entry, restored=True) for entry in self._buffer])
+            self._append(
+                "groups", [self._row(entry, restored=True) for entry in self._buffer]
+            )
 
     def _append(self, name, rows):
         if name not in self._tables:
             names = self._db.list_tables().tables
             self._tables[name] = self._db.open_table(name) if name in names else None
         if self._tables[name] is None:
-            self._tables[name] = self._db.create_table(name, data=rows, schema=_schemas()[name])
+            self._tables[name] = self._db.create_table(
+                name, data=rows, schema=_schemas()[name]
+            )
         else:
             self._tables[name].add(rows)
 
     async def put(self, input):
-        if not input.group:  # Nothing to archive; let Miles decide what an empty group means.
+        if (
+            not input.group
+        ):  # Nothing to archive; let Miles decide what an empty group means.
             return await super().put(input)
         row = self._row(input)
         async with self._io:
@@ -126,20 +153,39 @@ class LanceDataBuffer(DefaultDataBuffer):
         rewards = [scalar_reward(s.reward, reward_key) for s in _samples(input.group)]
         rewards = [r if isinstance(r, (int, float)) else None for r in rewards]
         row = {
-            "key": key, "run_id": self._run_id, "seq": self._seq - 1, "restored_from": restored_from,
+            "key": key,
+            "run_id": self._run_id,
+            "seq": self._seq - 1,
+            "restored_from": restored_from,
             "task_id": str(head.metadata.get("task_id", "")),
             "prompt_table_version": int(head.metadata.get("prompt_table_version", -1)),
             "rewards": [float("nan") if r is None else float(r) for r in rewards],
             "statuses": [s.status.value for s in _samples(input.group)],
-            "weight_versions": sorted({str(v) for s in _samples(input.group) for v in _versions(s)}),
-            "sample_fingerprints": [sample_fingerprint(
-                s.prompt, s.tokens, s.response_length, r, s.rollout_log_probs, s.loss_mask)
-                for s, r in zip(_samples(input.group), rewards)],
-            "sample_indices": [-1 if s.index is None else int(s.index) for s in _samples(input.group)],
+            "weight_versions": sorted(
+                {str(v) for s in _samples(input.group) for v in _versions(s)}
+            ),
+            "sample_fingerprints": [
+                sample_fingerprint(
+                    s.prompt,
+                    s.tokens,
+                    s.response_length,
+                    r,
+                    s.rollout_log_probs,
+                    s.loss_mask,
+                )
+                for s, r in zip(_samples(input.group), rewards)
+            ],
+            "sample_indices": [
+                -1 if s.index is None else int(s.index) for s in _samples(input.group)
+            ],
             "tokens": [[int(t) for t in s.tokens] for s in _samples(input.group)],
             "response_lengths": [int(s.response_length) for s in _samples(input.group)],
-            "rollout_log_probs": [None if s.rollout_log_probs is None else [float(x) for x in s.rollout_log_probs]
-                                  for s in _samples(input.group)],
+            "rollout_log_probs": [
+                None
+                if s.rollout_log_probs is None
+                else [float(x) for x in s.rollout_log_probs]
+                for s in _samples(input.group)
+            ],
             "payload_sha256": hashlib.sha256(payload).hexdigest(),
             "payload": payload,
         }
@@ -156,12 +202,25 @@ class LanceDataBuffer(DefaultDataBuffer):
             if hashlib.sha256(row["payload"]).hexdigest() != row["payload_sha256"]:
                 raise RuntimeError(f"Lance buffer payload digest mismatch for {key}")
             group = pickle.loads(row["payload"])
-            indices = [-1 if s.index is None else int(s.index) for s in _samples(group.group)]
-            if indices != list(row["sample_indices"]):  # The hot columns must describe the payload served.
-                raise RuntimeError(f"Lance buffer hot columns disagree with the payload for {key}")
+            indices = [
+                -1 if s.index is None else int(s.index) for s in _samples(group.group)
+            ]
+            if indices != list(
+                row["sample_indices"]
+            ):  # The hot columns must describe the payload served.
+                raise RuntimeError(
+                    f"Lance buffer hot columns disagree with the payload for {key}"
+                )
             served.append(group)
-        served_rows = [{"key": k, "run_id": self._run_id, "get_index": self._gets,
-                        "current_version": str(context.get("current_version"))} for k in keys]
+        served_rows = [
+            {
+                "key": k,
+                "run_id": self._run_id,
+                "get_index": self._gets,
+                "current_version": str(context.get("current_version")),
+            }
+            for k in keys
+        ]
         async with self._io:
             await asyncio.to_thread(self._append, "served", served_rows)
         self._gets += 1
@@ -169,13 +228,24 @@ class LanceDataBuffer(DefaultDataBuffer):
 
     def _read(self, keys):
         quoted = ", ".join("'" + k.replace("'", "''") + "'" for k in keys)
-        table = self._db.open_table("groups")  # Reopen: see the latest version, as another reader would.
-        rows = (table.search().where(f"key IN ({quoted})")
-                .select(["key", "payload", "payload_sha256", "sample_indices"]).limit(len(keys) + 1).to_list())
+        table = self._db.open_table(
+            "groups"
+        )  # Reopen: see the latest version, as another reader would.
+        rows = (
+            table.search()
+            .where(f"key IN ({quoted})")
+            .select(["key", "payload", "payload_sha256", "sample_indices"])
+            .limit(len(keys) + 1)
+            .to_list()
+        )
         found = {r["key"]: r for r in rows}
         if len(rows) != len(found):
-            raise RuntimeError(f"Lance buffer holds duplicate keys among {sorted(keys)[:3]}")
+            raise RuntimeError(
+                f"Lance buffer holds duplicate keys among {sorted(keys)[:3]}"
+            )
         missing = set(keys) - set(found)
         if missing:
-            raise RuntimeError(f"Lance buffer is missing groups the trainer asked for: {sorted(missing)[:3]}")
+            raise RuntimeError(
+                f"Lance buffer is missing groups the trainer asked for: {sorted(missing)[:3]}"
+            )
         return found

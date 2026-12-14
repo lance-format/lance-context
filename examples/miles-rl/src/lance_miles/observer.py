@@ -23,12 +23,14 @@ Disabled (Miles runs as if it were not installed) unless some LANCE_* variable b
 LANCE_SIGNALS_URI is set. Miles isolates observer errors after start_run: a failing write is logged and training goes
 on, so check the row counts afterwards (lance_miles.verify).
 """
+
 import json
 import os
 import threading
 
 try:  # Miles' no-op defaults for every event we do not handle (it calls each method on each observer).
-    from miles.utils.observers import Observer as _Base, RunRefusedError
+    from miles.utils.observers import Observer as _Base
+    from miles.utils.observers import RunRefusedError
 except ImportError:  # Unit tests without Miles.
     _Base, RunRefusedError = object, RuntimeError
 
@@ -37,9 +39,20 @@ ENV = ("LANCE_RUN_ID", "LANCE_BUFFER_URI", "LANCE_ROLLOUT_URI", KEY, "LANCE_EVAL
 # Which variable each hook of this package needs, by the Miles argument that turns the hook on.
 _HOOKS = {
     "custom_async_data_buffer_path": ("lance_miles.buffer.", "LANCE_BUFFER_URI"),
-    "custom_rollout_log_function_path": ("lance_miles.rollout_log.", "LANCE_ROLLOUT_URI"),
+    "custom_rollout_log_function_path": (
+        "lance_miles.rollout_log.",
+        "LANCE_ROLLOUT_URI",
+    ),
 }
-_F32 = ("log_probs", "rollout_log_probs", "ref_log_probs", "entropy", "ref_entropy", "advantages", "returns")
+_F32 = (
+    "log_probs",
+    "rollout_log_probs",
+    "ref_log_probs",
+    "entropy",
+    "ref_entropy",
+    "advantages",
+    "returns",
+)
 
 
 def _schemas():
@@ -47,16 +60,31 @@ def _schemas():
 
     f32 = pa.list_(pa.float32())
     return {
-        "training_signals": pa.schema([
-            ("run_id", pa.string()), ("rollout_id", pa.int64()), ("sample_index", pa.int64()), ("rank", pa.int64()),
-            ("response_length", pa.int64()), ("total_length", pa.int64()), ("reward", pa.float64()),
-            ("truncated", pa.bool_()), ("loss_mask", pa.list_(pa.int8())), ("positions", pa.list_(pa.int32())),
-            *((name, f32) for name in _F32),
-        ]),
-        "train_metrics": pa.schema([
-            ("run_id", pa.string()), ("role", pa.string()), ("rank", pa.int64()), ("step_key", pa.string()),
-            ("step", pa.int64()), ("metrics_json", pa.string()),
-        ]),
+        "training_signals": pa.schema(
+            [
+                ("run_id", pa.string()),
+                ("rollout_id", pa.int64()),
+                ("sample_index", pa.int64()),
+                ("rank", pa.int64()),
+                ("response_length", pa.int64()),
+                ("total_length", pa.int64()),
+                ("reward", pa.float64()),
+                ("truncated", pa.bool_()),
+                ("loss_mask", pa.list_(pa.int8())),
+                ("positions", pa.list_(pa.int32())),
+                *((name, f32) for name in _F32),
+            ]
+        ),
+        "train_metrics": pa.schema(
+            [
+                ("run_id", pa.string()),
+                ("role", pa.string()),
+                ("rank", pa.int64()),
+                ("step_key", pa.string()),
+                ("step", pa.int64()),
+                ("metrics_json", pa.string()),
+            ]
+        ),
     }
 
 
@@ -64,8 +92,10 @@ def require_env(name):
     """A LANCE_* variable a hook cannot run without, with an error that says how to fix it."""
     value = os.environ.get(name)
     if not value:
-        raise RuntimeError(f"{name} is not set in this process ({os.getpid()}). Set it before starting Miles; "
-                           "with lance-miles-example installed, Miles passes LANCE_* variables on to its workers.")
+        raise RuntimeError(
+            f"{name} is not set in this process ({os.getpid()}). Set it before starting Miles; "
+            "with lance-miles-example installed, Miles passes LANCE_* variables on to its workers."
+        )
     return value
 
 
@@ -81,18 +111,25 @@ class LanceObserver(_Base):
         self._run_id = os.environ.get("LANCE_RUN_ID", "")
         self._role, self._rank = "", -1
         self._db = None
-        self._lock = threading.Lock()  # end_process may run on its own thread while an event is reported
+        self._lock = (
+            threading.Lock()
+        )  # end_process may run on its own thread while an event is reported
 
     def enabled(self):
         return any(os.environ.get(name) for name in ENV)
 
     def start_run(self, run):
         args = run.get("args") or {}
-        needed = {"LANCE_RUN_ID"} | {name for arg, (prefix, name) in _HOOKS.items()
-                                     if str(args.get(arg) or "").startswith(prefix)}
+        needed = {"LANCE_RUN_ID"} | {
+            name
+            for arg, (prefix, name) in _HOOKS.items()
+            if str(args.get(arg) or "").startswith(prefix)
+        }
         missing = sorted(n for n in needed if not os.environ.get(n))
         if missing:
-            raise RunRefusedError(f"lance_miles hooks are configured but {missing} are not set")
+            raise RunRefusedError(
+                f"lance_miles hooks are configured but {missing} are not set"
+            )
         return {name: os.environ[name] for name in ENV if os.environ.get(name)}
 
     def start_process(self, process):
@@ -116,19 +153,40 @@ class LanceObserver(_Base):
     def train_tokens(self, rollout_id, *, rows):
         if not self._uri:
             return
-        self._append("training_signals", [{
-            "run_id": self._run_id, "rollout_id": int(rollout_id), "sample_index": int(r["sample_index"]),
-            "rank": int(r["rank"]), "response_length": int(r["response_length"]),
-            "total_length": int(r["total_length"]), "reward": float(r["reward"]), "truncated": r["truncated"],
-            "loss_mask": _list(r["loss_mask"], int), "positions": _list(r["positions"], int),
-            **{name: _list(r.get(name), float) for name in _F32},
-        } for r in rows])
+        self._append(
+            "training_signals",
+            [
+                {
+                    "run_id": self._run_id,
+                    "rollout_id": int(rollout_id),
+                    "sample_index": int(r["sample_index"]),
+                    "rank": int(r["rank"]),
+                    "response_length": int(r["response_length"]),
+                    "total_length": int(r["total_length"]),
+                    "reward": float(r["reward"]),
+                    "truncated": r["truncated"],
+                    "loss_mask": _list(r["loss_mask"], int),
+                    "positions": _list(r["positions"], int),
+                    **{name: _list(r.get(name), float) for name in _F32},
+                }
+                for r in rows
+            ],
+        )
 
     def metrics(self, metrics, *, step_key, step):
         # The rollout manager logs rollout metrics; lance_miles.rollout_log archives rollouts.
         if not self._uri or self._role != "train":
             return
-        self._append("train_metrics", [{
-            "run_id": self._run_id, "role": self._role, "rank": int(self._rank), "step_key": step_key,
-            "step": None if step is None else int(step), "metrics_json": json.dumps(metrics, default=str, sort_keys=True),
-        }])
+        self._append(
+            "train_metrics",
+            [
+                {
+                    "run_id": self._run_id,
+                    "role": self._role,
+                    "rank": int(self._rank),
+                    "step_key": step_key,
+                    "step": None if step is None else int(step),
+                    "metrics_json": json.dumps(metrics, default=str, sort_keys=True),
+                }
+            ],
+        )

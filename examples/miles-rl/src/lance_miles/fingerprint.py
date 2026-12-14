@@ -3,13 +3,20 @@
 They let a check prove that the samples which reached training are the samples Lance served, without trusting ids.
 Floats go through float32 first, because Lance stores them that way.
 """
+
 import hashlib
 import json
 import struct
 
 
 def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
 
 
 def digest(value):
@@ -30,16 +37,25 @@ def scalar_reward(reward, reward_key=None):
 
 def sample_fingerprint(prompt, tokens, response_length, reward, logprobs, loss_mask):
     """What a trained sample is made of: prompt, tokens, response length, reward, rollout logprobs, loss mask."""
-    return digest({
-        "prompt": prompt if isinstance(prompt, str) else json.dumps(prompt), "tokens": [int(t) for t in tokens],
-        "response_length": int(response_length), "reward": None if reward is None else _f32(reward),
-        "logprobs": None if logprobs is None else [_f32(x) for x in logprobs],
-        "loss_mask": None if loss_mask is None else [int(x) for x in loss_mask],
-    })
+    return digest(
+        {
+            "prompt": prompt if isinstance(prompt, str) else json.dumps(prompt),
+            "tokens": [int(t) for t in tokens],
+            "response_length": int(response_length),
+            "reward": None if reward is None else _f32(reward),
+            "logprobs": None if logprobs is None else [_f32(x) for x in logprobs],
+            "loss_mask": None if loss_mask is None else [int(x) for x in loss_mask],
+        }
+    )
 
 
 def record_fingerprint(record):
     """The same fingerprint, from a record written by lance_miles.rollout_log."""
-    return sample_fingerprint(record["model_input_string"], record["input_tokens"] + record["output_tokens"],
-                              record["num_output_tokens"], record.get("raw_reward"), record.get("output_logprobs"),
-                              record.get("loss_mask"))
+    return sample_fingerprint(
+        record["model_input_string"],
+        record["input_tokens"] + record["output_tokens"],
+        record["num_output_tokens"],
+        record.get("raw_reward"),
+        record.get("output_logprobs"),
+        record.get("loss_mask"),
+    )

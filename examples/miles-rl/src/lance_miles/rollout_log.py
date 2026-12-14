@@ -9,13 +9,13 @@ unflushed WAL rows are invisible on reopen, and embedded multi-process writes ca
 Writes are synchronous, and an error stops the rollout instead of losing data.
 Rewards are the values before normalization; advantages do not exist yet at this point.
 """
-from collections import Counter
-from dataclasses import asdict
+
 import json
 import math
-import os
 import posixpath
 import struct
+from collections import Counter
+from dataclasses import asdict
 
 from lance_context import RolloutStore
 
@@ -24,8 +24,15 @@ from .observer import require_env
 
 _stores = {}
 # Replay arrays can be far larger than the text. Record that they existed, but do not copy them.
-_NOT_ARCHIVED = ("multimodal_inputs", "multimodal_train_inputs", "rollout_topk_token_ids", "rollout_topk_log_probs",
-                 "rollout_sampling_mask", "rollout_routed_experts", "rollout_indexer_topk")
+_NOT_ARCHIVED = (
+    "multimodal_inputs",
+    "multimodal_train_inputs",
+    "rollout_topk_token_ids",
+    "rollout_topk_log_probs",
+    "rollout_sampling_mask",
+    "rollout_routed_experts",
+    "rollout_indexer_topk",
+)
 _AUTO_STORE_FIELDS = ("content_type", "created_at")
 _F32_SCALAR_FIELDS = ("raw_reward", "reward", "advantage", "score")
 _F32_LIST_FIELDS = ("output_logprobs", "input_logprobs", "ref_logprobs")
@@ -47,14 +54,18 @@ def record_content_sha256(record):
     Note: pass a full record (from to_records(), store.list(), or store.get_trajectory());
     lance-context 0.6.7's store.get(id) omits model_input_string and several text columns.
     """
-    normalized = {k: v for k, v in record.items() if v is not None and k not in _AUTO_STORE_FIELDS}
+    normalized = {
+        k: v for k, v in record.items() if v is not None and k not in _AUTO_STORE_FIELDS
+    }
     rid = record.get("id", "?")
     for field in _F32_SCALAR_FIELDS:
         if field in normalized:
             normalized[field] = _to_f32(normalized[field], f"{rid}: {field}")
     for field in _F32_LIST_FIELDS:
         if field in normalized:
-            normalized[field] = [_to_f32(x, f"{rid}: {field}") for x in normalized[field]]
+            normalized[field] = [
+                _to_f32(x, f"{rid}: {field}") for x in normalized[field]
+            ]
     meta = normalized.get("metadata")
     if isinstance(meta, dict):
         meta = {k: v for k, v in meta.items() if k != "content_sha256"}
@@ -77,18 +88,31 @@ def _stable_problem_id(run_id, step, sample):
     """Prefer a stable prompt/task ID for cross-step RolloutStore filtering; fall back to step group."""
     if isinstance(sample.metadata, dict):
         task_id = sample.metadata.get("task_id")
-        if isinstance(task_id, (str, int)) and not isinstance(task_id, bool) and str(task_id):
+        if (
+            isinstance(task_id, (str, int))
+            and not isinstance(task_id, bool)
+            and str(task_id)
+        ):
             return str(task_id)
-    return None if sample.group_index is None else f"{run_id}:{step}:{sample.group_index}"
+    return (
+        None if sample.group_index is None else f"{run_id}:{step}:{sample.group_index}"
+    )
 
 
 def to_records(run_id, step, samples, reward_key=None):
     records, segments = [], Counter()
     for position, sample in enumerate(samples):
-        rollout = next((x for x in (sample.rollout_id, sample.index) if x is not None), f"position{position}")
+        rollout = next(
+            (x for x in (sample.rollout_id, sample.index) if x is not None),
+            f"position{position}",
+        )
         model = sample.trainer_model_id
-        prefix = ":".join(str(x) for x in (run_id, model, step, rollout) if x is not None)
-        segment = segments[prefix]  # One rollout can be split into several training samples.
+        prefix = ":".join(
+            str(x) for x in (run_id, model, step, rollout) if x is not None
+        )
+        segment = segments[
+            prefix
+        ]  # One rollout can be split into several training samples.
         segments[prefix] += 1
         split = len(sample.tokens) - sample.response_length
         if split < 0:
@@ -98,35 +122,66 @@ def to_records(run_id, step, samples, reward_key=None):
             if values is not None and len(values) != sample.response_length:
                 raise ValueError(f"{prefix}: {name} does not match response_length")
         reward = scalar_reward(sample.reward, reward_key)
-        raw_reward = None if reward is None else _to_f32(reward, f"{prefix}: raw_reward")
+        raw_reward = (
+            None if reward is None else _to_f32(reward, f"{prefix}: raw_reward")
+        )
         output_logprobs = (
-            None if sample.rollout_log_probs is None
-            else [_to_f32(x, f"{prefix}: rollout_log_probs") for x in sample.rollout_log_probs]
+            None
+            if sample.rollout_log_probs is None
+            else [
+                _to_f32(x, f"{prefix}: rollout_log_probs")
+                for x in sample.rollout_log_probs
+            ]
         )
         calls = [asdict(call) for call in sample.weight_versions]
         versions = sorted({span["version"] for call in calls for span in call["spans"]})
-        group_id = None if sample.group_index is None else f"{run_id}:{step}:{sample.group_index}"
+        group_id = (
+            None
+            if sample.group_index is None
+            else f"{run_id}:{step}:{sample.group_index}"
+        )
         record = {
-            "id": f"{prefix}:{segment}", "rollout_id": prefix, "sequence_order": segment, "role": "assistant",
+            "id": f"{prefix}:{segment}",
+            "rollout_id": prefix,
+            "sequence_order": segment,
+            "role": "assistant",
             "problem_id": _stable_problem_id(run_id, step, sample),
             "content": sample.response,
-            "model_input_string": sample.prompt if isinstance(sample.prompt, str) else json.dumps(sample.prompt),
-            "input_tokens": list(sample.tokens[:split]), "output_tokens": list(sample.tokens[split:]),
-            "num_input_tokens": split, "num_output_tokens": sample.response_length,
-            "output_logprobs": output_logprobs, "loss_mask": sample.loss_mask,
+            "model_input_string": sample.prompt
+            if isinstance(sample.prompt, str)
+            else json.dumps(sample.prompt),
+            "input_tokens": list(sample.tokens[:split]),
+            "output_tokens": list(sample.tokens[split:]),
+            "num_input_tokens": split,
+            "num_output_tokens": sample.response_length,
+            "output_logprobs": output_logprobs,
+            "loss_mask": sample.loss_mask,
             "raw_reward": raw_reward,
             "include_in_training": not sample.remove_sample,
             # One value can be filtered on. Several mean the weights changed during this rollout.
             "policy_version": ",".join(versions) or None,
             "metadata": {
-                "run_id": run_id, "step": step, "group_id": group_id,
-                "status": sample.status.value, "label": sample.label,
-                "reward": sample.reward, "weight_versions": calls, "sample": sample.metadata,
-                "not_archived": [n for n in _NOT_ARCHIVED if getattr(sample, n) is not None],
+                "run_id": run_id,
+                "step": step,
+                "group_id": group_id,
+                "status": sample.status.value,
+                "label": sample.label,
+                "reward": sample.reward,
+                "weight_versions": calls,
+                "sample": sample.metadata,
+                "not_archived": [
+                    n for n in _NOT_ARCHIVED if getattr(sample, n) is not None
+                ],
             },
         }
         # Known limit: unknown metadata objects become strings; define a typed schema if users need them back.
-        record = json.loads(json.dumps({k: v for k, v in record.items() if v is not None}, default=str, allow_nan=False))
+        record = json.loads(
+            json.dumps(
+                {k: v for k, v in record.items() if v is not None},
+                default=str,
+                allow_nan=False,
+            )
+        )
         record["metadata"]["content_sha256"] = record_content_sha256(record)
         records.append(record)
     return records
@@ -153,9 +208,18 @@ def _stored(store, uri, ids):
     if name not in db.list_tables().tables:
         return {}
     quoted = ", ".join("'" + rid.replace("'", "''") + "'" for rid in ids)
-    rows = (db.open_table(name).search().where(f"id IN ({quoted})").select(["id", "metadata"])
-            .limit(len(ids) + 1).to_list())
-    return {r["id"]: {**r, "metadata": json.loads(r["metadata"]) if r["metadata"] else None} for r in rows}
+    rows = (
+        db.open_table(name)
+        .search()
+        .where(f"id IN ({quoted})")
+        .select(["id", "metadata"])
+        .limit(len(ids) + 1)
+        .to_list()
+    )
+    return {
+        r["id"]: {**r, "metadata": json.loads(r["metadata"]) if r["metadata"] else None}
+        for r in rows
+    }
 
 
 def write(store, records, uri=None):
@@ -170,18 +234,26 @@ def write(store, records, uri=None):
     new = []
     for record in records:
         rid = record["id"]
-        new_meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        new_meta = (
+            record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        )
         expected_sha = new_meta.get("content_sha256") or record_content_sha256(record)
         old = stored.get(rid)
         if old is None:
             new.append(record)
         else:
-            old_meta = old.get("metadata") if isinstance(old.get("metadata"), dict) else {}
+            old_meta = (
+                old.get("metadata") if isinstance(old.get("metadata"), dict) else {}
+            )
             old_sha = old_meta.get("content_sha256")
             if old_sha is None:
-                old_sha = record_content_sha256(_fetch_full_row(store, rid, store.get(rid)))
+                old_sha = record_content_sha256(
+                    _fetch_full_row(store, rid, store.get(rid))
+                )
             if old_sha != expected_sha:
-                raise ValueError(f"{rid} already exists with different content; use a new LANCE_RUN_ID")
+                raise ValueError(
+                    f"{rid} already exists with different content; use a new LANCE_RUN_ID"
+                )
     if new:
         store.add(new)
         store.flush()
@@ -193,7 +265,16 @@ def log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_t
     if uri not in _stores:
         _stores[uri] = RolloutStore.open(uri)
     store = _stores[uri]
-    write(store, to_records(require_env("LANCE_RUN_ID"), rollout_id, samples, getattr(args, "reward_key", None)), uri)
+    write(
+        store,
+        to_records(
+            require_env("LANCE_RUN_ID"),
+            rollout_id,
+            samples,
+            getattr(args, "reward_key", None),
+        ),
+        uri,
+    )
     # Merge this step's MemWAL generations so LanceDB/pylance see the rows (lance-context#1297). Older
     # lance-context releases have no cleanup_wal(); there only RolloutStore itself can read the table.
     if hasattr(store, "cleanup_wal"):
