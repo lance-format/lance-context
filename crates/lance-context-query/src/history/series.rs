@@ -12,6 +12,9 @@
 //! streaming plan's stages run inside DataFusion Distributed's coordinator,
 //! from its own copy of the plan, and on pool members; a staged plan's run
 //! as staged tasks. Those subtrees are listed as unobserved, with a reason.
+//! Each staged task attempt samples its own plan where it runs and returns
+//! its samples with its report ([`super::tasks`]), keyed by stage, task and
+//! attempt.
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -26,14 +29,16 @@ use datafusion_distributed::{DistributedExec, NetworkBoundaryExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::MissedTickBehavior;
 
+use super::tasks::{TaskMissing, TaskSeries};
 use super::types::{now_ms, Outcome};
 use crate::error::QueryError;
 use crate::scales::ScalesExec;
 
-/// The version of [`SeriesBlock`] and of its JSONL export.
-pub const SERIES_VERSION: u32 = 1;
-const MIN_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_INTERVAL: Duration = Duration::from_secs(60);
+/// The version of [`SeriesBlock`] and of its JSONL export. Version 2 adds
+/// the samples of staged task attempts; its other lines are version 1's.
+pub const SERIES_VERSION: u32 = 2;
+pub(super) const MIN_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const MAX_INTERVAL: Duration = Duration::from_secs(60);
 /// The least byte budget a query's samples may have.
 pub const MIN_SAMPLE_BYTES: usize = 4096;
 /// Samples a query keeps, whatever their size.
@@ -42,6 +47,8 @@ const MAX_SAMPLES: usize = 4096;
 const MAX_OPERATORS: usize = 256;
 /// Gaps a query keeps: past them, the last gap absorbs the next.
 const MAX_GAPS: usize = 256;
+/// Staged task attempts whose samples a query keeps.
+const MAX_TASKS: usize = 512;
 
 /// How a node samples the queries that ask for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +112,10 @@ pub struct SeriesBlock {
     pub gaps: Vec<Gap>,
     pub unobserved: Vec<Unobserved>,
     pub footer: Footer,
+    /// The staged task attempts the owner dispatched, in the order their
+    /// reports (or failures) came, each with its own samples.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskSeries>,
 }
 
 /// The operators one revision of the samples observes. Operator ids are the
@@ -243,10 +254,14 @@ pub struct Footer {
     /// Time spent sampling, and the longest sample.
     pub sampling_ns: u64,
     pub max_sample_ns: u64,
+    /// Staged task attempts not kept: past 512 of them, or once the record
+    /// was settled.
+    #[serde(default)]
+    pub tasks_dropped: u64,
 }
 
 impl SeriesBlock {
-    fn new(config: &SeriesConfig) -> Self {
+    pub(super) fn new(config: &SeriesConfig) -> Self {
         Self {
             version: SERIES_VERSION,
             status: SeriesStatus::Sampled,
@@ -258,12 +273,18 @@ impl SeriesBlock {
             gaps: Vec::new(),
             unobserved: Vec::new(),
             footer: Footer::default(),
+            tasks: Vec::new(),
         }
     }
 
-    /// Make the block smaller for a history record over its bound: halve the
-    /// samples, then drop them, then the plans. False once nothing is left.
-    pub(super) fn shed(&mut self) -> bool {
+    /// Make the block smaller for a history record over its bound: the
+    /// staged tasks' samples first (halved, then dropped, then the task
+    /// lines), then the owner's: halve them, then drop them, then the plans.
+    /// False once nothing is left.
+    pub(crate) fn shed(&mut self) -> bool {
+        if self.shed_tasks() {
+            return true;
+        }
         if decimate(self) {
             return true;
         }
@@ -281,17 +302,68 @@ impl SeriesBlock {
         true
     }
 
+    /// Shed the staged tasks' samples: halve the largest task's, else drop
+    /// every task's samples, else the task lines. False when there are none.
+    fn shed_tasks(&mut self) -> bool {
+        if let Some(largest) = self
+            .tasks
+            .iter_mut()
+            .filter_map(|task| task.series.as_mut())
+            .filter(|series| !series.samples.is_empty())
+            .max_by_key(|series| series.samples.len())
+        {
+            if decimate(largest) {
+                return true;
+            }
+        }
+        if self.tasks.iter().any(|task| task.series.is_some()) {
+            for task in &mut self.tasks {
+                if task.series.take().is_some() {
+                    task.missing = Some(TaskMissing::Shed);
+                }
+            }
+            return true;
+        }
+        if self.tasks.is_empty() {
+            return false;
+        }
+        self.footer.tasks_dropped = self
+            .footer
+            .tasks_dropped
+            .saturating_add(self.tasks.len() as u64);
+        self.tasks.clear();
+        true
+    }
+
     /// The JSONL export: a header, the plans, the samples and gaps in time
-    /// order, and a footer. With `deltas`, each sample also carries each
-    /// operator's change since the previous sample of its revision, flagged
-    /// when a gap lies between them.
+    /// order, each staged task attempt's line with its own plan, samples and
+    /// gaps, and a footer. With `deltas`, each sample also carries each
+    /// operator's change since the previous sample of its revision (of its
+    /// attempt, for a task's), flagged when a gap lies between them.
     pub fn lines(&self, query_id: &str, outcome: Outcome, deltas: bool) -> Vec<serde_json::Value> {
+        let mut lines = self.owner_lines(query_id, deltas);
+        for task in &self.tasks {
+            lines.extend(task.lines(deltas));
+        }
+        let mut footer = serde_json::to_value(&self.footer).unwrap_or_default();
+        footer["type"] = serde_json::json!("footer");
+        footer["kept"] = serde_json::json!(self.samples.len());
+        footer["unobserved"] = serde_json::to_value(&self.unobserved).unwrap_or_default();
+        footer["tasks"] = serde_json::json!(self.tasks.len());
+        footer["outcome"] = serde_json::json!(outcome);
+        lines.push(footer);
+        lines
+    }
+
+    /// The header, plans, samples and gaps, without the footer.
+    pub(super) fn owner_lines(&self, query_id: &str, deltas: bool) -> Vec<serde_json::Value> {
         use serde_json::json;
         let mut lines = vec![json!({
             "type": "header",
             "version": self.version,
             "query_id": query_id,
             "clock": "owner_monotonic_ms_since_submit",
+            "task_clock": "member_monotonic_ms_since_task_start",
             "status": self.status,
             "requested_interval_ms": self.requested_interval_ms,
             "interval_ms": self.interval_ms,
@@ -351,12 +423,6 @@ impl SeriesBlock {
             line["type"] = json!("gap");
             lines.push(line);
         }
-        let mut footer = serde_json::to_value(&self.footer).unwrap_or_default();
-        footer["type"] = json!("footer");
-        footer["kept"] = json!(self.samples.len());
-        footer["unobserved"] = serde_json::to_value(&self.unobserved).unwrap_or_default();
-        footer["outcome"] = json!(outcome);
-        lines.push(footer);
         lines
     }
 }
@@ -453,7 +519,7 @@ fn serialized_bytes(value: &impl Serialize) -> usize {
 /// resident memory, what the node's pool and the query's view of it hold,
 /// and the node's spill files.
 pub(crate) struct Probe {
-    node: Arc<dyn MemoryPool>,
+    node: Option<Arc<dyn MemoryPool>>,
     query: Arc<dyn MemoryPool>,
     disk: Arc<DiskManager>,
 }
@@ -464,6 +530,15 @@ impl Probe {
         query: Arc<dyn MemoryPool>,
         disk: Arc<DiskManager>,
     ) -> Self {
+        Self::with_optional_node(Some(node), query, disk)
+    }
+
+    /// Without `node`, the node's pool is not reported.
+    pub(super) fn with_optional_node(
+        node: Option<Arc<dyn MemoryPool>>,
+        query: Arc<dyn MemoryPool>,
+        disk: Arc<DiskManager>,
+    ) -> Self {
         Self { node, query, disk }
     }
 
@@ -471,7 +546,7 @@ impl Probe {
         NodeSample {
             cpu_ns: process_cpu_ns(),
             rss_bytes: resident_bytes(),
-            pool_reserved_bytes: Some(self.node.reserved() as u64),
+            pool_reserved_bytes: self.node.as_ref().map(|node| node.reserved() as u64),
             query_reserved_bytes: Some(self.query.reserved() as u64),
             spill_bytes: Some(self.disk.used_disk_space()),
         }
@@ -629,6 +704,8 @@ struct State {
     done: bool,
     /// Why the plan sampled is the one that executes.
     reason: String,
+    /// About what the staged tasks' samples take serialized.
+    task_bytes: usize,
 }
 
 impl Series {
@@ -652,6 +729,7 @@ impl Series {
                 closing: false,
                 done: false,
                 reason: String::new(),
+                task_bytes: 0,
             }),
         }
     }
@@ -667,6 +745,47 @@ impl Series {
     /// The samples so far.
     pub(crate) fn block(&self) -> SeriesBlock {
         self.lock().block.clone()
+    }
+
+    /// What each staged task attempt the query dispatches samples.
+    pub(crate) fn task_sampling(&self) -> super::tasks::TaskSampling {
+        super::tasks::TaskSampling::new(&self.config, self.max_nodes)
+    }
+
+    /// Milliseconds since the query was submitted, the samples' clock.
+    pub(crate) fn since_submit_ms(&self) -> u64 {
+        millis(self.submitted.elapsed())
+    }
+
+    /// Keep a staged task attempt within the attempts' budget, as much
+    /// again as the owner's samples take (`SQL_HISTORY_SAMPLE_BYTES`): an
+    /// attempt whose samples do not fit is kept with fewer, or with none,
+    /// and one that does not fit even so is counted as dropped.
+    pub(crate) fn add_task(&self, mut task: TaskSeries) {
+        let mut state = self.lock();
+        if state.done || state.block.tasks.len() >= MAX_TASKS {
+            state.block.footer.tasks_dropped = state.block.footer.tasks_dropped.saturating_add(1);
+            return;
+        }
+        let room = self.config.max_bytes.saturating_sub(state.task_bytes);
+        let mut bytes = serialized_bytes(&task);
+        while bytes > room {
+            match task.series.as_mut().map(SeriesBlock::shed) {
+                Some(true) => {}
+                Some(false) => {
+                    task.series = None;
+                    task.missing = Some(TaskMissing::OwnerBudget);
+                }
+                None => {
+                    state.block.footer.tasks_dropped =
+                        state.block.footer.tasks_dropped.saturating_add(1);
+                    return;
+                }
+            }
+            bytes = serialized_bytes(&task);
+        }
+        state.task_bytes = state.task_bytes.saturating_add(bytes);
+        state.block.tasks.push(task);
     }
 
     /// Read the counters of `plan`'s operators that the owner runs. `last`
@@ -804,6 +923,27 @@ impl Sampler {
         probe: Probe,
         reason: String,
     ) -> Self {
+        Self::start_with(series, plan, probe, reason, false)
+    }
+
+    /// As [`Sampler::start`], with the first sample one interval from now,
+    /// so a plan that ends sooner is sampled once, when it ends.
+    pub(crate) fn start_after_interval(
+        series: Arc<Series>,
+        plan: &Arc<dyn ExecutionPlan>,
+        probe: Probe,
+        reason: String,
+    ) -> Self {
+        Self::start_with(series, plan, probe, reason, true)
+    }
+
+    fn start_with(
+        series: Arc<Series>,
+        plan: &Arc<dyn ExecutionPlan>,
+        probe: Probe,
+        reason: String,
+        delay_first: bool,
+    ) -> Self {
         series.lock().reason = reason;
         let plan = Arc::downgrade(plan);
         let probe = Arc::new(probe);
@@ -811,6 +951,7 @@ impl Sampler {
             Arc::clone(&series),
             Weak::clone(&plan),
             Arc::clone(&probe),
+            delay_first,
         ));
         Self {
             series,
@@ -839,9 +980,18 @@ impl Drop for Sampler {
     }
 }
 
-async fn run(series: Arc<Series>, plan: Weak<dyn ExecutionPlan>, probe: Arc<Probe>) {
+async fn run(
+    series: Arc<Series>,
+    plan: Weak<dyn ExecutionPlan>,
+    probe: Arc<Probe>,
+    delay_first: bool,
+) {
     let mut interval = series.interval();
-    let mut ticker = tokio::time::interval(interval);
+    let mut ticker = if delay_first {
+        tokio::time::interval_at(tokio::time::Instant::now() + interval, interval)
+    } else {
+        tokio::time::interval(interval)
+    };
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;

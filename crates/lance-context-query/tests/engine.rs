@@ -1121,6 +1121,7 @@ async fn task_plans_filter_their_own_scans_where_they_run() {
         },
         task_count: 1,
         compression: ObjectCompression::Lz4,
+        samples: None,
     };
     let live = common::live_count();
     // (query, whether its plan filters a scan, whether the filter keeps

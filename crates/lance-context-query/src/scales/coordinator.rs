@@ -119,7 +119,7 @@ use super::quota::{BudgetRegistration, StorageBudget};
 use super::storage::{AttemptId, ObjectCompression, ScalesStorage, StageManifest};
 use super::ManifestInput;
 use crate::error::{find_error, ErrorCode, QueryError};
-use crate::history::{EventKind, Recorder, TaskProfile};
+use crate::history::{EventKind, Recorder, TaskProfile, TaskSeries};
 use crate::source::LanceScanExec;
 
 mod adaptive;
@@ -1794,6 +1794,11 @@ impl Coordinator {
         context: &Arc<TaskContext>,
         metadata: &MetadataBudget,
     ) -> Result<TaskOutput, Box<AttemptFailure>> {
+        // A query that asked for samples has each attempt sample its plan.
+        let sampling = self
+            .progress
+            .recorder()
+            .and_then(|history| history.task_sampling());
         let spec = TaskOutputSpec {
             storage_uri: self.config.storage_uri.clone(),
             retention: self.config.retention,
@@ -1804,9 +1809,13 @@ impl Coordinator {
                 self.output_budget
                     .reference_for(self.placement.owner().clone(), &attempt.query),
             ),
+            samples: sampling,
         };
+        let remote = &worker != self.placement.owner();
         let mut prepared = false;
         let mut wall = None;
+        let mut dispatched_ms = None;
+        let mut samples = (None, false);
         let result = async {
             let task_plan::AdmittedPlan {
                 bytes,
@@ -1825,16 +1834,22 @@ impl Coordinator {
                 .with_worker(worker.clone());
             let query = one_task_query(head)?;
             prepared = true;
-            self.progress
-                .attempt_started(&worker != self.placement.owner(), &attempt);
+            if sampling.is_some() {
+                dispatched_ms = self
+                    .progress
+                    .recorder()
+                    .and_then(|history| history.since_submit_ms());
+            }
+            self.progress.attempt_started(remote, &attempt);
             let started = Instant::now();
             let report = report
                 .collect(execute_stream(query, Arc::clone(context))?)
                 .await?;
             wall = Some(started.elapsed());
             let mut memory = metadata.allocation();
-            let output = written_output_with_memory(report.batches(), &mut memory)
+            let mut output = written_output_with_memory(report.batches(), &mut memory)
                 .map_err(QueryError::into_datafusion)?;
+            samples = (output.series.take(), output.series_malformed);
             let partitions = &output.partitions;
             if partitions.len() != expected_partitions {
                 return Err(DataFusionError::Execution(
@@ -1908,6 +1923,20 @@ impl Coordinator {
                         Some(attempt.attempt.to_string()),
                         None,
                     );
+                    if let Some(dispatched_ms) = dispatched_ms {
+                        let settled_ms = history.since_submit_ms().unwrap_or(dispatched_ms);
+                        history.task_series(
+                            TaskSeries::new(
+                                attempt.stage,
+                                attempt.task,
+                                attempt.attempt,
+                                remote,
+                                dispatched_ms,
+                                settled_ms,
+                            )
+                            .reported(samples.0.as_deref(), samples.1),
+                        );
+                    }
                 }
                 Ok(output)
             }
@@ -1924,6 +1953,17 @@ impl Coordinator {
                             Some(attempt.attempt.to_string()),
                             Some(QueryError::from_datafusion(&error).code),
                         );
+                        if let Some(dispatched_ms) = dispatched_ms {
+                            let settled_ms = history.since_submit_ms().unwrap_or(dispatched_ms);
+                            history.task_series(TaskSeries::new(
+                                attempt.stage,
+                                attempt.task,
+                                attempt.attempt,
+                                remote,
+                                dispatched_ms,
+                                settled_ms,
+                            ));
+                        }
                     }
                     self.remove_attempt(attempt);
                 }

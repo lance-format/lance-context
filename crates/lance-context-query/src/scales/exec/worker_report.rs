@@ -12,9 +12,10 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 
 use super::{written_schema, PartitionObject, TaskMeasurements, MAX_OUTPUT_PARTITIONS};
 use crate::error::{wire_error, ErrorCode, QueryError};
+use crate::history::MAX_REPORTED_SAMPLE_BYTES;
 use crate::scales::indexed::retain_batch;
 
-// The report always has nine flat columns. Cover their array/schema metadata,
+// The report always has ten flat columns. Cover their array/schema metadata,
 // Arc/Vec handles and backing-buffer owners, including temporary reconstruction
 // by retain_batch. Variable payloads and all buffer capacities are added below.
 const METADATA_BYTES: usize = 16 * 1024;
@@ -27,12 +28,16 @@ fn exhausted(message: &str) -> DataFusionError {
 struct Layout {
     paths: usize,
     indexes: usize,
+    series: usize,
     admitted: usize,
 }
 
 impl Layout {
-    fn new(rows: usize, paths: usize, indexes: usize) -> Result<Self> {
-        if rows > MAX_OUTPUT_PARTITIONS || paths > i32::MAX as usize || indexes > i32::MAX as usize
+    fn new(rows: usize, paths: usize, indexes: usize, series: usize) -> Result<Self> {
+        if rows > MAX_OUTPUT_PARTITIONS
+            || paths > i32::MAX as usize
+            || indexes > i32::MAX as usize
+            || series > MAX_REPORTED_SAMPLE_BYTES
         {
             return Err(exhausted(
                 "worker output report exceeds its row or UTF-8 offset bound",
@@ -40,21 +45,24 @@ impl Layout {
         }
         let admitted = rows
             .checked_mul(6 * size_of::<u64>())
-            .and_then(|bytes| bytes.checked_add((rows + 1) * 2 * size_of::<i32>()))
-            // Index validity, two optional measurements and the Boolean value.
-            .and_then(|bytes| bytes.checked_add(rows.div_ceil(8) * 4))
+            .and_then(|bytes| bytes.checked_add((rows + 1) * 3 * size_of::<i32>()))
+            // Index and sample validity, two optional measurements and the
+            // Boolean value.
+            .and_then(|bytes| bytes.checked_add(rows.div_ceil(8) * 5))
             .and_then(|bytes| bytes.checked_add(paths))
             .and_then(|bytes| bytes.checked_add(indexes))
+            .and_then(|bytes| bytes.checked_add(series))
             .and_then(|bytes| bytes.checked_add(METADATA_BYTES))
             .ok_or_else(|| exhausted("worker output report size overflow"))?;
         Ok(Self {
             paths,
             indexes,
+            series,
             admitted,
         })
     }
 
-    fn for_objects(objects: &[PartitionObject]) -> Result<Self> {
+    fn for_objects(objects: &[PartitionObject], series: Option<&str>) -> Result<Self> {
         if objects.len() > MAX_OUTPUT_PARTITIONS {
             return Err(exhausted(
                 "worker output report exceeds its partition bound",
@@ -75,7 +83,12 @@ impl Layout {
                 result.map_err(|error| DataFusionError::External(Box::new(error)))?;
             }
         }
-        Self::new(objects.len(), paths, indexes.bytes)
+        Self::new(
+            objects.len(),
+            paths,
+            indexes.bytes,
+            series.map_or(0, str::len),
+        )
     }
 }
 
@@ -140,12 +153,19 @@ fn numbers(
     Ok(Arc::new(UInt64Array::new(values.into(), nulls)))
 }
 
+/// The report of an attempt that wrote `objects`, one row per partition,
+/// with `series`, the attempt's samples, on its first row
+/// ([`crate::history::TaskSampler`]).
 pub(super) fn written_batch(
     objects: &[PartitionObject],
     measurements: TaskMeasurements,
+    series: Option<&str>,
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<RecordBatch> {
-    let layout = Layout::for_objects(objects)?;
+    // A report without rows has nowhere to carry samples; the owner refuses
+    // it anyway.
+    let series = series.filter(|_| !objects.is_empty());
+    let layout = Layout::for_objects(objects, series)?;
     let memory = MemoryConsumer::new("ScalesWorkerReport").register(pool);
     memory.try_grow(layout.admitted)?;
     let rows = objects.len();
@@ -194,6 +214,25 @@ pub(super) fn written_batch(
             rows,
         ))),
     )?;
+    let mut samples = vector(layout.series, &memory)?;
+    samples.extend_from_slice(series.unwrap_or_default().as_bytes());
+    let mut sample_offsets = vector(rows + 1, &memory)?;
+    sample_offsets.push(0i32);
+    sample_offsets.extend((0..rows).map(|_| layout.series as i32));
+    let mut sampled = vector(rows.div_ceil(8), &memory)?;
+    sampled.resize(rows.div_ceil(8), 0u8);
+    if series.is_some() {
+        sampled[0] = 1;
+    }
+    let samples = StringArray::try_new(
+        OffsetBuffer::new(sample_offsets.into()),
+        Buffer::from_vec(samples),
+        Some(NullBuffer::new(BooleanBuffer::new(
+            Buffer::from_vec(sampled),
+            0,
+            rows,
+        ))),
+    )?;
     let columns: Vec<ArrayRef> = vec![
         numbers(rows, true, |row| row as u64, &memory)?,
         Arc::new(paths),
@@ -217,6 +256,7 @@ pub(super) fn written_batch(
             bitmap(rows, measurements.truncated, &memory)?,
             None,
         )),
+        Arc::new(samples),
     ];
     retain_batch(RecordBatch::try_new(written_schema(), columns)?, memory)
 }

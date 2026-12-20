@@ -71,7 +71,9 @@ use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::distributed::LanceDistributedConfig;
 use lance_context_query::engine::{EngineConfig, QueryEngine, QueryRequest, VersionPin};
 use lance_context_query::error::{ErrorCode, QueryError, SourceError};
-use lance_context_query::history::{EventKind, HistoryConfig, Outcome};
+use lance_context_query::history::{
+    EventKind, HistoryConfig, Outcome, SeriesConfig, TaskMissing, TaskStatus, SERIES_VERSION,
+};
 use lance_context_query::pool::{
     MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
 };
@@ -628,6 +630,96 @@ async fn history_marks_omitted_distributed_task_profiles() {
         assert_eq!(history.tasks.len(), 1);
         assert!(history.truncated);
     }
+    wait_until_removed(intermediate.path()).await;
+    pool.wait_until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_samples_staged_task_attempts_where_they_run() {
+    let history_dir = tempfile::tempdir().unwrap();
+    let intermediate = tempfile::tempdir().unwrap();
+    let mut history = HistoryConfig::new(history_dir.path());
+    history.samples = Some(SeriesConfig::new(Duration::from_millis(100)));
+    let pool = Pool::start(PoolOptions {
+        history: Some(history),
+        scales: Some(scales_config(intermediate.path())),
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, count(*), sum(v) FROM t GROUP BY k ORDER BY k";
+    let expected = reference(sql).await;
+    // One attempt on the member fails, and its task runs again.
+    pool.nodes[1].opener.exhausted.store(1, Ordering::SeqCst);
+    let mut submitted = request(sql, ExecutionMode::Scales);
+    submitted.history_samples = true;
+    let (info, rows) = run_request(&pool.nodes[0], submitted).await.unwrap();
+    assert_eq!(common::row_multiset(&rows), common::row_multiset(&expected));
+    assert!(info.stats.task_retries > 0);
+    let (_, outcome, block) = pool.nodes[0]
+        .service
+        .query_series(&info.query_id)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Succeeded);
+    assert_eq!(block.version, SERIES_VERSION);
+    let record = pool.nodes[0]
+        .service
+        .query_history(&info.query_id)
+        .await
+        .unwrap();
+    // Every attempt is kept: those that reported, with the samples they took
+    // where they ran, and those that failed, with why they have none.
+    let reported: std::collections::BTreeSet<_> = block
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Succeeded)
+        .map(|task| (task.stage, task.task.to_string(), task.attempt.to_string()))
+        .collect();
+    let profiled: std::collections::BTreeSet<_> = record
+        .tasks
+        .iter()
+        .map(|profile| {
+            let attempt = profile.attempt.clone().unwrap();
+            (profile.stage, profile.task.clone(), attempt)
+        })
+        .collect();
+    assert_eq!(reported, profiled);
+    let failed: Vec<_> = block
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Failed)
+        .collect();
+    assert!(!failed.is_empty());
+    assert!(failed.iter().all(|task| task.remote
+        && task.series.is_none()
+        && task.missing == Some(TaskMissing::AttemptFailed)));
+    assert!(block
+        .tasks
+        .iter()
+        .any(|task| task.remote && task.status == TaskStatus::Succeeded));
+    for task in &block.tasks {
+        assert!(task.dispatched_ms <= task.settled_ms, "{task:?}");
+        if task.status == TaskStatus::Succeeded {
+            assert_eq!(task.missing, None, "{task:?}");
+            let series = task.series.as_ref().unwrap();
+            assert_eq!(series.plans.len(), 1);
+            assert!(!series.plans[0].nodes.is_empty());
+            assert!(!series.samples.is_empty(), "{task:?}");
+        }
+    }
+    assert!(block
+        .tasks
+        .iter()
+        .filter_map(|task| task.series.as_ref())
+        .flat_map(|series| &series.samples)
+        .flat_map(|sample| &sample.ops)
+        .any(|op| op.1.is_some_and(|rows| rows > 0)));
+    // The export lists each attempt after the owner's lines.
+    let lines = block.lines(&info.query_id, outcome, true);
+    let attempts = lines.iter().filter(|line| line["type"] == "task").count();
+    assert_eq!(attempts, block.tasks.len());
+    assert!(lines.iter().any(|line| line["type"] == "task_sample"));
+    assert_eq!(lines.last().unwrap()["tasks"], block.tasks.len());
     wait_until_removed(intermediate.path()).await;
     pool.wait_until_idle().await;
 }

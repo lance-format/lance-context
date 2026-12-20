@@ -36,6 +36,7 @@ fn report(path: &str) -> RecordBatch {
         Arc::new(UInt64Array::from(vec![None::<u64>])),
         Arc::new(UInt64Array::from(vec![None::<u64>])),
         Arc::new(BooleanArray::from(vec![false])),
+        Arc::new(StringArray::from(vec![None::<&str>])),
     ];
     RecordBatch::try_new(written_schema(), columns).unwrap()
 }
