@@ -1614,6 +1614,7 @@ mod history_tests {
                     distribution: None,
                     admission: None,
                     topology: None,
+                    cpus: None,
                 },
                 estimate: prepared.estimate(),
                 format: ResultFormat::Json,

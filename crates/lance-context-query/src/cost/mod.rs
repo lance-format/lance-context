@@ -10,12 +10,16 @@
 //!   a reference node, which routing chooses modes from.
 //! - [`stages`]: the stages a distributed plan would run in, and where each
 //!   node of the routed plan runs, which distributed memory depends on.
+//! - [`cpus`]: how many reference nodes' worth of CPUs a distributed stage's
+//!   tasks run on when pool members share CPUs.
 
+pub mod cpus;
 pub mod estimate;
 pub mod model;
 pub mod provider;
 pub mod stages;
 
+pub use cpus::CpuSpread;
 pub use estimate::{estimate_node, estimate_plan, Basis, NodeEstimate};
 pub use model::{
     Committed, Execution, MemoryEstimate, ModeCost, OperatorWeights, PlanCost, ReferenceBudget,

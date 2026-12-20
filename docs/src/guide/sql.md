@@ -463,6 +463,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_WORKER_MAX_TASKS` | `256` | Distributed tasks this node runs at once for all members' queries. |
 | `SQL_WORKER_MAX_QUEUED` | `64` | Waiting pipeline reservations and unreserved tasks per worker, at most 65536. Zero refuses occupied capacity immediately. |
 | `SQL_WORKER_QUEUE_WAIT_MS` | `30000` | Maximum worker capacity wait, from 1 to 300000 milliseconds. Queue overflow, impossible demand and wait expiry fail explicitly with `resources_exhausted`. |
+| `SQL_WORKER_CPUS` | `auto` | The CPUs this node reports to the pool in its heartbeats, with the host and CPU pool it shares them through (see [Routing](#routing)): `auto` resolves them from the kernel (the binding cgroup CPU quota, the CPUs the node may run on, at most `SQL_THREADS`, and the boot id), `off` reports none. Members that report nothing are priced as reference nodes of their own. |
 | `SQL_STAGE_MAX_TASKS` | `0` | Tasks one stage of a query may use; `0` means one per ready member. |
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
 | `SQL_SCAN_CPU_ROWS_PER_TASK` | `0` | Optional pre-filter live rows per scan task as a CPU-work target, including when projected byte sizes are known. The larger byte/row estimate requests tasks, subject to fragment and stage limits. When both statistics are known, assignment balances each fragment's larger normalized byte/row weight. Zero preserves byte-first sizing. This is a work proxy, not measured CPU time or a memory guarantee; whole fragments remain indivisible. |
@@ -476,6 +477,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_AUTO_SCALES` | `false` | Whether `auto` runs `scales` candidates in `scales` mode (three-way routing). Otherwise they stream, and the routing reason says so. |
 | `SQL_ROUTING_UNCERTAINTY` | `expected` | Which end of an estimate's plausible range `auto` compares with the thresholds, the memory pool and the deadline: `expected`, `low` or `high`. |
 | `SQL_ROUTING_TOPOLOGY_CANDIDATES` | `3` | Stage task caps a streaming query's topology is chosen among, one task per ready member included (see [Routing](#routing)); `1` plans every streaming query with up to one task per ready member in each stage. |
+| `SQL_ROUTING_SHARED_CPUS` | `true` | Whether distributed candidates are priced on the CPUs the ready members report they share (one container's CPU quota, one host), and `auto` runs a query on one node when a distributed mode is estimated slower there (see [Routing](#routing)); `false` prices every member as a reference node of its own. |
 | `SQL_RACE` | `off` | Which `auto` queries also run in the other of `single` and `streaming` when their first mode has not finished after `SQL_RACE_DELAY_MS`: `off`, `uncertain` (queries whose plausible estimated range spans the single threshold) or `always`. See [Racing](#racing). |
 | `SQL_RACE_DELAY_MS` | `1000` | How long a racing query's first mode runs alone. |
 | `SQL_RACE_BUFFER_BYTES` | 64 MiB | Result bytes each attempt of a racing query may hold before one attempt's rows are published. |
@@ -526,8 +528,12 @@ node's worker activity (running, admitted and rejected tasks, refused
 calls, unused `reserved_tasks`, outstanding `reservations`, `queued_requests`,
 `queued_task_slots` and cumulative `queue_wait_millis`, including current
 waiters). Successful member probes also report `instance_id`, `task_slots`
-and `available_slots`. Free slots are a heartbeat snapshot, not a reservation;
-`available_slots` is omitted after expiry. A member whose process restarted
+and `available_slots`, and the member's `cpus` when it reports them
+(`SQL_WORKER_CPUS`): for example `"cpus": {"cpus": 15.0, "host": {"id":
+"<16 hex digits>", "cpus": 96.0}, "pool": {"id": "<16 hex digits>", "cpus":
+15.0}}`, where members with the same `pool` id share its CPUs. Free slots are
+a heartbeat snapshot, not a reservation; `available_slots` is omitted after
+expiry. A member whose process restarted
 between two probes stays `ready` with its previous `instance_id` until this
 node probes it again, and the new process refuses work pinned to the previous
 one: to see that every node probed the new process, compare the `instance_id`
@@ -811,6 +817,30 @@ are estimated to read ahead more than its native memory pool
 (`SQL_NATIVE_MEMORY_LIMIT_BYTES`; each scan stream reads up to
 `SQL_SCAN_IO_BUFFER_BYTES` ahead), the decision warns.
 
+**Shared CPUs.** The model prices a distributed stage's work as divided among
+its tasks, each on a reference node of its own. Members that share CPUs do not
+have that many: four server processes in one container with a 15-CPU quota
+run four tasks on 15 CPUs. Each member reports the CPUs it can use and the
+host and CPU pool it shares them through (`SQL_WORKER_CPUS`): a host is a
+running kernel, identified by its boot id; a CPU pool is the cgroup whose CPU
+quota binds the process (the smallest quota from its own cgroup up, or its own
+cgroup when none has one), with the smallest of that quota, the CPUs its
+cgroup may run on and the host's. When some ready members share a pool or a
+host, a stage's tasks are priced on the members' worth of CPUs they get: the
+tasks on each pool count up to its CPUs over the members' mean, the pools of a
+host up to the host's, averaged over where the round-robin placement of a
+stage's tasks starts. Their compute, scans and exchanges divide among those
+instead of among the tasks, so more tasks can be estimated slower, and a
+distributed mode slower than one node: `auto` then runs the query on one node,
+and says so in its reason, and a requested distributed mode runs with a
+warning. The single-node estimate, which the thresholds use, is unchanged. The
+decision's `cpus` reports the members, how many reported, the hosts and pools
+among them, the mean CPUs and the members' worth of CPUs a stage of one task,
+two, and so on runs on, and `EXPLAIN` prints it. Members that share no CPUs, or
+report none, are priced as before; `SQL_ROUTING_SHARED_CPUS=false` prices
+every member as a reference node of its own. The reports do not model how busy
+those CPUs are with other work.
+
 The query runs on its owner alone without a pool, when fewer than two members
 are ready, and for metadata statements. A query whose scans do not all know
 their stored size and rows is not estimated: `auto` uses the fallback mode,
@@ -841,10 +871,12 @@ reservation grants slots. The query plans with a cap that can run (its state
 and spill fit as above, and its tasks fit the members' slots), preferring one
 whose tasks fit the free slots, then one estimated to finish before the
 deadline; among these, the fastest at the end of the range
-`SQL_ROUTING_UNCERTAINTY` picks, the routed one on a tie. More tasks per stage
-are never estimated slower, so a query whose routed topology fits keeps it,
-and one on busy or small members runs with fewer tasks per stage instead of
-waiting for slots or failing. The routed plan, its estimates, the
+`SQL_ROUTING_UNCERTAINTY` picks, the routed one on a tie. On members that
+share no CPUs, more tasks per stage are never estimated slower, so a query
+whose routed topology fits keeps it, and one on busy or small members runs
+with fewer tasks per stage instead of waiting for slots or failing; on
+members that share CPUs, fewer tasks can be estimated faster on as many CPUs,
+as they move fewer rows between members. The routed plan, its estimates, the
 single-node estimate and the mode never change: only how many tasks run each
 stage, which leaves the plan's operators, ordering, partitioning and results
 as they are. When the plan DataFusion Distributed makes with the chosen cap
@@ -1829,7 +1861,11 @@ slots, more than the 6 of the ready members", "stages": [{"stage": 1,
 "task_slots": 6, ...}, "alternatives": [...], "reason": "up to 3 tasks per
 stage instead of 4: ...", "pricing_micros": 412, "revalidated": true}`; its
 `distribution` then reports the cap it was planned with
-(`"max_tasks_per_stage": 3`).
+(`"max_tasks_per_stage": 3`). When the ready members share CPUs, the decision
+reports how (see [Routing](#routing)), for example `"cpus": {"members": 4,
+"reported": 4, "hosts": 1, "pools": 1, "member_cpus": 15.0, "nodes": [1.0,
+1.0, 1.0, 1.0]}`, where `nodes[t - 1]` is the members' worth of CPUs a stage
+of `t` tasks runs on.
 
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered`,

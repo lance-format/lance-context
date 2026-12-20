@@ -18,7 +18,11 @@
 //! run (too few ready members, more state that cannot spill than the
 //! memory budget admission gives such state, more spill than the spill
 //! space left) gives way to the next feasible mode, and a mode estimated to finish before the
-//! deadline is preferred to one that is not. Every estimate has a plausible
+//! deadline is preferred to one that is not. When the ready members share
+//! CPUs (`shared_cpus`, see [`crate::cost::cpus`]), the distributed
+//! candidates are priced on the CPUs they share, and a distributed mode
+//! estimated slower than one node runs the query on one node instead.
+//! Every estimate has a plausible
 //! range; `uncertainty` says which end of it auto routes on. Decisions
 //! report the estimates, every candidate with its feasibility, the reasons
 //! and warnings. Auto runs a query with a window aggregate with FILTER
@@ -44,8 +48,8 @@ use super::topology::{Finalization, StageCap};
 use crate::codec::window_filter;
 pub use crate::cost::ReferenceBudget;
 use crate::cost::{
-    Basis, Committed, Execution, MemoryEstimate, ModeCost, PlanCost, StageMemory, StageShape,
-    TimeBreakdown,
+    Basis, Committed, CpuSpread, Execution, MemoryEstimate, ModeCost, PlanCost, StageMemory,
+    StageShape, TimeBreakdown,
 };
 use crate::distributed::Compression;
 use crate::engine::PreparedQuery;
@@ -541,6 +545,11 @@ pub struct RoutingPolicy {
     /// routed one (one task per ready member) included (see
     /// [`super::topology`]); 1 plans every streaming query as routed.
     pub topology_candidates: usize,
+    /// Whether distributed candidates are priced on the CPUs the ready
+    /// members report they share (see [`crate::cost::cpus`]), and auto
+    /// runs on one node a query a distributed mode is estimated slower at;
+    /// otherwise every member is priced as a reference node of its own.
+    pub shared_cpus: bool,
 }
 
 impl Default for RoutingPolicy {
@@ -553,6 +562,7 @@ impl Default for RoutingPolicy {
             uncertainty: UncertaintyPolicy::Expected,
             reference: ReferenceBudget::default(),
             topology_candidates: 3,
+            shared_cpus: true,
         }
     }
 }
@@ -681,6 +691,10 @@ pub struct RoutingDecision {
     /// the ready members (see [`super::topology`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology: Option<Finalization>,
+    /// How the ready members share CPUs, when they do and distributed
+    /// candidates were priced on them (see [`crate::cost::cpus`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<CpuSpread>,
 }
 
 /// What a staged query may write to intermediate storage, as this node's
@@ -700,7 +714,7 @@ pub struct OutputLimits {
 
 /// What a node can execute when a query is routed.
 #[derive(Debug, Clone, Copy)]
-pub struct Capacity {
+pub struct Capacity<'a> {
     /// Whether this node has a streaming backend.
     pub streaming: bool,
     /// Whether this node has a staged (`scales`) backend.
@@ -723,6 +737,11 @@ pub struct Capacity {
     pub stages: StageShape,
     /// What a staged query may write, when this node has staged execution.
     pub scales_output: Option<OutputLimits>,
+    /// How the ready members' shared CPUs spread a distributed stage's
+    /// tasks, when they share CPUs and the policy prices them
+    /// ([`RoutingPolicy::shared_cpus`]); `None`: a reference node per
+    /// member.
+    pub cpus: Option<&'a CpuSpread>,
 }
 
 /// Decide where a prepared query runs. `remaining` is the time left before
@@ -758,6 +777,7 @@ pub fn route(
             distribution: None,
             admission: None,
             topology: None,
+            cpus: capacity.cpus.cloned(),
         };
         if let Some(costed) = &costed {
             decision.warnings = costed.warnings(mode, policy, remaining);
@@ -880,6 +900,9 @@ struct Costed {
     candidates: Vec<Candidate>,
     /// This node's native memory pool, for read-ahead warnings.
     native_memory_bytes: Option<u64>,
+    /// Whether the distributed candidates were priced on members that share
+    /// CPUs.
+    shared_cpus: bool,
 }
 
 impl Costed {
@@ -907,6 +930,7 @@ impl Costed {
                 estimate: unknown,
                 candidates: Vec::new(),
                 native_memory_bytes: capacity.native_memory_bytes,
+                shared_cpus: false,
             };
         }
         let cost = PlanCost::of(plan);
@@ -929,12 +953,13 @@ impl Costed {
         let workers = capacity.ready_workers.max(1);
         let mut candidates = vec![candidate(Backend::Single, 1, &single, capacity, policy)];
         if capacity.streaming {
-            let streaming = cost.mode_with(
+            let streaming = cost.mode_on(
                 reference,
                 Execution::Streaming { workers },
                 &capacity.stages,
                 pool,
                 query,
+                capacity.cpus,
             );
             candidates.push(candidate(
                 Backend::Streaming,
@@ -945,12 +970,13 @@ impl Costed {
             ));
         }
         if capacity.scales {
-            let staged = cost.mode_with(
+            let staged = cost.mode_on(
                 reference,
                 Execution::Staged { workers },
                 &capacity.stages,
                 pool,
                 query,
+                capacity.cpus,
             );
             candidates.push(candidate(
                 Backend::Scales,
@@ -964,7 +990,32 @@ impl Costed {
             estimate,
             candidates,
             native_memory_bytes: capacity.native_memory_bytes,
+            shared_cpus: capacity.cpus.is_some(),
         }
+    }
+
+    /// `mode`'s estimate at the end of its range `policy` routes on.
+    fn routed_seconds(&self, mode: Backend, policy: &RoutingPolicy) -> Option<f64> {
+        self.candidate(mode).map(|candidate| {
+            policy.uncertainty.pick(
+                candidate.seconds,
+                candidate.low_seconds,
+                candidate.high_seconds,
+            )
+        })
+    }
+
+    /// Whether `mode`, a distributed one, is estimated slower on members
+    /// that share CPUs than on one node, which can run the query: its and
+    /// one node's estimates when it is.
+    fn slower_than_one_node(&self, mode: Backend, policy: &RoutingPolicy) -> Option<(f64, f64)> {
+        let one_node = self.candidate(Backend::Single)?;
+        if !self.shared_cpus || mode == Backend::Single || one_node.infeasible.is_some() {
+            return None;
+        }
+        let distributed = self.routed_seconds(mode, policy)?;
+        let single = self.routed_seconds(Backend::Single, policy)?;
+        (distributed > single).then_some((distributed, single))
     }
 
     fn candidate(&self, mode: Backend) -> Option<&Candidate> {
@@ -1068,6 +1119,19 @@ impl Costed {
             }
         }
 
+        // Members that share CPUs gain less from distributing the query
+        // than they pay moving its rows between them.
+        if feasible(Backend::Single) {
+            if let Some((distributed, single)) = self.slower_than_one_node(mode, policy) {
+                reason.push_str(&format!(
+                    "; the ready members share CPUs, and {mode} is estimated at \
+                     {distributed:.3} s on them, slower than {single:.3} s on one node, so \
+                     the query runs in single mode"
+                ));
+                mode = Backend::Single;
+            }
+        }
+
         // Prefer a mode estimated to finish before the deadline; the
         // deadline itself never changes.
         if let Some(left) = remaining.map(|left| left.as_secs_f64()) {
@@ -1142,6 +1206,12 @@ impl Costed {
                     format_bytes(committed.task_bytes)
                 ));
             }
+        }
+        if let Some((distributed, single)) = self.slower_than_one_node(mode, policy) {
+            warnings.push(format!(
+                "the ready members share CPUs, and {mode} is estimated at {distributed:.3} s \
+                 on them, slower than {single:.3} s on one node"
+            ));
         }
         let seconds = policy.uncertainty.pick(
             candidate.seconds,
@@ -1387,7 +1457,7 @@ mod tests {
         }
     }
 
-    fn capacity() -> Capacity {
+    fn capacity() -> Capacity<'static> {
         Capacity {
             streaming: true,
             scales: true,
@@ -1398,6 +1468,7 @@ mod tests {
             native_memory_bytes: None,
             stages: StageShape::default(),
             scales_output: None,
+            cpus: None,
         }
     }
 
@@ -1419,6 +1490,7 @@ mod tests {
                 })
                 .collect(),
             native_memory_bytes: capacity.native_memory_bytes,
+            shared_cpus: capacity.cpus.is_some(),
         }
     }
 
@@ -1848,6 +1920,69 @@ mod tests {
                     .to_string()
             ]
         );
+    }
+
+    #[test]
+    fn members_that_share_cpus_run_on_one_node_what_distributing_slows() {
+        use crate::resources::{CpuGroup, CpuShare};
+        let share = CpuShare {
+            millicpus: 15_000,
+            host: CpuGroup {
+                id: 1,
+                millicpus: 96_000,
+            },
+            pool: CpuGroup {
+                id: 7,
+                millicpus: 15_000,
+            },
+        };
+        let spread = CpuSpread::of(&[Some(share); 2]).unwrap();
+        let apart = capacity();
+        let shared = Capacity {
+            cpus: Some(&spread),
+            ..capacity()
+        };
+        let policy = RoutingPolicy::default();
+        // Estimated at 700 s on one node, at or above the single threshold,
+        // the query is a streaming candidate.
+        let (mode, _) = auto(timed(700.0, 900.0, 950.0), &apart, &policy, None);
+        assert_eq!(mode, Backend::Streaming);
+        // Members that share CPUs run it on one node when streaming is
+        // estimated slower there.
+        let (mode, reason) = auto(timed(700.0, 900.0, 950.0), &shared, &policy, None);
+        assert_eq!(mode, Backend::Single);
+        assert!(
+            reason.contains(
+                "; the ready members share CPUs, and streaming is estimated at 900.000 s on \
+                 them, slower than 700.000 s on one node, so the query runs in single mode"
+            ),
+            "{reason}"
+        );
+        let (mode, _) = auto(timed(700.0, 400.0, 950.0), &shared, &policy, None);
+        assert_eq!(mode, Backend::Streaming);
+        // A requested distributed mode runs, with a warning.
+        let weighed = costed(timed(700.0, 900.0, 950.0), &shared, &policy);
+        assert_eq!(
+            weighed.warnings(Backend::Streaming, &policy, None),
+            vec![
+                "the ready members share CPUs, and streaming is estimated at 900.000 s on them, \
+                 slower than 700.000 s on one node"
+                    .to_string()
+            ]
+        );
+        assert!(weighed.warnings(Backend::Single, &policy, None).is_empty());
+        // One node that cannot hold the query's state does not take it.
+        let held = [
+            (Backend::Single, cost(700.0, 10_000.0, 0.0)),
+            (Backend::Streaming, cost(900.0, 0.0, 0.0)),
+            (Backend::Scales, cost(950.0, 0.0, 0.0)),
+        ];
+        let (mode, _) = auto(held.clone(), &shared, &policy, None);
+        assert_eq!(mode, Backend::Streaming);
+        let weighed = costed(held, &shared, &policy);
+        assert!(weighed
+            .warnings(Backend::Streaming, &policy, None)
+            .is_empty());
     }
 
     #[test]

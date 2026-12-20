@@ -12,13 +12,19 @@
 //! A server spills into [`SpillDirectories`] of its own, which it holds
 //! locked while it runs, so the files a killed server left are removed when
 //! a server next sweeps the spill roots.
+//!
+//! A pool member reports the CPUs it can use and the host and CPU pool it
+//! shares them through ([`CpuShare`]), so that routing prices members that
+//! share CPUs as the CPUs they have.
 
+mod cpus;
 mod limits;
 mod native;
 mod observed;
 mod registry;
 mod spill_dirs;
 
+pub use cpus::{CpuGroup, CpuShare};
 pub use limits::{default_memory_limit, effective_memory_bytes, DEFAULT_MEMORY_FRACTION};
 pub use native::{
     default_native_memory_limit, default_scan_io_buffer_bytes, LanceNativeMemoryPool,

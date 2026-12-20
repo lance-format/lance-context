@@ -52,6 +52,7 @@ use crate::pool_registration::{
     registry_error, MembershipSnapshot, RegistrationConfig, RegistrationGate, RegistrationStatus,
     WorkerRegistration,
 };
+use crate::resources::CpuShare;
 use crate::service::{validate_node_id, QueryRuntime};
 use crate::telemetry;
 use crate::worker_protocol::{
@@ -258,6 +259,22 @@ pub struct MemberStatus {
     /// Free slots at the last heartbeat, not a reservation. Omitted when stale.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_slots: Option<usize>,
+    /// The CPUs that process reported it can use, and the host and CPU pool
+    /// it shares them through. Omitted when it reported none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<CpuShare>,
+}
+
+/// A member tasks may be placed on, as its last heartbeat described it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReadyMember {
+    /// Its worker URL, pinned to the process that answered.
+    pub url: Url,
+    pub task_slots: usize,
+    /// Free slots at that heartbeat, not a reservation.
+    pub available_slots: usize,
+    /// The CPUs it reported, if it did.
+    pub cpus: Option<CpuShare>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -493,15 +510,26 @@ impl NodePool {
     /// the compatible process whose heartbeat is still fresh, even if the
     /// probe loop stops making progress.
     pub fn ready_workers(&self) -> Vec<Url> {
-        self.ready_worker_capacity()
+        self.ready_members()
             .into_iter()
-            .map(|(url, _, _)| url)
+            .map(|member| member.url)
             .collect()
     }
 
-    /// Capacity snapshots are placement hints. Only the worker's reservation
-    /// response grants capacity; another coordinator may race this observation.
+    /// Each ready member's worker URL and task slots, in all and free, in
+    /// [`Self::ready_members`]' order.
     pub(crate) fn ready_worker_capacity(&self) -> Vec<(Url, usize, usize)> {
+        self.ready_members()
+            .into_iter()
+            .map(|member| (member.url, member.task_slots, member.available_slots))
+            .collect()
+    }
+
+    /// The members tasks may be placed on, ordered by node id, as
+    /// [`Self::ready_workers`]. Capacity snapshots are placement hints. Only
+    /// the worker's reservation response grants capacity; another
+    /// coordinator may race this observation.
+    pub(crate) fn ready_members(&self) -> Vec<ReadyMember> {
         if !self.registration_ready() {
             return Vec::new();
         }
@@ -518,11 +546,12 @@ impl NodePool {
                     return None;
                 }
                 let heartbeat = probe.heartbeat?;
-                Some((
-                    pin_worker_url(member.worker_url.clone(), heartbeat.instance_id),
-                    heartbeat.task_slots,
-                    heartbeat.available_slots,
-                ))
+                Some(ReadyMember {
+                    url: pin_worker_url(member.worker_url.clone(), heartbeat.instance_id),
+                    task_slots: heartbeat.task_slots,
+                    available_slots: heartbeat.available_slots,
+                    cpus: heartbeat.cpus,
+                })
             })
             .collect()
     }
@@ -620,6 +649,7 @@ impl NodePool {
                     available_slots: probe.heartbeat.and_then(|heartbeat| {
                         (state == MemberState::Ready).then_some(heartbeat.available_slots)
                     }),
+                    cpus: probe.heartbeat.and_then(|heartbeat| heartbeat.cpus),
                 }
             })
             .collect()

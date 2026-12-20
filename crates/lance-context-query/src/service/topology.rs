@@ -20,7 +20,9 @@
 //! estimated to finish before the deadline, and of these the query plans
 //! with the one estimated fastest at the end of the range routing uses (the
 //! routed one on a tie). On an idle pool with room for the routed topology,
-//! that is the routed one: more tasks per stage are never estimated slower.
+//! that is the routed one, as more tasks per stage are never estimated
+//! slower, unless the members share CPUs ([`crate::cost::cpus`]): then more
+//! tasks can run on no more CPUs and exchange more, and fewer can win.
 //! The routed plan, its estimates, the single-node estimate and the mode do
 //! not change: only how many tasks run each stage, which leaves the plan's
 //! operators, their ordering and partitioning, and its results as they are.
@@ -249,12 +251,13 @@ fn price(
 ) -> Topology {
     let pool = capacity.memory_pool_bytes.map(|bytes| bytes as f64);
     let query = capacity.query_memory_bytes.map(|bytes| bytes as f64);
-    let mode = cost.mode_with(
+    let mode = cost.mode_on(
         &policy.reference,
         Execution::Streaming { workers: tasks },
         &capacity.stages,
         pool,
         query,
+        capacity.cpus,
     );
     let priced = candidate(Backend::Streaming, tasks, &mode, capacity, policy);
     let stages: Vec<StageInfo> = mode

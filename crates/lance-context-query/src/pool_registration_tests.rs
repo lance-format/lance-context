@@ -164,6 +164,7 @@ async fn registration_expiry_is_enforced_without_a_running_refresh_or_probe_loop
                 instance_id: a.instance_id,
                 task_slots: 4,
                 available_slots: 4,
+                cpus: None,
             }),
             ..Default::default()
         },

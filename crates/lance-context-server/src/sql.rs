@@ -37,8 +37,8 @@ use lance_context_query::history::{HistoryConfig, SeriesConfig, MIN_SAMPLE_BYTES
 use lance_context_query::pool::{NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION};
 use lance_context_query::pool_registration::{RegistrationConfig, WorkerRegistry};
 use lance_context_query::resources::{
-    default_memory_limit, default_native_memory_limit, runtime_env_with_spill, ResourceConfig,
-    SpillDirectories, SPILL_SWEEP_INTERVAL,
+    default_memory_limit, default_native_memory_limit, runtime_env_with_spill, CpuShare,
+    ResourceConfig, SpillDirectories, SPILL_SWEEP_INTERVAL,
 };
 use lance_context_query::scales::{ObjectCompression, ScalesConfig, StageCacheConfig};
 use lance_context_query::service::{
@@ -479,6 +479,17 @@ pub struct SqlArgs {
         default_value_t = 30_000
     )]
     pub sql_worker_queue_wait_ms: u64,
+    /// The CPUs this node reports to the pool in its heartbeats, so that
+    /// owners price members that share CPUs (one container's CPU quota, one
+    /// host) as the CPUs they have: `auto` resolves them from the kernel
+    /// (the binding cgroup CPU quota, the CPUs it may run on and the boot
+    /// id), `off` reports none.
+    #[arg(
+        long = "sql-worker-cpus",
+        env = "SQL_WORKER_CPUS",
+        default_value = "auto"
+    )]
+    pub sql_worker_cpus: String,
     /// Tasks one stage of a distributed query may use; 0 means one per
     /// ready member.
     #[arg(
@@ -767,6 +778,17 @@ pub struct SqlArgs {
         default_value_t = 3
     )]
     pub sql_routing_topology_candidates: usize,
+    /// Whether distributed candidates are priced on the CPUs the ready
+    /// members report they share, and `auto` runs a query on one node when
+    /// a distributed mode is estimated slower there; otherwise every member
+    /// is priced as a reference node of its own.
+    #[arg(
+        long = "sql-routing-shared-cpus",
+        env = "SQL_ROUTING_SHARED_CPUS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_routing_shared_cpus: bool,
     /// A JSON file with the reference node routing estimates are expressed
     /// on (throughputs, overheads, operator weights); fields it leaves out
     /// keep their defaults.
@@ -1033,6 +1055,7 @@ pub fn start(
         .parse()
         .map_err(|error| format!("SQL_ROUTING_UNCERTAINTY: {error}"))?;
     config.routing.topology_candidates = args.sql_routing_topology_candidates;
+    config.routing.shared_cpus = args.sql_routing_shared_cpus;
     if let Some(path) = &args.sql_cost_profile {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("cannot read SQL_COST_PROFILE {}: {error}", path.display()))?;
@@ -1168,10 +1191,24 @@ fn pool_setup(
     };
     streaming.scan.bytes_per_task = args.sql_scan_bytes_per_task;
     streaming.scan.cpu_rows_per_task = args.sql_scan_cpu_rows_per_task;
+    let cpus = match args.sql_worker_cpus.trim() {
+        // Queries run on at most SQL_THREADS threads, or one per CPU.
+        "auto" => CpuShare::detect(match args.sql_threads {
+            0 => usize::MAX,
+            threads => threads,
+        }),
+        "off" => None,
+        other => {
+            return Err(format!(
+                "SQL_WORKER_CPUS: expected auto or off, not {other:?}"
+            ))
+        }
+    };
     let worker = WorkerConfig {
         max_tasks: args.sql_worker_max_tasks,
         max_queued_requests: args.sql_worker_max_queued,
         max_queue_wait: Duration::from_millis(args.sql_worker_queue_wait_ms),
+        cpus,
         ..Default::default()
     };
     let scales = match args.sql_scales_storage.as_deref().map(str::trim) {

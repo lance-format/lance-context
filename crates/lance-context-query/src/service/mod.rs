@@ -74,7 +74,7 @@ pub use streaming::{Compression, StreamingBackend, StreamingConfig};
 pub use topology::{Finalization, StageCap, Topology};
 
 use crate::codec::LanceQueryCodec;
-use crate::cost::{ScanSizing, StageShape};
+use crate::cost::{CpuSpread, ScanSizing, StageShape};
 use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
 use crate::history::{History, HistoryConfig, HistoryPage, HistoryRecord, Outcome, SeriesBlock};
@@ -661,12 +661,22 @@ impl QueryService {
         drop(planning);
 
         let runtime_env = inner.engine.runtime();
-        // One view of the ready members and their task slots for routing
-        // and the streaming topology.
-        let members = self
+        // One view of the ready members, their task slots and their CPUs
+        // for routing and the streaming topology.
+        let ready = self
             .pool()
-            .map(|pool| pool.ready_worker_capacity())
+            .map(|pool| pool.ready_members())
             .unwrap_or_default();
+        let cpus = if config.routing.shared_cpus {
+            let shares: Vec<_> = ready.iter().map(|member| member.cpus).collect();
+            CpuSpread::of(&shares)
+        } else {
+            None
+        };
+        let members: Vec<_> = ready
+            .into_iter()
+            .map(|member| (member.url, member.task_slots, member.available_slots))
+            .collect();
         let capacity = Capacity {
             streaming: inner.distribution.is_some(),
             scales: inner
@@ -701,6 +711,7 @@ impl QueryService {
                     query_bytes: staged.config.max_query_output_bytes,
                     task_attempts: staged.config.task_attempts,
                 }),
+            cpus: cpus.as_ref(),
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut routing = route(

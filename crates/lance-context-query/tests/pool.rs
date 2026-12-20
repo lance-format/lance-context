@@ -50,6 +50,9 @@ mod stage_memory;
 #[path = "pool_topology/mod.rs"]
 mod topology;
 
+#[path = "pool_cpus/mod.rs"]
+mod cpus;
+
 #[path = "pool_source_cleanup/mod.rs"]
 mod source_cleanup;
 
@@ -80,6 +83,7 @@ use lance_context_query::history::{
 use lance_context_query::pool::{
     MemberState, NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION,
 };
+use lance_context_query::resources::{CpuGroup, CpuShare};
 use lance_context_query::scales::{
     AttemptId, FaultInjector, FaultRates, InjectedFaults, PartitionObject, ScalesConfig,
     SeededFaults, StageManifest, LATE_WRITE_GRACE,
@@ -347,6 +351,11 @@ struct PoolOptions {
     /// Stage task caps a streaming query's topology is chosen among, when
     /// not the routing default.
     topology_candidates: Option<usize>,
+    /// Node `i`'s CPU report; none for nodes past the end.
+    cpus: Vec<Option<CpuShare>>,
+    /// Whether routing prices the CPUs members share, when not the routing
+    /// default.
+    shared_cpus: Option<bool>,
 }
 
 impl Default for PoolOptions {
@@ -381,6 +390,8 @@ impl Default for PoolOptions {
             probe_interval: None,
             unknown_estimate: None,
             topology_candidates: None,
+            cpus: Vec::new(),
+            shared_cpus: None,
         }
     }
 }
@@ -421,6 +432,9 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     config.routing.auto_scales = options.auto_scales;
     if let Some(fallback) = options.unknown_estimate {
         config.routing.unknown_estimate = fallback;
+    }
+    if let Some(shared) = options.shared_cpus {
+        config.routing.shared_cpus = shared;
     }
     if let Some(candidates) = options.topology_candidates {
         config.routing.topology_candidates = candidates;
@@ -785,6 +799,7 @@ async fn start_node(
                 .copied()
                 .unwrap_or(options.max_tasks),
             max_queued_requests: options.max_queued_requests,
+            cpus: options.cpus.get(index).copied().flatten(),
             ..Default::default()
         },
         streaming: {
