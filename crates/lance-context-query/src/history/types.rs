@@ -236,6 +236,13 @@ pub struct TaskProfile {
     pub exchange_bytes: Option<u64>,
     pub compute_nanos: Option<u64>,
     pub spill_bytes: Option<u64>,
+    /// A streaming task's encoding of the partitions it sent over Arrow
+    /// Flight, and its waits for sender memory and queue room. Records
+    /// written before these were measured have neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_nanos: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_wait_nanos: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

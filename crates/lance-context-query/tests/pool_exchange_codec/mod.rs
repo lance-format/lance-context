@@ -79,6 +79,20 @@ async fn every_exchange_codec_returns_the_reference_rows() {
             );
             common::assert_same_rows(compare, &actual, &expected, &context);
             sent.push((used, info.stats.shuffle_bytes.unwrap()));
+            // What the exchanges' bodies were before compression: the same as
+            // received without it, more with it when they shrink.
+            let exchange = info.stats.exchange.as_ref().unwrap();
+            if used == Compression::None {
+                assert_eq!(
+                    exchange.uncompressed_bytes, exchange.wire_bytes,
+                    "{context}: {exchange:?}"
+                );
+            } else if sql == COMPRESSIBLE {
+                assert!(
+                    exchange.uncompressed_bytes > exchange.wire_bytes,
+                    "{context}: {exchange:?}"
+                );
+            }
         }
         eprintln!("{sql}: bytes exchanged per codec: {sent:?}");
         if sql == COMPRESSIBLE {

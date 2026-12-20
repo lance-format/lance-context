@@ -31,7 +31,7 @@ datafusion-execution = { path = "vendor/datafusion-execution" }
 # DFD 3 receive admission, task/receiver cleanup, configurable client caps and
 # progress for a partition waiting behind a full connection budget.
 # Preserves DataFusion 54 / Arrow 58; provenance and scope are in this pin's BACKPORT.md.
-datafusion-distributed = { git = "https://github.com/jja725/datafusion-distributed", rev = "356d29f48c067f09e361e0fe372402897d95c4de" }
+datafusion-distributed = { git = "https://github.com/jja725/datafusion-distributed", rev = "e7b3b5a583cca86211542b29b1e5dcadce0d1a65" }
 # Arrow 58.3: allow equal dictionary offsets for legal empty object keys.
 # Pinned one-line validation fix; dependencies remain the released Arrow crates.
 parquet-variant = { git = "https://github.com/beinan/arrow-rs", rev = "3b82666c986414727c20b05d1cbb1c63a71a5877" }

@@ -376,12 +376,53 @@ backpressure between encoded chunks. It retains the input batch until its slices
 are consumed; dictionary compaction and IPC/compression workspace remain outside
 the encoded-message admission described above.
 
+**What exchanges cost.** A streaming query reports the cost of its exchanges in
+`stats.exchange`, and each of its stages reports the cost of exchanging its
+output. Producing tasks report what they sent:
+- `sent_bytes`: the encoded messages they queued for the network.
+- `encode_ms`: encoding their partitions, which covers dictionary and view
+  compaction, chunking, Arrow IPC encoding and compression.
+- `send_wait_ms`: waiting for sender memory and for room in their streams'
+  queues.
+
+Consumers report what they received:
+- `messages`.
+- `wire_bytes`: the messages' encoded size, the same as `shuffle_bytes`.
+- `uncompressed_bytes`: the same messages with each compressed buffer counted at
+  its decoded length.
+- `decode_ms`: decoding, decompression included.
+- `receive_start_ms`: from requesting a task's partitions to their first message.
+- `receive_wait_ms`: waiting for each later message, whether starved by the
+  network or by the producer.
+- `receive_paused_ms`: pauses for a full connection buffer.
+
+How to read these numbers:
+- **Times are sums.** They add up over connections and partition streams, so
+  they are not wall time. They are summed in nanoseconds and rounded down to
+  whole milliseconds once.
+- **Bytes not received.** A consumer that stops early (a `LIMIT`, a
+  cancellation) leaves `sent_bytes` above `wire_bytes`.
+- **Incompressible data.** A buffer that compression would not shrink is sent
+  uncompressed. Its 8-byte length prefix is not counted, so for incompressible
+  data `uncompressed_bytes` can be slightly below `wire_bytes`.
+- **Local reads.** Partitions a consumer reads on its own worker never cross
+  the network and count nowhere here.
+- **LZ4 decode time is overstated.** Readers check every LZ4 buffer by
+  decompressing it once before Arrow decodes it, so LZ4's `decode_ms` includes
+  that extra pass and Zstandard's does not.
+- **Older members.** A stage whose tasks or readers ran on a member without
+  these measurements reports no `exchange`, and then neither does the query.
+
+The query totals also name the `compression` its exchanges used. Each node
+counts the bytes its own queries received, by codec, in
+`sql_exchange_bytes_total`.
+
 Worker protocol revision 12 includes the send/receive/decode-budget backports,
 incremental chunk encoding, staged attempt measurements and staged query output
 budget calls. Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
 listener.
-The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/356d29f48c067f09e361e0fe372402897d95c4de/BACKPORT.md)
+The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/e7b3b5a583cca86211542b29b1e5dcadce0d1a65/BACKPORT.md)
 without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 It also includes [upstream task-cache cleanup](https://github.com/datafusion-contrib/datafusion-distributed/pull/780):
 closing a coordinator channel releases the worker cache's plan and session
@@ -1621,8 +1662,9 @@ produced and delivered, and where the query ran:
 | `placement_waits` | Staged task placements that found no pool member ready, as briefly after the membership changed, and waited for one; `0` for other modes. |
 | `recomputed_tasks` | Staged tasks that ran again because committed intermediate outputs were lost: the tasks that wrote them, and consumer tasks whose inputs changed; `0` for other modes. |
 | `shuffle_bytes` | Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. `0` for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived. |
+| `exchange` | For a streaming query, what its exchanges cost: `compression`, `messages`, `wire_bytes`, `uncompressed_bytes`, `sent_bytes`, `encode_ms`, `send_wait_ms`, `decode_ms`, `receive_start_ms`, `receive_wait_ms` and `receive_paused_ms` (see [What exchanges cost](#query-pools)). All zeros for a query that ran on its owner alone. Absent for staged queries, while a streaming query runs, and when some task's metrics never arrived or did not include these measurements. |
 | `charged_output_bytes` | For staged queries, cumulative data, index and manifest bytes charged before writes across all workers and attempts. Includes failed/cancelled writes and remains charged after cleanup. This is the write budget's usage, not currently retained storage. |
-| `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks` (and `planned_tasks` when adaptive staged execution ran it as other tasks: fewer when it coalesced them, more when it split skewed ones), the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew), its `shuffle_bytes`, and the time its tasks took. `task_compute_ms` is DataFusion's operator time (`elapsed_compute`) of its tasks in whole milliseconds, with `min_task_compute_ms`/`max_task_compute_ms` for the tasks with the least and the most; operator times can overlap, so this is neither CPU nor wall time, and it is absent when no task reported it. For a staged query, `min_task_ms`/`max_task_ms` are the wall times of the shortest and the longest task, from the start of the attempt the stage committed to the owner receiving its output (absent for a stage read from the stage cache). |
+| `stages` | For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: `stage`, `tasks` (and `planned_tasks` when adaptive staged execution ran it as other tasks: fewer when it coalesced them, more when it split skewed ones), the rows its tasks produced (`output_rows`, and `min_task_rows`/`max_task_rows` over its tasks, which show skew), its `shuffle_bytes`, for a streaming query the cost of exchanging its output (`exchange`, the same numbers as the query's without `compression`), and the time its tasks took. `task_compute_ms` is DataFusion's operator time (`elapsed_compute`) of its tasks in whole milliseconds, with `min_task_compute_ms`/`max_task_compute_ms` for the tasks with the least and the most; operator times can overlap, so this is neither CPU nor wall time, and it is absent when no task reported it. For a staged query, `min_task_ms`/`max_task_ms` are the wall times of the shortest and the longest task, from the start of the attempt the stage committed to the owner receiving its output (absent for a stage read from the stage cache). |
 | `adaptive` | For a staged query with adaptive coalescing or empty-stage elimination enabled, per stage planned as several tasks and per stage run as no tasks: `stage`, `decision`, `planned_tasks`, `tasks` and, for stages that qualified, `input_bytes` and `max_task_input_bytes` (see [Adaptive coalescing](#adaptive-coalescing)). Absent otherwise. |
 | `adaptive_joins` | For a staged query with adaptive join selection enabled, per partitioned hash join: `stage`, `join`, `join_type`, `decision` and, when known, `build_bytes` and `probe_bytes` (see [Adaptive join selection](#adaptive-join-selection)). Absent otherwise. |
 | `reused_stages` | For a staged query with exchange reuse enabled, each planned stage that ran no tasks because it computes the same rows as another stage: `stage` and the stage it `reuses`. Absent when none. |
@@ -1870,7 +1912,11 @@ their worker operators' `elapsed_compute` sum as `compute_nanos` and
 `spilled_bytes` sum as `spill_bytes`. The numbers travel with the attempt's
 output report and are counted once across its output partitions. They do not
 change which attempt is committed or consumed.
-Streaming task profiles use metrics reported by DFD. The final staged graph
+Streaming task profiles use metrics reported by DFD. They record what each
+task sent over Arrow Flight as `exchange_bytes`, with `encode_nanos` and
+`send_wait_nanos`. The plan's network boundaries carry their readers'
+`bytes_uncompressed`, `msg_count`, `decode_time`, `receive_start_time`,
+`receive_wait_time` and `receive_paused_time`. The final staged graph
 also retains original stage dependencies when the final coordinator plan has
 replaced them with committed-input reads (`retained_lineage`). Final operator
 nodes describe the captured execution tree; retained dependencies do not
@@ -2055,6 +2101,7 @@ in labels.
 | `sql_memory_reservation_refusals_total{pool}` | counter | Refused node-pool reservation requests. A refusal may trigger successful spilling or optional-cache bypass. Query-only limit refusals are excluded. |
 | `sql_execution_tasks_total{placement}` | counter | Distributed tasks of the queries this node owns: `owner` (run here) or `remote`. |
 | `sql_shuffle_bytes_total` | counter | Bytes the stages of the queries this node owns read from each other over the network, or in staged (`scales`) execution wrote to the intermediate storage. |
+| `sql_exchange_bytes_total` | counter | Bytes the streaming exchanges of the queries this node owns received over the network. Labels: `compression` (the query's codec: `lz4`, `zstd` or `none`) and `size` (`wire` as received, or `uncompressed` with each compressed buffer at its decoded length). |
 | `sql_task_retries_total` | counter | Staged task attempts of the queries this node owns that failed and ran again. |
 | `sql_task_recomputes_total` | counter | Staged tasks of the queries this node owns that ran again because committed intermediate outputs were lost. |
 | `sql_worker_tasks_total{outcome}` | counter | Tasks this node's worker was asked to run for any member's queries: `admitted` or `rejected` by worker admission. |

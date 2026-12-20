@@ -33,11 +33,11 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
     rewrite_distributed_plan_with_metrics, CompressionType, DistributedConfig, DistributedExec,
     DistributedExt, DistributedMetricsFormat, NetworkBoundaryExt, RouteTasksEvent,
-    RouteTasksHandler, SessionStateBuilderExt, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
+    RouteTasksHandler, SessionStateBuilderExt, TaskKey, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
 };
 use url::Url;
 
-use super::handle::{ExecutionCounters, StageStats};
+use super::handle::{ExchangeStats, ExecutionCounters, StageStats};
 use super::pipeline::{PipelineAdmission, PipelineRoutes};
 use super::routing::{Backend, DistributionInfo, ExecutionBackend, PlannedExecution, StageInfo};
 use crate::codec::{task_window_filter, LanceQueryCodec};
@@ -169,6 +169,7 @@ impl TaskPlacements {
             placement_waits: 0,
             recomputed_tasks: 0,
             shuffle_bytes: None,
+            exchange: None,
             charged_output_bytes: None,
             stages: Vec::new(),
             adaptive: Vec::new(),
@@ -467,8 +468,8 @@ fn coordinator_of(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan
 
 /// What the stages of an executed plan exchanged, read from its tasks'
 /// metrics: the bytes their consumers read over the network, in total and
-/// per stage, and the rows each stage's tasks produced. A plan that is not
-/// distributed exchanged nothing.
+/// per stage, what exchanging them cost, and the rows each stage's tasks
+/// produced. A plan that is not distributed exchanged nothing.
 ///
 /// Workers report a task's metrics once the coordinator lets go of the task,
 /// so this is called after the plan's stream was dropped. `None` when some
@@ -476,6 +477,9 @@ fn coordinator_of(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan
 /// reports nothing).
 pub(crate) struct ExchangeProfile {
     pub shuffle_bytes: u64,
+    /// What the exchanges cost over all stages; `None` when a stage's is
+    /// unknown.
+    pub exchange: Option<ExchangeStats>,
     pub stages: Vec<StageStats>,
     pub plan: Arc<dyn ExecutionPlan>,
     pub tasks: Vec<crate::history::TaskProfile>,
@@ -490,6 +494,7 @@ pub(crate) async fn exchanged(
     let Some(coordinator) = coordinator_of(plan) else {
         return Some(ExchangeProfile {
             shuffle_bytes: 0,
+            exchange: Some(ExchangeStats::default()),
             stages: Vec::new(),
             plan: Arc::clone(plan),
             tasks: Vec::new(),
@@ -498,12 +503,21 @@ pub(crate) async fn exchanged(
     };
     let annotated = tokio::time::timeout(
         wait,
-        rewrite_distributed_plan_with_metrics(coordinator, DistributedMetricsFormat::PerTask),
+        rewrite_distributed_plan_with_metrics(
+            Arc::clone(&coordinator),
+            DistributedMetricsFormat::PerTask,
+        ),
     )
     .await
     .ok()?
     .ok()?;
+    // Workers report the metrics of a whole task with those of its plan.
+    let sent = coordinator
+        .downcast_ref::<DistributedExec>()
+        .map(|coordinator| sent_by_task(&coordinator.task_metrics()))
+        .unwrap_or_default();
     let mut stages = BTreeMap::<usize, StageStats>::new();
+    let mut exchanges = BTreeMap::<usize, Option<ExchangeTotals>>::new();
     let mut tasks = Vec::new();
     let mut truncated = false;
     let _ = annotated.apply(|node| {
@@ -513,6 +527,14 @@ pub(crate) async fn exchanged(
         let stage = boundary.input_stage();
         let read = node.metrics().unwrap_or_default();
         let bytes: u64 = per_task(&read, bytes_transferred).values().sum();
+        let received = received(&read);
+        let exchange = exchanges
+            .entry(stage.num())
+            .or_insert_with(|| sent_by_stage(&sent, stage.num(), stage.task_count()));
+        *exchange = exchange.zip(received).map(|(mut total, received)| {
+            total.add(&received);
+            total
+        });
         let stats = stages.entry(stage.num()).or_insert_with(|| {
             let children = node.children();
             let head = children.first().copied();
@@ -528,16 +550,18 @@ pub(crate) async fn exchanged(
                         .min(task_limit.saturating_sub(tasks.len()));
                     truncated |= captured < stage.task_count();
                     for task in 0..captured {
-                        let task = task.to_string();
+                        let sent = sent.get(&(stage.num(), task)).copied().flatten();
                         tasks.push(crate::history::TaskProfile {
                             stage: stage.num(),
-                            output_rows: rows.get(&task).copied(),
-                            compute_nanos: compute.get(&task).copied(),
-                            spill_bytes: spill.get(&task).copied(),
-                            task,
-                            // Boundary transfer labels name consumers, not
-                            // necessarily this producer task. Keep it unknown.
-                            exchange_bytes: None,
+                            output_rows: rows.get(&task.to_string()).copied(),
+                            compute_nanos: compute.get(&task.to_string()).copied(),
+                            spill_bytes: spill.get(&task.to_string()).copied(),
+                            task: task.to_string(),
+                            // What the task sent, which its consumers'
+                            // received bytes do not tell apart by producer.
+                            exchange_bytes: sent.map(|sent| sent.bytes),
+                            encode_nanos: sent.map(|sent| sent.encode_nanos),
+                            send_wait_nanos: sent.map(|sent| sent.send_wait_nanos),
                             attempt: None,
                         });
                     }
@@ -562,19 +586,163 @@ pub(crate) async fn exchanged(
                 // Streaming tasks are streams the owner does not time.
                 min_task_ms: None,
                 max_task_ms: None,
+                exchange: None,
             }
         });
         stats.shuffle_bytes += bytes;
         Ok(TreeNodeRecursion::Continue)
     });
-    let total = stages.values().map(|stats| stats.shuffle_bytes).sum();
+    let mut total = Some(ExchangeTotals::default());
+    for (stage, exchange) in &exchanges {
+        if let Some(stats) = stages.get_mut(stage) {
+            stats.exchange = exchange.map(|exchange| exchange.stats());
+        }
+        total = total.zip(*exchange).map(|(mut total, exchange)| {
+            total.add(&exchange);
+            total
+        });
+    }
+    let shuffle_bytes = stages.values().map(|stats| stats.shuffle_bytes).sum();
     Some(ExchangeProfile {
-        shuffle_bytes: total,
+        shuffle_bytes,
+        exchange: total.map(|total| total.stats()),
         stages: stages.into_values().collect(),
         plan: annotated,
         tasks,
         truncated,
     })
+}
+
+/// Exchange costs as workers report them, in bytes and nanoseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ExchangeTotals {
+    messages: u64,
+    wire_bytes: u64,
+    uncompressed_bytes: u64,
+    sent_bytes: u64,
+    encode_nanos: u64,
+    send_wait_nanos: u64,
+    decode_nanos: u64,
+    receive_start_nanos: u64,
+    receive_wait_nanos: u64,
+    receive_paused_nanos: u64,
+}
+
+impl ExchangeTotals {
+    fn add(&mut self, other: &Self) {
+        let fields = [
+            (&mut self.messages, other.messages),
+            (&mut self.wire_bytes, other.wire_bytes),
+            (&mut self.uncompressed_bytes, other.uncompressed_bytes),
+            (&mut self.sent_bytes, other.sent_bytes),
+            (&mut self.encode_nanos, other.encode_nanos),
+            (&mut self.send_wait_nanos, other.send_wait_nanos),
+            (&mut self.decode_nanos, other.decode_nanos),
+            (&mut self.receive_start_nanos, other.receive_start_nanos),
+            (&mut self.receive_wait_nanos, other.receive_wait_nanos),
+            (&mut self.receive_paused_nanos, other.receive_paused_nanos),
+        ];
+        for (total, value) in fields {
+            *total = total.saturating_add(value);
+        }
+    }
+
+    /// Times are summed in nanoseconds and rounded down to milliseconds
+    /// once.
+    fn stats(&self) -> ExchangeStats {
+        let ms = |nanos: u64| nanos / 1_000_000;
+        ExchangeStats {
+            compression: None,
+            messages: self.messages,
+            wire_bytes: self.wire_bytes,
+            uncompressed_bytes: self.uncompressed_bytes,
+            sent_bytes: self.sent_bytes,
+            encode_ms: ms(self.encode_nanos),
+            send_wait_ms: ms(self.send_wait_nanos),
+            decode_ms: ms(self.decode_nanos),
+            receive_start_ms: ms(self.receive_start_nanos),
+            receive_wait_ms: ms(self.receive_wait_nanos),
+            receive_paused_ms: ms(self.receive_paused_nanos),
+        }
+    }
+}
+
+/// What a network boundary's readers received and what reading it took,
+/// over the tasks that reported it. `None` when a task counted received
+/// bytes but not their uncompressed size, as a worker built before the
+/// exchange metrics does.
+fn received(read: &MetricsSet) -> Option<ExchangeTotals> {
+    let by_task = |name: &str| per_task(read, |value| named(value, name));
+    let total = |name: &str| {
+        by_task(name)
+            .values()
+            .fold(0_u64, |total, value| total.saturating_add(*value))
+    };
+    let uncompressed = by_task("bytes_uncompressed");
+    let wire = by_task("bytes_transferred");
+    if wire.keys().any(|task| !uncompressed.contains_key(task)) {
+        return None;
+    }
+    Some(ExchangeTotals {
+        messages: total("msg_count"),
+        wire_bytes: wire.values().sum(),
+        uncompressed_bytes: uncompressed.values().sum(),
+        decode_nanos: total("decode_time"),
+        receive_start_nanos: total("receive_start_time"),
+        receive_wait_nanos: total("receive_wait_time"),
+        receive_paused_nanos: total("receive_paused_time"),
+        ..Default::default()
+    })
+}
+
+/// What one task reported for sending its partitions over Arrow Flight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sent {
+    bytes: u64,
+    encode_nanos: u64,
+    send_wait_nanos: u64,
+}
+
+/// What each task reported for sending its partitions, by stage and task;
+/// `None` for a task whose metrics do not say (a worker built before the
+/// exchange metrics).
+fn sent_by_task(tasks: &[(TaskKey, MetricsSet)]) -> BTreeMap<(usize, usize), Option<Sent>> {
+    tasks
+        .iter()
+        .map(|(key, metrics)| {
+            let value = |name: &str| {
+                metrics
+                    .iter()
+                    .filter_map(|metric| named(metric.value(), name))
+                    .reduce(u64::saturating_add)
+            };
+            let sent = value("bytes_sent").map(|bytes| Sent {
+                bytes,
+                encode_nanos: value("encode_time").unwrap_or(0),
+                send_wait_nanos: value("send_wait_time").unwrap_or(0),
+            });
+            ((key.stage_id, key.task_number), sent)
+        })
+        .collect()
+}
+
+/// What the tasks of a stage sent, or `None` when one of them did not say.
+fn sent_by_stage(
+    sent: &BTreeMap<(usize, usize), Option<Sent>>,
+    stage: usize,
+    tasks: usize,
+) -> Option<ExchangeTotals> {
+    let mut total = ExchangeTotals::default();
+    for task in 0..tasks {
+        let sent = (*sent.get(&(stage, task))?)?;
+        total.add(&ExchangeTotals {
+            sent_bytes: sent.bytes,
+            encode_nanos: sent.encode_nanos,
+            send_wait_nanos: sent.send_wait_nanos,
+            ..Default::default()
+        });
+    }
+    Some(total)
 }
 
 fn stage_metric(head: &Arc<dyn ExecutionPlan>, name: &str) -> BTreeMap<String, u64> {
@@ -613,7 +781,12 @@ fn produced_rows(head: &Arc<dyn ExecutionPlan>) -> BTreeMap<String, u64> {
 
 /// Bytes a network boundary's reader received.
 fn bytes_transferred(value: &MetricValue) -> Option<u64> {
-    (value.name() == "bytes_transferred").then(|| value.as_usize() as u64)
+    named(value, "bytes_transferred")
+}
+
+/// The value of a metric called `name`: a count, bytes or nanoseconds.
+fn named(value: &MetricValue, name: &str) -> Option<u64> {
+    (value.name() == name).then(|| value.as_usize() as u64)
 }
 
 fn output_rows(value: &MetricValue) -> Option<u64> {
@@ -655,7 +828,9 @@ fn task_label(metric: &Metric) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::physical_plan::metrics::{Count, Label};
+    use std::borrow::Cow;
+
+    use datafusion::physical_plan::metrics::{Count, Label, Time};
 
     use super::*;
 
@@ -671,6 +846,37 @@ mod tests {
         let counter = Count::new();
         counter.add(count);
         MetricValue::OutputRows(counter)
+    }
+
+    fn count(name: &'static str, value: usize) -> MetricValue {
+        let count = Count::new();
+        count.add(value);
+        MetricValue::Count {
+            name: Cow::Borrowed(name),
+            count,
+        }
+    }
+
+    fn time(name: &'static str, nanos: u64) -> MetricValue {
+        let time = Time::new();
+        time.add_duration(Duration::from_nanos(nanos));
+        MetricValue::Time {
+            name: Cow::Borrowed(name),
+            time,
+        }
+    }
+
+    fn task(stage: usize, task: usize, metrics: Vec<MetricValue>) -> (TaskKey, MetricsSet) {
+        let mut set = MetricsSet::new();
+        for value in metrics {
+            set.push(Arc::new(Metric::new(value, None)));
+        }
+        let key = TaskKey {
+            query_id: uuid::Uuid::nil(),
+            stage_id: stage,
+            task_number: task,
+        };
+        (key, set)
     }
 
     #[test]
@@ -717,5 +923,152 @@ mod tests {
             ])
         );
         assert!(per_task(&metrics, bytes_transferred).is_empty());
+    }
+
+    #[test]
+    fn readers_report_what_they_received_over_their_tasks() {
+        let mut read = MetricsSet::new();
+        read.push(metric(count("bytes_transferred", 100), &["0"]));
+        read.push(metric(count("bytes_uncompressed", 400), &["0"]));
+        read.push(metric(count("msg_count", 2), &["0"]));
+        read.push(metric(time("decode_time", 1_500_000), &["0"]));
+        read.push(metric(time("receive_start_time", 2_000_000), &["0"]));
+        read.push(metric(count("bytes_transferred", 50), &["1"]));
+        read.push(metric(count("bytes_uncompressed", 60), &["1"]));
+        read.push(metric(count("msg_count", 1), &["1"]));
+        read.push(metric(time("decode_time", 1_600_000), &["1"]));
+        read.push(metric(time("receive_wait_time", 999_999), &["1"]));
+        read.push(metric(time("receive_paused_time", 4_000_000), &["1"]));
+        // Measured on the coordinator itself: not counted.
+        read.push(metric(count("bytes_transferred", 7), &[]));
+        read.push(metric(time("decode_time", 9_000_000), &[]));
+        let totals = received(&read).expect("every task reported its sizes");
+        assert_eq!(
+            totals,
+            ExchangeTotals {
+                messages: 3,
+                wire_bytes: 150,
+                uncompressed_bytes: 460,
+                decode_nanos: 3_100_000,
+                receive_start_nanos: 2_000_000,
+                receive_wait_nanos: 999_999,
+                receive_paused_nanos: 4_000_000,
+                ..Default::default()
+            }
+        );
+        // Nanoseconds are summed first: two tasks' 1.5 and 1.6 ms are 3 ms,
+        // not 1 + 1.
+        let stats = totals.stats();
+        assert_eq!(
+            (
+                stats.decode_ms,
+                stats.receive_wait_ms,
+                stats.receive_paused_ms
+            ),
+            (3, 0, 4)
+        );
+        assert_eq!(stats.compression, None);
+        // A task that counted received bytes but not their uncompressed size
+        // ran a worker without the exchange metrics: the boundary's are
+        // unknown rather than short.
+        read.push(metric(count("bytes_transferred", 5), &["2"]));
+        assert_eq!(received(&read), None);
+        // A boundary that received nothing from any task received nothing.
+        assert_eq!(
+            received(&MetricsSet::new()),
+            Some(ExchangeTotals::default())
+        );
+    }
+
+    #[test]
+    fn producers_report_what_they_sent_by_task() {
+        let tasks = [
+            task(
+                1,
+                0,
+                vec![
+                    count("bytes_sent", 1_000),
+                    time("encode_time", 700_000),
+                    time("send_wait_time", 300_000),
+                    // Other task-level metrics do not count.
+                    time("plan_executed_at", 5),
+                ],
+            ),
+            task(
+                1,
+                1,
+                vec![count("bytes_sent", 24), time("encode_time", 600_000)],
+            ),
+            // A worker without the exchange metrics.
+            task(2, 0, vec![time("plan_executed_at", 5)]),
+        ];
+        let sent = sent_by_task(&tasks);
+        assert_eq!(
+            sent,
+            BTreeMap::from([
+                (
+                    (1, 0),
+                    Some(Sent {
+                        bytes: 1_000,
+                        encode_nanos: 700_000,
+                        send_wait_nanos: 300_000,
+                    })
+                ),
+                (
+                    (1, 1),
+                    Some(Sent {
+                        bytes: 24,
+                        encode_nanos: 600_000,
+                        send_wait_nanos: 0,
+                    })
+                ),
+                ((2, 0), None),
+            ])
+        );
+        let stage = sent_by_stage(&sent, 1, 2).expect("both tasks reported");
+        assert_eq!(
+            (
+                stage.sent_bytes,
+                stage.stats().encode_ms,
+                stage.send_wait_nanos
+            ),
+            (1_024, 1, 300_000)
+        );
+        assert_eq!(
+            stage.wire_bytes, 0,
+            "the producers do not know what arrived"
+        );
+        // A stage with a task that did not say, or whose metrics are
+        // missing, is unknown.
+        assert_eq!(sent_by_stage(&sent, 2, 1), None);
+        assert_eq!(sent_by_stage(&sent, 1, 3), None);
+        assert_eq!(sent_by_stage(&sent, 3, 0), Some(ExchangeTotals::default()));
+    }
+
+    #[test]
+    fn exchange_totals_add_up_and_saturate() {
+        let mut total = ExchangeTotals {
+            messages: 1,
+            wire_bytes: u64::MAX - 1,
+            sent_bytes: 5,
+            ..Default::default()
+        };
+        total.add(&ExchangeTotals {
+            messages: 2,
+            wire_bytes: 9,
+            encode_nanos: 2_999_999,
+            ..Default::default()
+        });
+        assert_eq!(
+            total,
+            ExchangeTotals {
+                messages: 3,
+                wire_bytes: u64::MAX,
+                sent_bytes: 5,
+                encode_nanos: 2_999_999,
+                ..Default::default()
+            }
+        );
+        assert_eq!(total.stats().encode_ms, 2);
     }
 }

@@ -77,9 +77,9 @@ use lance_context_query::scales::{
     SeededFaults, StageManifest, LATE_WRITE_GRACE,
 };
 use lance_context_query::service::{
-    new_instance_id, Backend, ExecutionMode, NodeState, PoolSetup, QueryId, QueryInfo,
-    QueryRuntime, QueryService, QueryState, RaceConfig, RaceMode, RaceState, ServiceConfig,
-    StageStats, StreamingConfig, SubmitRequest,
+    new_instance_id, Backend, ExchangeStats, ExecutionMode, NodeState, PoolSetup, QueryId,
+    QueryInfo, QueryRuntime, QueryService, QueryState, RaceConfig, RaceMode, RaceState,
+    ServiceConfig, StageStats, StreamingConfig, SubmitRequest,
 };
 use lance_context_query::source::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
@@ -491,6 +491,38 @@ async fn history_preserves_all_modes_stage_lineage_and_task_retry_attempts() {
                         .any(|task| task.compute_nanos.is_some_and(|value| value > 0)));
                     assert!(history.tasks.iter().any(|task| task.spill_bytes.is_some()));
                 }
+                if mode == ExecutionMode::Streaming {
+                    // Each streaming task says what it sent and what encoding
+                    // and sending it took; the network boundaries of the plan
+                    // say what their readers received.
+                    assert!(
+                        history
+                            .tasks
+                            .iter()
+                            .all(|task| task.exchange_bytes.is_some()
+                                && task.encode_nanos.is_some()
+                                && task.send_wait_nanos.is_some()),
+                        "{:?}",
+                        history.tasks
+                    );
+                    assert!(
+                        history
+                            .tasks
+                            .iter()
+                            .any(|task| task.exchange_bytes.is_some_and(|bytes| bytes > 0)),
+                        "{:?}",
+                        history.tasks
+                    );
+                    for metric in ["bytes_uncompressed", "msg_count"] {
+                        assert!(
+                            final_plan.nodes.iter().any(|node| node
+                                .metrics
+                                .get(metric)
+                                .is_some_and(|value| *value > 0)),
+                            "{metric}"
+                        );
+                    }
+                }
             }
             // History uses node routing even when a different node serves it.
             let other = &pool.nodes[1 - owner];
@@ -852,6 +884,9 @@ fn assert_ran_locally(info: &QueryInfo) {
     assert_eq!(stats.remote_execution_tasks, 0, "{stats:?}");
     assert_eq!(stats.shuffle_bytes, Some(0), "{stats:?}");
     assert!(stats.stages.is_empty(), "{stats:?}");
+    // Nothing crossed the network, in any mode: a staged plan that is not
+    // distributed runs on its owner like any other and reports zeros.
+    assert_eq!(stats.exchange, Some(ExchangeStats::default()), "{stats:?}");
 }
 
 /// A distributed query's statistics agree with its plan: every stage it
@@ -908,6 +943,58 @@ fn assert_ran_distributed(info: &QueryInfo) {
             .any(|stage| stage.task_compute_ms.is_some()),
         "{stats:?}"
     );
+    assert_exchanges(info);
+}
+
+/// A streaming query's exchange costs agree with its exchanged bytes, over
+/// the query and per stage, whichever codec it used: every message
+/// consumers received was sent, and the query's numbers are its stages'.
+fn assert_exchanges(info: &QueryInfo) {
+    let stats = &info.stats;
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    let total = stats
+        .exchange
+        .as_ref()
+        .expect("the exchange metrics arrived");
+    assert_eq!(
+        total.compression, distribution.exchange_compression,
+        "{stats:?}"
+    );
+    assert_eq!(Some(total.wire_bytes), stats.shuffle_bytes, "{stats:?}");
+    assert!(total.messages > 0, "{stats:?}");
+    assert!(total.uncompressed_bytes > 0, "{stats:?}");
+    let mut stages = ExchangeStats::default();
+    for stage in &stats.stages {
+        let exchange = stage.exchange.as_ref().expect("every stage reported");
+        assert_eq!(exchange.compression, None, "{stage:?}");
+        assert_eq!(exchange.wire_bytes, stage.shuffle_bytes, "{stage:?}");
+        assert!(exchange.sent_bytes >= exchange.wire_bytes, "{stage:?}");
+        stages.messages += exchange.messages;
+        stages.wire_bytes += exchange.wire_bytes;
+        stages.uncompressed_bytes += exchange.uncompressed_bytes;
+        stages.sent_bytes += exchange.sent_bytes;
+        stages.encode_ms += exchange.encode_ms;
+        stages.decode_ms += exchange.decode_ms;
+    }
+    assert_eq!(
+        (
+            stages.messages,
+            stages.wire_bytes,
+            stages.uncompressed_bytes,
+            stages.sent_bytes
+        ),
+        (
+            total.messages,
+            total.wire_bytes,
+            total.uncompressed_bytes,
+            total.sent_bytes
+        ),
+        "{stats:?}"
+    );
+    // Times are summed in nanoseconds before rounding down, so the query's
+    // are at least its stages' rounded ones.
+    assert!(total.encode_ms >= stages.encode_ms, "{stats:?}");
+    assert!(total.decode_ms >= stages.decode_ms, "{stats:?}");
 }
 
 /// A stage's task times are consistent: operator times are reported in
@@ -3076,6 +3163,12 @@ async fn wait_until_left(dir: &std::path::Path, expected: &[String]) {
 /// the bytes the stages wrote add up.
 fn assert_ran_staged(info: &QueryInfo) {
     let stats = &info.stats;
+    // Staged stages exchange objects, not streams.
+    assert_eq!(stats.exchange, None, "{stats:?}");
+    assert!(
+        stats.stages.iter().all(|stage| stage.exchange.is_none()),
+        "{stats:?}"
+    );
     let distribution = info.execution.distribution.as_ref().unwrap();
     let planned: Vec<(usize, usize)> = distribution
         .stages

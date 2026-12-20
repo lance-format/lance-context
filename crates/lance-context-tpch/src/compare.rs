@@ -397,6 +397,7 @@ mod tests {
             shuffle_bytes: None,
             execution_tasks: None,
             remote_execution_tasks: None,
+            exchange: BTreeMap::new(),
             rows: 1,
         }
     }
