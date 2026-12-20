@@ -181,7 +181,9 @@ impl ExecutionBackend for ScalesBackend {
         query_id: &str,
     ) -> Result<PlannedExecution, QueryError> {
         let ready_workers = self.context.pool.ready_workers().len();
-        let state = self.context.state(prepared, query_id, route_staged_task)?;
+        let state = self
+            .context
+            .state(prepared, query_id, route_staged_task, None)?;
         let plan = self
             .context
             .distribute(prepared, &state, Backend::Scales)

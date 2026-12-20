@@ -47,6 +47,9 @@ mod routing;
 #[path = "pool_stage_memory/mod.rs"]
 mod stage_memory;
 
+#[path = "pool_topology/mod.rs"]
+mod topology;
+
 #[path = "pool_source_cleanup/mod.rs"]
 mod source_cleanup;
 
@@ -341,6 +344,9 @@ struct PoolOptions {
     /// The mode auto selects for queries it cannot estimate; the routing
     /// default (single) when `None`.
     unknown_estimate: Option<Backend>,
+    /// Stage task caps a streaming query's topology is chosen among, when
+    /// not the routing default.
+    topology_candidates: Option<usize>,
 }
 
 impl Default for PoolOptions {
@@ -374,6 +380,7 @@ impl Default for PoolOptions {
             race: RaceConfig::default(),
             probe_interval: None,
             unknown_estimate: None,
+            topology_candidates: None,
         }
     }
 }
@@ -414,6 +421,9 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     config.routing.auto_scales = options.auto_scales;
     if let Some(fallback) = options.unknown_estimate {
         config.routing.unknown_estimate = fallback;
+    }
+    if let Some(candidates) = options.topology_candidates {
+        config.routing.topology_candidates = candidates;
     }
     // Tiny reference throughputs make the fixture's scans "large".
     config.routing.reference.scan_bytes_per_second = 1.0;

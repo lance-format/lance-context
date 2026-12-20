@@ -475,6 +475,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_STREAMING_MAX_ESTIMATED_SECONDS` | `3600` | At or above this, a query is a staged-execution (`scales`) candidate; below it (and at or above the single threshold), a streaming candidate. |
 | `SQL_AUTO_SCALES` | `false` | Whether `auto` runs `scales` candidates in `scales` mode (three-way routing). Otherwise they stream, and the routing reason says so. |
 | `SQL_ROUTING_UNCERTAINTY` | `expected` | Which end of an estimate's plausible range `auto` compares with the thresholds, the memory pool and the deadline: `expected`, `low` or `high`. |
+| `SQL_ROUTING_TOPOLOGY_CANDIDATES` | `3` | Stage task caps a streaming query's topology is chosen among, one task per ready member included (see [Routing](#routing)); `1` plans every streaming query with up to one task per ready member in each stage. |
 | `SQL_RACE` | `off` | Which `auto` queries also run in the other of `single` and `streaming` when their first mode has not finished after `SQL_RACE_DELAY_MS`: `off`, `uncertain` (queries whose plausible estimated range spans the single threshold) or `always`. See [Racing](#racing). |
 | `SQL_RACE_DELAY_MS` | `1000` | How long a racing query's first mode runs alone. |
 | `SQL_RACE_BUFFER_BYTES` | 64 MiB | Result bytes each attempt of a racing query may hold before one attempt's rows are published. |
@@ -721,7 +722,9 @@ otherwise a `scales` candidate, which runs in `scales` mode only with
 `SQL_AUTO_SCALES` on. `SQL_ROUTING_UNCERTAINTY` picks the end of the range
 compared with the thresholds; when the range spans a threshold the reason
 says so. Each mode the node can run is then weighed for the query, with the
-work divided among the ready members for distributed modes and their state
+work of distributed modes divided among the tasks of the stage it runs in (at
+most one per ready member, and as few as one: a stage whose inputs ask for
+fewer tasks than there are members gains nothing from more) and their state
 held as the plan's stages would hold it (see below; other members are
 assumed to have this node's memory pool, spill space and settings),
 exchanges over the network (streaming) or through intermediate storage
@@ -821,6 +824,39 @@ ready members. The response's `execution` reports the decision: its reason,
 the estimate with its range, breakdown and memory, every candidate with its
 estimate and feasibility, warnings and, for distributed modes, the stages and
 their task counts.
+
+**Streaming topology.** Routing prices streaming as DataFusion Distributed
+plans it by default, with up to one task per ready member in each stage. When
+a query is to stream (selected by `auto` or requested) on at least three ready
+members, its topology is then chosen for the members' task slots and memory:
+fewer tasks per stage take fewer task slots, and each member holds fewer
+exchange buffers. Up to `SQL_ROUTING_TOPOLOGY_CANDIDATES` stage task caps are
+priced with the same model, the routed one included: the most tasks per stage
+whose pipeline the members' free slots hold (when the routed pipeline needs
+more), the most whose pipeline all of their slots hold (when the routed
+pipeline needs more), half the members, and two. Each member's slots, in all
+and free, are a snapshot from its last probe, so slots freed since then count
+as busy until its next answer; only a member's reply to the pipeline's
+reservation grants slots. The query plans with a cap that can run (its state
+and spill fit as above, and its tasks fit the members' slots), preferring one
+whose tasks fit the free slots, then one estimated to finish before the
+deadline; among these, the fastest at the end of the range
+`SQL_ROUTING_UNCERTAINTY` picks, the routed one on a tie. More tasks per stage
+are never estimated slower, so a query whose routed topology fits keeps it,
+and one on busy or small members runs with fewer tasks per stage instead of
+waiting for slots or failing. The routed plan, its estimates, the
+single-node estimate and the mode never change: only how many tasks run each
+stage, which leaves the plan's operators, ordering, partitioning and results
+as they are. When the plan DataFusion Distributed makes with the chosen cap
+does not have the stages predicted for it, the query is planned again as
+routed. The decision's `topology` reports the members' slots, the routed
+(`initial`) and `chosen` topologies (stages, slots, estimates and
+feasibility), the other caps priced, the reason, the microseconds pricing
+took and whether the plan had the predicted stages (`revalidated`);
+`distribution.max_tasks_per_stage` is the cap the query planned with, and
+`EXPLAIN` prints the choice. With `SQL_STAGE_MAX_TASKS` set, fewer than three
+ready members, or `SQL_ROUTING_TOPOLOGY_CANDIDATES=1`, every streaming query
+plans as routed. Staged (`scales`) queries always plan as routed.
 
 Window aggregates with `FILTER`, such as
 `count(*) FILTER (WHERE v > 5) OVER (PARTITION BY k)`, never run in
@@ -1783,7 +1819,17 @@ report what their tasks write, for example `"output": {"partitions": 4,
 what the query writes in all, `"committed": {"bytes": 79352.0, "task_bytes":
 18612.0, "task_stage": 1, "partitions": 4, "partitions_stage": 1}`, beside
 the limits it was compared with, `"output_limits": {"task_bytes":
-68719476736, "query_bytes": 68719476736, "task_attempts": 3}`.
+68719476736, "query_bytes": 68719476736, "task_attempts": 3}`. A streaming
+query on three or more ready members also reports how its topology was chosen (see
+[Routing](#routing)), for example `"topology": {"members": 4, "task_slots":
+6, "free_slots": 6, "initial": {"tasks_per_stage": 4, "task_slots": 8,
+"seconds": 2.41, ..., "fits_free_slots": false, "infeasible": "needs 8 task
+slots, more than the 6 of the ready members", "stages": [{"stage": 1,
+"tasks": 4}, {"stage": 2, "tasks": 4}]}, "chosen": {"tasks_per_stage": 3,
+"task_slots": 6, ...}, "alternatives": [...], "reason": "up to 3 tasks per
+stage instead of 4: ...", "pricing_micros": 412, "revalidated": true}`; its
+`distribution` then reports the cap it was planned with
+(`"max_tasks_per_stage": 3`).
 
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered`,

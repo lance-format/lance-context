@@ -25,6 +25,7 @@ use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
 
 use super::routing::{format_bytes, Backend, Candidate, RoutingDecision};
+use super::topology::Finalization;
 use crate::cost::StageMemory;
 use crate::distributed::Compression;
 use crate::error::{ErrorCode, QueryError};
@@ -130,6 +131,9 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
             }
         }
     }
+    if let Some(topology) = &decision.topology {
+        let _ = writeln!(text, "{}", describe_topology(topology));
+    }
     for warning in &decision.warnings {
         let _ = writeln!(text, "warning: {warning}");
     }
@@ -168,6 +172,42 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
     }
     text.truncate(text.trim_end().len());
     text
+}
+
+/// How a streaming query's topology was chosen: the stage task cap it
+/// plans with and why, and every cap priced.
+fn describe_topology(topology: &Finalization) -> String {
+    let chosen = (topology.chosen != topology.initial).then_some(&topology.chosen);
+    let priced: Vec<String> = std::iter::once(&topology.initial)
+        .chain(chosen)
+        .chain(&topology.alternatives)
+        .map(|priced| {
+            let mut line = format!(
+                "up to {} tasks per stage {:.3} s in {} task slots",
+                priced.tasks_per_stage, priced.seconds, priced.task_slots
+            );
+            if let Some(why) = &priced.infeasible {
+                line.push_str(&format!(" (infeasible: {why})"));
+            } else if !priced.fits_free_slots {
+                line.push_str(" (more than the free slots)");
+            }
+            line
+        })
+        .collect();
+    let revalidated = match topology.revalidated {
+        Some(true) => "; its plan has the predicted stages",
+        _ => "",
+    };
+    format!(
+        "topology: {}{revalidated}\ntopologies priced in {} microseconds, for {} ready members \
+         with {} of their {} task slots free: {}",
+        topology.reason,
+        topology.pricing_micros,
+        topology.members,
+        topology.free_slots,
+        topology.task_slots,
+        priced.join("; ")
+    )
 }
 
 /// What a distributed candidate holds, from the stages its plan would run

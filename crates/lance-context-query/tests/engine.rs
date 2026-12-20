@@ -728,7 +728,7 @@ async fn joins_build_on_the_side_estimated_smaller() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plans_are_costed_in_every_mode() {
-    use lance_context_query::cost::{Execution, PlanCost, ReferenceBudget};
+    use lance_context_query::cost::{Execution, PlanCost, ReferenceBudget, ScanSizing, StageShape};
     let fixture = Fixture::new().await;
     let engine = fixture.engine_with(EngineConfig::default(), false);
     let budget = ReferenceBudget::default();
@@ -795,11 +795,31 @@ async fn plans_are_costed_in_every_mode() {
     assert!(tight.breakdown.spill > 0.0);
     assert!(tight.seconds > single.seconds);
 
-    // Distributed: the parallel work divides among the members, stages
-    // cost their overhead, and staged exchanges go through storage.
-    let streaming = cost.mode(&budget, Execution::Streaming { workers: 2 }, None);
-    let staged = cost.mode(&budget, Execution::Staged { workers: 2 }, None);
-    assert!(streaming.breakdown.compute < single.breakdown.compute);
+    // Distributed: the parallel work divides among the tasks of the stages
+    // it runs in, stages cost their overhead, and staged exchanges go
+    // through storage. At the default scan sizing these small scans run in
+    // one task each, and so does every stage that reads them, so their
+    // work does not divide; split by bytes, the scans of `t`'s fragments
+    // run a task per member.
+    let unsplit = cost.mode(&budget, Execution::Streaming { workers: 2 }, None);
+    assert_eq!(
+        unsplit.breakdown.compute, single.breakdown.compute,
+        "{unsplit:?}"
+    );
+    let split = StageShape {
+        scan: ScanSizing {
+            bytes_per_task: 1,
+            ..ScanSizing::default()
+        },
+        ..StageShape::default()
+    };
+    let distributed = |execution| cost.mode_with(&budget, execution, &split, None, None);
+    let streaming = distributed(Execution::Streaming { workers: 2 });
+    let staged = distributed(Execution::Staged { workers: 2 });
+    assert!(
+        streaming.breakdown.compute < single.breakdown.compute,
+        "{streaming:?}"
+    );
     assert!(streaming.breakdown.stages > 0.0);
     assert!(staged.breakdown.stages > streaming.breakdown.stages);
     if cost.exchanges > 0 {

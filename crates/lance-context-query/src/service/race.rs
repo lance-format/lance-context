@@ -973,6 +973,7 @@ mod tests {
             warnings: Vec::new(),
             distribution: None,
             admission: None,
+            topology: None,
         }
     }
 
@@ -2042,6 +2043,7 @@ mod tests {
             stages: Vec::new(),
             ready_workers: 2,
             exchange_compression: None,
+            max_tasks_per_stage: None,
         };
         let planner = Planner::new(
             Backend::Streaming,

@@ -519,6 +519,7 @@ impl PlanCost {
     ) -> ModeCost {
         let evaluate = |z: f64| {
             let mut walk = Walk::new(budget, execution, z);
+            walk.stages = distributed.map(|distributed| &distributed.stages);
             let root = walk.node(&self.plan);
             let (mut time, memory) = walk.finish(&root, pool);
             let Some(distributed) = distributed else {
@@ -914,7 +915,9 @@ struct Walk<'a> {
     /// Units of operator work of nodes with several partitions, which divide
     /// among workers, and of nodes with one, which do not; both weighted by
     /// the cores a node leaves idle. Likewise the bytes of scans (without
-    /// the weight).
+    /// the weight). With a distributed execution's stages known, a node's
+    /// parallel units are scaled so that they divide among its stage's
+    /// tasks instead ([`Walk::unspread`]).
     parallel_units: f64,
     serial_units: f64,
     parallel_scan_bytes: f64,
@@ -925,8 +928,14 @@ struct Walk<'a> {
     basis: Basis,
     /// A distributed execution's view, in walks that add up its memory.
     held: Option<View<'a>>,
-    /// The post-order position of the next node.
+    /// A distributed execution's stages, in walks that add up its time: a
+    /// node's work divides among the tasks of its stage, which may be fewer
+    /// than the members.
+    stages: Option<&'a StagePlan>,
+    /// The post-order position of the next node, and of the node whose work
+    /// is being charged.
     index: usize,
+    current: usize,
 }
 
 impl<'a> Walk<'a> {
@@ -946,7 +955,9 @@ impl<'a> Walk<'a> {
             exchanges: 0,
             basis: Basis::default(),
             held: None,
+            stages: None,
             index: 0,
+            current: 0,
         }
     }
 
@@ -969,9 +980,19 @@ impl<'a> Walk<'a> {
     fn charge(&mut self, units: f64, partitions: usize) {
         let weighted = units * self.idle_factor(partitions);
         if partitions > 1 {
-            self.parallel_units += weighted;
+            self.parallel_units += weighted * self.unspread();
         } else {
             self.serial_units += weighted;
+        }
+    }
+
+    /// How many times its even share of the members' parallel work the
+    /// current node's work takes: its stage runs fewer tasks than there are
+    /// members (as few as one), and its work divides among those tasks.
+    fn unspread(&self) -> f64 {
+        match self.stages.and_then(|stages| stages.node(self.current)) {
+            Some(node) => self.workers / (node.tasks as f64).clamp(1.0, self.workers),
+            None => 1.0,
         }
     }
 
@@ -1116,6 +1137,7 @@ impl<'a> Walk<'a> {
             .collect();
         let index = self.index;
         self.index += 1;
+        self.current = index;
         let partitions = node.output_partitioning().partition_count();
         let children: Vec<Visited> = children
             .into_iter()
@@ -1159,7 +1181,7 @@ impl<'a> Walk<'a> {
             // in a distributed plan.
             self.stored_scan_bytes += bytes;
             if active > 1 {
-                self.parallel_scan_bytes += bytes;
+                self.parallel_scan_bytes += bytes * self.unspread();
             } else {
                 self.serial_scan_bytes += bytes;
             }
@@ -2144,5 +2166,40 @@ mod tests {
             with.member.required_bytes - bare.member.required_bytes,
             16.0 * mib
         ));
+    }
+
+    #[test]
+    fn distributed_work_divides_among_the_tasks_of_its_stages() {
+        let shape = StageShape::default();
+        let time = |plan: &Arc<dyn ExecutionPlan>, workers| {
+            distributed(plan, Execution::Streaming { workers }, &shape, None).breakdown
+        };
+        // Inputs that ask for two tasks run in two tasks, and so do the
+        // stages that read them, however many members are ready: two more
+        // members take none of their work.
+        let two = joins(2);
+        let (on_two, on_four) = (time(&two, 2), time(&two, 4));
+        assert!(on_two.compute > 0.0);
+        assert_eq!(on_four.compute, on_two.compute, "{on_four:?} {on_two:?}");
+        assert_eq!(on_four.serial, on_two.serial);
+        // Inputs that ask for four divide among four members, and among two
+        // when only two are ready.
+        let four = joins(4);
+        let (on_two, on_four) = (time(&four, 2), time(&four, 4));
+        assert!(
+            on_four.compute < 0.75 * on_two.compute,
+            "{on_four:?} {on_two:?}"
+        );
+        // One task (a stage cap of one) takes all of the work of a stage.
+        let one = StageShape {
+            max_tasks_per_stage: 1,
+            ..shape
+        };
+        let capped = distributed(&four, Execution::Streaming { workers: 4 }, &one, None);
+        let single = PlanCost::of(&four).mode(&ReferenceBudget::default(), Execution::Single, None);
+        assert_eq!(
+            capped.breakdown.compute, single.breakdown.compute,
+            "{capped:?}"
+        );
     }
 }
