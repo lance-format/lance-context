@@ -57,6 +57,7 @@ use tokio::io::AsyncWriteExt;
 use crate::error::{wire_error, ErrorCode, QueryError};
 
 use super::indexed::{PartitionIndex, ShuffleConfig};
+use super::io::{Counting, IoCounters, ObjectKind, Op};
 
 mod inventory;
 mod manifest;
@@ -222,6 +223,10 @@ pub struct ScalesStorage {
     pub(super) shuffle: ShuffleConfig,
     pub(super) fetches: Arc<tokio::sync::Semaphore>,
     retention: Option<Duration>,
+    /// The scope that counts the requests of this copy, whose `store`
+    /// counts them; `unscoped` is the store before it did.
+    io: Option<Arc<IoCounters>>,
+    unscoped: Option<Arc<ObjectStore>>,
 }
 
 impl fmt::Debug for ScalesStorage {
@@ -265,6 +270,8 @@ impl ScalesStorage {
                 ShuffleConfig::default().max_fetches,
             )),
             retention: None,
+            io: None,
+            unscoped: None,
         })
     }
 
@@ -299,6 +306,28 @@ impl ScalesStorage {
         }
         self.retention = Some(retention);
         Ok(self)
+    }
+
+    /// A copy whose requests count in `io`, sharing everything else with
+    /// this storage. Scopes replace each other: a request counts in one.
+    pub(crate) fn with_io(&self, io: Arc<IoCounters>) -> Self {
+        let unscoped = self
+            .unscoped
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.store));
+        let mut store = ObjectStore::clone(&unscoped);
+        store.apply_wrapper(&Counting(Arc::clone(&io)));
+        Self {
+            store: Arc::new(store),
+            io: Some(io),
+            unscoped: Some(unscoped),
+            ..self.clone()
+        }
+    }
+
+    /// The scope this copy's requests count in.
+    pub(crate) fn io(&self) -> Option<&IoCounters> {
+        self.io.as_deref()
     }
 
     /// Where a query's intermediate outputs live.
@@ -403,6 +432,7 @@ impl ScalesStorage {
                 object.clone(),
                 schema,
                 Arc::new(UnboundedMemoryPool::default()),
+                0,
             );
         }
         let store = Arc::clone(&self.store);
@@ -458,8 +488,21 @@ impl ScalesStorage {
         schema: SchemaRef,
         memory: Arc<dyn MemoryPool>,
     ) -> SendableRecordBatchStream {
+        self.read_partition_again(object, schema, memory, 0)
+    }
+
+    /// [`Self::read_partition_with_memory`] for a read that starts over
+    /// after an earlier one delivered `delivered` batches: the reader counts
+    /// them as delivered again.
+    pub(super) fn read_partition_again(
+        &self,
+        object: &PartitionObject,
+        schema: SchemaRef,
+        memory: Arc<dyn MemoryPool>,
+        delivered: u64,
+    ) -> SendableRecordBatchStream {
         if object.index.is_some() {
-            self.read_indexed(object.clone(), schema, memory)
+            self.read_indexed(object.clone(), schema, memory, delivered)
         } else {
             self.read_partition(object, schema)
         }
@@ -562,6 +605,13 @@ impl ScalesStorage {
         }
     }
 
+    /// A local directory removal, which does not go through the store.
+    fn count_removal(&self) {
+        if let Some(io) = self.io() {
+            io.request(Op::DeletePrefix, ObjectKind::Other);
+        }
+    }
+
     /// Remove an attempt's objects (an attempt that was not committed).
     pub async fn remove_attempt(&self, attempt: &AttemptId) -> Result<(), QueryError> {
         self.remove_prefix(self.attempt_prefix(attempt)).await
@@ -577,6 +627,7 @@ impl ScalesStorage {
             // Preserve the local provider's directory operation, including
             // rooted stores and file+uring implementations.
             if self.store.is_local() {
+                self.count_removal();
                 return match self.store.remove_dir_all(prefix.clone()).await {
                     Err(lance::Error::NotFound { .. }) => Ok(()),
                     result => result,
@@ -599,6 +650,7 @@ impl ScalesStorage {
                 // local operation as ObjectStore::remove_dir_all, without a
                 // second listing that would collect every deletion receipt.
                 let metrics = self.store.io_tracker().begin_io("delete");
+                self.count_removal();
                 let result = lance_io::local::remove_dir_all(&prefix);
                 metrics.record(&result, 0);
                 match result {

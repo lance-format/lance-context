@@ -43,6 +43,9 @@ const QUERIES: &[&str] = &[
 mod port_reservations;
 use port_reservations::ReservedPort;
 
+#[path = "sql_pool_scales_io/mod.rs"]
+mod scales_io;
+
 fn free_port() -> ReservedPort {
     ReservedPort::new()
 }

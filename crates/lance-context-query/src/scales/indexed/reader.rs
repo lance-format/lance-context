@@ -24,20 +24,23 @@ use super::super::storage::{own_buffers, read_failure, PartitionObject, ScalesSt
 use super::{exhausted, Entry, PartitionIndex, ENTRY_BYTES, HEADER_BYTES, INDEX_MAGIC};
 
 impl ScalesStorage {
+    /// Read indexed output `object`, of which an earlier read delivered the
+    /// first `delivered` frames (only counted, not skipped).
     pub(in crate::scales) fn read_indexed(
         &self,
         object: PartitionObject,
         schema: SchemaRef,
         pool: Arc<dyn MemoryPool>,
+        delivered: u64,
     ) -> SendableRecordBatchStream {
         let storage = self.clone();
         let output_schema = Arc::clone(&schema);
         let stream = futures::stream::try_unfold(
             (None, Some((storage, object, schema, pool))),
-            |(mut reader, mut initial)| async move {
+            move |(mut reader, mut initial)| async move {
                 if reader.is_none() {
                     let (storage, object, schema, pool) = initial.take().unwrap();
-                    reader = Some(Read::new(storage, object, schema, pool).await?);
+                    reader = Some(Read::new(storage, object, schema, pool, delivered).await?);
                 }
                 match reader.as_mut().unwrap().next().await? {
                     Some(batch) => Ok(Some((batch, (reader, initial)))),
@@ -60,7 +63,7 @@ impl ScalesStorage {
         positions: &[u64],
         mut each: impl FnMut(RecordBatch) -> Result<()>,
     ) -> Result<()> {
-        let mut read = Read::new(self.clone(), object, schema, pool).await?;
+        let mut read = Read::new(self.clone(), object, schema, pool, 0).await?;
         let mut positions = positions.iter().copied().peekable();
         let mut first = 0;
         while let Some(&position) = positions.peek() {
@@ -73,7 +76,9 @@ impl ScalesStorage {
             }
             let end = first + entry.rows;
             if position < end {
-                each(read.frame(&entry).await?)?;
+                let batch = read.frame(&entry).await?;
+                read.delivered(&entry);
+                each(batch)?;
                 while positions.next_if(|position| *position < end).is_some() {}
             }
             first = end;
@@ -211,6 +216,8 @@ struct Read {
     rows: u64,
     batches: u64,
     bytes: u64,
+    /// Frames an earlier read of the object delivered: delivered again here.
+    delivered: u64,
     // Drop the owned range/sequence buffers before returning their admission.
     _index_memory: MemoryReservation,
 }
@@ -221,6 +228,7 @@ impl Read {
         object: PartitionObject,
         schema: SchemaRef,
         pool: Arc<dyn MemoryPool>,
+        delivered: u64,
     ) -> Result<Self> {
         let index = object.index.clone().expect("indexed output");
         let data_path = Path::parse(&object.path)
@@ -263,6 +271,9 @@ impl Read {
             .ok_or_else(|| exhausted("shuffle index working memory overflow"))?;
         memory.try_grow(index_memory)?;
         let sequences = vec![0; index.partitions];
+        if let Some(io) = storage.io() {
+            io.reader_opened(object.batches == 0);
+        }
         let data_object = storage.verify_size(&data_path, index.data_bytes).await?;
         let index_object = storage.verify_size(&index_path, index.bytes).await?;
         let mut read = Self {
@@ -286,6 +297,7 @@ impl Read {
             rows: 0,
             batches: 0,
             bytes: 0,
+            delivered,
         };
         read.header().await?;
         // Validate the entire index before the first row: LIMIT may stop the
@@ -310,7 +322,11 @@ impl Read {
         Ok(read)
     }
 
+    /// Start a pass over the index.
     async fn header(&mut self) -> Result<()> {
+        if let Some(io) = self.storage.io() {
+            io.index_read();
+        }
         let header = self.index_bytes::<HEADER_BYTES>().await?;
         if &header[..8] != INDEX_MAGIC
             || u64::from_le_bytes(header[8..].try_into().unwrap()) != self.index.partitions as u64
@@ -414,11 +430,20 @@ impl Read {
         while self.consumed < self.index.bytes {
             let entry = Entry::decode(&self.index_bytes().await?);
             if self.accept_entry(&entry)? {
-                return self.frame(&entry).await.map(Some);
+                let batch = self.frame(&entry).await?;
+                self.delivered(&entry);
+                return Ok(Some(batch));
             }
         }
         self.finish()?;
         Ok(None)
+    }
+
+    /// Count the delivery of `entry`, the frame last accepted.
+    fn delivered(&self, entry: &Entry) {
+        if let Some(io) = self.storage.io() {
+            io.frame(entry.bytes, self.batches <= self.delivered);
+        }
     }
 
     async fn frame(&self, entry: &Entry) -> Result<RecordBatch> {

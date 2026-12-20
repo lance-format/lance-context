@@ -1300,6 +1300,41 @@ empty directories; an already absent local directory counts as removed. Provider
 own allocation behavior; this is a bound on query-layer cleanup requests and
 retained keys, not a complete provider or process memory bound.
 
+**Request geometry.** Each task attempt writes one data object and one index
+object. Below the upload part size (at least 5 MiB) each is one conditional
+PUT; above it, one multipart upload of `ceil(bytes / part size)` parts. A
+reader of one output partition of a producer task makes, before its first row:
+
+- two HEAD requests, checking the sizes of the data and index objects;
+- two passes over the producer's whole index, each in ranged GETs of at most
+  the read chunk (8 MiB by default). The first checks the index; the second
+  finds the partition's frames as it delivers them. An index holds 16 bytes
+  plus 80 per frame of every partition of the producer task;
+- one ranged GET per read chunk of each of its own frames, for exactly their
+  bytes.
+
+A consumer partition reads every producer task, so a shuffle stage of `P`
+producer tasks read by `N` consumer partitions opens `P·N` readers, with
+`2·P·N` HEADs and at least `2·P·N` index GETs, empty partitions included. It
+fetches `2·N` times the index bytes and the data bytes once: its read
+amplification, fetched bytes over delivered bytes, is
+`1 + 2·N·(index bytes) / (data bytes)`. A read that starts over after a
+failure opens a new reader and delivers its frames again from the first. The
+owner's head stage reads like a consumer. The owner also commits each
+manifest (a staging PUT and a rename on local storage, one conditional PUT on
+object stores), lists stage prefixes when it repairs lost outputs, and reads
+indexes to sample split points. Removing a query's outputs is one directory
+removal per pass on local storage, and a listing plus one DELETE per object on
+object stores.
+
+Each node counts these requests in its [metrics](#metrics), by the scope that
+made them: `task` (a task attempt, on the node that ran it), `head` and
+`coordinator` (on the query's owner), `cleanup` and `retention`. A scope's
+counts appear when it ends. The counts include requests that failed and the
+requests of attempts that lost a race or were cancelled; they exclude retries
+inside the object store client and the pages of one listing (the
+`lance-io-metrics` feature counts those per store).
+
 **Upgrading the query pool:** worker protocol revision 12 carries the owner
 retention in materialization plans. Output directories use
 `=v1=<seconds>=<nanoseconds>=<query-id>`; public IDs, Arrow/index objects, manifests
@@ -1991,8 +2026,10 @@ cancelled or its deadline passes.
 ## Metrics
 
 The server's `/metrics` endpoint exports the SQL engine's series. Labels are
-bounded (mode, state, error code, placement, outcome, pool); per-query detail such as
-stages and their rows is in each query's `stats`, not in labels.
+bounded (mode, state, error code, placement, outcome, pool, and the phase,
+operation, object kind and size bucket of intermediate storage requests);
+per-query detail such as stages and their rows is in each query's `stats`, not
+in labels.
 
 | Series | Type | Meaning |
 | --- | --- | --- |
@@ -2017,6 +2054,15 @@ stages and their rows is in each query's `stats`, not in labels.
 | `sql_worker_queued_task_slots` | gauge | Task slots the waiting capacity requests ask for in all. |
 | `sql_worker_queue_wait_seconds` | histogram | How long each capacity request that got task slots waited for them, zero when they were free at once (1 ms to 300 s buckets). |
 | `sql_worker_unserved_requests_total{reason}` | counter | Capacity requests that left the queue without task slots: `expired` (they reached their wait limit), `cancelled` (their caller left) or `closed` (the worker began draining). |
+| `sql_scales_io_requests_total{phase, op, object}` | counter | Requests of staged execution to its intermediate storage, failed ones included. `phase`: `task`, `head`, `coordinator`, `cleanup` or `retention`. `op`: `put`, `multipart_create`, `multipart_part`, `multipart_complete`, `multipart_abort`, `get`, `ranged_get`, `head`, `list`, `delete`, `delete_prefix` (a local directory removal), `copy` or `rename`. `object`: `data`, `index`, `manifest` or `other`. |
+| `sql_scales_io_failed_requests_total{phase, op}` | counter | The requests of `sql_scales_io_requests_total` that failed. |
+| `sql_scales_io_get_bytes_total{phase, object}` | counter | Bytes the successful GETs returned. |
+| `sql_scales_io_put_bytes_total{phase, object}` | counter | Bytes of the PUTs and multipart parts. |
+| `sql_scales_io_request_sizes_total{phase, op, size}` | counter | GETs (`op="get"`) and PUTs or parts (`op="put"`), each counted once under the upper bound of its size bucket: `256B`, `1KiB`, `4KiB`, `16KiB`, `64KiB`, `256KiB`, `1MiB`, `4MiB`, `16MiB`, `64MiB` or `larger`. |
+| `sql_scales_io_listed_objects_total{phase}` | counter | Objects the listings returned. |
+| `sql_scales_io_reader_events_total{phase, event}` | counter | What the readers of intermediate outputs did: `open` (opened an object), `empty_open` (for a partition without rows), `index_read` (one pass over an index), `frame` (delivered a frame), `restart` (started a read over). |
+| `sql_scales_io_delivered_bytes_total{phase, delivery}` | counter | Frame bytes the readers delivered: `first`, or `again` after a read started over. GET bytes of `data` objects over `first` bytes is the data read amplification. |
+| `sql_scales_attempt_io_requests_total{outcome}` | counter | The intermediate storage requests of task attempts by how the attempt ended: `succeeded`, `failed` or `cancelled`. |
 
 Process memory (`process_resident_memory_bytes`) and CPU are exported as
 well, for watching a node's footprint while it runs queries.

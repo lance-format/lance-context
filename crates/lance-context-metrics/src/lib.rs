@@ -583,6 +583,45 @@ fn describe_metrics() {
         "sql_worker_unserved_requests_total",
         "Capacity requests that left this node's SQL worker queue without task slots. Label: reason (expired at its wait limit | cancelled by its caller | closed by a drain)."
     );
+    describe_counter!(
+        "sql_scales_io_requests_total",
+        "Requests of staged (scales) SQL execution to its intermediate storage, failed ones included, counted when their scope ends. Labels: phase (task | head | coordinator | cleanup | retention), op (put | multipart_create | multipart_part | multipart_complete | multipart_abort | get | ranged_get | head | list | delete | delete_prefix | copy | rename), object (data | index | manifest | other)."
+    );
+    describe_counter!(
+        "sql_scales_io_failed_requests_total",
+        "Requests of staged SQL execution to its intermediate storage that failed. Labels: phase, op."
+    );
+    describe_counter!(
+        "sql_scales_io_get_bytes_total",
+        Unit::Bytes,
+        "Bytes the successful GETs of staged SQL execution's intermediate storage returned. Labels: phase, object."
+    );
+    describe_counter!(
+        "sql_scales_io_put_bytes_total",
+        Unit::Bytes,
+        "Bytes of the PUTs and multipart parts staged SQL execution sent to its intermediate storage. Labels: phase, object."
+    );
+    describe_counter!(
+        "sql_scales_io_request_sizes_total",
+        "GETs (op=get) and PUTs or multipart parts (op=put) of staged SQL execution's intermediate storage, each counted once under the upper bound of its size bucket. Labels: phase, op, size (256B | 1KiB | 4KiB | 16KiB | 64KiB | 256KiB | 1MiB | 4MiB | 16MiB | 64MiB | larger)."
+    );
+    describe_counter!(
+        "sql_scales_io_listed_objects_total",
+        "Objects the listings of staged SQL execution's intermediate storage returned. Label: phase."
+    );
+    describe_counter!(
+        "sql_scales_io_reader_events_total",
+        "What the readers of staged SQL intermediate outputs did. Labels: phase, event (open | empty_open for a partition without rows | index_read for one pass over an index | frame delivered | restart of a read after a failure)."
+    );
+    describe_counter!(
+        "sql_scales_io_delivered_bytes_total",
+        Unit::Bytes,
+        "Frame bytes the readers of staged SQL intermediate outputs delivered. Labels: phase, delivery (first | again after a read started over)."
+    );
+    describe_counter!(
+        "sql_scales_attempt_io_requests_total",
+        "Intermediate storage requests of staged SQL task attempts, by how the attempt ended. Label: outcome (succeeded | failed | cancelled)."
+    );
 }
 
 /// Process metrics and fresh, read-only cgroup observations for recovery admission.
