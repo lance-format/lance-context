@@ -43,6 +43,7 @@ use super::streaming::{self, TaskPlacements};
 use crate::codec::window_filter;
 pub use crate::cost::ReferenceBudget;
 use crate::cost::{Basis, Execution, MemoryEstimate, ModeCost, PlanCost, TimeBreakdown};
+use crate::distributed::Compression;
 use crate::engine::PreparedQuery;
 use crate::error::{ErrorCode, QueryError};
 use crate::scales::ScalesProgress;
@@ -101,6 +102,10 @@ pub struct DistributionInfo {
     pub stages: Vec<StageInfo>,
     /// Pool members tasks could be placed on when the query was planned.
     pub ready_workers: usize,
+    /// How the query's streaming exchanges compress their messages, when it
+    /// has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange_compression: Option<Compression>,
 }
 
 /// A query planned for one backend, ready to execute.

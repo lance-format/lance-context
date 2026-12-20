@@ -21,9 +21,48 @@ use datafusion_distributed::{
 };
 
 use crate::codec::LanceQueryCodec;
+use crate::error::QueryError;
 use crate::pool::PoolChannels;
 use crate::resources::QueryMemoryRegistry;
 use crate::source::{configure_runtime_filters, within_task, LanceScanExec, RuntimeFilterOptions};
+
+/// How a streaming query's exchanges compress Arrow Flight messages. The
+/// query's owner chooses it for every exchange of the query; readers decode
+/// any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Compression {
+    #[default]
+    Lz4,
+    /// Zstandard at level 3, which Arrow IPC fixes.
+    Zstd,
+    None,
+}
+
+impl Compression {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lz4 => "lz4",
+            Self::Zstd => "zstd",
+            Self::None => "none",
+        }
+    }
+}
+
+impl std::str::FromStr for Compression {
+    type Err = QueryError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "lz4" => Ok(Self::Lz4),
+            "zstd" => Ok(Self::Zstd),
+            "none" => Ok(Self::None),
+            other => Err(QueryError::invalid_request(format!(
+                "unknown exchange compression {other:?}; use lz4, zstd or none"
+            ))),
+        }
+    }
+}
 
 extensions_options! {
     /// Distributed sizing of Lance scans.
@@ -357,5 +396,29 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(QueryError::from(error).code, ErrorCode::InvalidRequest);
+    }
+
+    /// A codec has one name, the same in configuration, requests and what
+    /// a query reports.
+    #[test]
+    fn exchange_codecs_parse_and_serialize_by_name() {
+        assert_eq!(Compression::default(), Compression::Lz4);
+        for codec in [Compression::Lz4, Compression::Zstd, Compression::None] {
+            let name = codec.as_str();
+            assert_eq!(name.parse::<Compression>().unwrap(), codec);
+            assert_eq!(
+                serde_json::to_value(codec).unwrap(),
+                serde_json::json!(name)
+            );
+            assert_eq!(
+                serde_json::from_value::<Compression>(serde_json::json!(name)).unwrap(),
+                codec
+            );
+        }
+        for name in ["LZ4", "gzip", ""] {
+            let error = name.parse::<Compression>().unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{name}");
+            assert!(serde_json::from_value::<Compression>(serde_json::json!(name)).is_err());
+        }
     }
 }

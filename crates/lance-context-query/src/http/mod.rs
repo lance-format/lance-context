@@ -45,6 +45,7 @@ use axum::Router;
 use tokio::sync::mpsc;
 use url::Url;
 
+use crate::distributed::Compression;
 use crate::engine::{QueryRequest, VersionPin};
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::MemberStatus;
@@ -257,6 +258,10 @@ struct SqlRequest {
     /// Keep the result in the node's result spool to read it again.
     #[serde(default)]
     replayable: bool,
+    /// `lz4`, `zstd` or `none` for this query's streaming exchanges instead
+    /// of the node's `SQL_EXCHANGE_COMPRESSION`.
+    #[serde(default)]
+    exchange_compression: Option<Compression>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -431,6 +436,7 @@ async fn submit(
             default_schema: request.default_schema,
             versions: request.versions,
             authorization_scope: authorization_scope(&headers),
+            exchange_compression: request.exchange_compression,
         },
         execution: request.execution,
         timeout: request.timeout_ms.map(Duration::from_millis),

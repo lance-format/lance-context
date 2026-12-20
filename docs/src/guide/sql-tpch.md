@@ -61,6 +61,9 @@ starting at a different query) instead of one query at a time. Queries go to
 the endpoints in turn, so each node owns some of them. A run fails when any
 measured run fails or returns wrong results; failures (errors, deadlines,
 wrong results) are recorded like every other run and never dropped.
+`--exchange-compression lz4|zstd|none` asks every query's streaming exchanges
+for that codec instead of the nodes' `SQL_EXCHANGE_COMPRESSION` (see
+[Comparing exchange codecs](#comparing-exchange-codecs)).
 
 `samples.jsonl` has one line per run, warm-ups included:
 
@@ -77,6 +80,7 @@ wrong results) are recorded like every other run and never dropped.
 | `row_count`, `result_bytes` | Rows returned and NDJSON bytes received. |
 | `stats` | The server's statistics: planning, queueing, first-batch and execution times, rows, batches and bytes produced, distributed tasks (remote ones too), shuffle bytes and per-stage rows (task skew). |
 | `race` | For a query submitted to race (`SQL_RACE`), its race from the final record: the primary and alternative modes, when the alternative started (`alternative_started_ms`, absent when it did not start, as for a query in `single` first whose streaming plan is not distributed), the `winner`, whose rows were returned and whose run `stats` describe (but for `peak_memory_bytes` and `planning_ms`, which describe the whole query), and what happened, how long the alternative's planning took included (see [Racing](sql.md#racing)). Count the queries that raced by `alternative_started_ms`, not by `race`. Omitted when the query was not submitted to race, and in older samples. |
+| `exchange_compression` | The codec the run asked for with `--exchange-compression`; omitted when it left the choice to the nodes. The codec a streaming query used is in `execution.distribution.exchange_compression`. |
 | `error`, `verified`, `mismatch` | The failure, or the verification result. |
 
 Older samples without `sql` or `schema` remain readable; these missing fields
@@ -228,6 +232,17 @@ fixture and options; only the engine revision should differ.
    setup. `compare` matches runs by label and mode, so give runs that should
    be compared the same label, and runs that should not (cold and warm)
    different ones.
+
+### Comparing exchange codecs
+
+Run each codec against the same server processes, one `run` per codec with
+its own `--out` and `--summary`, the same `--label`, modes and `--verify
+answers:<dir>`, and `--exchange-compression` set to `none`, `lz4` or `zstd`.
+Alternate the order between repetitions (`none, lz4, zstd`, then `zstd, lz4,
+none`) so that drift on the host does not favour one codec, then `compare`
+the samples files pairwise. Each sample's `stats.shuffle_bytes` is what the
+exchanges sent, so the `none` run's bytes are the uncompressed size of the
+same exchanges.
 
 Investigate every `SLOWER` and `BROKEN` query, even when the sum of medians
 improved. A wide spread hides changes: when the bound is far above 5%,

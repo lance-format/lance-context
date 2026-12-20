@@ -485,7 +485,9 @@ pub struct SqlArgs {
         default_value_t = 0
     )]
     pub sql_scan_cpu_rows_per_task: usize,
-    /// Compression of data exchanged between members: lz4, zstd or none.
+    /// Compression of the data a streaming query's tasks exchange: lz4,
+    /// zstd (level 3) or none. A query's owner applies its own setting to
+    /// all of the query's exchanges unless the request names a codec.
     #[arg(
         long = "sql-exchange-compression",
         env = "SQL_EXCHANGE_COMPRESSION",
@@ -1258,9 +1260,10 @@ mod tests {
                 streaming.broadcast_joins,
                 streaming.partial_reduce,
                 streaming.shuffle_batch_size,
+                streaming.compression,
             )
         };
-        assert_eq!(streaming(&[]), (64 << 20, true, false, 0));
+        assert_eq!(streaming(&[]), (64 << 20, true, false, 0, Compression::Lz4));
         assert_eq!(
             streaming(&[
                 "--sql-exchange-buffer-bytes",
@@ -1271,8 +1274,14 @@ mod tests {
                 "true",
                 "--sql-shuffle-batch-size",
                 "32768",
+                "--sql-exchange-compression",
+                "zstd",
             ]),
-            (1 << 20, false, true, 32_768)
+            (1 << 20, false, true, 32_768, Compression::Zstd)
+        );
+        assert_eq!(
+            streaming(&["--sql-exchange-compression", "none"]).4,
+            Compression::None
         );
     }
 

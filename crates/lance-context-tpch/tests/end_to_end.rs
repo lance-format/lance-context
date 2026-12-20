@@ -233,6 +233,7 @@ fn run_options(nodes: &[Node], modes: &[&str], verify: Verify) -> RunOptions {
         streams: 1,
         timeout: Duration::from_secs(300),
         verify,
+        exchange_compression: None,
     }
 }
 
@@ -511,6 +512,56 @@ async fn every_query_matches_the_reference_single_and_distributed() {
     println!("TPC-H under faults: {injected:?}; {recovered} of 22 queries recovered");
 }
 
+/// Streaming exchanges return the reference's answers with every codec a
+/// run can ask for, and each distributed query reports the codec it used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_query_matches_the_reference_with_every_exchange_codec() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = fixture::generate(&options(dir.path(), SCALE_FACTOR))
+        .await
+        .unwrap();
+    let answers = Arc::new(reference(SCALE_FACTOR).await);
+    let nodes = start_nodes(&manifest, 2, None, None, false).await;
+    for codec in ["none", "lz4", "zstd"] {
+        let options = RunOptions {
+            exchange_compression: Some(codec.to_string()),
+            ..run_options(
+                &nodes,
+                &["streaming"],
+                Verify::Answers(Arc::clone(&answers)),
+            )
+        };
+        let samples = run::run(&options, &manifest, Arc::new(Collect::default()))
+            .await
+            .unwrap();
+        assert_eq!(samples.len(), 22, "{codec}");
+        assert_all_right(&samples);
+        let mut distributed = 0;
+        for sample in &samples {
+            let context = format!("{codec} Q{}", sample.query);
+            assert_eq!(
+                sample.exchange_compression.as_deref(),
+                Some(codec),
+                "{context}"
+            );
+            let distribution = &sample.run.execution["distribution"];
+            if distribution["distributed"] == true {
+                distributed += 1;
+                assert_eq!(distribution["exchange_compression"], codec, "{context}");
+            } else {
+                assert!(
+                    distribution["exchange_compression"].is_null(),
+                    "{context}: {distribution}"
+                );
+            }
+        }
+        assert!(
+            distributed >= 20,
+            "{codec}: {distributed} distributed queries"
+        );
+    }
+}
+
 /// Staged execution that runs equal stages once: TPC-H Q15 reads its
 /// revenue view twice, and Q2 and Q11 repeat joins in a subquery. Every
 /// result is still the reference's, also when committed outputs are lost,
@@ -628,6 +679,7 @@ async fn official_answers_at_sf1() {
                 execution: "single".to_string(),
                 timeout_ms: 300_000,
                 versions: Vec::new(),
+                exchange_compression: None,
             },
         )
         .await;
