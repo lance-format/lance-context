@@ -36,6 +36,12 @@ pub const ADMITTED_MEMORY: &str = "sql_admitted_memory_bytes";
 /// Current reservation capacity in this process's SQL node pools. Label
 /// `pool`: `operator` | `native`. These are not allocated bytes or RSS.
 pub const MEMORY_RESERVED: &str = "sql_memory_reserved_bytes";
+/// [`MEMORY_RESERVED`] by the kind of consumer holding it. Labels `pool`:
+/// `operator` | `native`; `consumer`: the name a consumer registers under,
+/// up to its partition (`HashJoinInput`, `WorkerFlightDecode`, `Lance
+/// Read`, one of a fixed set), `Scales` for the staged coordinator's other
+/// buffers, or `other`.
+pub const MEMORY_CONSUMER_RESERVED: &str = "sql_memory_consumer_reserved_bytes";
 /// Total configured capacity of live SQL node pools, including those kept
 /// alive by retained reservations. Label `pool`: `operator` | `native`.
 pub const MEMORY_LIMIT: &str = "sql_memory_limit_bytes";
