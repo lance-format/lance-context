@@ -165,6 +165,34 @@ impl NodeEstimate {
         self.sigma = combine_sigma(self.sigma, sigma);
         self
     }
+
+    /// The same estimate for `fraction` of its rows, a fraction with its
+    /// own spread `sigma`.
+    pub(crate) fn keeping(&self, fraction: f64, sigma: f64) -> Self {
+        let fraction = fraction.clamp(0.0, 1.0);
+        Self {
+            rows: self.rows * fraction,
+            bytes: self.bytes * fraction,
+            ..self.clone()
+        }
+        .widened(sigma)
+    }
+
+    /// This estimate, at most `bound` at `z` (spreads from the expected
+    /// value): when its spread would take it past `bound` there, the spread
+    /// is narrowed to reach it. For a part of `bound`'s rows, which a wide
+    /// spread can otherwise take past all of them.
+    pub(crate) fn at_most(self, bound: &Self, z: f64) -> Self {
+        let at = |estimate: &Self| estimate.rows * (z * estimate.sigma).exp();
+        if z <= 0.0 || self.rows <= 0.0 || at(&self) <= at(bound) {
+            return self;
+        }
+        let sigma = bound.sigma + (bound.rows / self.rows).ln() / z;
+        Self {
+            sigma: sigma.max(0.0),
+            ..self
+        }
+    }
 }
 
 /// Two independent log-normal spreads combined.
@@ -359,6 +387,22 @@ fn surviving_fraction(side: &NodeEstimate) -> f64 {
         return 0.0;
     }
     (side.rows / side.base_rows).clamp(0.0, 1.0)
+}
+
+/// The fraction of the rows of a scan of a table of `base_rows` rows that a
+/// hash join's runtime filter keeps, the join's build side estimated as
+/// `build`: as an equi-join keeps of its other side, the rows whose key
+/// survived the build side's filters when the build side holds the key (its
+/// largest table is the smaller), at most a row per build row when the
+/// scan's table holds it, and every row when neither does.
+pub(crate) fn runtime_filter_kept(build: &NodeEstimate, base_rows: f64) -> f64 {
+    if build.base_rows < base_rows {
+        surviving_fraction(build)
+    } else if build.base_rows > base_rows {
+        (build.rows / base_rows.max(1.0)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 fn equi_join(
@@ -800,6 +844,52 @@ mod tests {
         // Outer joins keep their preserved side.
         let left = equi_join(JoinType::Left, false, &[facts.clone(), keys], &schema);
         assert!((left.rows - 60_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn runtime_filters_keep_what_their_join_would() {
+        // 100 of a 1,000-row key table's rows survive its filters.
+        let keys = NodeEstimate {
+            rows: 100.0,
+            sigma: FILTER_SIGMA,
+            bytes: 0.0,
+            base_rows: 1_000.0,
+            basis: Basis::default(),
+        };
+        // A scan of a larger table keeps the rows whose keys survived.
+        assert!((runtime_filter_kept(&keys, 60_000.0) - 0.1).abs() < 1e-12);
+        // A scan of the smaller table that holds the key keeps at most a row
+        // per build row; of the same table, every row.
+        assert!((runtime_filter_kept(&keys, 400.0) - 0.25).abs() < 1e-12);
+        assert!((runtime_filter_kept(&keys, 50.0) - 1.0).abs() < 1e-12);
+        assert_eq!(runtime_filter_kept(&keys, 1_000.0), 1.0);
+        // The kept rows carry the fraction's spread with the scan's own.
+        let scan = NodeEstimate::exact(60_000.0, &schema());
+        let kept = scan.keeping(0.1, keys.sigma);
+        assert!((kept.rows - 6_000.0).abs() < 1e-9, "{kept:?}");
+        assert!((kept.bytes - scan.bytes * 0.1).abs() < 1e-9);
+        assert_eq!(kept.base_rows, scan.base_rows);
+        assert!((kept.sigma - FILTER_SIGMA).abs() < 1e-12);
+        assert_eq!(scan.keeping(2.0, 0.0), scan);
+    }
+
+    #[test]
+    fn kept_rows_never_exceed_the_rows_they_are_kept_from() {
+        let scan = NodeEstimate::exact(60_000.0, &schema());
+        // A third of the rows, with a spread of four times either way: the
+        // upper end would be 4/3 of the scan.
+        let kept = scan.keeping(1.0 / 3.0, FILTER_SIGMA);
+        let high = |estimate: &NodeEstimate| estimate.rows * estimate.sigma.exp();
+        assert!(high(&kept) > scan.rows);
+        let capped = kept.clone().at_most(&scan, 1.0);
+        assert!((high(&capped) - scan.rows).abs() < 1e-6, "{capped:?}");
+        assert!((capped.rows - kept.rows).abs() < 1e-9);
+        // The expected value and the lower end stay.
+        assert_eq!(kept.clone().at_most(&scan, 0.0), kept);
+        assert_eq!(kept.clone().at_most(&scan, -1.0), kept);
+        // A tenth stays within the scan at its upper end.
+        let tenth = scan.keeping(0.1, FILTER_SIGMA);
+        assert_eq!(tenth.clone().at_most(&scan, 1.0), tenth);
     }
 
     #[test]

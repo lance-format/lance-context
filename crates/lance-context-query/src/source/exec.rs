@@ -158,6 +158,13 @@ impl LanceScanExec {
         &self.runtime_filters
     }
 
+    /// What a row of this scan costs on its way to the join that built each
+    /// of its runtime filters, by the filter's expression id, in nanoseconds
+    /// ([`super::RuntimeFilterCarry`]).
+    pub(crate) fn runtime_filter_carry(&self) -> &HashMap<u64, f64> {
+        &self.runtime_filter_carry
+    }
+
     /// This scan without the runtime filters `remove` picks, if it picks any.
     pub(crate) fn without_runtime_filters(
         &self,
