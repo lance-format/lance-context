@@ -19,6 +19,7 @@ mod coordinator;
 mod exec;
 mod faults;
 mod indexed;
+pub(crate) mod io;
 mod manifest_decode;
 mod measurements;
 mod metadata;

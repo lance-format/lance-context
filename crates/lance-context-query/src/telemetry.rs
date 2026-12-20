@@ -77,6 +77,42 @@ pub const WORKER_QUEUE_WAIT: &str = "sql_worker_queue_wait_seconds";
 /// left) | `closed` (the worker began draining).
 pub const WORKER_UNSERVED_REQUESTS: &str = "sql_worker_unserved_requests_total";
 
+/// Requests of staged execution to its intermediate storage, failed ones
+/// included. Labels: `phase` (`task` | `head` | `coordinator` | `cleanup` |
+/// `retention`), `op` (`put` | `multipart_create` | `multipart_part` |
+/// `multipart_complete` | `multipart_abort` | `get` | `ranged_get` | `head` |
+/// `list` | `delete` | `delete_prefix` | `copy` | `rename`) and `object`
+/// (`data` | `index` | `manifest` | `other`). A task attempt's requests are
+/// counted on the node that ran it, when the attempt ends.
+pub const SCALES_IO_REQUESTS: &str = "sql_scales_io_requests_total";
+/// The requests of [`SCALES_IO_REQUESTS`] that failed. Labels: `phase`, `op`.
+pub const SCALES_IO_FAILED_REQUESTS: &str = "sql_scales_io_failed_requests_total";
+/// Bytes the successful GETs of intermediate storage returned. Labels:
+/// `phase`, `object`.
+pub const SCALES_IO_GET_BYTES: &str = "sql_scales_io_get_bytes_total";
+/// Bytes of the PUTs and multipart parts to intermediate storage. Labels:
+/// `phase`, `object`.
+pub const SCALES_IO_PUT_BYTES: &str = "sql_scales_io_put_bytes_total";
+/// GETs (`op="get"`) and PUTs or multipart parts (`op="put"`) by size: each
+/// counts once, under the upper bound of its bucket (`size`: `256B` | `1KiB`
+/// | `4KiB` | `16KiB` | `64KiB` | `256KiB` | `1MiB` | `4MiB` | `16MiB` |
+/// `64MiB` | `larger`). Label: `phase`.
+pub const SCALES_IO_REQUEST_SIZES: &str = "sql_scales_io_request_sizes_total";
+/// Objects the listings of intermediate storage returned. Label: `phase`.
+pub const SCALES_IO_LISTED_OBJECTS: &str = "sql_scales_io_listed_objects_total";
+/// What the readers of intermediate outputs did. Labels: `phase`, `event`:
+/// `open` (opened an object), `empty_open` (opened one for a partition
+/// without rows), `index_read` (one pass over an object's index), `frame`
+/// (delivered a frame), `restart` (started a read over after a failure).
+pub const SCALES_IO_READER_EVENTS: &str = "sql_scales_io_reader_events_total";
+/// Frame bytes the readers of intermediate outputs delivered. Labels:
+/// `phase`, `delivery`: `first`, or `again` when a read that started over
+/// delivered them a second time.
+pub const SCALES_IO_DELIVERED_BYTES: &str = "sql_scales_io_delivered_bytes_total";
+/// The intermediate storage requests of staged task attempts, by how the
+/// attempt ended. Label `outcome`: `succeeded` | `failed` | `cancelled`.
+pub const SCALES_ATTEMPT_IO_REQUESTS: &str = "sql_scales_attempt_io_requests_total";
+
 /// A query finished executing.
 #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
 pub(crate) fn query_finished(
@@ -108,6 +144,84 @@ pub(crate) fn query_finished(
         }
         if counters.recomputed_tasks > 0 {
             metrics::counter!(TASK_RECOMPUTES).increment(counters.recomputed_tasks);
+        }
+    }
+}
+
+/// A scope of intermediate storage requests ended: a task attempt, the head
+/// stage or the coordination of a staged query, a cleanup or a retention pass.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn scales_io(
+    phase: crate::scales::io::Phase,
+    outcome: crate::scales::io::Outcome,
+    io: &crate::scales::io::IoSummary,
+) {
+    #[cfg(feature = "metrics")]
+    {
+        use crate::scales::io::{Phase, KINDS, OPS, SIZE_LABELS};
+        let label = phase.label();
+        for (op, kinds) in OPS.iter().zip(&io.requests) {
+            for (kind, &count) in KINDS.iter().zip(kinds) {
+                if count > 0 {
+                    metrics::counter!(SCALES_IO_REQUESTS, "phase" => label, "op" => op.label(),
+                        "object" => kind.label())
+                    .increment(count);
+                }
+            }
+        }
+        for (op, &count) in OPS.iter().zip(&io.failed) {
+            if count > 0 {
+                metrics::counter!(SCALES_IO_FAILED_REQUESTS, "phase" => label, "op" => op.label())
+                    .increment(count);
+            }
+        }
+        for (name, bytes) in [
+            (SCALES_IO_GET_BYTES, &io.requested_bytes),
+            (SCALES_IO_PUT_BYTES, &io.written_bytes),
+        ] {
+            for (kind, &bytes) in KINDS.iter().zip(bytes) {
+                if bytes > 0 {
+                    metrics::counter!(name, "phase" => label, "object" => kind.label())
+                        .increment(bytes);
+                }
+            }
+        }
+        for (op, sizes) in [("get", &io.get_sizes), ("put", &io.put_sizes)] {
+            for (size, &count) in SIZE_LABELS.iter().zip(sizes) {
+                if count > 0 {
+                    metrics::counter!(SCALES_IO_REQUEST_SIZES, "phase" => label, "op" => op,
+                        "size" => *size)
+                    .increment(count);
+                }
+            }
+        }
+        if io.listed_objects > 0 {
+            metrics::counter!(SCALES_IO_LISTED_OBJECTS, "phase" => label)
+                .increment(io.listed_objects);
+        }
+        for (event, count) in [
+            ("open", io.readers),
+            ("empty_open", io.empty_readers),
+            ("index_read", io.index_reads),
+            ("frame", io.frames),
+            ("restart", io.read_restarts),
+        ] {
+            if count > 0 {
+                metrics::counter!(SCALES_IO_READER_EVENTS, "phase" => label, "event" => event)
+                    .increment(count);
+            }
+        }
+        for (delivery, bytes) in [("first", io.used_bytes), ("again", io.reread_bytes)] {
+            if bytes > 0 {
+                metrics::counter!(SCALES_IO_DELIVERED_BYTES, "phase" => label,
+                    "delivery" => delivery)
+                .increment(bytes);
+            }
+        }
+        let requests = io.total_requests();
+        if phase == Phase::Task && requests > 0 {
+            metrics::counter!(SCALES_ATTEMPT_IO_REQUESTS, "outcome" => outcome.label())
+                .increment(requests);
         }
     }
 }
@@ -312,6 +426,123 @@ mod tests {
             .iter()
             .find(|(_, found, found_labels, _)| found == name && found_labels == labels)
             .map(|(_, _, _, value)| value)
+    }
+
+    #[test]
+    fn intermediate_storage_scopes_are_counted_when_they_end() {
+        use crate::scales::io::{IoCounters, IoSummary, ObjectKind, Op, Outcome, Phase};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let task = IoCounters::new(Phase::Task);
+            task.request(Op::Head, ObjectKind::Data);
+            task.request(Op::RangedGet, ObjectKind::Index);
+            task.failed(Op::RangedGet);
+            task.reader_opened(true);
+            task.index_read();
+            task.frame(100, false);
+            task.frame(40, true);
+            task.read_restarted();
+            task.finished(false);
+            // A scope reaches the metrics once, when it ends.
+            assert!(series(&snapshotter).is_empty());
+            drop(task);
+            let mut cleanup = IoSummary::default();
+            cleanup.requests[Op::DeletePrefix as usize][ObjectKind::Other as usize] = 2;
+            cleanup.requested_bytes[ObjectKind::Manifest as usize] = 7;
+            cleanup.written_bytes[ObjectKind::Index as usize] = 9;
+            cleanup.get_sizes[0] = 1;
+            cleanup.put_sizes[10] = 3;
+            cleanup.listed_objects = 5;
+            // Cleanup scopes have no attempt outcome.
+            scales_io(Phase::Cleanup, Outcome::Cancelled, &cleanup);
+        });
+        let series = series(&snapshotter);
+        let counter = |name: &str, labels: &[&str]| value(&series, name, labels);
+        let one = Some(&DebugValue::Counter(1));
+        assert_eq!(
+            counter(
+                SCALES_IO_REQUESTS,
+                &["object=data", "op=head", "phase=task"]
+            ),
+            one
+        );
+        assert_eq!(
+            counter(
+                SCALES_IO_REQUESTS,
+                &["object=index", "op=ranged_get", "phase=task"]
+            ),
+            one
+        );
+        assert_eq!(
+            counter(SCALES_IO_FAILED_REQUESTS, &["op=ranged_get", "phase=task"]),
+            one
+        );
+        for event in ["open", "empty_open", "index_read", "restart"] {
+            assert_eq!(
+                counter(
+                    SCALES_IO_READER_EVENTS,
+                    &[&format!("event={event}"), "phase=task"]
+                ),
+                one,
+                "{event}"
+            );
+        }
+        assert_eq!(
+            counter(SCALES_IO_READER_EVENTS, &["event=frame", "phase=task"]),
+            Some(&DebugValue::Counter(2))
+        );
+        assert_eq!(
+            counter(SCALES_IO_DELIVERED_BYTES, &["delivery=first", "phase=task"]),
+            Some(&DebugValue::Counter(100))
+        );
+        assert_eq!(
+            counter(SCALES_IO_DELIVERED_BYTES, &["delivery=again", "phase=task"]),
+            Some(&DebugValue::Counter(40))
+        );
+        assert_eq!(
+            counter(SCALES_ATTEMPT_IO_REQUESTS, &["outcome=failed"]),
+            Some(&DebugValue::Counter(2))
+        );
+        assert_eq!(
+            counter(
+                SCALES_IO_REQUESTS,
+                &["object=other", "op=delete_prefix", "phase=cleanup"]
+            ),
+            Some(&DebugValue::Counter(2))
+        );
+        assert_eq!(
+            counter(SCALES_IO_GET_BYTES, &["object=manifest", "phase=cleanup"]),
+            Some(&DebugValue::Counter(7))
+        );
+        assert_eq!(
+            counter(SCALES_IO_PUT_BYTES, &["object=index", "phase=cleanup"]),
+            Some(&DebugValue::Counter(9))
+        );
+        assert_eq!(
+            counter(
+                SCALES_IO_REQUEST_SIZES,
+                &["op=get", "phase=cleanup", "size=256B"]
+            ),
+            one
+        );
+        assert_eq!(
+            counter(
+                SCALES_IO_REQUEST_SIZES,
+                &["op=put", "phase=cleanup", "size=larger"]
+            ),
+            Some(&DebugValue::Counter(3))
+        );
+        assert_eq!(
+            counter(SCALES_IO_LISTED_OBJECTS, &["phase=cleanup"]),
+            Some(&DebugValue::Counter(5))
+        );
+        // Zero counts make no series; only task attempts have an outcome.
+        let names: Vec<_> = series
+            .iter()
+            .map(|(_, name, labels, _)| (name, labels))
+            .collect();
+        assert_eq!(names.len(), 17, "{names:?}");
     }
 
     #[test]

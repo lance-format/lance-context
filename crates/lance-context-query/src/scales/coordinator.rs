@@ -109,10 +109,11 @@ use uuid::Uuid;
 
 use super::cache::{EntryRemover, StageCache, StageCacheConfig};
 use super::exec::{
-    producer_tasks_read, written_output_with_memory, ExchangeKind, MaterializeExec,
+    producer_tasks_read, with_extension, written_output_with_memory, ExchangeKind, MaterializeExec,
     MaterializedReadExec, ScalesRuntime, TaskGroups, TaskOutputSpec,
 };
 use super::faults::FaultInjector;
+use super::io::{IoCounters, Phase};
 use super::metadata::MetadataBudget;
 use super::quota::{BudgetRegistration, StorageBudget};
 use super::storage::{AttemptId, ObjectCompression, ScalesStorage, StageManifest};
@@ -1955,6 +1956,7 @@ impl Coordinator {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Ok(storage) = runtime.query_storage(&uri, retention).await {
+                    let storage = storage.with_io(IoCounters::new(Phase::Cleanup));
                     let _ = storage.remove_attempt(&attempt).await;
                 }
             });
@@ -2091,12 +2093,13 @@ impl Drop for RemoveOnDrop {
             // local directory is not empty any more), and that is the case
             // the second pass is for.
             let mut failure = None;
+            let io = IoCounters::new(Phase::Cleanup);
             for pass in 0..2 {
                 if pass > 0 {
                     tokio::time::sleep(LATE_WRITE_GRACE).await;
                 }
                 let removed = match runtime.query_storage(&uri, retention).await {
-                    Ok(storage) => storage.remove_query(&query).await,
+                    Ok(storage) => storage.with_io(Arc::clone(&io)).remove_query(&query).await,
                     Err(error) => Err(error),
                 };
                 failure = removed.err();
@@ -2589,7 +2592,8 @@ impl ExecutionPlan for ScalesExec {
                     coordinator.config.retention,
                 )
                 .await
-                .map_err(QueryError::into_datafusion)?;
+                .map_err(QueryError::into_datafusion)?
+                .with_io(IoCounters::new(Phase::Coordinator));
             coordinator
                 .run_stages(&head_inputs, &context, &storage)
                 .await
@@ -2606,11 +2610,12 @@ impl ExecutionPlan for ScalesExec {
             // can start again: after its lost inputs were recomputed, or
             // after a failure another attempt may avoid.
             let mut restarts = 0;
+            let head_context = Arc::new(with_extension(&context, IoCounters::new(Phase::Head)));
             loop {
                 let running = coordinator
                     .read_plan(&head, None)
                     .map_err(QueryError::into_datafusion)?;
-                let mut batches = running.execute(0, Arc::clone(&context))?;
+                let mut batches = running.execute(0, Arc::clone(&head_context))?;
                 let error = match batches.next().await {
                     Some(Err(error)) => error,
                     first => {

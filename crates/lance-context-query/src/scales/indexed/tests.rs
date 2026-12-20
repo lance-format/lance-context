@@ -976,3 +976,95 @@ async fn reading_a_frame_takes_about_its_estimated_charge() {
         );
     }
 }
+
+#[tokio::test]
+async fn shuffle_requests_follow_the_index_geometry() {
+    use crate::scales::io::{IoCounters, ObjectKind, Op, Phase};
+    use crate::scales::READ_CHUNK_BYTES;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let memory = pool(64 * 1024 * 1024);
+    let written = IoCounters::new(Phase::Task);
+    // Two frames for partition 0, none for partition 1, one for partition 2.
+    let objects = write(
+        &storage.with_io(Arc::clone(&written)),
+        schema(),
+        vec![
+            vec![batch(vec![Some(1), Some(2)]), batch(vec![Some(3)])],
+            vec![],
+            vec![batch(vec![None])],
+        ],
+        ObjectCompression::None,
+        Arc::clone(&memory),
+    )
+    .await;
+    assert_eq!(
+        objects
+            .iter()
+            .map(|object| object.batches)
+            .collect::<Vec<_>>(),
+        [2, 0, 1]
+    );
+    let index = objects[0].index.clone().unwrap();
+    assert_eq!(index.bytes, (HEADER_BYTES + 3 * ENTRY_BYTES) as u64);
+    let writes = written.summary();
+    // Below the part size, each object is one conditional PUT.
+    assert_eq!(writes.requests(Op::Put, ObjectKind::Data), 1);
+    assert_eq!(writes.requests(Op::Put, ObjectKind::Index), 1);
+    assert_eq!(writes.total_requests(), 2);
+    assert_eq!(writes.written_bytes, [index.data_bytes, index.bytes, 0, 0]);
+
+    for chunk in [READ_CHUNK_BYTES, 37] {
+        let reader = storage.clone().with_chunk_sizes(1 << 20, chunk);
+        let chunk = chunk as u64;
+        for object in &objects {
+            let io = IoCounters::new(Phase::Task);
+            let batches = collect(reader.with_io(Arc::clone(&io)).read_partition_with_memory(
+                object,
+                schema(),
+                Arc::clone(&memory),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(batches.len() as u64, object.batches);
+            let reads = io.summary();
+            // Every reader checks both sizes, then passes over the whole index
+            // twice, an empty partition included; it fetches only its frames.
+            let index_gets = 2 * index.bytes.div_ceil(chunk);
+            assert_eq!(reads.requests(Op::Head, ObjectKind::Data), 1);
+            assert_eq!(reads.requests(Op::Head, ObjectKind::Index), 1);
+            assert_eq!(reads.requests(Op::RangedGet, ObjectKind::Index), index_gets);
+            let data_gets = reads.requests(Op::RangedGet, ObjectKind::Data);
+            if chunk == READ_CHUNK_BYTES as u64 {
+                assert_eq!(data_gets, object.batches);
+            } else {
+                assert!(data_gets >= object.bytes.div_ceil(chunk));
+            }
+            assert_eq!(reads.total_requests(), 2 + index_gets + data_gets);
+            assert_eq!(reads.requested_bytes, [object.bytes, 2 * index.bytes, 0, 0]);
+            assert_eq!(reads.readers, 1);
+            assert_eq!(reads.empty_readers, u64::from(object.batches == 0));
+            assert_eq!(reads.index_reads, 2);
+            assert_eq!(reads.frames, object.batches);
+            assert_eq!((reads.used_bytes, reads.reread_bytes), (object.bytes, 0));
+            assert_eq!(reads.failed, [0; 13]);
+        }
+    }
+
+    // A read that starts over after delivering a frame delivers it again.
+    let io = IoCounters::new(Phase::Task);
+    let batches = collect(storage.with_io(Arc::clone(&io)).read_partition_again(
+        &objects[0],
+        schema(),
+        Arc::clone(&memory),
+        1,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(batches.len(), 2);
+    let reads = io.summary();
+    assert_eq!(reads.frames, 2);
+    assert!(reads.reread_bytes > 0 && reads.used_bytes > 0);
+    assert_eq!(reads.reread_bytes + reads.used_bytes, objects[0].bytes);
+}

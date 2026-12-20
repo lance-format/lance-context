@@ -10,6 +10,7 @@ use futures::StreamExt;
 use object_store::ObjectMeta;
 use tokio::time::Instant;
 
+use super::io::{IoCounters, Phase};
 use super::storage::ScalesStorage;
 use crate::error::{ErrorCode, QueryError};
 use crate::service::QueryId;
@@ -76,8 +77,11 @@ impl RetentionSweep {
     /// When full, tracking waits for slots; cleanup is eventual after writes
     /// quiesce, rather than a bucket-capacity or immediate-reclamation guarantee.
     pub(crate) async fn sweep(&mut self, live: &HashSet<String>) -> Result<usize, QueryError> {
+        // Each pass counts its requests in its own scope; a listing that
+        // spans passes counts in the pass that started it.
+        let storage = self.storage.with_io(IoCounters::new(Phase::Retention));
         if self.listing.is_none() {
-            self.listing = Some(self.storage.store.list(Some(self.storage.root.clone())));
+            self.listing = Some(storage.store.list(Some(storage.root.clone())));
         }
         for _ in 0..MAX_LISTED_OBJECTS {
             let entry = self.listing.as_mut().expect("listing started").next().await;
@@ -132,8 +136,8 @@ impl RetentionSweep {
             .collect();
         let mut removed = 0;
         for name in expired {
-            self.storage
-                .remove_prefix(self.storage.root.clone().join(name.as_str()))
+            storage
+                .remove_prefix(storage.root.clone().join(name.as_str()))
                 .await?;
             self.observed.remove(&name);
             removed += 1;

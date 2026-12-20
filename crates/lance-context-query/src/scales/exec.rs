@@ -45,6 +45,7 @@ use url::Url;
 
 use super::faults::FaultInjector;
 use super::indexed::{ShuffleConfig, MAX_OUTPUT_PARTITIONS};
+use super::io::{IoCounters, Phase};
 use super::measurements::{self, TaskMeasurements};
 use super::metadata::{Allocation, MetadataBudget};
 use super::quota::{OutputCharge, StorageBudgetRef, StorageBudgets};
@@ -570,8 +571,12 @@ impl ExecutionPlan for MaterializedReadExec {
         let uri = self.storage_uri.clone();
         let schema = self.schema();
         let memory = Arc::clone(context.memory_pool());
+        let io = context.session_config().get_extension::<IoCounters>();
         let stream = futures::stream::once(async move {
-            let storage = runtime.storage(&uri).await.map_err(wire_error)?;
+            let mut storage = runtime.storage(&uri).await.map_err(wire_error)?;
+            if let Some(io) = io {
+                storage = storage.with_io(io);
+            }
             let faults = runtime.faults().cloned();
             let reads = futures::stream::iter(objects)
                 .map(move |object| {
@@ -658,10 +663,11 @@ fn read_object(
                         .boxed(),
                         None => read
                             .storage
-                            .read_partition_with_memory(
+                            .read_partition_again(
                                 &read.object,
                                 Arc::clone(&read.schema),
                                 Arc::clone(&read.memory),
+                                read.returned,
                             )
                             .boxed(),
                     };
@@ -691,6 +697,9 @@ fn read_object(
                         error = %error,
                         "reading an intermediate object failed; reading it again"
                     );
+                    if let Some(io) = read.storage.io() {
+                        io.read_restarted();
+                    }
                     read.batches = None;
                     tokio::time::sleep(std::time::Duration::from_millis(
                         50u64 << read.failures.min(5),
@@ -1058,20 +1067,26 @@ impl ExecutionPlan for MaterializeExec {
             return internal_err!("MaterializeExec has one partition, not {partition}");
         }
         let input = self.decode_plan(&context)?;
+        // The attempt's requests, its readers' included, count in one scope.
+        let io = IoCounters::new(Phase::Task);
         // Nodes of the stage (scan assignments, readers, union isolation)
         // see the task's place in its stage.
-        let task_context = Arc::new(with_task(
-            &context,
-            DistributedTaskContext {
-                task_index: self.spec.attempt.task,
-                task_count: self.spec.task_count,
-            },
+        let task_context = Arc::new(with_extension(
+            &with_task(
+                &context,
+                DistributedTaskContext {
+                    task_index: self.spec.attempt.task,
+                    task_count: self.spec.task_count,
+                },
+            ),
+            Arc::clone(&io),
         ));
         let spec = self.spec.clone();
         let capture_metrics = self.capture_metrics;
         let runtime = Arc::clone(&self.runtime);
         let written_rows = MetricBuilder::new(&self.metrics).output_rows(0);
         let written_bytes = MetricBuilder::new(&self.metrics).counter("bytes_written", 0);
+        let attempt_io = Arc::clone(&io);
         let stream = futures::stream::once(async move {
             let budget = spec
                 .output_budget
@@ -1102,7 +1117,8 @@ impl ExecutionPlan for MaterializeExec {
             let storage = runtime
                 .query_storage(&spec.storage_uri, spec.retention)
                 .await
-                .map_err(wire_error)?;
+                .map_err(wire_error)?
+                .with_io(attempt_io);
             let schema = input.schema();
             let partitions = input.output_partitioning().partition_count();
             if partitions == 0 || partitions > MAX_OUTPUT_PARTITIONS {
@@ -1147,7 +1163,8 @@ impl ExecutionPlan for MaterializeExec {
                 TaskMeasurements::default()
             };
             written_batch(&objects, measurements, task_context.memory_pool())
-        });
+        })
+        .inspect(move |written| io.finished(written.is_ok()));
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             written_schema(),
             stream,
@@ -1311,13 +1328,18 @@ fn failing_while_writing(
 
 /// A copy of `context` that tells the plan which task of its stage it runs.
 fn with_task(context: &TaskContext, task: DistributedTaskContext) -> TaskContext {
+    with_extension(context, Arc::new(task))
+}
+
+/// A copy of `context` whose session carries `extension`.
+pub(super) fn with_extension<T: Send + Sync + 'static>(
+    context: &TaskContext,
+    extension: Arc<T>,
+) -> TaskContext {
     TaskContext::new(
         context.task_id(),
         context.session_id(),
-        context
-            .session_config()
-            .clone()
-            .with_extension(Arc::new(task)),
+        context.session_config().clone().with_extension(extension),
         context.scalar_functions().clone(),
         context.higher_order_functions().clone(),
         context.aggregate_functions().clone(),
