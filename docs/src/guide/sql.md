@@ -461,6 +461,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES` | `68719476736` (64 GiB) | Maximum data plus index bytes one staged task attempt writes; 16 bytes to 5 TiB. Each worker enforces its own limit. This is a per-attempt limit, not a query-wide shared-storage quota. |
 | `SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES` | `68719476736` (64 GiB) | Positive byte budget for all data, index and manifest writes of one staged query across workers, stages and attempts. Charges precede writes and are not refunded during the query, including on failure, cancellation or cleanup. |
 | `SQL_SCALES_MAX_FETCHES` | `8` | Concurrent intermediate object reads per node and configured store, shared across staged queries; 1 to 1024. Waiting readers remain cancellable. |
+| `SQL_SCALES_GROUP_BYTES` | `33554432` (32 MiB) | Encoded frames one staged task attempt may hold, charged to its query's memory pool, so it writes each output partition's frames together and readers fetch them in fewer requests (see [Intermediate outputs](#intermediate-outputs)); at most 1 GiB. `0` writes each frame as it is encoded. |
 | `SQL_SCALES_TASK_ATTEMPTS` | `3` | Attempts a staged task gets before its query fails (`1`: no retries). |
 | `SQL_SCALES_MAX_RUNNING_TASKS` | `0` | Tasks of one staged query running at once; `0` means one per ready member when the query starts, or one per member if none is ready then (as briefly after a membership change). |
 | `SQL_SCALES_COALESCE_TARGET_BYTES` | `0` | Adaptive coalescing (see [Adaptive coalescing](#adaptive-coalescing)): a staged stage that reads shuffled outputs runs as fewer tasks than planned, each covering consecutive planned tasks that together read at most this many committed (encoded) bytes. `0` keeps the planned tasks. |
@@ -742,9 +743,9 @@ the union holds only the inputs it runs.
   member when `0`), each on the member running the fewest of them: a member
   holds the busiest set of tasks that can run together (tasks of one stage,
   or of stages that do not read each other), each with its upload buffer (two
-  parts of the intermediate storage's part size) and its readers' decode
-  buffers, and the owner also the head stage and the manifests of the outputs
-  it reads.
+  parts of the intermediate storage's part size), the frames it groups
+  (`SQL_SCALES_GROUP_BYTES`) and its readers' decode buffers, and the owner
+  also the head stage and the manifests of the outputs it reads.
 
 The state a candidate needs per member is the larger of the owner's and the
 busiest other member's. The decision reports both, what one task of each
@@ -1392,8 +1393,21 @@ retained keys, not a complete provider or process memory bound.
 
 **Request geometry.** Each task attempt writes one data object and one index
 object. Below the upload part size (at least 5 MiB) each is one conditional
-PUT; above it, one multipart upload of `ceil(bytes / part size)` parts. A
-reader of one output partition of a producer task makes, before its first row:
+PUT; above it, one multipart upload of `ceil(bytes / part size)` parts. A task
+encodes its output as frames of about one input batch each, and holds up to
+`SQL_SCALES_GROUP_BYTES` of them to write each output partition's frames
+together, in runs of at most one read chunk (8 MiB by default): a partition's
+run is written when the next frame would overfill it, and when the held
+frames reach the budget the partition holding the most is written. A frame of
+at least a read chunk, or larger than the budget, is written alone, after the
+frames of its partition the task holds. When the query's memory pool refuses
+to admit a frame, the task writes it the same way, so grouping never fails a
+task for lack of memory: a tight pool only shortens the runs. Holding frames
+does not change what the task publishes: the index lists every frame, in the
+data object's order, and each partition's frames keep their order.
+
+A reader of one output partition of a producer task makes, before its first
+row:
 
 - two passes over the producer's whole index. The first fetches the index in
   ranged GETs of at most the read chunk (8 MiB by default) and checks it; the
@@ -1401,8 +1415,12 @@ reader of one output partition of a producer task makes, before its first row:
   bytes when the index came in one GET, else by fetching it again. An index
   holds 16 bytes plus 80 per frame of every partition of the producer task,
   so one GET holds the index of up to about 100,000 frames;
-- one ranged GET per read chunk of each of its own frames, for exactly their
-  bytes; a partition without frames reads no data.
+- one ranged GET per run of its own frames, for exactly their bytes: frames
+  next to each other in the data object are fetched together while they fit
+  in one read chunk, and a frame larger than a read chunk is fetched in one
+  GET per read chunk. A reader holds a run until it delivers the run's last
+  frame; when its query's memory pool cannot admit a run, it fetches the
+  run's frames one by one. A partition without frames reads no data.
 
 The first request a reader makes of each object checks the object's size
 against the committed size and pins the version it returned. Every later
@@ -1415,6 +1433,9 @@ producer tasks read by `N` consumer partitions opens `P·N` readers, with
 otherwise), empty partitions included. It fetches `N` times the index bytes
 (`2·N` times a larger index) and the data bytes once: its read amplification,
 fetched bytes over delivered bytes, is `1 + N·(index bytes) / (data bytes)`.
+With grouping, its data GETs number about the data bytes over the read chunk
+plus one per run cut short by the budget or the end of the task, rather than
+one per frame.
 A read that starts over after a
 failure opens a new reader and delivers its frames again from the first. The
 owner's head stage reads like a consumer. The owner also commits each

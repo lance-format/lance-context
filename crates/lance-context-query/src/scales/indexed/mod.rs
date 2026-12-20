@@ -3,6 +3,12 @@
 //! Each data frame is a complete Arrow IPC stream containing one batch. The
 //! fixed-width index is streamed too, so no task retains a list of all frames.
 //! Readers scan that index with bounded buffers and fetch only their partition.
+//!
+//! A task holds up to [`ShuffleConfig::group_bytes`] of encoded frames and
+//! writes the frames it holds of one partition together, so a partition's
+//! frames sit next to each other in runs, which a reader fetches in one
+//! range each. Frames keep their order within their partition; only the
+//! order across partitions changes.
 
 mod reader;
 mod upload;
@@ -12,6 +18,7 @@ pub(super) use reader::retain_batch;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -46,13 +53,20 @@ pub struct ShuffleConfig {
     pub max_task_output_bytes: u64,
     /// Concurrent object-store reads across this node's staged queries.
     pub max_fetches: usize,
+    /// Encoded frames one task attempt holds to write each partition's
+    /// frames together; 0 writes every frame as it is encoded.
+    pub group_bytes: u64,
 }
+
+/// The most a task may hold to group its frames.
+const MAX_GROUP_BYTES: u64 = 1024 * 1024 * 1024;
 
 impl Default for ShuffleConfig {
     fn default() -> Self {
         Self {
             max_task_output_bytes: 64 * 1024 * 1024 * 1024,
             max_fetches: 8,
+            group_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -71,13 +85,19 @@ impl ShuffleConfig {
                 "scales concurrent fetches must be between 1 and 1024",
             ));
         }
+        if self.group_bytes > MAX_GROUP_BYTES {
+            return Err(QueryError::invalid_request(
+                "the scales frame grouping budget must be at most 1 GiB",
+            ));
+        }
         Ok(())
     }
 
-    /// Memory one task attempt reserves to upload its outputs: the part
-    /// buffer and part metadata of its data and of its index upload.
+    /// Memory one task attempt reserves to write its outputs: the frames it
+    /// groups ([`ShuffleConfig::group_bytes`]), and the part buffer and part
+    /// metadata of its data and of its index upload.
     pub fn attempt_buffer_bytes(&self) -> u64 {
-        2 * upload::reserved_bytes(self.part_bytes()) as u64
+        (2 * upload::reserved_bytes(self.part_bytes()) as u64).saturating_add(self.group_bytes)
     }
 
     fn part_bytes(&self) -> usize {
@@ -119,7 +139,7 @@ impl std::ops::Deref for WrittenPartitions {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
     partition: u64,
     sequence: u64,
@@ -307,6 +327,125 @@ fn encode_frame(
     Ok(buffer.bytes)
 }
 
+/// Writes frames to a task's data object and their entries to its index, in
+/// the same order: each frame starts where the previous one ended.
+struct Sink {
+    data: upload::Upload,
+    index: upload::Upload,
+    digest: Sha256,
+}
+
+impl Sink {
+    async fn write(&mut self, mut entry: Entry, encoded: &[u8]) -> Result<()> {
+        entry.offset = self.data.bytes();
+        self.data.write(encoded).await?;
+        let bytes = entry.encode();
+        self.index.write(&bytes).await?;
+        self.digest.update(bytes);
+        Ok(())
+    }
+}
+
+/// Encoded frames a task holds, up to its grouping budget, to write each
+/// partition's frames together. When the budget is full it writes the
+/// partition holding the most; a partition holding a read chunk is written
+/// at once, since a reader fetches at most a read chunk at a time. Without
+/// the memory to hold a frame, the partition's held frames and the frame
+/// are written now, and without the memory to encode the next batch, every
+/// held frame is, so memory pressure only shortens the runs.
+struct Grouped {
+    held: Vec<VecDeque<(Entry, Vec<u8>)>>,
+    bytes: Vec<usize>,
+    total: usize,
+    limit: usize,
+    run_bytes: usize,
+    memory: MemoryReservation,
+}
+
+impl Grouped {
+    fn new(partitions: usize, limit: usize, run_bytes: usize, pool: &Arc<dyn MemoryPool>) -> Self {
+        Self {
+            held: (0..partitions).map(|_| VecDeque::new()).collect(),
+            bytes: vec![0; partitions],
+            total: 0,
+            limit,
+            run_bytes: run_bytes.max(1),
+            memory: MemoryConsumer::new("ScalesShuffleGroup").register(pool),
+        }
+    }
+
+    /// Hold or write `encoded`, the next frame of `partition`. A partition's
+    /// held frames form one run of at most `run_bytes`, which a reader
+    /// fetches in one request: a frame that would overfill the run is held
+    /// in the next one, and a frame of at least `run_bytes` (or more than
+    /// the budget) is written alone, after the frames held before it.
+    async fn push(
+        &mut self,
+        sink: &mut Sink,
+        partition: usize,
+        entry: Entry,
+        encoded: Vec<u8>,
+    ) -> Result<()> {
+        let length = encoded.len();
+        let alone = length >= self.run_bytes || length > self.limit;
+        if alone || self.bytes[partition] + length > self.run_bytes {
+            self.write(sink, partition).await?;
+        }
+        if alone {
+            return sink.write(entry, &encoded).await;
+        }
+        while self.total + length > self.limit {
+            let largest = self.largest();
+            self.write(sink, largest).await?;
+        }
+        // The encoder grows its buffer in powers of two: a held frame keeps
+        // only its bytes, and its reservation covers its whole allocation.
+        let mut encoded = encoded;
+        encoded.shrink_to_fit();
+        if self.memory.try_grow(encoded.capacity()).is_err() {
+            self.write(sink, partition).await?;
+            return sink.write(entry, &encoded).await;
+        }
+        self.total += length;
+        self.bytes[partition] += length;
+        self.held[partition].push_back((entry, encoded));
+        if self.bytes[partition] == self.run_bytes {
+            self.write(sink, partition).await?;
+        }
+        Ok(())
+    }
+
+    /// Write the frames held of `partition`, in order.
+    async fn write(&mut self, sink: &mut Sink, partition: usize) -> Result<()> {
+        while let Some((entry, encoded)) = self.held[partition].pop_front() {
+            sink.write(entry, &encoded).await?;
+            self.bytes[partition] -= encoded.len();
+            self.total -= encoded.len();
+            self.memory.shrink(encoded.capacity());
+        }
+        Ok(())
+    }
+
+    /// Write every held frame, partition by partition.
+    async fn write_all(&mut self, sink: &mut Sink) -> Result<()> {
+        for partition in 0..self.held.len() {
+            self.write(sink, partition).await?;
+        }
+        Ok(())
+    }
+
+    /// The partition holding the most bytes (the first of equals).
+    fn largest(&self) -> usize {
+        let mut largest = 0;
+        for (partition, &bytes) in self.bytes.iter().enumerate() {
+            if bytes > self.bytes[largest] {
+                largest = partition;
+            }
+        }
+        largest
+    }
+}
+
 impl ScalesStorage {
     /// Drain all output partitions into one attempt-specific data/index pair.
     /// Only the complete returned report is eligible for stage publication.
@@ -353,7 +492,7 @@ impl ScalesStorage {
             .ok_or_else(|| exhausted("shuffle partition metadata overflow"))?;
         metadata.try_grow(per_partition)?;
         let part_bytes = self.shuffle.part_bytes();
-        let mut data = upload::Upload::new(
+        let data = upload::Upload::new(
             Arc::clone(&self.store.inner),
             data_path.clone(),
             part_bytes,
@@ -367,12 +506,19 @@ impl ScalesStorage {
             &pool,
         )?
         .with_budget(budget);
-        let mut index_digest = Sha256::new();
         let mut header = [0; HEADER_BYTES];
         header[..8].copy_from_slice(INDEX_MAGIC);
         header[8..].copy_from_slice(&(count as u64).to_le_bytes());
         index.write(&header).await?;
-        index_digest.update(header);
+        let mut sink = Sink {
+            data,
+            index,
+            digest: Sha256::new(),
+        };
+        sink.digest.update(header);
+        let group_bytes = usize::try_from(self.shuffle.group_bytes).unwrap_or(usize::MAX);
+        let mut grouped = Grouped::new(count, group_bytes, self.read_chunk_bytes, &pool);
+        let mut output_bytes = HEADER_BYTES as u64;
         let mut objects: Vec<_> = (0..count)
             .map(|_| PartitionObject {
                 path: data_path.to_string(),
@@ -399,45 +545,52 @@ impl ScalesStorage {
                 ));
             }
             let allowance = codec_bytes(&batch, compression)?;
-            codec.try_resize(allowance)?;
+            if codec.try_resize(allowance).is_err() {
+                // Held frames only shorten runs: write them to make room
+                // before refusing the task.
+                grouped.write_all(&mut sink).await?;
+                codec.try_resize(allowance)?;
+            }
             let encoded = encode_frame(&batch, compression, allowance)?;
-            let total = data
-                .bytes()
-                .checked_add(index.bytes())
-                .and_then(|bytes| bytes.checked_add(encoded.len() as u64))
+            // Held frames count too: the limit bounds what this task writes.
+            output_bytes = output_bytes
+                .checked_add(encoded.len() as u64)
                 .and_then(|bytes| bytes.checked_add(ENTRY_BYTES as u64))
                 .ok_or_else(|| exhausted("shuffle task output byte count overflow"))?;
-            if total > self.shuffle.max_task_output_bytes {
+            if output_bytes > self.shuffle.max_task_output_bytes {
                 return Err(exhausted(
                     "scales task output exceeds its configured byte limit",
                 ));
             }
             let output = &mut objects[partition];
+            // The offset is the data object's length when the frame is written.
             let entry = Entry {
                 partition: partition as u64,
                 sequence: output.batches,
-                offset: data.bytes(),
+                offset: 0,
                 bytes: encoded.len() as u64,
                 rows: batch.num_rows() as u64,
                 decode_bytes: allowance as u64,
                 sha256: Sha256::digest(&encoded).into(),
             };
-            data.write(&encoded).await?;
-            let entry_bytes = entry.encode();
-            index.write(&entry_bytes).await?;
-            index_digest.update(entry_bytes);
             output.bytes += entry.bytes;
             output.rows = output
                 .rows
                 .checked_add(entry.rows)
                 .ok_or_else(|| exhausted("shuffle row count overflow"))?;
             output.batches += 1;
-            drop(encoded);
+            grouped.push(&mut sink, partition, entry, encoded).await?;
             codec.free();
         }
+        grouped.write_all(&mut sink).await?;
+        let Sink {
+            data,
+            index,
+            digest,
+        } = sink;
         let data_bytes = data.finish().await?;
         let index_bytes = index.finish().await?;
-        let sha256 = index_digest.finalize().into();
+        let sha256 = digest.finalize().into();
         for (partition, object) in objects.iter_mut().enumerate() {
             object.index = Some(PartitionIndex {
                 path: index_path.to_string(),
