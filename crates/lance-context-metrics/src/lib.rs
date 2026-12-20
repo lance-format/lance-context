@@ -543,6 +543,11 @@ fn describe_metrics() {
         "Bytes the stages of the SQL queries this node owns read from each other over the network, or in staged (scales) execution wrote to intermediate storage."
     );
     describe_counter!(
+        "sql_exchange_bytes_total",
+        Unit::Bytes,
+        "Bytes the streaming exchanges of the SQL queries this node owns received over the network. Labels: compression (lz4 | zstd | none), size (wire | uncompressed)."
+    );
+    describe_counter!(
         "sql_task_retries_total",
         "Staged (scales) SQL task attempts of the queries this node owns that failed and ran again."
     );

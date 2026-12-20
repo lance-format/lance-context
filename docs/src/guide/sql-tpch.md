@@ -90,8 +90,10 @@ parameters and result types can be compared across modes and revisions.
 The summary has, per mode and query, the runs, failures, wrong results,
 error codes and backends, and the median, quartiles and range of the
 end-to-end, submission, first-rows, planning, queueing, execution and
-first-batch times, shuffle bytes, and distributed and remote tasks; per
-mode, the failed queries and the sum of the 22 median end-to-end times,
+first-batch times, shuffle bytes, and distributed and remote tasks, and
+in `exchange` the same for each number of a streaming query's
+`stats.exchange` (wire and uncompressed bytes, encode and decode times,
+waits); per mode, the failed queries and the sum of the 22 median end-to-end times,
 which is only defined when every query succeeded. The printed table shows
 the median tasks as `tasks/remote`: a streaming run whose queries show
 `0/0` was planned as one task per stage and ran on its owner alone, as
@@ -240,9 +242,19 @@ its own `--out` and `--summary`, the same `--label`, modes and `--verify
 answers:<dir>`, and `--exchange-compression` set to `none`, `lz4` or `zstd`.
 Alternate the order between repetitions (`none, lz4, zstd`, then `zstd, lz4,
 none`) so that drift on the host does not favour one codec, then `compare`
-the samples files pairwise. Each sample's `stats.shuffle_bytes` is what the
-exchanges sent, so the `none` run's bytes are the uncompressed size of the
-same exchanges.
+the samples files pairwise. Each sample's `stats.exchange` has what the
+exchanges cost:
+- bytes received on the wire, and the same with compressed buffers at their
+  decoded length;
+- time spent encoding (compression included) and decoding (decompression
+  included);
+- time waiting to send, and waiting to receive the first and every later
+  message.
+
+The summaries give a spread of each per query. The times are sums over
+connections and streams, not wall time, and LZ4's decode time includes a
+validation pass that Zstandard's does not (see the SQL guide's query pools
+section).
 
 Investigate every `SLOWER` and `BROKEN` query, even when the sum of medians
 improved. A wide spread hides changes: when the bound is far above 5%,

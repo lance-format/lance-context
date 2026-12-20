@@ -1897,6 +1897,7 @@ impl Coordinator {
                             exchange_bytes: Some(super::storage::output_bytes(partitions)),
                             compute_nanos: output.measurements.compute_nanos,
                             spill_bytes: output.measurements.spill_bytes,
+                            ..Default::default()
                         },
                         output.measurements.truncated,
                     );

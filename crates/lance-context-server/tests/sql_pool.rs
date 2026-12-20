@@ -27,6 +27,9 @@ const GROUPS: [&str; 3] = ["a", "b", "c"];
 #[path = "sql_pool_registration/mod.rs"]
 mod registration;
 
+#[path = "sql_pool_exchange_codec/mod.rs"]
+mod exchange_codec;
+
 /// Queries both nodes originate; ordered, so results compare as rows.
 const QUERIES: &[&str] = &[
     "SELECT count(*), sum(v), min(id), max(id) FROM events",

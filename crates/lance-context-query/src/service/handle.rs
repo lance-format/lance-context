@@ -25,6 +25,7 @@ use super::race::RaceInfo;
 use super::routing::{Backend, RoutingDecision};
 use super::spool::{ReplayInfo, Spool, SpoolReader};
 use crate::catalog::TableBinding;
+use crate::distributed::Compression;
 use crate::engine::WorkEstimate;
 use crate::error::{ErrorCode, QueryError};
 use crate::history::{EventKind, Recorder};
@@ -131,6 +132,10 @@ pub struct QueryStats {
     /// distributed query's task metrics arrive, and when some never do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shuffle_bytes: Option<u64>,
+    /// What a streaming query's exchanges cost, over all of its stages (see
+    /// [`ExchangeStats`]); zeros for a query that ran on its owner alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<ExchangeStats>,
     /// Data, index and manifest bytes charged to a staged query's write budget,
     /// including failed attempts. This is not current retained storage usage.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,6 +213,46 @@ pub struct StageStats {
     pub min_task_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_task_ms: Option<u64>,
+    /// Streaming execution only: what exchanging the stage's output cost
+    /// its tasks and their consumers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<ExchangeStats>,
+}
+
+/// What a streaming query's exchanges cost: the Arrow Flight messages
+/// that consumers received from other tasks, and what producing and reading
+/// them took. Times are whole milliseconds summed over connections and
+/// partition streams, not wall time. Partitions a consumer reads on its own
+/// worker are not exchanged over the network and count nowhere here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ExchangeStats {
+    /// The codec of the query's exchanges (query totals only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression: Option<Compression>,
+    /// Messages consumers received.
+    pub messages: u64,
+    /// Their encoded size: the `shuffle_bytes`.
+    pub wire_bytes: u64,
+    /// Their size with each compressed buffer counted at its decoded length.
+    /// A buffer that compression would not shrink is sent uncompressed, so
+    /// incompressible data can count slightly fewer bytes than were sent.
+    pub uncompressed_bytes: u64,
+    /// Encoded messages the producing tasks queued for the network. More
+    /// than the received bytes when a consumer stopped reading early.
+    pub sent_bytes: u64,
+    /// Producing tasks encoding their partitions (dictionary and view
+    /// compaction, chunking, Arrow IPC encoding and compression) and waiting
+    /// for sender memory and for room in their streams' queues.
+    pub encode_ms: u64,
+    pub send_wait_ms: u64,
+    /// Consumers decoding received messages, decompression included.
+    pub decode_ms: u64,
+    /// Consumers waiting from requesting a task's partitions until their
+    /// first message, for each later message, and paused because a
+    /// connection's buffer was full.
+    pub receive_start_ms: u64,
+    pub receive_wait_ms: u64,
+    pub receive_paused_ms: u64,
 }
 
 /// What adaptive staged execution decided for one stage, and why.
@@ -346,6 +391,7 @@ pub struct ExecutionCounters {
     pub placement_waits: u64,
     pub recomputed_tasks: u64,
     pub shuffle_bytes: Option<u64>,
+    pub exchange: Option<ExchangeStats>,
     pub charged_output_bytes: Option<u64>,
     pub stages: Vec<StageStats>,
     pub adaptive: Vec<AdaptiveStats>,
@@ -361,6 +407,7 @@ impl ExecutionCounters {
     pub fn local() -> Self {
         Self {
             shuffle_bytes: Some(0),
+            exchange: Some(ExchangeStats::default()),
             ..Default::default()
         }
     }
@@ -677,6 +724,7 @@ impl QueryHandle {
             placement_waits: progress.counters.placement_waits,
             recomputed_tasks: progress.counters.recomputed_tasks,
             shuffle_bytes: progress.counters.shuffle_bytes,
+            exchange: progress.counters.exchange.clone(),
             charged_output_bytes: progress.counters.charged_output_bytes,
             stages: progress.counters.stages.clone(),
             adaptive: progress.counters.adaptive.clone(),

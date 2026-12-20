@@ -495,8 +495,26 @@ pub struct QuerySummary {
     pub execution_tasks: Option<Spread>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_execution_tasks: Option<Spread>,
+    /// What the successful runs' streaming exchanges cost (`stats.exchange`):
+    /// a spread for each of its numbers that the runs reported.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exchange: BTreeMap<String, Spread>,
     pub rows: u64,
 }
+
+/// The numbers of a query's `stats.exchange`.
+const EXCHANGE_STATS: [&str; 10] = [
+    "messages",
+    "wire_bytes",
+    "uncompressed_bytes",
+    "sent_bytes",
+    "encode_ms",
+    "send_wait_ms",
+    "decode_ms",
+    "receive_start_ms",
+    "receive_wait_ms",
+    "receive_paused_ms",
+];
 
 /// One mode over all its queries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,6 +622,20 @@ fn summarize_query(query: u8, samples: &[&Sample]) -> QuerySummary {
         shuffle_bytes: spread(&stat("shuffle_bytes")),
         execution_tasks: spread(&stat("execution_tasks")),
         remote_execution_tasks: spread(&stat("remote_execution_tasks")),
+        exchange: EXCHANGE_STATS
+            .into_iter()
+            .filter_map(|name| {
+                let values = spread(&|sample| {
+                    sample
+                        .run
+                        .stats
+                        .get("exchange")
+                        .and_then(|exchange| exchange.get(name))
+                        .and_then(Value::as_f64)
+                })?;
+                Some((name.to_string(), values))
+            })
+            .collect(),
         rows: ok.first().map_or(0, |sample| sample.run.row_count),
     }
 }
@@ -757,7 +789,11 @@ mod tests {
     #[test]
     fn summaries_skip_warmups_and_total_only_complete_modes() {
         let mut distributed = sample("streaming", 1, false, 12.0, None);
-        distributed.run.stats = json!({"execution_tasks": 19, "remote_execution_tasks": 7});
+        distributed.run.stats = json!({
+            "execution_tasks": 19,
+            "remote_execution_tasks": 7,
+            "exchange": {"compression": "zstd", "wire_bytes": 300, "uncompressed_bytes": 1200},
+        });
         let samples = vec![
             sample("single", 1, true, 900.0, None),
             sample("single", 1, false, 10.0, None),
@@ -777,6 +813,15 @@ mod tests {
         assert_eq!(streaming.failed_queries, [2]);
         assert_eq!(streaming.sum_of_medians_ms, None);
         assert_eq!(streaming.queries[1].errors["deadline_exceeded"], 1);
+        // A spread for each exchange number the runs reported.
+        let exchange = &streaming.queries[0].exchange;
+        assert_eq!(
+            exchange.keys().collect::<Vec<_>>(),
+            ["uncompressed_bytes", "wire_bytes"]
+        );
+        assert_eq!(exchange["wire_bytes"].median, 300.0);
+        assert_eq!(exchange["uncompressed_bytes"].median, 1200.0);
+        assert!(single.queries[0].exchange.is_empty());
         let table = render(&summaries);
         assert!(table.contains("FAILED queries [2]"), "{table}");
         // Tasks and remote tasks, or `-` without statistics.

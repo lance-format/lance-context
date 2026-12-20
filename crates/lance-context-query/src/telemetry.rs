@@ -49,6 +49,11 @@ pub const EXECUTION_TASKS: &str = "sql_execution_tasks_total";
 /// Bytes the stages of the queries this node owns read from each other over
 /// the network, or in staged execution wrote to the intermediate storage.
 pub const SHUFFLE_BYTES: &str = "sql_shuffle_bytes_total";
+/// Bytes the streaming exchanges of the queries this node owns received over
+/// the network. Labels: `compression` (the query's codec: `lz4` | `zstd` |
+/// `none`), `size` (`wire`, as received | `uncompressed`, each compressed
+/// buffer at its decoded length).
+pub const EXCHANGE_BYTES: &str = "sql_exchange_bytes_total";
 /// Staged task attempts of the queries this node owns that failed and ran
 /// again.
 pub const TASK_RETRIES: &str = "sql_task_retries_total";
@@ -138,6 +143,18 @@ pub(crate) fn query_finished(
         }
         if let Some(bytes) = counters.shuffle_bytes.filter(|bytes| *bytes > 0) {
             metrics::counter!(SHUFFLE_BYTES).increment(bytes);
+        }
+        if let Some((exchange, compression)) = counters.exchange.as_ref().and_then(|exchange| {
+            let compression = exchange.compression?;
+            (exchange.wire_bytes > 0).then_some((exchange, compression.as_str()))
+        }) {
+            for (size, bytes) in [
+                ("wire", exchange.wire_bytes),
+                ("uncompressed", exchange.uncompressed_bytes),
+            ] {
+                metrics::counter!(EXCHANGE_BYTES, "compression" => compression, "size" => size)
+                    .increment(bytes);
+            }
         }
         if counters.task_retries > 0 {
             metrics::counter!(TASK_RETRIES).increment(counters.task_retries);
@@ -398,6 +415,8 @@ mod tests {
     use metrics_util::MetricKind;
 
     use super::*;
+    use crate::distributed::Compression;
+    use crate::service::handle::ExchangeStats;
 
     /// Every series in the snapshot as `(kind, name, sorted labels, value)`.
     fn series(snapshotter: &Snapshotter) -> Vec<(MetricKind, String, Vec<String>, DebugValue)> {
@@ -569,6 +588,12 @@ mod tests {
                 placement_waits: 0,
                 recomputed_tasks: 3,
                 shuffle_bytes: Some(17_931),
+                exchange: Some(ExchangeStats {
+                    compression: Some(Compression::Zstd),
+                    wire_bytes: 17_931,
+                    uncompressed_bytes: 52_000,
+                    ..Default::default()
+                }),
                 charged_output_bytes: None,
                 stages: Vec::new(),
                 adaptive: Vec::new(),
@@ -625,6 +650,23 @@ mod tests {
         assert_eq!(
             counter(SHUFFLE_BYTES, &[]),
             Some(&DebugValue::Counter(17_931))
+        );
+        for (size, bytes) in [("wire", 17_931), ("uncompressed", 52_000)] {
+            assert_eq!(
+                counter(
+                    EXCHANGE_BYTES,
+                    &["compression=zstd", &format!("size={size}")]
+                ),
+                Some(&DebugValue::Counter(bytes))
+            );
+        }
+        // The local query exchanged nothing, so it adds no series.
+        assert_eq!(
+            series
+                .iter()
+                .filter(|(_, name, _, _)| name == EXCHANGE_BYTES)
+                .count(),
+            2
         );
         assert_eq!(counter(TASK_RETRIES, &[]), Some(&DebugValue::Counter(2)));
         assert_eq!(counter(TASK_RECOMPUTES, &[]), Some(&DebugValue::Counter(3)));

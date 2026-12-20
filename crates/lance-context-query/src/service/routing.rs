@@ -36,8 +36,8 @@ use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
 use super::admission::memory_budget;
 use super::handle::{
-    AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, CachedStageStats, ExecutionCounters,
-    KeptRangeWindowStats, RangeStageStats, ReusedStageStats, StageStats,
+    AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, CachedStageStats, ExchangeStats,
+    ExecutionCounters, KeptRangeWindowStats, RangeStageStats, ReusedStageStats, StageStats,
 };
 use super::streaming::{self, TaskPlacements};
 use crate::codec::window_filter;
@@ -188,6 +188,13 @@ impl PlannedExecution {
                     .map_or(0, |history| history.task_limit());
                 if let Some(profile) = streaming::exchanged(&self.plan, wait, task_limit).await {
                     counters.shuffle_bytes = Some(profile.shuffle_bytes);
+                    counters.exchange = profile.exchange.map(|exchange| ExchangeStats {
+                        compression: self
+                            .distribution
+                            .as_ref()
+                            .and_then(|distribution| distribution.exchange_compression),
+                        ..exchange
+                    });
                     counters.stages = profile.stages;
                     if let Some(history) = &self.history {
                         for stage in &counters.stages {
@@ -295,6 +302,7 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
             max_task_compute_ms: stage.max_task_compute_ms,
             min_task_ms: stage.min_task_ms,
             max_task_ms: stage.max_task_ms,
+            exchange: None,
         })
         .collect();
     ExecutionCounters {
@@ -304,6 +312,7 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
         placement_waits: progress.placement_waits,
         recomputed_tasks: progress.recomputed_tasks,
         shuffle_bytes: Some(stages.iter().map(|stage| stage.shuffle_bytes).sum()),
+        exchange: None,
         charged_output_bytes: Some(progress.charged_output_bytes),
         stages,
         adaptive: progress
