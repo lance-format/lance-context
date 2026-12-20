@@ -15,7 +15,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::StreamExt;
 use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, QueryEngine};
-use lance_context_query::history::HistoryConfig;
+use lance_context_query::history::{HistoryConfig, SeriesConfig};
 use lance_context_query::result::RowEncoder;
 use lance_context_query::service::{
     NodeState, QueryRuntime, QueryService, ResultSpoolConfig, ServiceConfig,
@@ -383,6 +383,109 @@ async fn history_records_cancellation_deadline_and_disconnected_delivery() {
     .await;
     assert_eq!(record["summary"]["delivery"], "discarded");
     assert!(!serde_json::to_string(&record).unwrap().contains(ENDLESS));
+}
+
+/// A query's samples export: its status, headers and JSON lines.
+async fn series(server: &Server, id: &str, query: &str) -> (StatusCode, Vec<Value>, String) {
+    let response = server
+        .client
+        .get(server.url(&format!("/api/v1/queries/{id}/series{query}")))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    if status == StatusCode::OK {
+        assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+    let text = response.text().await.unwrap();
+    let lines = if status == StatusCode::OK {
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    } else {
+        vec![serde_json::from_str(&text).unwrap()]
+    };
+    (status, lines, text)
+}
+
+fn samples(lines: &[Value]) -> usize {
+    lines.iter().filter(|line| line["type"] == "sample").count()
+}
+
+/// Operator samples are opt-in per node and per query, and export as
+/// versioned JSON lines (a header, the plan, the samples, and a footer with
+/// the outcome), live while the query runs and from its record after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_samples_export_as_versioned_json_lines() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = with_history(&directory);
+    if let Some(history) = config.history.as_mut() {
+        history.samples = Some(SeriesConfig::new(Duration::from_millis(100)));
+    }
+    let server = Server::start(config).await;
+    let submitted = server
+        .submit(
+            json!({"sql": "SELECT id FROM t WHERE id < 3 ORDER BY id", "history_samples": true}),
+        )
+        .await;
+    let id = submitted["query_id"].as_str().unwrap();
+    let (status, result) = server.get(submitted["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    history_until(&server, id, "succeeded").await;
+    let (status, lines, text) = series(&server, id, "?deltas=true").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains(&server._fixture.t), "{text}");
+    assert_eq!(lines[0]["type"], "header", "{text}");
+    assert_eq!(lines[0]["version"], 1, "{text}");
+    assert_eq!(lines[0]["query_id"], id, "{text}");
+    assert_eq!(lines[1]["type"], "plan", "{text}");
+    assert!(samples(&lines) > 0, "{text}");
+    assert!(lines
+        .iter()
+        .filter(|line| line["type"] == "sample")
+        .all(|line| line["deltas"].is_array()));
+    let footer = lines.last().unwrap();
+    assert_eq!(footer["type"], "footer", "{text}");
+    assert_eq!(footer["outcome"], "succeeded", "{text}");
+
+    // A query that did not ask has none; a bad parameter is refused.
+    let plain = server.submit(json!({"sql": "SELECT 1"})).await;
+    let plain_id = plain["query_id"].as_str().unwrap();
+    let (status, _) = server.get(plain["results_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    history_until(&server, plain_id, "succeeded").await;
+    let (status, lines, _) = series(&server, plain_id, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&lines[0]), "query_not_found");
+    let (status, lines, _) = series(&server, id, "?deltas=maybe").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&lines[0]), "invalid_request");
+
+    // While a query runs, its owner exports the samples so far; cancelled,
+    // it keeps them.
+    let endless = server
+        .submit(json!({"sql": ENDLESS, "history_samples": true}))
+        .await;
+    let endless_id = endless["query_id"].as_str().unwrap();
+    let started = Instant::now();
+    loop {
+        let (status, lines, text) = series(&server, endless_id, "").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        if samples(&lines) >= 2 {
+            assert_eq!(lines.last().unwrap()["outcome"], "running", "{text}");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, _) = server.delete(endless["status_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    history_until(&server, endless_id, "cancelled").await;
+    let (status, lines, text) = series(&server, endless_id, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(samples(&lines) >= 2, "{text}");
+    assert_eq!(lines.last().unwrap()["outcome"], "cancelled", "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

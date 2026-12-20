@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use super::series::{SeriesBlock, SeriesConfig};
 use crate::error::{ErrorCode, QueryError};
 use crate::service::{Backend, DeliveryState, QueryInfo, QueryState};
 
@@ -32,6 +33,9 @@ pub struct HistoryConfig {
     /// Bounds queued and in-flight progress writes across the node. Each query
     /// keeps only its newest waiting snapshot and reserves a separate final slot.
     pub pending_writes: usize,
+    /// Sample the operators of queries that ask for it (`"history_samples":
+    /// true`) while they execute; off when `None`, which refuses such queries.
+    pub samples: Option<SeriesConfig>,
 }
 
 impl HistoryConfig {
@@ -48,6 +52,7 @@ impl HistoryConfig {
             capture_plan_details: false,
             max_plan_detail_bytes: 64 * 1024,
             pending_writes: 16,
+            samples: None,
         }
     }
 
@@ -65,6 +70,9 @@ impl HistoryConfig {
             || !(1..=1024).contains(&self.pending_writes)
         {
             return Err(QueryError::invalid_request("invalid SQL history limits"));
+        }
+        if let Some(samples) = &self.samples {
+            samples.validate(self.max_record_bytes)?;
         }
         Ok(())
     }
@@ -255,6 +263,10 @@ pub struct HistoryRecord {
     pub dropped_events: u64,
     pub dropped_progress_writes: u64,
     pub truncated: bool,
+    /// The operator samples of a query that asked for them, attached when
+    /// its execution ended (see [`super::series`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<SeriesBlock>,
 }
 
 impl HistoryRecord {
@@ -288,6 +300,10 @@ impl HistoryRecord {
                 return Ok(bytes);
             }
             self.truncated = true;
+            // Samples go first: they are the most detailed diagnostics.
+            if self.series.as_mut().is_some_and(SeriesBlock::shed) {
+                continue;
+            }
             if self
                 .initial_plan
                 .nodes

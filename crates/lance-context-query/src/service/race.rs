@@ -430,13 +430,29 @@ struct Admitted {
 }
 
 impl Admitted {
-    /// Start executing. When the plan cannot start, its reservations are
-    /// gone and the rest comes back with the error.
-    fn start(mut self, handle: &QueryHandle) -> Result<Attempt, (QueryError, Box<Self>)> {
+    /// Start executing; the primary's operators are sampled while it runs,
+    /// when the query asked for samples. When the plan cannot start, its
+    /// reservations are gone and the rest comes back with the error.
+    fn start(
+        mut self,
+        handle: &QueryHandle,
+        primary: bool,
+    ) -> Result<Attempt, (QueryError, Box<Self>)> {
         let stream = match self.plan.planned.execute_admitted(self.pipeline.take()) {
             Ok(stream) => stream,
             Err(error) => return Err((error, Box::new(self))),
         };
+        // The samples are of one plan: the primary's, which end if the
+        // alternative wins.
+        let series = primary.then(|| {
+            self.plan.planned.sample_series(
+                &handle.meta.memory,
+                format!(
+                    "race primary ({}); its samples end if the alternative wins",
+                    self.plan.backend
+                ),
+            )
+        });
         let pool: Arc<dyn MemoryPool> = handle.meta.memory.clone();
         let reservation =
             MemoryConsumer::new(format!("race buffer ({})", self.plan.backend)).register(&pool);
@@ -444,6 +460,7 @@ impl Admitted {
             stream,
             buffered: Vec::new(),
             reservation,
+            _series: series.flatten(),
             plan: self.plan,
             _grant: self.grant,
         })
@@ -452,11 +469,13 @@ impl Admitted {
 
 /// An attempt that runs. Its fields drop in order: its stream first, which
 /// stops its scans, tasks and exchanges and returns its worker reservations,
-/// then its buffer, its plan, and last its admission slot.
+/// then its buffer, its samples (taking the last from its plan), its plan,
+/// and last its admission slot.
 struct Attempt {
     stream: SendableRecordBatchStream,
     buffered: Vec<RecordBatch>,
     reservation: MemoryReservation,
+    _series: Option<crate::history::SeriesGuard>,
     plan: Plan,
     _grant: Grant,
 }
@@ -686,7 +705,7 @@ async fn race(
         plan: primary.plan,
         grant,
     };
-    let first = match first.start(handle) {
+    let first = match first.start(handle, true) {
         Ok(first) => first,
         Err((error, first)) => return (Err(error), first.plan),
     };
@@ -783,7 +802,9 @@ async fn decide(
                     if let Some(observe) = &observer {
                         observe(&first.plan.plans(), &admitted.plan.plans());
                     }
-                    let attempt = admitted.start(handle).map_err(|(error, _)| error.message)?;
+                    let attempt = admitted
+                        .start(handle, false)
+                        .map_err(|(error, _)| error.message)?;
                     Ok((attempt, took))
                 });
                 match attempt {

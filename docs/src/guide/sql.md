@@ -47,6 +47,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_HISTORY_RETENTION_SECONDS` / `SQL_HISTORY_MAX_RECORDS` | 86400 / 10 000 | Age and count limits for retained history. |
 | `SQL_HISTORY_MAX_BYTES` / `SQL_HISTORY_RECORD_BYTES` | 512 MiB / 256 KiB | Retained/reserved payload bytes and maximum bytes per record. |
 | `SQL_HISTORY_PLAN_DETAILS` | `false` | Include bounded physical operator text, which can contain expressions, SQL literals and dataset URIs. |
+| `SQL_HISTORY_SAMPLE_INTERVAL_MS` / `SQL_HISTORY_SAMPLE_BYTES` | `0` (off) / half of `SQL_HISTORY_RECORD_BYTES`, up to 128 KiB | Sample the operators of queries submitted with `"history_samples": true` this often (100–60 000 ms) into their history records, within this budget: from 4 KiB to half of `SQL_HISTORY_RECORD_BYTES`, which must be at least 8 KiB (see [Operator samples](#operator-samples)). Needs `SQL_HISTORY_DIR`; the budget needs the interval. |
 | `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
 | `SQL_RUNTIME_FILTERS` | `true` | Lance scans apply the filters hash joins and top-k sorts derive while a query runs (see [Runtime filters](#runtime-filters)); `false` turns them off. |
 | `SQL_COST_BASED_JOINS` | `true` | Choose hash join build sides from estimates of what every plan node produces (see [Join planning](#join-planning)); `false` leaves DataFusion with the statistics of the Lance scans alone. |
@@ -1563,6 +1564,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
 | `exchange_compression` | `lz4`, `zstd` or `none`: how this query's streaming exchanges compress their messages, instead of the owner's `SQL_EXCHANGE_COMPRESSION`. A diagnostic override for comparing codecs on the same processes; it has no effect on `single` or `scales` execution. |
+| `history_samples` | `true` samples the operators the owner runs into the query's history record while it executes (see [Operator samples](#operator-samples)). Needs `SQL_HISTORY_SAMPLE_INTERVAL_MS`; default `false`. |
 | `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |
 
 The response describes the query:
@@ -1850,8 +1852,9 @@ History is off by default, and disabled SQL never opens a history writer.
 | `GET /api/v1/sql/history?limit=50&cursor=...` | This node's summaries, newest first, and `next_cursor` (null at the end). `limit` is 1–100. |
 | `GET /api/v1/queries/{id}/history` | A versioned query record, including routing, bindings, counters, plans, task profiles and events. |
 | `GET /api/v1/queries/{id}/stages` | Initial/final stage dependencies, task profiles and available stage counters. |
+| `GET /api/v1/queries/{id}/series?deltas=true` | A sampled query's operator samples as JSON lines (see [Operator samples](#operator-samples)). |
 
-The detail and stage routes forward through the existing node pool. The list
+The detail, stage and series routes forward through the existing node pool. The list
 is node-scoped: send all pages to the same node. A cursor fixes the newest
 sequence visible to that traversal, so concurrent new queries do not insert
 themselves into later pages. It survives a process restart on the same store;
@@ -1962,6 +1965,57 @@ queries, retain/replay result rows, or recover an owner. Old live
 status/results/cancel handles continue to return `owner_lost`. Availability
 depends on the node's retained directory; this is not replicated history or
 shared shuffle storage.
+
+#### Operator samples
+
+A node with `SQL_HISTORY_SAMPLE_INTERVAL_MS` set samples the queries that ask
+for it with `"history_samples": true`. A node without samples refuses such a
+request with `invalid_request`, and other queries are not sampled. While a
+sampled query executes, a task on the query runtime reads, once per
+interval, the cumulative counters of the operators the owner executes:
+output rows, bytes and batches, compute time and spilled bytes. Each sample
+also reads the owner process's CPU time and resident memory (Linux), what the
+node's memory pool and the query's part of it hold, and the node's spill
+bytes. These node figures are shared by every query on the node, except the
+query's reservation. The samples stay in memory, within
+`SQL_HISTORY_SAMPLE_BYTES` and 4 096 samples. They join the query's history
+record in its final write, when the query settles, with no history write of
+their own. A query that settles before its execution stops, a cancelled one
+for example, keeps the samples taken until then.
+
+The owner observes only what it executes from the plan it holds. A streaming
+query's stages run inside DataFusion Distributed's coordinator, which works
+from its own copy of the plan, and on pool members. A staged query's stages
+run as staged tasks. Those subtrees are listed as `unobserved`, with the
+reason (`streaming_stages`, `staged_tasks`, `remote_tasks`, or
+`operator_limit` past 256 sampled operators), and their counters do not move.
+A raced query samples its primary attempt; if the alternative wins, the
+samples end when the primary stops, and the plan's `reason` says so.
+
+Sampling never fails a query. Past the byte budget, every other sample is
+dropped and one sample in `stride` is kept, plus the last. Each kept sample
+still lists every counter that changed since the previous kept sample. A
+tick more than two intervals late leaves a `late` gap. A sample that cannot
+be read leaves a `failed` gap and makes the status `truncated`. When sampling
+takes more than 2% of the interval, the interval doubles, up to a minute.
+When a record reaches `SQL_HISTORY_RECORD_BYTES`, the samples are shed before
+any other detail: halved first, then removed (status `shed`).
+
+`GET /api/v1/queries/{id}/series` exports the samples as `application/x-ndjson`
+with `Cache-Control: no-store`. Until the query settles, its owner serves the
+samples so far; then they come from its record, which may have shed some. A
+query without samples returns `query_not_found`. The lines are, in order:
+
+| Line | Fields |
+| --- | --- |
+| `header` | `version` (1), `query_id`, `clock` (`owner_monotonic_ms_since_submit`), `status` (`sampled`, `truncated` or `shed`), `requested_interval_ms`, `interval_ms`, `stride`, and the names of the `ops` columns. |
+| `plan` | `revision`, `reason`, `at_ms`, `nodes` (`id`, `operator`, `children`, `observed`) and `edges` (`[parent, input, child, role]`, where `role` is `input`, or `build` or `probe` for a join's inputs). Operator ids are those of the record's `initial_plan`. |
+| `sample` | `revision`, `at_ms` since submission, `wall_ms`, `event_seq` (the last history event then), `cost_us`, `node`, and `ops`: `[id, rows, bytes, batches, compute_ns, spilled_bytes]` for each operator whose counters changed since the previous sample, null where the operator does not count it. With `?deltas=true`, `deltas` gives each change and `across_gap` marks a change that spans a gap. |
+| `gap` | `from_ms`, `to_ms` and `reason` (`late` or `failed`). |
+| `footer` | `taken`, `failed`, `decimations`, `backoffs`, `sampling_ns`, `max_sample_ns`, `kept`, `unobserved`, and the query's `outcome`. |
+
+Samples name operators only. They keep no SQL text, literals, column names or
+dataset locations, whatever `SQL_HISTORY_PLAN_DETAILS` says.
 
 ### Draining
 
