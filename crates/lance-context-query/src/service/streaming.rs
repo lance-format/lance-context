@@ -40,6 +40,7 @@ use url::Url;
 use super::handle::{ExchangeStats, ExecutionCounters, StageStats};
 use super::pipeline::{PipelineAdmission, PipelineRoutes};
 use super::routing::{Backend, DistributionInfo, ExecutionBackend, PlannedExecution, StageInfo};
+use super::topology::StageCap;
 use crate::codec::{task_window_filter, LanceQueryCodec};
 use crate::distributed::{
     lance_desired_task_count, lance_scale_up_leaf_node, LanceDistributedConfig, LanceSessionOptions,
@@ -198,12 +199,15 @@ impl PoolContext {
     /// The session `prepared`'s distributed plan is made and runs in: the
     /// query's own session with DataFusion Distributed's planner (which
     /// distributes exactly the routed plan), the pool's members, this node's
-    /// codec and worker, and `route` placing every stage's tasks.
+    /// codec and worker, and `route` placing every stage's tasks. A stage
+    /// runs at most `max_tasks_per_stage` tasks when given, and as this
+    /// node is configured otherwise.
     pub(crate) fn state(
         &self,
         prepared: &PreparedQuery,
         query_id: &str,
         route: impl RouteTasksHandler,
+        max_tasks_per_stage: Option<usize>,
     ) -> Result<SessionState, QueryError> {
         self.worker
             .register_query_memory(query_id, prepared.memory())?;
@@ -244,7 +248,9 @@ impl PoolContext {
             .with_distributed_route_tasks_handler(route)
             .with_distributed_option_extension(session)
             .with_distributed_option_extension(runtime_filters)
-            .with_distributed_max_tasks_per_stage(self.config.max_tasks_per_stage)?
+            .with_distributed_max_tasks_per_stage(
+                max_tasks_per_stage.unwrap_or(self.config.max_tasks_per_stage),
+            )?
             .with_distributed_compression(compression)?
             .with_distributed_worker_connection_buffer_budget_bytes(connection_buffer_budget(
                 self.config.connection_buffer_bytes,
@@ -366,6 +372,60 @@ impl ExecutionBackend for StreamingBackend {
         prepared: &PreparedQuery,
         query_id: &str,
     ) -> Result<PlannedExecution, QueryError> {
+        self.plan_capped(prepared, query_id, None).await
+    }
+
+    /// Plan with `cap`, and keep the plan when it has the stages predicted
+    /// for the cap. Otherwise the predictions the cap was chosen on do not
+    /// hold, and the query is planned as routed (at most two plannings, of
+    /// the same routed plan, reading no data).
+    async fn plan_with(
+        &self,
+        prepared: &PreparedQuery,
+        query_id: &str,
+        cap: Option<&StageCap>,
+    ) -> Result<PlannedExecution, QueryError> {
+        if let Some(cap) = cap {
+            match self
+                .plan_capped(prepared, query_id, Some(cap.tasks_per_stage))
+                .await
+            {
+                Ok(planned)
+                    if planned
+                        .distribution()
+                        .is_some_and(|planned| planned.stages == cap.stages) =>
+                {
+                    return Ok(planned);
+                }
+                Ok(planned) => tracing::info!(
+                    query = %query_id,
+                    tasks_per_stage = cap.tasks_per_stage,
+                    predicted = ?cap.stages,
+                    planned = ?planned.distribution().map(|planned| &planned.stages),
+                    "a streaming plan with a stage task cap does not have its predicted stages; \
+                     planning it as routed"
+                ),
+                Err(error) => tracing::info!(
+                    query = %query_id,
+                    tasks_per_stage = cap.tasks_per_stage,
+                    error = %error.message,
+                    "a streaming plan with a stage task cap failed; planning it as routed"
+                ),
+            }
+        }
+        self.plan_capped(prepared, query_id, None).await
+    }
+}
+
+impl StreamingBackend {
+    /// Plan `prepared` with at most `cap` tasks per stage, or as this node
+    /// is configured.
+    async fn plan_capped(
+        &self,
+        prepared: &PreparedQuery,
+        query_id: &str,
+        cap: Option<usize>,
+    ) -> Result<PlannedExecution, QueryError> {
         let ready_workers = self.context.pool.ready_workers().len();
         let placements = Arc::new(TaskPlacements::new(self.context.self_url.clone()));
         let routes = Arc::new(PipelineRoutes::default());
@@ -380,7 +440,7 @@ impl ExecutionBackend for StreamingBackend {
                 Some(result)
             }
         };
-        let state = self.context.state(prepared, query_id, route)?;
+        let state = self.context.state(prepared, query_id, route, cap)?;
         let state = SessionStateBuilder::new_from_existing(state)
             .with_distributed_channel_resolver(
                 routes.channels(&self.context.pool.channels().snapshot()),
@@ -400,6 +460,7 @@ impl ExecutionBackend for StreamingBackend {
         distribution.exchange_compression = distribution
             .distributed
             .then(|| self.context.exchange_compression(prepared));
+        distribution.max_tasks_per_stage = cap;
         let admission = if distribution.distributed {
             Some(Arc::new(PipelineAdmission::new(
                 &plan,
@@ -438,6 +499,7 @@ pub fn describe(plan: &Arc<dyn ExecutionPlan>, ready_workers: usize) -> Distribu
             .collect(),
         ready_workers,
         exchange_compression: None,
+        max_tasks_per_stage: None,
     }
 }
 

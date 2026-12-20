@@ -757,6 +757,16 @@ pub struct SqlArgs {
         default_value = "expected"
     )]
     pub sql_routing_uncertainty: String,
+    /// Stage task caps a streaming query's topology is chosen among for the
+    /// task slots and memory of the ready members, one task per ready
+    /// member included; 1 plans every streaming query with one task per
+    /// ready member at most.
+    #[arg(
+        long = "sql-routing-topology-candidates",
+        env = "SQL_ROUTING_TOPOLOGY_CANDIDATES",
+        default_value_t = 3
+    )]
+    pub sql_routing_topology_candidates: usize,
     /// A JSON file with the reference node routing estimates are expressed
     /// on (throughputs, overheads, operator weights); fields it leaves out
     /// keep their defaults.
@@ -1022,6 +1032,7 @@ pub fn start(
         .sql_routing_uncertainty
         .parse()
         .map_err(|error| format!("SQL_ROUTING_UNCERTAINTY: {error}"))?;
+    config.routing.topology_candidates = args.sql_routing_topology_candidates;
     if let Some(path) = &args.sql_cost_profile {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("cannot read SQL_COST_PROFILE {}: {error}", path.display()))?;
@@ -2105,6 +2116,10 @@ mod tests {
             (
                 vec!["--sql-routing-uncertainty", "median"],
                 "SQL_ROUTING_UNCERTAINTY",
+            ),
+            (
+                vec!["--sql-routing-topology-candidates=0"],
+                "at least one candidate",
             ),
             (
                 vec!["--sql-cost-profile", "/nonexistent/profile.json"],

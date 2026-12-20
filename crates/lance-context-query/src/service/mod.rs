@@ -39,6 +39,7 @@ pub mod runtime;
 mod scales;
 mod spool;
 pub mod streaming;
+pub mod topology;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -70,6 +71,7 @@ pub use runtime::{AbortOnDrop, QueryRuntime};
 pub use scales::ScalesBackend;
 pub use spool::{ReplayInfo, ResultSpoolConfig, ResultSpoolStatus};
 pub use streaming::{Compression, StreamingBackend, StreamingConfig};
+pub use topology::{Finalization, StageCap, Topology};
 
 use crate::codec::LanceQueryCodec;
 use crate::cost::{ScanSizing, StageShape};
@@ -659,13 +661,19 @@ impl QueryService {
         drop(planning);
 
         let runtime_env = inner.engine.runtime();
+        // One view of the ready members and their task slots for routing
+        // and the streaming topology.
+        let members = self
+            .pool()
+            .map(|pool| pool.ready_worker_capacity())
+            .unwrap_or_default();
         let capacity = Capacity {
             streaming: inner.distribution.is_some(),
             scales: inner
                 .distribution
                 .as_ref()
                 .is_some_and(|d| d.scales.is_some()),
-            ready_workers: self.pool().map_or(0, |pool| pool.ready_workers().len()),
+            ready_workers: members.len(),
             memory_pool_bytes: match runtime_env.memory_pool.memory_limit() {
                 MemoryLimit::Finite(bytes) => Some(bytes as u64),
                 MemoryLimit::Infinite | MemoryLimit::Unknown => None,
@@ -702,6 +710,15 @@ impl QueryService {
             &config.routing,
             Some(remaining),
         )?;
+        routing.topology = topology::finalize(
+            &routing,
+            &prepared,
+            &capacity,
+            &members,
+            &config.routing,
+            Some(remaining),
+        );
+        let cap = routing.topology.as_ref().and_then(Finalization::cap);
         let backend = inner.backend(routing.mode)?;
         // `auto` may race the query in the other of single and streaming.
         let race_with = race::alternative(
@@ -732,11 +749,14 @@ impl QueryService {
             // EXPLAIN reads no data: the chosen backend plans the explained
             // statement to describe it, and the EXPLAIN runs on this node.
             Some(explained) => {
-                let described =
-                    tokio::time::timeout_at(deadline, backend.plan(explained, &id.to_string()))
-                        .await
-                        .map_err(|_| deadline_error())??;
+                let described = tokio::time::timeout_at(
+                    deadline,
+                    backend.plan_with(explained, &id.to_string(), cap.as_ref()),
+                )
+                .await
+                .map_err(|_| deadline_error())??;
                 routing.distribution = described.distribution().cloned();
+                planned_topology(&mut routing);
                 let described = explain::shows_distribution(&routing).then(|| described.plan());
                 let rows = explain::routing_rows(&routing, described);
                 let plan =
@@ -744,11 +764,14 @@ impl QueryService {
                 PlannedExecution::new(Arc::new(plan), prepared.session().task_ctx(), None)
             }
             None => {
-                let planned =
-                    tokio::time::timeout_at(deadline, backend.plan(&prepared, &id.to_string()))
-                        .await
-                        .map_err(|_| deadline_error())??;
+                let planned = tokio::time::timeout_at(
+                    deadline,
+                    backend.plan_with(&prepared, &id.to_string(), cap.as_ref()),
+                )
+                .await
+                .map_err(|_| deadline_error())??;
                 routing.distribution = planned.distribution().cloned();
+                planned_topology(&mut routing);
                 if prepared.kind() == StatementKind::ExplainAnalyze {
                     planned.append_rows(&explain::routing_rows(&routing, None))?
                 } else {
@@ -1259,14 +1282,41 @@ impl QueryService {
     }
 }
 
+/// Record in `routing` the stage task cap its query was planned with.
+fn planned_topology(routing: &mut RoutingDecision) {
+    let planned = routing
+        .distribution
+        .as_ref()
+        .and_then(|distribution| distribution.max_tasks_per_stage);
+    if let Some(topology) = &mut routing.topology {
+        topology.planned(planned);
+    }
+}
+
 /// What the query asks of the node's admission: the selected mode's
 /// estimate, at the end of its range the routing policy uses, and its state
-/// per member that cannot spill.
+/// per member that cannot spill. A streaming query's chosen topology
+/// replaces the routed candidate's.
 fn admission_demand(
     routing: &RoutingDecision,
     queue: &Admission,
     policy: &RoutingPolicy,
 ) -> Demand {
+    if let Some(chosen) = routing
+        .topology
+        .as_ref()
+        .filter(|_| routing.mode == Backend::Streaming)
+        .map(|topology| &topology.chosen)
+    {
+        return queue.demand(
+            Some(
+                policy
+                    .uncertainty
+                    .pick(chosen.seconds, chosen.low_seconds, chosen.high_seconds),
+            ),
+            chosen.required_bytes,
+        );
+    }
     match routing.candidates.iter().find(|c| c.mode == routing.mode) {
         Some(candidate) => queue.demand(
             Some(policy.uncertainty.pick(

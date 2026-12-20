@@ -40,6 +40,7 @@ use super::handle::{
     ExecutionCounters, KeptRangeWindowStats, RangeStageStats, ReusedStageStats, StageStats,
 };
 use super::streaming::{self, TaskPlacements};
+use super::topology::{Finalization, StageCap};
 use crate::codec::window_filter;
 pub use crate::cost::ReferenceBudget;
 use crate::cost::{
@@ -109,6 +110,10 @@ pub struct DistributionInfo {
     /// has any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_compression: Option<Compression>,
+    /// The most tasks one stage could run, when the query's topology took
+    /// fewer than one per ready member (see [`super::topology`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tasks_per_stage: Option<usize>,
 }
 
 /// A query planned for one backend, ready to execute.
@@ -422,6 +427,19 @@ pub trait ExecutionBackend: fmt::Debug + Send + Sync {
         prepared: &PreparedQuery,
         query_id: &str,
     ) -> Result<PlannedExecution, QueryError>;
+
+    /// Plan `prepared` with at most `cap`'s tasks in each stage, when the
+    /// backend distributes plans and routing chose a cap for the query (see
+    /// [`super::topology`]); as [`ExecutionBackend::plan`] otherwise.
+    async fn plan_with(
+        &self,
+        prepared: &PreparedQuery,
+        query_id: &str,
+        cap: Option<&StageCap>,
+    ) -> Result<PlannedExecution, QueryError> {
+        let _ = cap;
+        self.plan(prepared, query_id).await
+    }
 }
 
 /// Local DataFusion execution.
@@ -519,6 +537,10 @@ pub struct RoutingPolicy {
     /// the memory pool and the deadline.
     pub uncertainty: UncertaintyPolicy,
     pub reference: ReferenceBudget,
+    /// Stage task caps a streaming query's topology is chosen among, the
+    /// routed one (one task per ready member) included (see
+    /// [`super::topology`]); 1 plans every streaming query as routed.
+    pub topology_candidates: usize,
 }
 
 impl Default for RoutingPolicy {
@@ -530,6 +552,7 @@ impl Default for RoutingPolicy {
             auto_scales: false,
             uncertainty: UncertaintyPolicy::Expected,
             reference: ReferenceBudget::default(),
+            topology_candidates: 3,
         }
     }
 }
@@ -552,6 +575,11 @@ impl RoutingPolicy {
         if self.unknown_estimate == Backend::Scales && !self.auto_scales {
             return Err(QueryError::invalid_request(
                 "scales can be the fallback for unknown estimates only when auto selects scales",
+            ));
+        }
+        if self.topology_candidates == 0 {
+            return Err(QueryError::invalid_request(
+                "a streaming query's topology needs at least one candidate, the routed one",
             ));
         }
         Ok(())
@@ -649,6 +677,10 @@ pub struct RoutingDecision {
     /// [`super::admission`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<super::admission::Admitted>,
+    /// How a streaming query's topology was chosen for the task slots of
+    /// the ready members (see [`super::topology`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<Finalization>,
 }
 
 /// What a staged query may write to intermediate storage, as this node's
@@ -725,6 +757,7 @@ pub fn route(
             warnings: Vec::new(),
             distribution: None,
             admission: None,
+            topology: None,
         };
         if let Some(costed) = &costed {
             decision.warnings = costed.warnings(mode, policy, remaining);
@@ -1129,7 +1162,7 @@ impl Costed {
 
 /// A candidate for `mode` from its cost, with whether this node's limits
 /// allow it.
-fn candidate(
+pub(super) fn candidate(
     mode: Backend,
     workers: usize,
     cost: &ModeCost,

@@ -1613,6 +1613,7 @@ mod history_tests {
                     warnings: Vec::new(),
                     distribution: None,
                     admission: None,
+                    topology: None,
                 },
                 estimate: prepared.estimate(),
                 format: ResultFormat::Json,
