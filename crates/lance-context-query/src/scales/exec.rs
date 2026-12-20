@@ -53,6 +53,7 @@ use super::storage::{
     output_bytes, AttemptId, ObjectCompression, PartitionObject, ScalesStorage, StageManifest,
 };
 use crate::error::{wire_error, ErrorCode, QueryError};
+use crate::history::{TaskSampler, TaskSampling, MAX_REPORTED_SAMPLE_BYTES};
 use crate::source::within_task;
 
 mod input_statistics;
@@ -727,6 +728,11 @@ pub struct TaskOutputSpec {
     /// None is for independently used low-level materialization plans only.
     #[serde(default)]
     pub output_budget: Option<StorageBudgetRef>,
+    /// Set for a query that asked for operator samples: the attempt samples
+    /// its plan and reports the samples on its report's first row
+    /// ([`crate::history::TaskSampler`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<TaskSampling>,
 }
 
 /// The schema of what [`MaterializeExec`] returns: one row per output
@@ -742,6 +748,7 @@ pub fn written_schema() -> SchemaRef {
         Field::new("compute_nanos", DataType::UInt64, true),
         Field::new("spill_bytes", DataType::UInt64, true),
         Field::new("metrics_truncated", DataType::Boolean, false),
+        Field::new("series", DataType::Utf8, true),
     ]))
 }
 
@@ -754,6 +761,11 @@ pub fn written_objects(batches: &[RecordBatch]) -> Result<Vec<PartitionObject>, 
 pub(super) struct WrittenOutput {
     pub partitions: Vec<PartitionObject>,
     pub measurements: TaskMeasurements,
+    /// The attempt's operator samples, when it reported them. They are
+    /// diagnostics: samples that cannot be read are dropped as malformed,
+    /// not the report.
+    pub series: Option<String>,
+    pub series_malformed: bool,
 }
 
 /// Measurements describe the entire attempt and must agree across all rows,
@@ -783,6 +795,8 @@ pub(super) fn written_output_with_memory(
         .ok_or_else(|| malformed("excessive partition count"))?;
     let mut objects: Vec<(u64, PartitionObject)> = memory.vector(count)?;
     let mut measurements = None;
+    let mut series: Option<String> = None;
+    let mut series_malformed = false;
     for batch in batches {
         if batch.schema() != written_schema()
             || batch
@@ -808,14 +822,27 @@ pub(super) fn written_output_with_memory(
         ) else {
             return Err(malformed("unexpected column types"));
         };
-        let (Some(compute), Some(spill), Some(truncated)) = (
+        let (Some(compute), Some(spill), Some(truncated), Some(samples)) = (
             column(6).as_any().downcast_ref::<UInt64Array>(),
             column(7).as_any().downcast_ref::<UInt64Array>(),
             column(8).as_any().downcast_ref::<BooleanArray>(),
+            column(9).as_any().downcast_ref::<StringArray>(),
         ) else {
             return Err(malformed("unexpected measurement types"));
         };
         for row in 0..batch.num_rows() {
+            // One row at most carries the samples, within their bound. They
+            // are copied outside the metadata budget: they go to the query's
+            // history, whose own budget bounds what it keeps.
+            if samples.is_valid(row) {
+                let text = samples.value(row);
+                if series.is_some() || series_malformed || text.len() > MAX_REPORTED_SAMPLE_BYTES {
+                    series = None;
+                    series_malformed = true;
+                } else {
+                    series = Some(text.to_owned());
+                }
+            }
             let current = TaskMeasurements {
                 compute_nanos: (!compute.is_null(row)).then(|| compute.value(row)),
                 spill_bytes: (!spill.is_null(row)).then(|| spill.value(row)),
@@ -908,6 +935,8 @@ pub(super) fn written_output_with_memory(
     Ok(WrittenOutput {
         partitions,
         measurements: measurements.unwrap_or_default(),
+        series,
+        series_malformed,
     })
 }
 
@@ -1137,6 +1166,10 @@ impl ExecutionPlan for MaterializeExec {
                 }
                 streams.push(stream);
             }
+            let sampler = spec
+                .samples
+                .as_ref()
+                .map(|sampling| TaskSampler::start(sampling, &input, &task_context));
             let objects = storage
                 .write_indexed_with_budget(
                     &spec.attempt,
@@ -1162,7 +1195,14 @@ impl ExecutionPlan for MaterializeExec {
             } else {
                 TaskMeasurements::default()
             };
-            written_batch(&objects, measurements, task_context.memory_pool())
+            let samples = sampler.and_then(TaskSampler::finish);
+            let pool = task_context.memory_pool();
+            match written_batch(&objects, measurements, samples.as_deref(), pool) {
+                // Samples are diagnostics: a report that cannot carry them
+                // goes without.
+                Err(_) if samples.is_some() => written_batch(&objects, measurements, None, pool),
+                written => written,
+            }
         })
         .inspect(move |written| io.finished(written.is_ok()));
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -1359,7 +1399,7 @@ mod tests {
         measurements: TaskMeasurements,
     ) -> Result<RecordBatch> {
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        worker_report::written_batch(objects, measurements, &pool)
+        worker_report::written_batch(objects, measurements, None, &pool)
     }
 
     fn manifest(tasks: usize, partitions: usize) -> StageManifest {
@@ -1526,6 +1566,9 @@ mod tests {
         .unwrap();
         assert!(written_output(&[absent.slice(0, 1), reported.slice(1, 1)]).is_err());
         assert!(written_output(&[absent.project(&[0, 1, 2, 3, 4, 5]).unwrap()]).is_err());
+        // The report before samples, worker/13's, has nine columns.
+        let unsampled = absent.project(&[0, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert!(written_output(&[unsampled]).is_err());
         let partial = written_batch(
             &objects,
             TaskMeasurements {

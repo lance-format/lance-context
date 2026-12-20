@@ -21,6 +21,7 @@ fn batch(first: u64, rows: usize) -> RecordBatch {
         Arc::new(UInt64Array::from(vec![None::<u64>; rows])),
         Arc::new(UInt64Array::from(vec![None::<u64>; rows])),
         Arc::new(BooleanArray::from(vec![false; rows])),
+        Arc::new(StringArray::from(vec![None::<&str>; rows])),
     ];
     RecordBatch::try_new(written_schema(), columns).unwrap()
 }

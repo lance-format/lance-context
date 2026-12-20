@@ -8,6 +8,7 @@
 mod profile;
 mod series;
 mod storage;
+mod tasks;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -17,6 +18,11 @@ pub use series::{
     Edge, EdgeRole, Footer, Gap, GapReason, NodeSample, OpSample, Sample, SeriesBlock,
     SeriesConfig, SeriesNode, SeriesPlan, SeriesStatus, Unobserved, UnobservedReason,
     MIN_SAMPLE_BYTES, SERIES_VERSION,
+};
+pub(crate) use tasks::TaskSampler;
+pub use tasks::{
+    TaskMissing, TaskSampling, TaskSeries, TaskStatus, MAX_REPORTED_SAMPLE_BYTES,
+    MAX_TASK_SAMPLE_BYTES, MIN_TASK_SAMPLE_BYTES,
 };
 pub use types::{
     EventKind, HistoryConfig, HistoryEvent, HistoryPage, HistoryRecord, HistorySummary, Outcome,
@@ -685,6 +691,32 @@ impl Recorder {
             return None;
         }
         self.series.as_ref().map(|series| series.block())
+    }
+
+    /// What the query's staged task attempts sample, when it asked for
+    /// samples and has not settled.
+    pub(crate) fn task_sampling(&self) -> Option<TaskSampling> {
+        if self.sealed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.series.as_ref().map(|series| series.task_sampling())
+    }
+
+    /// Milliseconds since the query was submitted, its samples' clock, when
+    /// it asked for samples.
+    pub(crate) fn since_submit_ms(&self) -> Option<u64> {
+        self.series.as_ref().map(|series| series.since_submit_ms())
+    }
+
+    /// Keep a staged task attempt the query dispatched, with its samples
+    /// (see [`tasks`]), until the query settles.
+    pub(crate) fn task_series(&self, task: TaskSeries) {
+        if self.sealed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(series) = &self.series {
+            series.add_task(task);
+        }
     }
 
     pub(crate) async fn flush(&self) -> Result<(), QueryError> {

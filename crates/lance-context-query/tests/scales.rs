@@ -219,6 +219,7 @@ async fn materialize(
             },
             task_count: tasks,
             compression: ObjectCompression::Lz4,
+            samples: None,
         };
         let head = Arc::new(
             MaterializeExec::try_new(
@@ -713,6 +714,11 @@ async fn codec_round_trips_the_staged_nodes() {
         },
         task_count: 8,
         compression: ObjectCompression::Zstd,
+        samples: Some(lance_context_query::history::TaskSampling {
+            interval_ms: 250,
+            max_bytes: 4096,
+            max_nodes: 64,
+        }),
     };
     let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema()));
     let head = MaterializeExec::try_new(

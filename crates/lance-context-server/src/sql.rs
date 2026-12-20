@@ -1789,7 +1789,7 @@ mod tests {
         let (status, history) =
             call(&app, "GET", &format!("/api/v1/queries/{id}/history"), None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(history["series"]["version"], 1, "{history}");
+        assert_eq!(history["series"]["version"], 2, "{history}");
         assert_eq!(history["series"]["requested_interval_ms"], 250, "{history}");
         assert!(!history["series"]["samples"].as_array().unwrap().is_empty());
         service.drain(Duration::from_secs(2)).await;
