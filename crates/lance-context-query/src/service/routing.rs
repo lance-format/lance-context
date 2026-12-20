@@ -43,12 +43,13 @@ use super::streaming::{self, TaskPlacements};
 use crate::codec::window_filter;
 pub use crate::cost::ReferenceBudget;
 use crate::cost::{
-    Basis, Execution, MemoryEstimate, ModeCost, PlanCost, StageMemory, StageShape, TimeBreakdown,
+    Basis, Committed, Execution, MemoryEstimate, ModeCost, PlanCost, StageMemory, StageShape,
+    TimeBreakdown,
 };
 use crate::distributed::Compression;
 use crate::engine::PreparedQuery;
 use crate::error::{ErrorCode, QueryError};
-use crate::scales::ScalesProgress;
+use crate::scales::{ScalesProgress, MAX_OUTPUT_PARTITIONS};
 use crate::sql::StatementKind;
 
 /// The execution mode a request asks for.
@@ -598,6 +599,10 @@ pub struct Candidate {
     /// either is bounded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_bytes: Option<f64>,
+    /// Scales: what the query may write to intermediate storage, which
+    /// `memory.committed` estimates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_limits: Option<OutputLimits>,
     /// Why the mode cannot run the query here; absent when it can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub infeasible: Option<String>,
@@ -629,6 +634,21 @@ pub struct RoutingDecision {
     pub admission: Option<super::admission::Admitted>,
 }
 
+/// What a staged query may write to intermediate storage, as this node's
+/// staged execution is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct OutputLimits {
+    /// Data and index bytes one task attempt may write
+    /// (`SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES`). Each member enforces its
+    /// own; they are assumed to have this node's.
+    pub task_bytes: u64,
+    /// Bytes all the query's writes may take, its failed attempts' included
+    /// (`SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES`).
+    pub query_bytes: u64,
+    /// Attempts each task gets (`SQL_SCALES_TASK_ATTEMPTS`).
+    pub task_attempts: u32,
+}
+
 /// What a node can execute when a query is routed.
 #[derive(Debug, Clone, Copy)]
 pub struct Capacity {
@@ -652,6 +672,8 @@ pub struct Capacity {
     pub native_memory_bytes: Option<u64>,
     /// How distributed plans are shaped and buffered on this node's pool.
     pub stages: StageShape,
+    /// What a staged query may write, when this node has staged execution.
+    pub scales_output: Option<OutputLimits>,
 }
 
 /// Decide where a prepared query runs. `remaining` is the time left before
@@ -1052,6 +1074,25 @@ impl Costed {
                 ));
             }
         }
+        let committed = candidate.memory.as_ref().and_then(|held| held.committed);
+        if let (Some(committed), Some(limits), None) =
+            (committed, candidate.output_limits, &candidate.infeasible)
+        {
+            // Charges are never refunded, so a failed attempt's writes stay
+            // charged beside its retry's.
+            if limits.task_attempts > 1
+                && committed.bytes + committed.task_bytes > limits.query_bytes as f64
+            {
+                warnings.push(format!(
+                    "{mode} is estimated to write {} of the query's {} output limit, which leaves \
+                     no room for a failed attempt of a task of stage {} ({}) before its retry",
+                    format_bytes(committed.bytes),
+                    format_bytes(limits.query_bytes as f64),
+                    committed.task_stage,
+                    format_bytes(committed.task_bytes)
+                ));
+            }
+        }
         let seconds = policy.uncertainty.pick(
             candidate.seconds,
             candidate.low_seconds,
@@ -1139,6 +1180,13 @@ fn candidate(
             )
         });
     }
+    let output_limits = capacity.scales_output.filter(|_| mode == Backend::Scales);
+    if infeasible.is_none() {
+        let committed = stages.as_ref().and_then(|held| held.committed);
+        if let (Some(committed), Some(limits)) = (committed, output_limits) {
+            infeasible = storage_infeasible(&committed, &limits);
+        }
+    }
     Candidate {
         mode,
         workers,
@@ -1149,7 +1197,37 @@ fn candidate(
         spill_bytes: memory.spill_bytes,
         memory: stages.clone(),
         budget_bytes: budget.map(|(budget, _)| budget as f64),
+        output_limits,
         infeasible,
+    }
+}
+
+/// Why a staged execution estimated to write `committed` cannot run within
+/// `limits`; `None` when it can. Each check names its setting.
+fn storage_infeasible(committed: &Committed, limits: &OutputLimits) -> Option<String> {
+    if committed.partitions > MAX_OUTPUT_PARTITIONS {
+        Some(format!(
+            "would write {} output partitions in each task of stage {}, more than the \
+             {MAX_OUTPUT_PARTITIONS} a task may write",
+            committed.partitions, committed.partitions_stage
+        ))
+    } else if committed.task_bytes > limits.task_bytes as f64 {
+        Some(format!(
+            "is estimated to write {} in one task of stage {}, more than the {} a task attempt \
+             may write (SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES)",
+            format_bytes(committed.task_bytes),
+            committed.task_stage,
+            format_bytes(limits.task_bytes as f64)
+        ))
+    } else if committed.bytes > limits.query_bytes as f64 {
+        Some(format!(
+            "is estimated to write {} to intermediate storage, more than the query's {} output \
+             limit (SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES)",
+            format_bytes(committed.bytes),
+            format_bytes(limits.query_bytes as f64)
+        ))
+    } else {
+        None
     }
 }
 
@@ -1269,6 +1347,7 @@ mod tests {
             query_memory_bytes: None,
             native_memory_bytes: None,
             stages: StageShape::default(),
+            scales_output: None,
         }
     }
 
@@ -1458,6 +1537,125 @@ mod tests {
             .contains("at least 2 pool members"));
     }
 
+    /// Candidates for a query estimated at 5000 s, whose staged execution
+    /// is estimated to write `bytes`, the most `task_bytes` in one task of
+    /// stage 2 and `partitions` output partitions per task of stage 1.
+    fn writing(bytes: f64, task_bytes: f64, partitions: usize) -> [(Backend, ModeCost); 3] {
+        let held = StageMemory {
+            owner: MemoryEstimate::default(),
+            member: MemoryEstimate::default(),
+            native_bytes: 0.0,
+            tasks_at_once: 1,
+            stages: Vec::new(),
+            committed: Some(Committed {
+                bytes,
+                task_bytes,
+                task_stage: 2,
+                partitions,
+                partitions_stage: 1,
+            }),
+        };
+        let mut scales = cost(5000.0, 0.0, 0.0);
+        scales.stages = Some(held.clone());
+        scales.low_stages = Some(held.clone());
+        scales.high_stages = Some(held);
+        [
+            (Backend::Single, cost(5000.0, 0.0, 0.0)),
+            (Backend::Streaming, cost(5000.0, 0.0, 0.0)),
+            (Backend::Scales, scales),
+        ]
+    }
+
+    #[test]
+    fn scales_output_limits_decide_feasibility() {
+        let policy = RoutingPolicy {
+            auto_scales: true,
+            ..Default::default()
+        };
+        let limits = OutputLimits {
+            task_bytes: 1000,
+            query_bytes: 4000,
+            task_attempts: 3,
+        };
+        let limited = Capacity {
+            scales_output: Some(limits),
+            ..capacity()
+        };
+
+        // Within both limits, with room for a failed attempt of the largest
+        // task: scales, without warnings.
+        let weighed = costed(writing(3000.0, 900.0, 16), &limited, &policy);
+        let (mode, _) = weighed.auto(5000.0, &limited, &policy, None);
+        assert_eq!(mode, Backend::Scales);
+        let scales = weighed.candidate(Backend::Scales).unwrap();
+        assert_eq!(scales.output_limits, Some(limits));
+        assert!(scales.infeasible.is_none());
+        assert!(weighed.warnings(Backend::Scales, &policy, None).is_empty());
+        for other in [Backend::Single, Backend::Streaming] {
+            assert_eq!(weighed.candidate(other).unwrap().output_limits, None);
+        }
+
+        // Charges are never refunded: with retries, a failed attempt of the
+        // largest task must fit beside the rest.
+        let weighed = costed(writing(3500.0, 900.0, 16), &limited, &policy);
+        let (mode, _) = weighed.auto(5000.0, &limited, &policy, None);
+        assert_eq!(mode, Backend::Scales);
+        assert_eq!(
+            weighed.warnings(Backend::Scales, &policy, None),
+            vec![
+                "scales is estimated to write 3.4 KiB of the query's 3.9 KiB output limit, which \
+                 leaves no room for a failed attempt of a task of stage 2 (900 B) before its retry"
+                    .to_string()
+            ]
+        );
+        let once = Capacity {
+            scales_output: Some(OutputLimits {
+                task_attempts: 1,
+                ..limits
+            }),
+            ..limited
+        };
+        let weighed = costed(writing(3500.0, 900.0, 16), &once, &policy);
+        assert!(weighed.warnings(Backend::Scales, &policy, None).is_empty());
+
+        // Over a limit: auto streams and says why; an explicit request
+        // keeps scales and gets the reason as a warning.
+        for (written, why) in [
+            (
+                writing(3000.0, 1500.0, 16),
+                "scales is estimated to write 1.5 KiB in one task of stage 2, more than the \
+                 1000 B a task attempt may write (SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES)",
+            ),
+            (
+                writing(5000.0, 900.0, 16),
+                "scales is estimated to write 4.9 KiB to intermediate storage, more than the \
+                 query's 3.9 KiB output limit (SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES)",
+            ),
+            (
+                writing(3000.0, 900.0, 5000),
+                "scales would write 5000 output partitions in each task of stage 1, more than \
+                 the 4096 a task may write",
+            ),
+        ] {
+            let weighed = costed(written, &limited, &policy);
+            let (mode, reason) = weighed.auto(5000.0, &limited, &policy, None);
+            assert_eq!(mode, Backend::Streaming, "{reason}");
+            assert!(
+                reason.ends_with(&format!("; {why}, so the query runs in streaming mode")),
+                "{reason}"
+            );
+            assert_eq!(
+                weighed.warnings(Backend::Scales, &policy, None),
+                vec![why.to_string()]
+            );
+        }
+
+        // Without staged execution's limits, nothing is checked.
+        let weighed = costed(writing(5000.0, 1500.0, 5000), &capacity(), &policy);
+        let (mode, _) = weighed.auto(5000.0, &capacity(), &policy, None);
+        assert_eq!(mode, Backend::Scales);
+    }
+
     #[test]
     fn members_get_the_smaller_budget_of_their_pool_and_the_query_limit() {
         let policy = RoutingPolicy::default();
@@ -1536,6 +1734,7 @@ mod tests {
             native_bytes,
             tasks_at_once: 0,
             stages: Vec::new(),
+            committed: None,
         };
         let mut weighed = costed(timed(1.0, 1.0, 1.0), &capacity, &policy);
         // Without stages there is no read-ahead to compare.

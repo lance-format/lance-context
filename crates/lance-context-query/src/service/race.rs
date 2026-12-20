@@ -921,6 +921,7 @@ mod tests {
             spill_bytes: 0.0,
             memory: None,
             budget_bytes: None,
+            output_limits: None,
             infeasible: infeasible.map(str::to_string),
         }
     }

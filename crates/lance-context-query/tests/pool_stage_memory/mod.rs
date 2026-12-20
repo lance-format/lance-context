@@ -190,8 +190,13 @@ async fn members_hold_their_exchange_buffers_within_the_query_limit() {
          (shuffle, 2 tasks) ",
         ", stage 2 (coalesce, 2 tasks) ",
         "scales state: the owner holds ",
+        "scales storage: about ",
+        " written, at most ",
+        " by one task (stage ",
+        " task output limits; 3 attempts per task",
     ] {
         assert!(routing.contains(expected), "{expected:?} in {routing}");
     }
     assert!(!routing.contains("single state:"), "{routing}");
+    assert!(!routing.contains("streaming storage:"), "{routing}");
 }

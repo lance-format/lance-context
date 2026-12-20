@@ -55,6 +55,14 @@
 //! holds the inputs it runs, and a node is counted as running a task of
 //! each input it has a task of (more than it runs when it has fewer tasks
 //! of the union than the union has inputs).
+//!
+//! A staged task also writes its output to intermediate storage
+//! ([`StageOutput`]): every row of its share of the stage's output, in
+//! frames of up to a batch of one partition's rows, each repeating the
+//! schema, to as many partitions as the stages reading it ask for. With
+//! the manifests that list every task's partitions, that is what the
+//! query writes ([`Committed`]), which routing checks against the limits
+//! of each task attempt's output and of all the query's writes.
 
 use std::sync::Arc;
 
@@ -85,6 +93,20 @@ const GROUP_OVERHEAD_BYTES: f64 = 32.0;
 /// Bytes a staged task keeps per output partition while it writes them,
 /// and its owner per committed partition: paths and bookkeeping.
 const PARTITION_METADATA_BYTES: f64 = 1200.0;
+/// Bytes a staged frame adds to the values of its rows, about: each frame
+/// is an Arrow IPC stream of its own (`crate::scales::indexed`), so it
+/// repeats the schema message, then a batch message and an end marker,
+/// each padded; plus the frame's index entry. And per field: its part of
+/// the schema, its node and buffer descriptors, and its buffers' length
+/// prefixes and padding.
+const FRAME_BYTES: f64 = 352.0;
+const FRAME_FIELD_BYTES: f64 = 256.0;
+/// Bytes of each task attempt's index header.
+const INDEX_HEADER_BYTES: f64 = 16.0;
+/// JSON bytes a stage's manifest spends per task and per output partition
+/// of each task (two object paths, counts and a digest), about.
+const MANIFEST_TASK_BYTES: f64 = 256.0;
+const MANIFEST_PARTITION_BYTES: f64 = 640.0;
 
 /// Units of work per row of each operator, relative to probing a hash join
 /// with one row.
@@ -352,6 +374,10 @@ pub struct StageMemory {
     pub tasks_at_once: usize,
     /// The stages below the head, and what one of their tasks holds.
     pub stages: Vec<StagePeak>,
+    /// Staged execution with stages below the head: what it writes to
+    /// intermediate storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub committed: Option<Committed>,
 }
 
 /// One stage of a distributed execution and what one of its tasks holds.
@@ -367,6 +393,43 @@ pub struct StagePeak {
     pub task_required_bytes: f64,
     /// All state one task holds.
     pub task_peak_bytes: f64,
+    /// Staged execution: what the stage's tasks write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<StageOutput>,
+}
+
+/// What the tasks of one stage of a staged execution write to intermediate
+/// storage (`crate::scales::indexed`), before compression, which IPC never
+/// lets grow a buffer by more than its length prefix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct StageOutput {
+    /// Output partitions each task writes: a shuffle's for every task of
+    /// the stage that reads it, a broadcast's once for all of them.
+    pub partitions: usize,
+    /// Rows all its tasks write.
+    pub rows: f64,
+    /// Data and index bytes all its tasks write: the rows, and per frame
+    /// its IPC messages and its index entry.
+    pub bytes: f64,
+    /// What one task writes, with the stage's rows spread evenly over its
+    /// tasks.
+    pub task_bytes: f64,
+}
+
+/// What a staged execution writes to intermediate storage, against the
+/// limits of one task attempt's output and of all its query's writes
+/// (`crate::scales::ScalesConfig::max_query_output_bytes`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct Committed {
+    /// Every stage's data and index bytes, and their manifests: what one
+    /// attempt of each task writes.
+    pub bytes: f64,
+    /// The most one task writes, and its stage.
+    pub task_bytes: f64,
+    pub task_stage: usize,
+    /// The most output partitions one task writes, and its stage.
+    pub partitions: usize,
+    pub partitions_stage: usize,
 }
 
 /// A physical plan, to cost in any execution mode.
@@ -498,7 +561,7 @@ impl PlanCost {
                 distributed,
                 whose,
                 task_peaks: vec![Peak::default(); distributed.stages.stages.len()],
-                outputs: vec![0; distributed.stages.stages.len()],
+                outputs: vec![None; distributed.stages.stages.len()],
             });
             let root = walk.node(&self.plan);
             // The head reads a routed root of several partitions across the
@@ -519,6 +582,7 @@ impl PlanCost {
                 native_bytes: peak.native,
                 tasks_at_once: 0,
                 stages: Vec::new(),
+                committed: None,
             };
             return (held, spill);
         }
@@ -533,6 +597,7 @@ impl PlanCost {
                 task_required_bytes: tasks.task_peaks[stage.id].required,
                 task_peak_bytes: tasks.task_peaks[stage.id].required
                     + tasks.task_peaks[stage.id].spillable,
+                output: tasks.outputs[stage.id],
             })
             .collect();
         if !distributed.staged {
@@ -549,6 +614,7 @@ impl PlanCost {
                 native_bytes,
                 tasks_at_once: 0,
                 stages: peaks,
+                committed: None,
             };
             return (held, spill);
         }
@@ -574,9 +640,11 @@ impl PlanCost {
                     peak.required
                 }));
         }
-        let manifests: f64 = stages.stages[..head_stage]
+        let manifests: f64 = peaks
             .iter()
-            .map(|stage| stage.tasks as f64 * tasks.outputs[stage.id] as f64)
+            .map(|stage| {
+                stage.tasks as f64 * stage.output.map_or(0.0, |output| output.partitions as f64)
+            })
             .sum::<f64>()
             * PARTITION_METADATA_BYTES;
         let head = head.plus(Peak::required(manifests));
@@ -592,12 +660,14 @@ impl PlanCost {
             })
             .sum::<f64>()
             + memory(head, pool).spill_bytes;
+        let committed = Committed::of(&peaks);
         let held = StageMemory {
             owner: memory(owner, pool),
             member: memory(member, pool),
             native_bytes: owner.native.max(member.native),
             tasks_at_once: k,
             stages: peaks,
+            committed: Some(committed),
         };
         (held, 2.0 * spilled / budget.spill_bytes_per_second)
     }
@@ -647,6 +717,31 @@ fn at_once(
         }
     }
     held
+}
+
+impl Committed {
+    /// What the staged stages `peaks` write: their outputs, and their
+    /// manifests, which list every task's partitions.
+    fn of(peaks: &[StagePeak]) -> Self {
+        let mut committed = Committed::default();
+        for stage in peaks {
+            let Some(output) = stage.output else {
+                continue;
+            };
+            committed.bytes += output.bytes
+                + stage.tasks as f64
+                    * (MANIFEST_TASK_BYTES + output.partitions as f64 * MANIFEST_PARTITION_BYTES);
+            if output.task_bytes > committed.task_bytes {
+                committed.task_bytes = output.task_bytes;
+                committed.task_stage = stage.stage;
+            }
+            if output.partitions > committed.partitions {
+                committed.partitions = output.partitions;
+                committed.partitions_stage = stage.stage;
+            }
+        }
+        committed
+    }
 }
 
 impl StageMemory {
@@ -729,8 +824,8 @@ struct View<'a> {
     whose: Whose,
     /// The largest peak one task of each stage reached (task view).
     task_peaks: Vec<Peak>,
-    /// The output partitions of each stage (task view).
-    outputs: Vec<usize>,
+    /// What each stage writes (staged task view).
+    outputs: Vec<Option<StageOutput>>,
 }
 
 impl View<'_> {
@@ -804,6 +899,8 @@ struct Visited {
     index: usize,
     /// Its output partitions.
     partitions: usize,
+    /// The fields of its output.
+    fields: usize,
 }
 
 /// One bottom-up pass over a plan, with every estimate taken `z` spreads
@@ -948,9 +1045,20 @@ impl<'a> Walk<'a> {
             child.peak = child.peak.plus(Peak::required(connections + cached));
             return child;
         }
+        let mut written = None;
         let (task, reading) = if distributed.staged {
+            // DFD scales a shuffle's repartition by the tasks reading it, so
+            // each task writes its partitions once for every one of them; a
+            // broadcast's once for all (`scales::coordinator`).
+            let outputs = match boundary {
+                Boundary::Shuffle => child.partitions.saturating_mul(consumers.max(1)),
+                Boundary::Broadcast | Boundary::Coalesce => child.partitions,
+            }
+            .max(1);
+            let output = self.written(&child, outputs, producer_tasks);
+            written = Some(output);
             let upload = distributed.shape.attempt_buffer_bytes as f64
-                + child.partitions as f64 * PARTITION_METADATA_BYTES;
+                + outputs as f64 * PARTITION_METADATA_BYTES;
             // A reader fetches a frame in chunks and decodes it, one frame
             // per partition at a time (`scales::indexed::reader`).
             let width = if child.estimate.rows >= 1.0 {
@@ -967,9 +1075,37 @@ impl<'a> Walk<'a> {
         let finished = child.peak.plus(Peak::required(task));
         let view = self.held.as_mut().expect("checked above");
         view.task_peaks[producer] = view.task_peaks[producer].max(finished);
-        view.outputs[producer] = child.partitions;
+        view.outputs[producer] = written;
         child.peak = Peak::required(reading);
         child
+    }
+
+    /// What the `tasks` tasks of a staged stage whose output is `child`
+    /// write, each to `partitions` output partitions. A frame holds up to a
+    /// batch of one partition's rows (DataFusion's repartition coalesces
+    /// what it routes to each), and every task's partition that gets rows
+    /// ends with a smaller one.
+    fn written(&self, child: &Visited, partitions: usize, tasks: usize) -> StageOutput {
+        let batch_rows = match self
+            .held
+            .as_ref()
+            .map_or(0, |view| view.distributed.shape.batch_rows)
+        {
+            0 => StageShape::default().batch_rows,
+            rows => rows,
+        };
+        let rows = self.rows(&child.estimate);
+        let frames =
+            (rows / batch_rows as f64).ceil() + (tasks as f64 * partitions as f64).min(rows);
+        let frame = FRAME_BYTES + child.fields as f64 * FRAME_FIELD_BYTES;
+        let bytes =
+            self.bytes(&child.estimate) + frames * frame + tasks as f64 * INDEX_HEADER_BYTES;
+        StageOutput {
+            partitions,
+            rows,
+            bytes,
+            task_bytes: bytes / tasks.max(1) as f64,
+        }
     }
 
     fn node(&mut self, node: &Arc<dyn ExecutionPlan>) -> Visited {
@@ -997,11 +1133,13 @@ impl<'a> Walk<'a> {
         let below = children
             .iter()
             .fold(Peak::default(), |peak, child| peak.plus(child.peak));
+        let fields = node.schema().fields().len();
         let visited = |estimate, peak| Visited {
             estimate,
             peak,
             index,
             partitions,
+            fields,
         };
 
         if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
@@ -1249,6 +1387,7 @@ impl<'a> Walk<'a> {
             peak,
             index,
             partitions,
+            fields: node.schema().fields().len(),
         }
     }
 
@@ -1595,6 +1734,133 @@ mod tests {
             single
         );
         assert!(single.stages.is_none());
+    }
+
+    #[test]
+    fn staged_stages_report_what_they_write() {
+        let plan = joins(2);
+        let shape = StageShape::default();
+        let staged = distributed(&plan, Execution::Staged { workers: 2 }, &shape, None);
+        let held = staged.stages.clone().unwrap();
+        let committed = held.committed.unwrap();
+        let mut manifests = 0.0;
+        let mut written = 0.0;
+        for stage in &held.stages {
+            let output = stage.output.unwrap();
+            if stage.boundary == Boundary::Shuffle {
+                // A task writes the repartition's 8 partitions for each of
+                // the 2 tasks that read them.
+                assert_eq!(output.partitions, 16, "{stage:?}");
+            }
+            // The rows' 8-byte values, and frames' headers: each holds a
+            // batch of 8192 rows, but a task's last of each partition. The
+            // inner join's rows, which the last stage gathers, hold a key
+            // from each side; the other stages' rows one key.
+            let fields = if stage.boundary == Boundary::Coalesce {
+                2.0
+            } else {
+                1.0
+            };
+            let values = 8.0 * fields * output.rows;
+            assert!(output.bytes >= values, "{stage:?}");
+            let frames = (output.rows / 8192.0).ceil()
+                + (stage.tasks as f64 * output.partitions as f64).min(output.rows);
+            let frame = FRAME_BYTES + fields * FRAME_FIELD_BYTES;
+            assert!(
+                close(output.bytes, values + frames * frame + 32.0),
+                "{stage:?}"
+            );
+            assert_eq!(output.task_bytes, output.bytes / stage.tasks as f64);
+            written += output.bytes;
+            manifests += stage.tasks as f64
+                * (MANIFEST_TASK_BYTES + output.partitions as f64 * MANIFEST_PARTITION_BYTES);
+        }
+        assert!(close(committed.bytes, written + manifests), "{committed:?}");
+        let largest = held
+            .stages
+            .iter()
+            .max_by(|a, b| {
+                let (a, b) = (a.output.unwrap(), b.output.unwrap());
+                a.task_bytes.total_cmp(&b.task_bytes)
+            })
+            .unwrap();
+        assert_eq!(committed.task_stage, largest.stage);
+        assert_eq!(
+            committed.task_bytes,
+            largest.output.unwrap().task_bytes,
+            "{committed:?}"
+        );
+        assert_eq!(committed.partitions, 16);
+        // The ends of the range bracket it.
+        let (low, high) = (
+            staged.low_stages.unwrap().committed.unwrap(),
+            staged.high_stages.unwrap().committed.unwrap(),
+        );
+        assert!(low.bytes <= committed.bytes && committed.bytes <= high.bytes);
+        assert!(low.bytes < high.bytes, "the filter's rows are guessed");
+
+        // A task's upload holds the metadata of every partition it writes.
+        let unbuffered = distributed(
+            &plan,
+            Execution::Staged { workers: 2 },
+            &StageShape {
+                attempt_buffer_bytes: 0,
+                ..shape
+            },
+            None,
+        );
+        let first = &unbuffered.stages.unwrap().stages[0];
+        assert!(first.task_required_bytes >= 16.0 * PARTITION_METADATA_BYTES);
+
+        // Streaming writes nothing.
+        let streaming = distributed(&plan, Execution::Streaming { workers: 2 }, &shape, None);
+        let streaming = streaming.stages.unwrap();
+        assert!(streaming.committed.is_none());
+        assert!(streaming.stages.iter().all(|stage| stage.output.is_none()));
+    }
+
+    /// The bytes a frame adds to its rows' values are about what the
+    /// encoder writes for a frame of one row, and never less.
+    #[test]
+    fn frame_headers_cost_about_what_the_encoder_writes() {
+        use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+        use arrow_ipc::CompressionType;
+        use datafusion::arrow::array::{
+            ArrayRef, Date32Array, Float64Array, Int64Array, StringArray,
+        };
+        use datafusion::arrow::record_batch::RecordBatch;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l_orderkey", DataType::Int64, false),
+            Field::new("l_shipmode", DataType::Utf8, true),
+            Field::new("l_extendedprice", DataType::Float64, true),
+            Field::new("l_shipdate", DataType::Date32, true),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(StringArray::from(vec![Some("TRUCK")])),
+            Arc::new(Float64Array::from(vec![Some(1.5)])),
+            Arc::new(Date32Array::from(vec![Some(9000)])),
+        ];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        for compression in [None, Some(CompressionType::LZ4_FRAME)] {
+            let options = IpcWriteOptions::default()
+                .try_with_compression(compression)
+                .unwrap();
+            let mut encoded = Vec::new();
+            let mut writer =
+                StreamWriter::try_new_with_options(&mut encoded, &schema, options).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            drop(writer);
+            // With its 80-byte index entry (`scales::indexed`).
+            let actual = encoded.len() as f64 + 80.0;
+            let estimated = FRAME_BYTES + 4.0 * FRAME_FIELD_BYTES;
+            assert!(
+                actual <= estimated && estimated <= 2.0 * actual,
+                "{compression:?}: {actual} written, {estimated} estimated"
+            );
+        }
     }
 
     #[test]
