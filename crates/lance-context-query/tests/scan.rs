@@ -11,6 +11,7 @@ use arrow_array::{Int64Array, RecordBatch};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
+use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::{collect, ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
@@ -483,6 +484,56 @@ async fn float_ranges_stay_above_the_scan() {
             "{sql}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_reports_when_its_partitions_end_and_what_lance_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+    common::build(&uri).await;
+    let ctx = context_for(bind(&uri, None).await, opener());
+    let plan = ctx
+        .sql("SELECT id, v FROM t")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let rows: usize = collect(Arc::clone(&plan), ctx.task_ctx())
+        .await
+        .unwrap()
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    let scan = find_scan(&plan).unwrap();
+    let partitions = scan.output_partitioning().partition_count();
+    assert!(partitions > 1, "{partitions} partitions");
+    let metrics = scan.metrics().unwrap();
+    let sum = |name: &str| metrics.sum_by_name(name).map(|value| value.as_usize());
+    // DataFusion's own output metrics have no names to sum by.
+    assert_eq!(metrics.output_rows(), Some(rows));
+    let builtin = |kind: fn(&MetricValue) -> bool| {
+        metrics
+            .sum(|metric| kind(metric.value()))
+            .map(|value| value.as_usize())
+    };
+    assert!(builtin(|value| matches!(value, MetricValue::OutputBytes(_))).unwrap() > 0);
+    assert!(builtin(|value| matches!(value, MetricValue::OutputBatches(_))).unwrap() > 0);
+    // Every partition ended: the instance has its summary. Only partitions
+    // that read count toward the window and tail, every one toward idle.
+    let window = sum("scan_window_time").unwrap();
+    let tail = sum("scan_tail_time").unwrap();
+    assert!(window > 0 && tail <= window, "window {window} tail {tail}");
+    assert!(sum("scan_idle_time").unwrap() <= window * partitions);
+    assert!(sum("scan_start_skew_time").unwrap() <= window);
+    assert!(sum("scan_wait_time").is_some());
+    assert!(sum("scan_downstream_time").is_some());
+    assert_eq!(sum("scan_partitions_unfinished"), Some(0));
+    // What Lance's own plans read, which would not show otherwise: at least
+    // the rows returned.
+    assert!(sum("lance_rows_scanned").unwrap() >= rows);
+    assert!(sum("lance_bytes_read").unwrap() > 0);
+    assert!(sum("lance_iops").is_some() && sum("lance_task_wait_time").is_some());
 }
 
 fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
