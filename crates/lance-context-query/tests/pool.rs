@@ -221,6 +221,8 @@ impl Fixture {
         Self { dir }
     }
 
+    /// An engine over the fixture's tables, and the operator memory pool it
+    /// runs in.
     fn engine(
         &self,
         opener: Arc<CountingOpener>,
@@ -229,8 +231,7 @@ impl Fixture {
         partition_joins: bool,
         runtime_filters: bool,
         time_zone: Option<&str>,
-        memory: Arc<TrackConsumersPool<UnboundedMemoryPool>>,
-    ) -> QueryEngine {
+    ) -> (QueryEngine, TrackedMemory) {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
             .with_table("generic", "t", path("t.lance"))
@@ -251,15 +252,17 @@ impl Fixture {
         if let Some(time_zone) = time_zone {
             config.time_zone = time_zone.to_string();
         }
-        QueryEngine::new(
+        let memory = tracked_memory();
+        let engine = QueryEngine::new(
             config,
             Arc::new(directory),
             opener,
             RuntimeEnvBuilder::new()
-                .with_memory_pool(memory)
+                .with_memory_pool(Arc::clone(&memory) as _)
                 .build_arc()
                 .unwrap(),
-        )
+        );
+        (engine, memory)
     }
 }
 
@@ -668,22 +671,16 @@ async fn start_node(
         listener: worker,
     };
     let runtime = QueryRuntime::dedicated(&format!("pool-{id}"), 2).unwrap();
-    let memory = tracked_memory();
-    let service = QueryService::with_pool(
-        fixture.engine(
-            Arc::clone(&opener),
-            options.query_memory_limits.get(index).copied().flatten(),
-            options.target_partitions,
-            options.partition_joins,
-            options.runtime_filters,
-            options.time_zones.get(index).copied(),
-            Arc::clone(&memory),
-        ),
-        runtime,
-        service_config(&id, options),
-        setup,
-    )
-    .unwrap();
+    let (engine, memory) = fixture.engine(
+        Arc::clone(&opener),
+        options.query_memory_limits.get(index).copied().flatten(),
+        options.target_partitions,
+        options.partition_joins,
+        options.runtime_filters,
+        options.time_zones.get(index).copied(),
+    );
+    let service =
+        QueryService::with_pool(engine, runtime, service_config(&id, options), setup).unwrap();
     let base = format!("http://{}", http.local_addr().unwrap());
     let app = lance_context_query::http::router::<()>(service.clone());
     let http = tokio::spawn(async move {
