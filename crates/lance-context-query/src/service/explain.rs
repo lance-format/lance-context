@@ -24,7 +24,7 @@ use datafusion::physical_plan::{
 use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
 
-use super::routing::{format_bytes, Backend, RoutingDecision};
+use super::routing::{format_bytes, Backend, Candidate, RoutingDecision};
 use crate::cost::StageMemory;
 use crate::distributed::Compression;
 use crate::error::{ErrorCode, QueryError};
@@ -125,6 +125,9 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
                     describe_stage_memory(candidate.mode, held, candidate.budget_bytes)
                 );
             }
+            if let Some(storage) = describe_storage(candidate) {
+                let _ = writeln!(text, "{storage}");
+            }
         }
     }
     for warning in &decision.warnings {
@@ -206,6 +209,28 @@ fn describe_stage_memory(mode: Backend, held: &StageMemory, budget: Option<f64>)
         format_bytes(held.member.required_bytes),
         format_bytes(held.member.peak_bytes),
     )
+}
+
+/// What a staged candidate is estimated to write to intermediate storage,
+/// against what its query and each task attempt may write.
+fn describe_storage(candidate: &Candidate) -> Option<String> {
+    let committed = candidate.memory.as_ref()?.committed?;
+    let mut line = format!(
+        "{} storage: about {} written, at most {} by one task (stage {})",
+        candidate.mode,
+        format_bytes(committed.bytes),
+        format_bytes(committed.task_bytes),
+        committed.task_stage,
+    );
+    if let Some(limits) = candidate.output_limits {
+        line.push_str(&format!(
+            ", against the {} query and {} task output limits; {} attempts per task",
+            format_bytes(limits.query_bytes as f64),
+            format_bytes(limits.task_bytes as f64),
+            limits.task_attempts
+        ));
+    }
+    Some(line)
 }
 
 /// Whether a backend's plan for the explained statement is worth showing

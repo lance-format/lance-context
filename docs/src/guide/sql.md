@@ -733,7 +733,12 @@ exchanges over the network (streaming) or through intermediate storage
   member it runs on; seven eighths of the pool is the budget admission gives
   such state, see [Admission](#admission)), more spill than the spill space
   left (or any spill with spilling disabled), or, for distributed modes, fewer
-  than two ready members. An infeasible candidate gives way to the next feasible mode
+  than two ready members. `scales` is also infeasible when it is estimated to
+  write more to intermediate storage than the query may
+  (`SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES`), more in one task than a task attempt
+  may (`SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES`), or more output partitions per
+  task than the 4096 a task may write (see below). An infeasible candidate
+  gives way to the next feasible mode
   (`single` to `streaming`, then `scales`; `streaming` to `scales`, then
   `single`; `scales` to `streaming`, then `single`), and `scales` only with
   `SQL_AUTO_SCALES` on.
@@ -771,6 +776,29 @@ the union holds only the inputs it runs.
   (`SQL_SCALES_GROUP_BYTES`) and its readers' decode buffers, and the owner
   also the head stage and the manifests of the outputs it reads.
 
+A staged candidate is also weighed by what it writes. Each task of a stage
+below the head writes the stage's output partitions: a shuffle's once for
+every task of the stage that reads it (DataFusion Distributed multiplies the
+producer's partitions by its consumer's tasks), a broadcast's once for all of
+them. Routing estimates each stage's rows and their bytes from the plan's
+estimates, spread evenly over its tasks, and adds what the format adds: a
+frame holds up to a batch of one partition's rows and repeats the schema (each
+frame is an Arrow IPC stream of its own, with an index entry), and each task
+partition that gets rows ends with a smaller frame. The manifests of the
+stages, which list every task's partitions, count too. The estimate is of
+uncompressed data (Arrow IPC never lets a compressed buffer grow by more than
+its length prefix), so a compressed query usually writes less; rows that skew
+toward one task, exchange reuse and the stage cache are not modelled. Routing
+compares the estimate, at the end of the range `SQL_ROUTING_UNCERTAINTY`
+picks, with this node's limits (members enforce their own task limit and are
+assumed to have the same). Charges are never refunded, so a failed attempt's
+writes stay charged beside its retry's: when `SQL_SCALES_TASK_ATTEMPTS` allows
+retries and the query limit holds the estimate but not one more attempt of its
+largest task, the decision warns. The decision reports the estimate
+(`candidates[].memory.committed`, and per stage `stages[].output`) and the
+limits (`candidates[].output_limits`), and `EXPLAIN` prints a `scales storage`
+line.
+
 The state a candidate needs per member is the larger of the owner's and the
 busiest other member's. The decision reports both, what one task of each
 stage holds (`candidates[].memory`) and the budget they were compared with
@@ -784,8 +812,8 @@ The query runs on its owner alone without a pool, when fewer than two members
 are ready, and for metadata statements. A query whose scans do not all know
 their stored size and rows is not estimated: `auto` uses the fallback mode,
 `single`. An explicitly requested mode is never replaced; when the estimates
-expect it to run out of memory or spill space, or to pass its deadline, the
-decision carries warnings instead. `streaming` always distributes on a node
+expect it to run out of memory or spill space, to write more than its output
+limits, or to pass its deadline, the decision carries warnings instead. `streaming` always distributes on a node
 with a pool and at least two ready members. With fewer, an explicitly
 requested `streaming` or `scales` keeps its mode and runs as one task on its
 owner, and the decision (and `EXPLAIN`) warns that the mode needs at least two
@@ -1749,7 +1777,13 @@ each member grants when one is bounded, for example `"memory": {"owner":
 [{"stage": 1, "boundary": "shuffle", "tasks": 2, "task_required_bytes":
 4096.0, "task_peak_bytes": 11264.0}, ...]}, "budget_bytes": 234881024.0`
 (`tasks_at_once` is the tasks a member runs at once in staged execution, `0`
-in streaming, whose stages all run at once).
+in streaming, whose stages all run at once). A staged candidate's stages also
+report what their tasks write, for example `"output": {"partitions": 4,
+"rows": 1500.0, "bytes": 37224.0, "task_bytes": 18612.0}`, and its memory
+what the query writes in all, `"committed": {"bytes": 79352.0, "task_bytes":
+18612.0, "task_stage": 1, "partitions": 4, "partitions_stage": 1}`, beside
+the limits it was compared with, `"output_limits": {"task_bytes":
+68719476736, "query_bytes": 68719476736, "task_attempts": 3}`.
 
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered`,

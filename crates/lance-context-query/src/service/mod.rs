@@ -63,8 +63,8 @@ pub use id::{new_instance_id, validate_node_id, QueryId};
 pub use race::{RaceConfig, RaceInfo, RaceMode, RaceState};
 pub use routing::{
     route, Backend, Candidate, Capacity, DistributionInfo, ExecutionBackend, ExecutionMode,
-    PlannedExecution, ReferenceBudget, RoutingDecision, RoutingEstimate, RoutingPolicy,
-    SingleBackend, StageInfo, UncertaintyPolicy,
+    OutputLimits, PlannedExecution, ReferenceBudget, RoutingDecision, RoutingEstimate,
+    RoutingPolicy, SingleBackend, StageInfo, UncertaintyPolicy,
 };
 pub use runtime::{AbortOnDrop, QueryRuntime};
 pub use scales::ScalesBackend;
@@ -684,6 +684,15 @@ impl QueryService {
                 .distribution
                 .as_ref()
                 .map_or_else(StageShape::default, |distribution| distribution.shape),
+            scales_output: inner
+                .distribution
+                .as_ref()
+                .and_then(|distribution| distribution.scales.as_ref())
+                .map(|staged| OutputLimits {
+                    task_bytes: staged.config.shuffle.max_task_output_bytes,
+                    query_bytes: staged.config.max_query_output_bytes,
+                    task_attempts: staged.config.task_attempts,
+                }),
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut routing = route(

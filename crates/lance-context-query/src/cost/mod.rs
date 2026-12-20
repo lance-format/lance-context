@@ -18,8 +18,8 @@ pub mod stages;
 
 pub use estimate::{estimate_node, estimate_plan, Basis, NodeEstimate};
 pub use model::{
-    Execution, MemoryEstimate, ModeCost, OperatorWeights, PlanCost, ReferenceBudget, StageMemory,
-    StagePeak, TimeBreakdown,
+    Committed, Execution, MemoryEstimate, ModeCost, OperatorWeights, PlanCost, ReferenceBudget,
+    StageMemory, StageOutput, StagePeak, TimeBreakdown,
 };
 pub use provider::{statistics_registry, LanceStatisticsProvider};
 pub use stages::{Boundary, ScanSizing, Stage, StagePlan, StageShape};
