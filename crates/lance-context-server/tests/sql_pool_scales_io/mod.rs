@@ -98,26 +98,21 @@ async fn staged_queries_count_their_intermediate_storage_requests() {
     };
     let report = texts.join("\n");
 
-    // Every reader checks the sizes of the data and index objects, passes
-    // over the whole (small) index twice in one GET each, and fetches exactly
-    // the bytes of the frames it delivers.
+    // Every reader fetches the whole (small) index in one GET and passes over
+    // it twice, pins each object with its first request instead of a HEAD,
+    // and fetches exactly the bytes of the frames it delivers.
     for phase in ["task", "head"] {
         let opens = sum(EVENTS, &[("phase", phase), ("event", "open")]);
         assert!(opens > 0, "{phase}: {report}");
-        for object in ["data", "index"] {
-            let heads = sum(
-                REQUESTS,
-                &[("phase", phase), ("op", "head"), ("object", object)],
-            );
-            assert_eq!(heads, opens, "{phase} {object}: {report}");
-        }
+        let heads = sum(REQUESTS, &[("phase", phase), ("op", "head")]);
+        assert_eq!(heads, 0, "{phase}: {report}");
         let index_reads = sum(EVENTS, &[("phase", phase), ("event", "index_read")]);
-        assert_eq!(index_reads, 2 * opens, "{phase}: {report}");
+        assert_eq!(index_reads, opens, "{phase}: {report}");
         let index_gets = sum(
             REQUESTS,
             &[("phase", phase), ("op", "ranged_get"), ("object", "index")],
         );
-        assert_eq!(index_gets, 2 * opens, "{phase}: {report}");
+        assert_eq!(index_gets, opens, "{phase}: {report}");
         let data_bytes = sum(
             "sql_scales_io_get_bytes_total",
             &[("phase", phase), ("object", "data")],

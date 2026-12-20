@@ -450,7 +450,7 @@ fn local(path: &str) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn missing_or_corrupt_data_and_indexes_cannot_finish_successfully() {
-    for damage in 0..6 {
+    for damage in 0..9 {
         let dir = tempfile::tempdir().unwrap();
         let storage = storage(&dir).await;
         let memory = pool(32 * 1024 * 1024);
@@ -488,6 +488,19 @@ async fn missing_or_corrupt_data_and_indexes_cannot_finish_successfully() {
                 bytes[HEADER_BYTES + 16] = 1;
                 index.sha256 = Sha256::digest(&bytes).into();
                 std::fs::write(path, bytes).unwrap();
+            }
+            // Shorter objects than committed: a range past the end of the
+            // data, part of the data, and part of the index.
+            5 => std::fs::write(local(&object.path), b"").unwrap(),
+            6 => {
+                let path = local(&object.path);
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
+            }
+            7 => {
+                let path = local(&index.path);
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::write(path, &bytes[..HEADER_BYTES]).unwrap();
             }
             _ => object.rows += 1,
         }
@@ -630,6 +643,73 @@ async fn rewriting_a_pinned_index_between_batches_fails_explicitly() {
         ErrorCode::IntermediateMissing
     );
     drop((read, first));
+    assert_eq!(memory.reserved(), 0);
+}
+
+#[tokio::test]
+async fn a_read_holds_a_one_range_index_and_pins_its_data_at_the_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let memory = pool(32 * 1024 * 1024);
+    let objects = write(
+        &storage,
+        schema(),
+        vec![vec![batch(vec![Some(1)]), batch(vec![Some(2)])], vec![]],
+        ObjectCompression::None,
+        Arc::clone(&memory),
+    )
+    .await;
+    let rewrite = |path: &str| {
+        let path = local(path);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+
+    // The index arrived in one range: its second pass reads the bytes the
+    // first checked, so rewriting the object after the first frame changes
+    // nothing the read uses.
+    let mut read = storage.read_partition_with_memory(&objects[0], schema(), Arc::clone(&memory));
+    let first = read.next().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    rewrite(&objects[0].index.as_ref().unwrap().path);
+    let second = read.next().await.unwrap().unwrap();
+    assert_eq!(
+        (first, second),
+        (batch(vec![Some(1)]), batch(vec![Some(2)]))
+    );
+    assert!(read.next().await.is_none());
+    drop(read);
+
+    // The data object is pinned by the first frame's request: a rewrite,
+    // even of identical bytes, fails the next frame explicitly.
+    let mut read = storage.read_partition_with_memory(&objects[0], schema(), Arc::clone(&memory));
+    let first = read.next().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    rewrite(&objects[0].path);
+    let error = read.next().await.unwrap().unwrap_err();
+    assert_eq!(
+        QueryError::from_datafusion(&error).code,
+        ErrorCode::IntermediateMissing
+    );
+    drop((read, first));
+
+    // A partition without frames reads only the checked index: its rows
+    // (none) do not depend on the data object, which a partition with
+    // frames still needs.
+    storage.remove_object(&objects[1].path).await.unwrap();
+    let empty =
+        collect(storage.read_partition_with_memory(&objects[1], schema(), Arc::clone(&memory)))
+            .await
+            .unwrap();
+    assert!(empty.is_empty());
+    let error =
+        collect(storage.read_partition_with_memory(&objects[0], schema(), Arc::clone(&memory)))
+            .await
+            .unwrap_err();
+    assert_eq!(
+        QueryError::from_datafusion(&error).code,
+        ErrorCode::IntermediateMissing
+    );
     assert_eq!(memory.reserved(), 0);
 }
 
@@ -1029,11 +1109,16 @@ async fn shuffle_requests_follow_the_index_geometry() {
             .unwrap();
             assert_eq!(batches.len() as u64, object.batches);
             let reads = io.summary();
-            // Every reader checks both sizes, then passes over the whole index
-            // twice, an empty partition included; it fetches only its frames.
-            let index_gets = 2 * index.bytes.div_ceil(chunk);
-            assert_eq!(reads.requests(Op::Head, ObjectKind::Data), 1);
-            assert_eq!(reads.requests(Op::Head, ObjectKind::Index), 1);
+            // Every reader passes over the whole index twice, an empty
+            // partition included: an index of one read chunk is fetched once
+            // and held for the second pass, a larger one fetched again. The
+            // first request of each object checks its size and pins its
+            // version, so no HEAD is needed; a reader fetches only its frames.
+            let ranges = index.bytes.div_ceil(chunk);
+            let index_reads = if ranges == 1 { 1 } else { 2 };
+            let index_gets = index_reads * ranges;
+            assert_eq!(reads.requests(Op::Head, ObjectKind::Data), 0);
+            assert_eq!(reads.requests(Op::Head, ObjectKind::Index), 0);
             assert_eq!(reads.requests(Op::RangedGet, ObjectKind::Index), index_gets);
             let data_gets = reads.requests(Op::RangedGet, ObjectKind::Data);
             if chunk == READ_CHUNK_BYTES as u64 {
@@ -1041,11 +1126,14 @@ async fn shuffle_requests_follow_the_index_geometry() {
             } else {
                 assert!(data_gets >= object.bytes.div_ceil(chunk));
             }
-            assert_eq!(reads.total_requests(), 2 + index_gets + data_gets);
-            assert_eq!(reads.requested_bytes, [object.bytes, 2 * index.bytes, 0, 0]);
+            assert_eq!(reads.total_requests(), index_gets + data_gets);
+            assert_eq!(
+                reads.requested_bytes,
+                [object.bytes, index_reads * index.bytes, 0, 0]
+            );
             assert_eq!(reads.readers, 1);
             assert_eq!(reads.empty_readers, u64::from(object.batches == 0));
-            assert_eq!(reads.index_reads, 2);
+            assert_eq!(reads.index_reads, index_reads);
             assert_eq!(reads.frames, object.batches);
             assert_eq!((reads.used_bytes, reads.reread_bytes), (object.bytes, 0));
             assert_eq!(reads.failed, [0; 13]);
