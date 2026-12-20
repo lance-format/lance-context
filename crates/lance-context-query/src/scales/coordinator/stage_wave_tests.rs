@@ -86,6 +86,7 @@ async fn fixture(
         repairing: tokio::sync::Mutex::new(()),
         output_budget,
         caching: None,
+        running: Default::default(),
     };
     (directory, coordinator, context, storage)
 }

@@ -71,6 +71,7 @@ pub use spool::{ReplayInfo, ResultSpoolConfig, ResultSpoolStatus};
 pub use streaming::{Compression, StreamingBackend, StreamingConfig};
 
 use crate::codec::LanceQueryCodec;
+use crate::cost::{ScanSizing, StageShape};
 use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
 use crate::history::{History, HistoryConfig, HistoryPage, HistoryRecord};
@@ -260,6 +261,9 @@ pub enum Owner {
 struct Distribution {
     pool: Arc<NodePool>,
     worker: NodeWorker,
+    /// How this pool's distributed plans are shaped and buffered, for
+    /// their estimates.
+    shape: StageShape,
     streaming: Arc<dyn ExecutionBackend>,
     scales: Option<Staged>,
     stop_worker: CancellationToken,
@@ -666,6 +670,12 @@ impl QueryService {
             } else {
                 0
             }),
+            query_memory_bytes: prepared.memory().limit().map(|bytes| bytes as u64),
+            native_memory_bytes: inner.engine.opener().native_memory_bytes(),
+            stages: inner
+                .distribution
+                .as_ref()
+                .map_or_else(StageShape::default, |distribution| distribution.shape),
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut routing = route(
@@ -1377,6 +1387,26 @@ fn start_distribution(
             registration.await;
         }),
     ];
+    let shape = StageShape {
+        max_tasks_per_stage: streaming.max_tasks_per_stage,
+        broadcast_joins: streaming.broadcast_joins,
+        scan: ScanSizing::of(&streaming.scan),
+        connection_buffer_bytes: streaming.connection_buffer_bytes as u64,
+        staged_slots: scales
+            .as_ref()
+            .map_or(0, |(scales, _)| scales.max_running_tasks),
+        attempt_buffer_bytes: scales.as_ref().map_or_else(
+            || StageShape::default().attempt_buffer_bytes,
+            |(scales, _)| scales.shuffle.attempt_buffer_bytes(),
+        ),
+        // Worker stages produce batches of the shuffle's size, else the
+        // query's.
+        batch_rows: match streaming.shuffle_batch_size {
+            0 => engine.config().batch_size,
+            rows => rows,
+        },
+        stream_buffer_bytes: engine.opener().scan_io_buffer_bytes(),
+    };
     let context = PoolContext {
         pool: Arc::clone(&pool),
         worker: worker.clone(),
@@ -1417,6 +1447,7 @@ fn start_distribution(
     Ok(Distribution {
         pool,
         worker,
+        shape,
         streaming,
         scales,
         stop_worker,

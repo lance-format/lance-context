@@ -42,7 +42,9 @@ use super::handle::{
 use super::streaming::{self, TaskPlacements};
 use crate::codec::window_filter;
 pub use crate::cost::ReferenceBudget;
-use crate::cost::{Basis, Execution, MemoryEstimate, ModeCost, PlanCost, TimeBreakdown};
+use crate::cost::{
+    Basis, Execution, MemoryEstimate, ModeCost, PlanCost, StageMemory, StageShape, TimeBreakdown,
+};
 use crate::distributed::Compression;
 use crate::engine::PreparedQuery;
 use crate::error::{ErrorCode, QueryError};
@@ -578,6 +580,15 @@ pub struct Candidate {
     /// spill, at the end of the range the policy routes on.
     pub required_bytes: f64,
     pub spill_bytes: f64,
+    /// Distributed modes: what the owner and the busiest other member hold,
+    /// from the stages the plan would run in, at the same end of the range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<StageMemory>,
+    /// The state that cannot spill each member may hold: seven eighths of
+    /// the smaller of its memory pool and the query's memory limit, when
+    /// either is bounded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<f64>,
     /// Why the mode cannot run the query here; absent when it can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub infeasible: Option<String>,
@@ -624,6 +635,14 @@ pub struct Capacity {
     /// Bytes this node may still spill (0 when spilling is disabled), when
     /// that is bounded. Pool members are assumed to have the same.
     pub spill_bytes: Option<u64>,
+    /// The memory the query may hold on each node it runs on
+    /// (`SQL_QUERY_MEMORY_LIMIT_BYTES`), when it is bounded.
+    pub query_memory_bytes: Option<u64>,
+    /// This node's native (Lance) memory pool, when it is bounded. Pool
+    /// members are assumed to have the same.
+    pub native_memory_bytes: Option<u64>,
+    /// How distributed plans are shaped and buffered on this node's pool.
+    pub stages: StageShape,
 }
 
 /// Decide where a prepared query runs. `remaining` is the time left before
@@ -778,6 +797,8 @@ fn unknown_estimate(capacity: &Capacity, policy: &RoutingPolicy) -> (Backend, St
 struct Costed {
     estimate: RoutingEstimate,
     candidates: Vec<Candidate>,
+    /// This node's native memory pool, for read-ahead warnings.
+    native_memory_bytes: Option<u64>,
 }
 
 impl Costed {
@@ -804,10 +825,12 @@ impl Costed {
             return Self {
                 estimate: unknown,
                 candidates: Vec::new(),
+                native_memory_bytes: capacity.native_memory_bytes,
             };
         }
         let cost = PlanCost::of(plan);
         let pool = capacity.memory_pool_bytes.map(|bytes| bytes as f64);
+        let query = capacity.query_memory_bytes.map(|bytes| bytes as f64);
         let reference = &policy.reference;
         let single = cost.mode(reference, Execution::Single, pool);
         let estimate = RoutingEstimate {
@@ -825,7 +848,13 @@ impl Costed {
         let workers = capacity.ready_workers.max(1);
         let mut candidates = vec![candidate(Backend::Single, 1, &single, capacity, policy)];
         if capacity.streaming {
-            let streaming = cost.mode(reference, Execution::Streaming { workers }, pool);
+            let streaming = cost.mode_with(
+                reference,
+                Execution::Streaming { workers },
+                &capacity.stages,
+                pool,
+                query,
+            );
             candidates.push(candidate(
                 Backend::Streaming,
                 workers,
@@ -835,7 +864,13 @@ impl Costed {
             ));
         }
         if capacity.scales {
-            let staged = cost.mode(reference, Execution::Staged { workers }, pool);
+            let staged = cost.mode_with(
+                reference,
+                Execution::Staged { workers },
+                &capacity.stages,
+                pool,
+                query,
+            );
             candidates.push(candidate(
                 Backend::Scales,
                 workers,
@@ -847,6 +882,7 @@ impl Costed {
         Self {
             estimate,
             candidates,
+            native_memory_bytes: capacity.native_memory_bytes,
         }
     }
 
@@ -997,6 +1033,16 @@ impl Costed {
         if let Some(why) = &candidate.infeasible {
             warnings.push(format!("{mode} {why}"));
         }
+        if let (Some(held), Some(native)) = (&candidate.memory, self.native_memory_bytes) {
+            if held.native_bytes > native as f64 {
+                warnings.push(format!(
+                    "{mode} is estimated to read ahead {} of Lance data on a member at once, \
+                     more than its {} native memory pool",
+                    format_bytes(held.native_bytes),
+                    format_bytes(native as f64)
+                ));
+            }
+        }
         let seconds = policy.uncertainty.pick(
             candidate.seconds,
             candidate.low_seconds,
@@ -1023,10 +1069,33 @@ fn candidate(
     capacity: &Capacity,
     policy: &RoutingPolicy,
 ) -> Candidate {
-    let memory = match policy.uncertainty {
-        UncertaintyPolicy::Expected => &cost.memory,
-        UncertaintyPolicy::Low => &cost.low_memory,
-        UncertaintyPolicy::High => &cost.high_memory,
+    let (memory, stages) = match policy.uncertainty {
+        UncertaintyPolicy::Expected => (&cost.memory, &cost.stages),
+        UncertaintyPolicy::Low => (&cost.low_memory, &cost.low_stages),
+        UncertaintyPolicy::High => (&cost.high_memory, &cost.high_stages),
+    };
+    // Admission's budget: the rest of the pool stays for operators that
+    // spill and for estimates that fall short. The query's own limit binds
+    // it on every member the same way.
+    let pool = capacity.memory_pool_bytes.map(|pool| {
+        (
+            memory_budget(pool),
+            format!("the {} memory pool", format_bytes(pool as f64)),
+        )
+    });
+    let query = capacity.query_memory_bytes.map(|limit| {
+        (
+            memory_budget(limit),
+            format!(
+                "the query's {} memory limit on each member",
+                format_bytes(limit as f64)
+            ),
+        )
+    });
+    let budget = match (pool, query) {
+        (Some(pool), Some(query)) => Some(if query.0 < pool.0 { query } else { pool }),
+        (pool, None) => pool,
+        (None, query) => query,
     };
     let mut infeasible = None;
     if mode != Backend::Single && capacity.ready_workers < 2 {
@@ -1034,18 +1103,15 @@ fn candidate(
             "needs at least 2 pool members ready to run tasks, and {} are",
             capacity.ready_workers
         ));
-    } else if let Some(pool) = capacity
-        .memory_pool_bytes
-        .filter(|pool| memory.required_bytes > memory_budget(*pool) as f64)
+    } else if let Some((budget, of)) = budget
+        .as_ref()
+        .filter(|(budget, _)| memory.required_bytes > *budget as f64)
     {
-        // Admission's budget: the rest of the pool stays for operators
-        // that spill and for estimates that fall short.
         infeasible = Some(format!(
             "is estimated to need {} per member that cannot spill, more than the {} budget \
-             (seven eighths of the {} memory pool)",
+             (seven eighths of {of})",
             format_bytes(memory.required_bytes),
-            format_bytes(memory_budget(pool) as f64),
-            format_bytes(pool as f64)
+            format_bytes(*budget as f64)
         ));
     } else if let Some(spill) = capacity
         .spill_bytes
@@ -1072,6 +1138,8 @@ fn candidate(
         high_seconds: cost.high_seconds,
         required_bytes: memory.required_bytes,
         spill_bytes: memory.spill_bytes,
+        memory: stages.clone(),
+        budget_bytes: budget.map(|(budget, _)| budget as f64),
         infeasible,
     }
 }
@@ -1176,6 +1244,9 @@ mod tests {
             memory,
             low_memory: memory,
             high_memory: memory,
+            stages: None,
+            low_stages: None,
+            high_stages: None,
         }
     }
 
@@ -1186,6 +1257,9 @@ mod tests {
             ready_workers: 2,
             memory_pool_bytes: Some(1000),
             spill_bytes: Some(1000),
+            query_memory_bytes: None,
+            native_memory_bytes: None,
+            stages: StageShape::default(),
         }
     }
 
@@ -1206,6 +1280,7 @@ mod tests {
                     candidate(*mode, workers, cost, capacity, policy)
                 })
                 .collect(),
+            native_memory_bytes: capacity.native_memory_bytes,
         }
     }
 
@@ -1372,6 +1447,113 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("at least 2 pool members"));
+    }
+
+    #[test]
+    fn members_get_the_smaller_budget_of_their_pool_and_the_query_limit() {
+        let policy = RoutingPolicy::default();
+        let modes = [
+            (Backend::Single, cost(100.0, 360.0, 0.0)),
+            (Backend::Streaming, cost(60.0, 360.0, 0.0)),
+            (Backend::Scales, cost(80.0, 340.0, 0.0)),
+        ];
+        // A query limit below the pool: seven eighths of it bound every
+        // member, the owner included.
+        let limited = Capacity {
+            query_memory_bytes: Some(400),
+            ..capacity()
+        };
+        let weighed = costed(modes.clone(), &limited, &policy);
+        assert!(weighed
+            .candidates
+            .iter()
+            .all(|candidate| candidate.budget_bytes == Some(350.0)));
+        for mode in [Backend::Single, Backend::Streaming] {
+            assert_eq!(
+                weighed.candidate(mode).unwrap().infeasible.as_deref(),
+                Some(
+                    "is estimated to need 360 B per member that cannot spill, more than the \
+                     350 B budget (seven eighths of the query's 400 B memory limit on each \
+                     member)"
+                ),
+                "{mode}"
+            );
+        }
+        assert!(weighed
+            .candidate(Backend::Scales)
+            .unwrap()
+            .infeasible
+            .is_none());
+        // A limit above the pool leaves the pool's budget.
+        let loose = Capacity {
+            query_memory_bytes: Some(4000),
+            ..capacity()
+        };
+        let weighed = costed(modes.clone(), &loose, &policy);
+        assert!(weighed.candidates.iter().all(|candidate| {
+            candidate.budget_bytes == Some(875.0) && candidate.infeasible.is_none()
+        }));
+        // The query's limit bounds members without a bounded pool, and with
+        // neither there is no budget.
+        let unpooled = Capacity {
+            memory_pool_bytes: None,
+            ..limited
+        };
+        let weighed = costed(modes.clone(), &unpooled, &policy);
+        assert!(weighed
+            .candidates
+            .iter()
+            .all(|candidate| candidate.budget_bytes == Some(350.0)));
+        let unbounded = Capacity {
+            memory_pool_bytes: None,
+            ..capacity()
+        };
+        let weighed = costed(modes, &unbounded, &policy);
+        assert!(weighed.candidates.iter().all(|candidate| {
+            candidate.budget_bytes.is_none() && candidate.infeasible.is_none()
+        }));
+    }
+
+    #[test]
+    fn read_ahead_beyond_the_native_memory_pool_warns() {
+        let policy = RoutingPolicy::default();
+        let capacity = Capacity {
+            native_memory_bytes: Some(1000),
+            ..capacity()
+        };
+        let held = |native_bytes| StageMemory {
+            owner: MemoryEstimate::default(),
+            member: MemoryEstimate::default(),
+            native_bytes,
+            tasks_at_once: 0,
+            stages: Vec::new(),
+        };
+        let mut weighed = costed(timed(1.0, 1.0, 1.0), &capacity, &policy);
+        // Without stages there is no read-ahead to compare.
+        assert!(weighed
+            .warnings(Backend::Streaming, &policy, None)
+            .is_empty());
+        for (native, warned) in [(1000.0, false), (1500.0, true)] {
+            weighed
+                .candidates
+                .iter_mut()
+                .find(|candidate| candidate.mode == Backend::Streaming)
+                .unwrap()
+                .memory = Some(held(native));
+            let warnings = weighed.warnings(Backend::Streaming, &policy, None);
+            if warned {
+                assert_eq!(
+                    warnings,
+                    vec![
+                        "streaming is estimated to read ahead 1.5 KiB of Lance data on a member \
+                         at once, more than its 1000 B native memory pool"
+                            .to_string()
+                    ]
+                );
+            } else {
+                assert!(warnings.is_empty(), "{warnings:?}");
+            }
+        }
     }
 
     #[test]

@@ -74,6 +74,12 @@ impl ShuffleConfig {
         Ok(())
     }
 
+    /// Memory one task attempt reserves to upload its outputs: the part
+    /// buffer and part metadata of its data and of its index upload.
+    pub fn attempt_buffer_bytes(&self) -> u64 {
+        2 * upload::reserved_bytes(self.part_bytes()) as u64
+    }
+
     fn part_bytes(&self) -> usize {
         // Leave one final part; obey S3's minimum non-final part size and
         // maximum part count even at the configured task byte ceiling.
