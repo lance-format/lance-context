@@ -179,6 +179,11 @@ impl QueryMemoryPool {
         }
     }
 
+    /// The node's pool this view draws from.
+    pub fn node(&self) -> &Arc<dyn MemoryPool> {
+        &self.node
+    }
+
     /// The most the query's operators held at once.
     pub fn peak(&self) -> usize {
         self.peak.load(Ordering::Relaxed)

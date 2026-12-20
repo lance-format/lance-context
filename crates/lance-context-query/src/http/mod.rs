@@ -90,6 +90,7 @@ where
         .route("/api/v1/queries/{id}/results", get(results))
         .route("/api/v1/queries/{id}/history", get(history_detail))
         .route("/api/v1/queries/{id}/stages", get(history_stages))
+        .route("/api/v1/queries/{id}/series", get(history_series))
         .with_state(Api { service, forwarder })
 }
 
@@ -258,6 +259,10 @@ struct SqlRequest {
     /// Keep the result in the node's result spool to read it again.
     #[serde(default)]
     replayable: bool,
+    /// Sample the query's operators into its history record, which
+    /// `GET /api/v1/queries/{id}/series` exports.
+    #[serde(default)]
+    history_samples: bool,
     /// `lz4`, `zstd` or `none` for this query's streaming exchanges instead
     /// of the node's `SQL_EXCHANGE_COMPRESSION`.
     #[serde(default)]
@@ -442,6 +447,7 @@ async fn submit(
         timeout: request.timeout_ms.map(Duration::from_millis),
         format: request.format,
         replayable: request.replayable,
+        history_samples: request.history_samples,
     };
     let info = service.submit(submit).await?;
     Ok(query_response(StatusCode::ACCEPTED, &info))
@@ -562,6 +568,14 @@ fn history_page_size() -> usize {
     50
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeriesParams {
+    /// Add to each sample its operators' changes since the sample before.
+    #[serde(default)]
+    deltas: bool,
+}
+
 fn history_response(body: &impl serde::Serialize) -> Response {
     let mut response = json_response(StatusCode::OK, body);
     response
@@ -593,6 +607,44 @@ async fn history_detail(
         return Ok(response);
     }
     Ok(history_response(&api.service.query_history(&id).await?))
+}
+
+/// `GET /api/v1/queries/{id}/series`: a sampled query's operator samples
+/// as JSON lines (see [`crate::history::SeriesBlock::lines`]).
+async fn history_series(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    params: Result<Query<SeriesParams>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    if let Some(response) = api
+        .route_to_owner(&id, Method::GET, &uri, &headers, true)
+        .await?
+    {
+        return Ok(response);
+    }
+    let Query(params) = params.map_err(|error| {
+        QueryError::invalid_request(format!(
+            "invalid query string: {error}; use deltas=true or deltas=false"
+        ))
+    })?;
+    let (query_id, outcome, block) = api.service.query_series(&id).await?;
+    let mut body = Vec::new();
+    for line in block.lines(&query_id, outcome, params.deltas) {
+        serde_json::to_writer(&mut body, &line).map_err(|error| {
+            QueryError::new(
+                ErrorCode::Internal,
+                format!("cannot encode the samples: {error}"),
+            )
+        })?;
+        body.push(b'\n');
+    }
+    let mut response = (StatusCode::OK, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn history_stages(

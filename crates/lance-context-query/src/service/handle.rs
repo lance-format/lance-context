@@ -673,6 +673,12 @@ impl QueryHandle {
         }
     }
 
+    /// The query's operator samples so far, when it asked for them and has
+    /// not settled.
+    pub(crate) fn series(&self) -> Option<crate::history::SeriesBlock> {
+        self.history.get()?.series()
+    }
+
     pub(crate) async fn flush_history(&self) -> Result<(), QueryError> {
         if let Some(history) = self.history.get() {
             history.flush().await?;
@@ -1621,7 +1627,7 @@ mod history_tests {
             open,
         );
         let recorder = history
-            .begin(&handle.info(), prepared.physical_plan())
+            .begin(&handle.info(), prepared.physical_plan(), None)
             .await
             .unwrap();
         handle.attach_history(recorder);
@@ -1807,6 +1813,104 @@ mod history_tests {
         assert!(
             queued <= since_resumed,
             "queued for {queued} ms, but the history resumed {since_resumed} ms ago"
+        );
+        service.shutdown();
+    }
+
+    fn sampling_service(directory: &tempfile::TempDir, node: &str, samples: bool) -> QueryService {
+        let engine = QueryEngine::new(
+            EngineConfig::default(),
+            Arc::new(StaticDirectory::new().with_kind("generic")),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        );
+        let mut history = HistoryConfig::new(directory.path());
+        history.samples =
+            samples.then(|| crate::history::SeriesConfig::new(Duration::from_millis(100)));
+        let mut config = ServiceConfig::new(node);
+        config.history = Some(history);
+        QueryService::new(engine, QueryRuntime::dedicated(node, 2).unwrap(), config).unwrap()
+    }
+
+    /// A query that asks for samples keeps its operators' counters, ending
+    /// with the rows its root returned, in its history record; other
+    /// queries keep none, and a node that keeps no samples refuses to take
+    /// them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sampled_queries_keep_their_operators_counters() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = sampling_service(&directory, "history-series", true);
+        let request = |history_samples| SubmitRequest {
+            query: QueryRequest {
+                sql: "SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE x > 1 ORDER BY x".into(),
+                ..Default::default()
+            },
+            history_samples,
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        for history_samples in [true, false] {
+            let submitted = service.submit(request(history_samples)).await.unwrap();
+            let mut read = service.result_stream(&submitted.query_id).unwrap();
+            let mut rows = 0;
+            loop {
+                match read.next().await.expect("a terminal event") {
+                    StreamEvent::Batch(batch) => rows += batch.num_rows(),
+                    StreamEvent::Complete(_) => break,
+                    StreamEvent::Failed(error) => panic!("{error:?}"),
+                }
+            }
+            assert_eq!(rows, 2);
+            service
+                .flush_query_history(&submitted.query_id)
+                .await
+                .unwrap();
+            ids.push(submitted.query_id);
+        }
+
+        let (id, outcome, block) = service.query_series(&ids[0]).await.unwrap();
+        assert_eq!(
+            (id.as_str(), outcome),
+            (ids[0].as_str(), Outcome::Succeeded)
+        );
+        assert_eq!(block.version, crate::history::SERIES_VERSION);
+        assert_eq!(block.status, crate::history::SeriesStatus::Sampled);
+        assert_eq!(block.plans.len(), 1, "{block:?}");
+        assert_eq!(block.plans[0].reason, "execution");
+        assert!(!block.plans[0].nodes.is_empty(), "{block:?}");
+        assert!(!block.samples.is_empty(), "{block:?}");
+        assert!(block.footer.taken >= block.samples.len() as u64);
+        // Each sample lists the counters that changed: replayed, they end
+        // with the root's two rows.
+        let mut rows = std::collections::BTreeMap::new();
+        for sample in &block.samples {
+            for op in &sample.ops {
+                rows.insert(op.0, op.1);
+            }
+        }
+        assert_eq!(rows.get(&0), Some(&Some(2)), "{block:?}");
+        // The record keeps them, as the export reads them.
+        let record = service.query_history(&ids[0]).await.unwrap();
+        assert_eq!(record.series.as_ref(), Some(&block));
+
+        // A query that did not ask keeps none.
+        let error = service.query_series(&ids[1]).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::QueryNotFound);
+        assert!(service
+            .query_history(&ids[1])
+            .await
+            .unwrap()
+            .series
+            .is_none());
+        service.shutdown();
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = sampling_service(&directory, "history-unsampled", false);
+        let error = service.submit(request(true)).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(
+            error.message.contains("SQL_HISTORY_SAMPLE_INTERVAL_MS"),
+            "{error:?}"
         );
         service.shutdown();
     }

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use datafusion::prelude::SessionContext;
 use serde_json::json;
@@ -49,6 +49,7 @@ fn record() -> HistoryRecord {
         dropped_events: 0,
         dropped_progress_writes: 0,
         truncated: false,
+        series: None,
     }
 }
 
@@ -341,6 +342,8 @@ async fn pending_admission(
         final_slot: Mutex::new(Some(history.tx.clone().try_reserve_owned().unwrap())),
         admitted: AtomicBool::new(false),
         sealed: AtomicBool::new(false),
+        series: None,
+        last_event: Arc::new(AtomicU64::new(0)),
     });
     let (reply, rx) = oneshot::channel();
     assert!(history

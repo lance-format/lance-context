@@ -6,17 +6,24 @@
 //! writes may coalesce, but an acknowledged terminal write is durable.
 
 mod profile;
+mod series;
 mod storage;
 #[cfg(test)]
 mod tests;
 mod types;
 
+pub(crate) use series::Probe;
+pub use series::{
+    Edge, EdgeRole, Footer, Gap, GapReason, NodeSample, OpSample, Sample, SeriesBlock,
+    SeriesConfig, SeriesNode, SeriesPlan, SeriesStatus, Unobserved, UnobservedReason,
+    MIN_SAMPLE_BYTES, SERIES_VERSION,
+};
 pub use types::{
     EventKind, HistoryConfig, HistoryEvent, HistoryPage, HistoryRecord, HistorySummary, Outcome,
     PlanGraph, PlanNode, StageNode, TaskProfile, FORMAT_VERSION,
 };
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -345,12 +352,24 @@ impl History {
         resume
     }
 
+    /// The operator samples this node keeps for queries that ask for them.
+    pub fn samples(&self) -> Option<SeriesConfig> {
+        self.config.samples
+    }
+
+    /// Record a new query. With `samples`, when the query was submitted, its
+    /// operators are sampled while it executes (see [`SeriesGuard`]).
     pub(crate) async fn begin(
         &self,
         info: &QueryInfo,
         plan: &Arc<dyn ExecutionPlan>,
+        samples: Option<Instant>,
     ) -> Result<Arc<Recorder>, QueryError> {
         self.check_health()?;
+        let series_config = match samples {
+            Some(submitted) => Some((self.config.samples.ok_or_else(samples_off)?, submitted)),
+            None => None,
+        };
         let final_slot = self.tx.clone().try_reserve_owned().map_err(|_| {
             QueryError::new(
                 ErrorCode::Overloaded,
@@ -381,6 +400,7 @@ impl History {
             dropped_events: 0,
             dropped_progress_writes: 0,
             truncated: false,
+            series: None,
         };
         for stage in &record.initial_plan.stages {
             if record.events.len() >= self.config.max_events {
@@ -399,6 +419,17 @@ impl History {
         }
         record.truncated |= record.initial_plan.truncated;
         record.bounded(self.config.max_record_bytes)?;
+        let last_event = Arc::new(AtomicU64::new(
+            record.events.last().map_or(0, |event| event.sequence),
+        ));
+        let series = series_config.map(|(config, submitted)| {
+            Arc::new(series::Series::new(
+                config,
+                self.config.max_plan_nodes,
+                submitted,
+                Arc::clone(&last_event),
+            ))
+        });
         let recorder = Arc::new(Recorder {
             history: self.clone(),
             record: Mutex::new(record),
@@ -406,6 +437,8 @@ impl History {
             final_slot: Mutex::new(Some(final_slot)),
             admitted: AtomicBool::new(false),
             sealed: AtomicBool::new(false),
+            series,
+            last_event,
         });
         let (reply, rx) = oneshot::channel();
         let recorder = self.request(Command::Begin { recorder, reply }, rx).await?;
@@ -432,6 +465,10 @@ pub(crate) struct Recorder {
     final_slot: Mutex<Option<mpsc::OwnedPermit<Command>>>,
     admitted: AtomicBool,
     sealed: AtomicBool,
+    /// The query's operator samples, when it asked for them.
+    series: Option<Arc<series::Series>>,
+    /// The sequence of the record's last event, which samples refer to.
+    last_event: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -557,6 +594,7 @@ impl Recorder {
             attempt: attempt.map(|text| text.chars().take(128).collect()),
             error_code,
         });
+        self.last_event.store(sequence, Ordering::Release);
         record.summary.revision = record.summary.revision.saturating_add(1);
         record.summary.updated_unix_ms = now_ms();
     }
@@ -640,6 +678,15 @@ impl Recorder {
         record.summary.revision += 1;
     }
 
+    /// The query's operator samples so far, when it asked for them, until
+    /// it settles: then they are its record's, which may have shed some.
+    pub(crate) fn series(&self) -> Option<SeriesBlock> {
+        if self.sealed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.series.as_ref().map(|series| series.block())
+    }
+
     pub(crate) async fn flush(&self) -> Result<(), QueryError> {
         if self.sealed.load(Ordering::Acquire) {
             return self.history.flush().await;
@@ -674,6 +721,18 @@ impl Recorder {
             // The reserved final snapshot supersedes queued progress. An I/O
             // operation already in flight still completes in queue order.
             pending.record = None;
+        }
+        if let Some(series) = &self.series {
+            // The samples join the final write only, so progress snapshots
+            // never carry them. Closed here, a query that settled before
+            // its execution ended (cancelled, for example) keeps the samples
+            // taken until then. A new revision, so the final write is never
+            // taken for one already written.
+            let block = series.close();
+            let mut record = self.lock();
+            record.series = Some(block);
+            record.summary.revision = record.summary.revision.saturating_add(1);
+            record.summary.updated_unix_ms = now_ms();
         }
         let slot = self
             .final_slot
@@ -716,6 +775,36 @@ impl Drop for Recorder {
             self.seal();
         }
     }
+}
+
+/// Samples a query's operators while it executes (see [`series`]). Dropped
+/// when execution ends, it takes the last sample; the samples join the
+/// query's history record when the query settles ([`Recorder::seal`]).
+pub(crate) struct SeriesGuard {
+    _sampler: series::Sampler,
+}
+
+impl SeriesGuard {
+    /// Sample `plan`, which executes for `reason`, for `recorder`'s query,
+    /// if it asked for samples.
+    pub(crate) fn start(
+        recorder: &Arc<Recorder>,
+        plan: &Arc<dyn ExecutionPlan>,
+        probe: Probe,
+        reason: String,
+    ) -> Option<Self> {
+        let series = Arc::clone(recorder.series.as_ref()?);
+        Some(Self {
+            _sampler: series::Sampler::start(series, plan, probe, reason),
+        })
+    }
+}
+
+pub(crate) fn samples_off() -> QueryError {
+    QueryError::invalid_request(
+        "this node keeps no operator samples; its operator can enable them with \
+         SQL_HISTORY_SAMPLE_INTERVAL_MS",
+    )
 }
 
 fn remove_descriptions(value: &mut serde_json::Value) {

@@ -75,7 +75,7 @@ use crate::codec::LanceQueryCodec;
 use crate::cost::{ScanSizing, StageShape};
 use crate::engine::{PreparedQuery, QueryEngine, QueryRequest};
 use crate::error::{ErrorCode, QueryError};
-use crate::history::{History, HistoryConfig, HistoryPage, HistoryRecord};
+use crate::history::{History, HistoryConfig, HistoryPage, HistoryRecord, Outcome, SeriesBlock};
 use crate::pool::{MemberStatus, NodePool};
 use crate::scales::{
     RemoveEntries, RetentionSweep, ScalesConfig, ScalesRuntime, StageCache, StageCacheStatus,
@@ -296,6 +296,10 @@ pub struct SubmitRequest {
     /// read it from any row, any number of times, until it expires; otherwise
     /// it is delivered once. Needs [`ServiceConfig::result_spool`].
     pub replayable: bool,
+    /// Sample the query's operators while it executes, into its history
+    /// record (see [`crate::history::SeriesBlock`]). Needs history samples
+    /// ([`crate::history::HistoryConfig::samples`]).
+    pub history_samples: bool,
 }
 
 struct Finished {
@@ -608,6 +612,9 @@ impl QueryService {
                  SQL_RESULT_SPOOL_DIR",
             ));
         }
+        if request.history_samples && inner.history.as_ref().and_then(History::samples).is_none() {
+            return Err(crate::history::samples_off());
+        }
         let submitted_at = SystemTime::now();
         let submitted = Instant::now();
         let deadline = tokio::time::Instant::from_std(submitted + timeout);
@@ -854,10 +861,13 @@ impl QueryService {
             ));
         }
         if let Some(history) = &inner.history {
-            let recorder =
-                tokio::time::timeout_at(deadline, history.begin(&handle.info(), planned.plan()))
-                    .await
-                    .map_err(|_| deadline_error())??;
+            let samples = request.history_samples.then_some(submitted);
+            let recorder = tokio::time::timeout_at(
+                deadline,
+                history.begin(&handle.info(), planned.plan(), samples),
+            )
+            .await
+            .map_err(|_| deadline_error())??;
             handle.attach_history(Arc::clone(&recorder));
             if let Some(race) = race.as_mut() {
                 race.alternative.history = Some(Arc::clone(&recorder));
@@ -918,6 +928,30 @@ impl QueryService {
             handle.flush_history().await?;
         }
         self.history()?.read(id).await
+    }
+
+    /// The operator samples of a query that asked for them, with its id and
+    /// outcome: from its owner's memory until it settles, then from its
+    /// record.
+    pub async fn query_series(
+        &self,
+        id: &str,
+    ) -> Result<(String, Outcome, SeriesBlock), QueryError> {
+        if let Ok(Found::Live(handle)) = self.inner.find(id) {
+            if let Some(block) = handle.series() {
+                return Ok((handle.meta.id.to_string(), handle.state().into(), block));
+            }
+            handle.flush_history().await?;
+        }
+        let record = self.history()?.read(id).await?;
+        match record.series {
+            Some(block) => Ok((record.summary.query_id, record.summary.outcome, block)),
+            None => Err(QueryError::new(
+                ErrorCode::QueryNotFound,
+                "the query has no operator samples: submit it with \"history_samples\": true \
+                 to a node that keeps them",
+            )),
+        }
     }
 
     pub async fn history_page(
@@ -1856,9 +1890,14 @@ async fn execute(
         return Err(handle.terminal_error());
     }
     let _running = telemetry::Running::start();
+    // Samples the plan's operators, if the query asked for it, until
+    // execution ends here. Declared before the stream, it takes its last
+    // sample after the stream is dropped, as a raced attempt's does.
+    let _series;
     // The stream is declared after the grant, so it is dropped (stopping
     // every scan and exchange) before the slot and memory are released.
     let mut stream = planned.execute_admitted(pipeline)?;
+    _series = planned.sample_series(&handle.meta.memory, "execution");
     loop {
         let next = tokio::select! {
             biased;

@@ -246,6 +246,23 @@ impl PlannedExecution {
         &self.plan
     }
 
+    /// Sample the operators of the plan, which executes for `reason`, until
+    /// the guard is dropped, when the query asked for samples. `memory` is
+    /// the query's view of the node's pool.
+    pub(crate) fn sample_series(
+        &self,
+        memory: &Arc<crate::resources::QueryMemoryPool>,
+        reason: impl Into<String>,
+    ) -> Option<crate::history::SeriesGuard> {
+        let history = self.history.as_ref()?;
+        let probe = crate::history::Probe::new(
+            Arc::clone(memory.node()),
+            Arc::clone(memory) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+            Arc::clone(&self.task_ctx.runtime_env().disk_manager),
+        );
+        crate::history::SeriesGuard::start(history, &self.plan, probe, reason.into())
+    }
+
     pub fn distribution(&self) -> Option<&DistributionInfo> {
         self.distribution.as_ref()
     }

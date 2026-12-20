@@ -33,7 +33,7 @@ use lance_context_core::StoreRegistry;
 use lance_context_query::catalog::{DirectoryEntry, DirectoryResult, TableDirectory};
 use lance_context_query::engine::{EngineConfig, QueryEngine};
 use lance_context_query::error::{ErrorCode, QueryError};
-use lance_context_query::history::HistoryConfig;
+use lance_context_query::history::{HistoryConfig, SeriesConfig, MIN_SAMPLE_BYTES};
 use lance_context_query::pool::{NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION};
 use lance_context_query::pool_registration::{RegistrationConfig, WorkerRegistry};
 use lance_context_query::resources::{
@@ -274,6 +274,20 @@ pub struct SqlArgs {
         default_value_t = false
     )]
     pub sql_history_plan_details: bool,
+    /// How often the operators of a query submitted with
+    /// `"history_samples": true` are sampled into its history record, from
+    /// 100 to 60000; 0 keeps no samples. Needs SQL_HISTORY_DIR.
+    #[arg(
+        long = "sql-history-sample-interval-ms",
+        env = "SQL_HISTORY_SAMPLE_INTERVAL_MS",
+        default_value_t = 0
+    )]
+    pub sql_history_sample_interval_ms: u64,
+    /// About the most a sampled query's samples take in its history record,
+    /// at most half SQL_HISTORY_RECORD_BYTES; that half, up to 128 KiB, when
+    /// unset. Past it, every other sample is dropped.
+    #[arg(long = "sql-history-sample-bytes", env = "SQL_HISTORY_SAMPLE_BYTES")]
+    pub sql_history_sample_bytes: Option<usize>,
     /// Directory for replayable results, which queries submitted with
     /// `"replayable": true` keep until they expire; unset disables them.
     /// Each process uses `<dir>/<node id>/<process instance>` and removes
@@ -950,6 +964,28 @@ pub fn start(
     config.result_idle_timeout = Duration::from_millis(args.sql_result_idle_timeout_ms);
     config.json_max_rows = args.sql_json_max_rows;
     config.json_max_bytes = args.sql_json_max_bytes;
+    let sampling = args.sql_history_sample_interval_ms > 0;
+    if args.sql_history_sample_bytes.is_some() && !sampling {
+        return Err(
+            "SQL_HISTORY_SAMPLE_BYTES needs SQL_HISTORY_SAMPLE_INTERVAL_MS: it bounds the \
+             samples taken at that interval"
+                .into(),
+        );
+    }
+    if sampling && args.sql_history_dir.is_none() {
+        return Err(
+            "SQL_HISTORY_SAMPLE_INTERVAL_MS needs SQL_HISTORY_DIR: samples are kept in query \
+             history"
+                .into(),
+        );
+    }
+    if sampling && args.sql_history_record_bytes < 2 * MIN_SAMPLE_BYTES {
+        return Err(format!(
+            "SQL_HISTORY_SAMPLE_INTERVAL_MS needs SQL_HISTORY_RECORD_BYTES of at least {}: \
+             samples take at most half a history record, and at least {MIN_SAMPLE_BYTES} bytes",
+            2 * MIN_SAMPLE_BYTES
+        ));
+    }
     config.history = args.sql_history_dir.as_ref().map(|directory| {
         let mut history = HistoryConfig::new(directory);
         history.retention = Duration::from_secs(args.sql_history_retention_seconds);
@@ -957,6 +993,14 @@ pub fn start(
         history.max_bytes = args.sql_history_max_bytes;
         history.max_record_bytes = args.sql_history_record_bytes;
         history.capture_plan_details = args.sql_history_plan_details;
+        if sampling {
+            let mut samples =
+                SeriesConfig::new(Duration::from_millis(args.sql_history_sample_interval_ms));
+            samples.max_bytes = args
+                .sql_history_sample_bytes
+                .unwrap_or_else(|| samples.max_bytes.min(history.max_record_bytes / 2));
+            history.samples = Some(samples);
+        }
         history
     });
     config.result_spool = result_spool_config(args);
@@ -1651,6 +1695,103 @@ mod tests {
         assert!(start(&settings, &state, None)
             .unwrap_err()
             .contains("history"));
+        service.drain(Duration::from_secs(2)).await;
+    }
+
+    /// Samples need history, within their bounds; a sampling node keeps
+    /// them for the queries that ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_history_samples_need_history_within_their_bounds() {
+        let (state, dir) = test_state().await;
+        let history_dir = dir.path().join("history");
+        let history_dir = history_dir.to_str().unwrap();
+        let base = [
+            "--sql-enabled",
+            "--sql-threads",
+            "2",
+            "--sql-node-id",
+            "samples-server",
+        ];
+        let settings = |extra: &[&str]| args(&[&base[..], extra].concat());
+        let refused = |extra: &[&str]| match start(&settings(extra), &state, None) {
+            Ok(_) => panic!("{extra:?} started"),
+            Err(error) => error,
+        };
+        assert!(refused(&["--sql-history-sample-interval-ms", "250"]).contains("SQL_HISTORY_DIR"));
+        assert!(refused(&["--sql-history-sample-bytes", "8192"])
+            .contains("SQL_HISTORY_SAMPLE_BYTES needs SQL_HISTORY_SAMPLE_INTERVAL_MS"));
+        let small_records = [
+            "--sql-history-dir",
+            history_dir,
+            "--sql-history-record-bytes",
+            "6000",
+            "--sql-history-sample-interval-ms",
+            "250",
+        ];
+        assert!(refused(&small_records).contains("SQL_HISTORY_RECORD_BYTES of at least 8192"));
+        for extra in [
+            &["--sql-history-sample-bytes", "8192"][..],
+            &["--sql-history-sample-interval-ms", "10"],
+            &["--sql-history-sample-interval-ms", "60001"],
+            &[
+                "--sql-history-sample-interval-ms",
+                "250",
+                "--sql-history-sample-bytes",
+                "1024",
+            ],
+            &[
+                "--sql-history-sample-interval-ms",
+                "250",
+                "--sql-history-record-bytes",
+                "65536",
+                "--sql-history-sample-bytes",
+                "65536",
+            ],
+        ] {
+            let extra = [&["--sql-history-dir", history_dir][..], extra].concat();
+            assert!(
+                refused(&extra).contains("SQL_HISTORY_SAMPLE_INTERVAL_MS"),
+                "{extra:?}"
+            );
+        }
+
+        let service = start(
+            &settings(&[
+                "--sql-history-dir",
+                history_dir,
+                "--sql-history-sample-interval-ms",
+                "250",
+            ]),
+            &state,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let app = mount(routes::router().with_state(state.clone()), Some(&service));
+        let (status, submitted) = call(
+            &app,
+            "POST",
+            "/api/v1/sql",
+            Some(json!({"sql": "SELECT 7 AS seven", "history_samples": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+        let (status, result) = call(
+            &app,
+            "GET",
+            submitted["results_url"].as_str().unwrap(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let id = submitted["query_id"].as_str().unwrap();
+        service.flush_query_history(id).await.unwrap();
+        let (status, history) =
+            call(&app, "GET", &format!("/api/v1/queries/{id}/history"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(history["series"]["version"], 1, "{history}");
+        assert_eq!(history["series"]["requested_interval_ms"], 250, "{history}");
+        assert!(!history["series"]["samples"].as_array().unwrap().is_empty());
         service.drain(Duration::from_secs(2)).await;
     }
 
