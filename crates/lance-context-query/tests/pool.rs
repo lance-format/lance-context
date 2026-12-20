@@ -44,6 +44,9 @@ mod session;
 #[path = "pool_routing/mod.rs"]
 mod routing;
 
+#[path = "pool_stage_memory/mod.rs"]
+mod stage_memory;
+
 #[path = "pool_source_cleanup/mod.rs"]
 mod source_cleanup;
 

@@ -120,6 +120,12 @@ pub trait DatasetOpener: fmt::Debug + Send + Sync {
     fn scan_io_buffer_bytes(&self) -> Option<u64> {
         None
     }
+
+    /// The native memory pool that Lance's reads on datasets this opener
+    /// opened are charged to, when it is bounded.
+    fn native_memory_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Bounds for [`LanceDatasetOpener`]'s native allocations and caches.
@@ -310,5 +316,9 @@ impl DatasetOpener for LanceDatasetOpener {
 
     fn scan_io_buffer_bytes(&self) -> Option<u64> {
         self.scan_io_buffer_bytes
+    }
+
+    fn native_memory_bytes(&self) -> Option<u64> {
+        Some(self.native_memory.limit() as u64)
     }
 }

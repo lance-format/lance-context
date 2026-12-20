@@ -655,15 +655,18 @@ otherwise a `scales` candidate, which runs in `scales` mode only with
 `SQL_AUTO_SCALES` on. `SQL_ROUTING_UNCERTAINTY` picks the end of the range
 compared with the thresholds; when the range spans a threshold the reason
 says so. Each mode the node can run is then weighed for the query, with the
-work and state divided among the ready members for distributed modes (other
-members are assumed to have this node's memory pool and spill space),
+work divided among the ready members for distributed modes and their state
+held as the plan's stages would hold it (see below; other members are
+assumed to have this node's memory pool, spill space and settings),
 exchanges over the network (streaming) or through intermediate storage
 (staged), and the per-stage overheads:
 
 - A mode is infeasible when it needs more state that cannot spill per member
-  than seven eighths of the memory pool (the budget admission gives such
-  state, see [Admission](#admission)), more spill than the spill space left
-  (or any spill with spilling disabled), or, for distributed modes, fewer
+  than seven eighths of the smaller of the memory pool and the query's memory
+  limit (`SQL_QUERY_MEMORY_LIMIT_BYTES`, which bounds the query on every
+  member it runs on; seven eighths of the pool is the budget admission gives
+  such state, see [Admission](#admission)), more spill than the spill space
+  left (or any spill with spilling disabled), or, for distributed modes, fewer
   than two ready members. An infeasible candidate gives way to the next feasible mode
   (`single` to `streaming`, then `scales`; `streaming` to `scales`, then
   `single`; `scales` to `streaming`, then `single`), and `scales` only with
@@ -671,6 +674,45 @@ exchanges over the network (streaming) or through intermediate storage
 - When the selected mode is estimated to take longer than the time left before
   the deadline and another feasible mode is not, the query runs in the fastest
   such mode. The deadline itself never changes.
+
+A distributed candidate's state comes from the stages its plan would run in.
+Routing predicts the stages DataFusion Distributed plans for the routed plan,
+by the same rules and with the same settings (`SQL_STAGE_MAX_TASKS`,
+`SQL_BROADCAST_JOINS`) and scan task sizes, so they carry the numbers and task
+counts the decision's `distribution` reports once the query is planned (for
+`EXPLAIN ANALYZE`, those of the analyzed statement, whose head stage also
+runs the analysis). Each stage's tasks are spread over the ready members, and
+the owner also runs the head stage. A build side that every task collects
+whole (a broadcast, or a join that runs in one task) is held by each task
+that probes it; other state divides among a stage's tasks. The inputs of a
+union run in tasks of their own, splitting the union's tasks in proportion to
+the tasks each asks for (an input left without one runs inside a task of
+another input), so their state divides among their own share, and a task of
+the union holds only the inputs it runs.
+
+- **Streaming** runs every stage at once: a member holds the state of all the
+  tasks it runs together, each exchange connection its tasks read buffers up
+  to `SQL_EXCHANGE_BUFFER_BYTES` (at most a sixteenth of what the query may
+  hold on the node), and each task producing a broadcast keeps its output for
+  the tasks that read it.
+- **Staged** execution starts a stage once the stages it reads have committed
+  their outputs and released their state, and runs at most
+  `SQL_SCALES_MAX_RUNNING_TASKS` tasks of the query at once (one per ready
+  member when `0`), each on the member running the fewest of them: a member
+  holds the busiest set of tasks that can run together (tasks of one stage,
+  or of stages that do not read each other), each with its upload buffer (two
+  parts of the intermediate storage's part size) and its readers' decode
+  buffers, and the owner also the head stage and the manifests of the outputs
+  it reads.
+
+The state a candidate needs per member is the larger of the owner's and the
+busiest other member's. The decision reports both, what one task of each
+stage holds (`candidates[].memory`) and the budget they were compared with
+(`candidates[].budget_bytes`), and `EXPLAIN` prints them. The single-node
+estimate, which the thresholds use, is unchanged. When a member's Lance scans
+are estimated to read ahead more than its native memory pool
+(`SQL_NATIVE_MEMORY_LIMIT_BYTES`; each scan stream reads up to
+`SQL_SCAN_IO_BUFFER_BYTES` ahead), the decision warns.
 
 The query runs on its owner alone without a pool, when fewer than two members
 are ready, and for metadata statements. A query whose scans do not all know
@@ -1363,8 +1405,10 @@ surviving the loss of a member, a failed task or lost intermediate outputs.
 but it is routed as the statement it explains would be (with the request's
 `execution` mode), and its `execution` and `estimate` are that statement's.
 Its output ends with a `routing` row (mode, reason, the estimate with its
-range, breakdown, state and basis, the candidates, warnings and, for
-distributed modes, the stages and their tasks) and, when the statement would be
+range, breakdown, state and basis, the candidates, for each distributed
+candidate the state its owner, its busiest other member and one task of each
+stage would hold, warnings and, for distributed modes, the stages and their
+tasks) and, when the statement would be
 distributed, a `distributed_plan` row showing each stage, its tasks and the
 fragments each task scans (for `scales`, under a `ScalesExec` line with the
 intermediate storage). `EXPLAIN ANALYZE` runs the statement in the chosen
@@ -1603,7 +1647,15 @@ plan's stages, for example `"distribution": {"distributed": true,
 "tasks": 2}], "exchange_compression": "lz4"}`. `exchange_compression`, the
 codec its streaming exchanges use, is absent for staged execution and for a
 plan that exchanges nothing; `EXPLAIN` shows it on its `distribution:` line
-(for example `lz4 exchanges`).
+(for example `lz4 exchanges`). Each distributed candidate reports the stages
+it predicted and what they hold (see [Routing](#routing)), with the budget
+each member grants when one is bounded, for example `"memory": {"owner":
+{"required_bytes": 67118080.0, "peak_bytes": 67125248.0, "spill_bytes": 0.0},
+"member": {...}, "native_bytes": 0.0, "tasks_at_once": 0, "stages":
+[{"stage": 1, "boundary": "shuffle", "tasks": 2, "task_required_bytes":
+4096.0, "task_peak_bytes": 11264.0}, ...]}, "budget_bytes": 234881024.0`
+(`tasks_at_once` is the tasks a member runs at once in staged execution, `0`
+in streaming, whose stages all run at once).
 
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered`,
@@ -1632,8 +1684,9 @@ produced and delivered, and where the query ran:
 
 A streaming stage of one task runs on the owner. A larger stage places its
 tasks round-robin over the ready members, starting one member further for each
-stage. Staged tasks are placed round-robin over the ready members, the owner
-included, and a retried task avoids the members it failed on.
+stage. Each staged task is placed on the ready member, the owner included,
+running the fewest of the query's tasks (round-robin among equals), and a
+retried task avoids the members it failed on.
 
 ### Results
 

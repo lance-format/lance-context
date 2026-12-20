@@ -25,6 +25,7 @@ use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
 
 use super::routing::{format_bytes, Backend, RoutingDecision};
+use crate::cost::StageMemory;
 use crate::distributed::Compression;
 use crate::error::{ErrorCode, QueryError};
 use crate::scales::ScalesExec;
@@ -116,6 +117,15 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
             })
             .collect();
         let _ = writeln!(text, "candidates: {}", candidates.join("; "));
+        for candidate in &decision.candidates {
+            if let Some(held) = &candidate.memory {
+                let _ = writeln!(
+                    text,
+                    "{}",
+                    describe_stage_memory(candidate.mode, held, candidate.budget_bytes)
+                );
+            }
+        }
     }
     for warning in &decision.warnings {
         let _ = writeln!(text, "warning: {warning}");
@@ -155,6 +165,47 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
     }
     text.truncate(text.trim_end().len());
     text
+}
+
+/// What a distributed candidate holds, from the stages its plan would run
+/// in: on the owner and the busiest other member, and in one task of each
+/// stage below the head (none when it would not be distributed).
+fn describe_stage_memory(mode: Backend, held: &StageMemory, budget: Option<f64>) -> String {
+    let at_once = match held.tasks_at_once {
+        0 => "every stage running at once".to_string(),
+        1 => "one task at a time on each member".to_string(),
+        tasks => format!("{tasks} tasks at once on each member"),
+    };
+    let budget = budget.map_or(String::new(), |budget| {
+        format!(", against a {} budget", format_bytes(budget))
+    });
+    let stages: Vec<String> = held
+        .stages
+        .iter()
+        .map(|stage| {
+            format!(
+                "stage {} ({}, {} tasks) {} ({})",
+                stage.stage,
+                stage.boundary.as_str(),
+                stage.tasks,
+                format_bytes(stage.task_required_bytes),
+                format_bytes(stage.task_peak_bytes)
+            )
+        })
+        .collect();
+    let tasks = if stages.is_empty() {
+        String::new()
+    } else {
+        format!("; one task of {}", stages.join(", "))
+    };
+    format!(
+        "{mode} state: the owner holds {} that cannot spill ({} at the peak), the busiest other \
+         member {} ({}), with {at_once}{budget}{tasks}",
+        format_bytes(held.owner.required_bytes),
+        format_bytes(held.owner.peak_bytes),
+        format_bytes(held.member.required_bytes),
+        format_bytes(held.member.peak_bytes),
+    )
 }
 
 /// Whether a backend's plan for the explained statement is worth showing

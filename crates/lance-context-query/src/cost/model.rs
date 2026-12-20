@@ -38,6 +38,23 @@
 //! storage) and an overhead per stage. Every node's row estimate has a
 //! log-normal spread; evaluating the plan with every estimate at the low or
 //! the high end of its range bounds the plausible time and memory.
+//!
+//! The memory of a distributed mode follows the stages its plan would run in
+//! ([`StagePlan`]) and where their tasks run ([`StageMemory`]). A stage's
+//! state that is spread over partitions divides among its tasks; a build
+//! side every task collects whole (a broadcast or one-task join) does not.
+//! The query's owner runs the head stage and the stages of one task, and a
+//! share of the others' tasks like every member. Streaming stages all run
+//! at once, so a node holds the state of every stage it runs a task of,
+//! with each exchange connection's buffer while it is read. A staged task
+//! releases its state when it commits its output, so a node holds only the
+//! tasks it runs at once (one per member unless the query has more slots),
+//! with their upload and read buffers; the owner also holds the head stage
+//! after the others and the manifests of their outputs. The inputs of a
+//! union run in their own share of the union's tasks: one task of the union
+//! holds the inputs it runs, and a node is counted as running a task of
+//! each input it has a task of (more than it runs when it has fewer tasks
+//! of the union than the union has inputs).
 
 use std::sync::Arc;
 
@@ -52,16 +69,22 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 
 use super::estimate::{estimate_node, row_width, Basis, NodeEstimate};
+use super::stages::{Boundary, StagePlan, StageShape};
+use crate::scales::READ_CHUNK_BYTES;
 use crate::source::LanceScanExec;
 
 /// Bytes a hash table spends per build row besides the row itself.
 const HASH_ENTRY_BYTES: f64 = 16.0;
 /// Bytes an aggregation spends per group besides the group's values.
 const GROUP_OVERHEAD_BYTES: f64 = 32.0;
+/// Bytes a staged task keeps per output partition while it writes them,
+/// and its owner per committed partition: paths and bookkeeping.
+const PARTITION_METADATA_BYTES: f64 = 1200.0;
 
 /// Units of work per row of each operator, relative to probing a hash join
 /// with one row.
@@ -301,6 +324,49 @@ pub struct ModeCost {
     /// range.
     pub low_memory: MemoryEstimate,
     pub high_memory: MemoryEstimate,
+    /// Distributed modes: what the owner and the busiest other member hold,
+    /// from the stages the plan would run in (expected, and at both ends of
+    /// the range); `memory` is the larger of the two. `None` for one node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages: Option<StageMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_stages: Option<StageMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high_stages: Option<StageMemory>,
+}
+
+/// What a distributed execution holds on its nodes, from the stages its
+/// plan would run in.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StageMemory {
+    /// The query's owner: the head stage, the stages of one task, and its
+    /// share of the others' tasks.
+    pub owner: MemoryEstimate,
+    /// The busiest other member.
+    pub member: MemoryEstimate,
+    /// Lance read-ahead on whichever of the two reads ahead the most, held
+    /// in the node's native memory pool rather than its query memory.
+    pub native_bytes: f64,
+    /// Staged execution: the tasks one member runs at once; 0 for
+    /// streaming, whose stages all run at once.
+    pub tasks_at_once: usize,
+    /// The stages below the head, and what one of their tasks holds.
+    pub stages: Vec<StagePeak>,
+}
+
+/// One stage of a distributed execution and what one of its tasks holds.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StagePeak {
+    /// The stage's number as the distributed plan numbers it: from 1,
+    /// inputs first (the head stage, which runs on the owner, is not
+    /// listed).
+    pub stage: usize,
+    pub boundary: Boundary,
+    pub tasks: usize,
+    /// State one task holds that cannot spill.
+    pub task_required_bytes: f64,
+    /// All state one task holds.
+    pub task_peak_bytes: f64,
 }
 
 /// A physical plan, to cost in any execution mode.
@@ -338,21 +404,70 @@ impl PlanCost {
     }
 
     /// The cost of executing the plan in `execution` on reference nodes
-    /// whose memory pool holds `pool_bytes` (unbounded when `None`).
+    /// whose memory pool holds `pool_bytes` (unbounded when `None`), with
+    /// the default distribution settings.
     pub fn mode(
         &self,
         budget: &ReferenceBudget,
         execution: Execution,
         pool_bytes: Option<f64>,
     ) -> ModeCost {
+        self.mode_with(budget, execution, &StageShape::default(), pool_bytes, None)
+    }
+
+    /// The cost of executing the plan in `execution` with the distribution
+    /// settings `shape`, on reference nodes whose memory pool holds
+    /// `pool_bytes`, under a query memory limit of `query_bytes` on each
+    /// node (both unbounded when `None`). One node's estimate does not
+    /// depend on `shape`.
+    pub fn mode_with(
+        &self,
+        budget: &ReferenceBudget,
+        execution: Execution,
+        shape: &StageShape,
+        pool_bytes: Option<f64>,
+        query_bytes: Option<f64>,
+    ) -> ModeCost {
+        // The query's limit binds it on every node, as the pool does.
+        let pool = match (pool_bytes, query_bytes) {
+            (Some(pool), Some(query)) => Some(pool.min(query)),
+            (pool, None) => pool,
+            (None, query) => query,
+        };
+        let distributed = match execution {
+            Execution::Single => None,
+            Execution::Streaming { workers } | Execution::Staged { workers } => {
+                let members = workers.max(1);
+                let stages = StagePlan::of(&self.plan, shape, members);
+                Some(Distributed::new(stages, shape, execution, pool))
+            }
+        };
+        self.mode_in(budget, execution, distributed.as_ref(), pool)
+    }
+
+    /// [`PlanCost::mode_with`] once the stages of a distributed execution
+    /// are known, on nodes whose pools hold `pool` bytes.
+    fn mode_in(
+        &self,
+        budget: &ReferenceBudget,
+        execution: Execution,
+        distributed: Option<&Distributed>,
+        pool: Option<f64>,
+    ) -> ModeCost {
         let evaluate = |z: f64| {
             let mut walk = Walk::new(budget, execution, z);
             let root = walk.node(&self.plan);
-            walk.finish(&root, pool_bytes)
+            let (mut time, memory) = walk.finish(&root, pool);
+            let Some(distributed) = distributed else {
+                return (time, memory, None);
+            };
+            let (held, spill_seconds) = self.held(budget, distributed, pool, z);
+            time.spill = spill_seconds;
+            (time, held.larger(), Some(held))
         };
-        let (breakdown, memory) = evaluate(0.0);
-        let (low, low_memory) = evaluate(-1.0);
-        let (high, high_memory) = evaluate(1.0);
+        let (breakdown, memory, stages) = evaluate(0.0);
+        let (low, low_memory, low_stages) = evaluate(-1.0);
+        let (high, high_memory, high_stages) = evaluate(1.0);
         ModeCost {
             seconds: breakdown.total(),
             low_seconds: low.total(),
@@ -361,6 +476,276 @@ impl PlanCost {
             memory,
             low_memory,
             high_memory,
+            stages,
+            low_stages,
+            high_stages,
+        }
+    }
+
+    /// What a distributed execution holds on its nodes with every estimate
+    /// `z` spreads from its expected value, and the seconds it spends
+    /// spilling what its pools (`pool`) do not hold.
+    fn held(
+        &self,
+        budget: &ReferenceBudget,
+        distributed: &Distributed,
+        pool: Option<f64>,
+        z: f64,
+    ) -> (StageMemory, f64) {
+        let walk = |whose: Whose| {
+            let mut walk = Walk::new(budget, Execution::Single, z);
+            walk.held = Some(View {
+                distributed,
+                whose,
+                task_peaks: vec![Peak::default(); distributed.stages.stages.len()],
+                outputs: vec![0; distributed.stages.stages.len()],
+            });
+            let root = walk.node(&self.plan);
+            // The head reads a routed root of several partitions across the
+            // coalesce boundary DFD adds above it.
+            let root = walk.cross(root, usize::MAX, 1);
+            (root.peak, walk.held.expect("set above"))
+        };
+        let stages = &distributed.stages;
+        if !stages.distributed() {
+            // Distributed DataFusion runs a plan without stage boundaries as
+            // it is, on the owner.
+            let (peak, _) = walk(Whose::Task);
+            let owner = memory(peak, pool);
+            let spill = 2.0 * owner.spill_bytes / budget.spill_bytes_per_second;
+            let held = StageMemory {
+                owner,
+                member: MemoryEstimate::default(),
+                native_bytes: peak.native,
+                tasks_at_once: 0,
+                stages: Vec::new(),
+            };
+            return (held, spill);
+        }
+        let (head, tasks) = walk(Whose::Task);
+        let head_stage = stages.head();
+        let peaks: Vec<StagePeak> = stages.stages[..head_stage]
+            .iter()
+            .map(|stage| StagePeak {
+                stage: stage.id + 1,
+                boundary: stage.boundary.unwrap_or(Boundary::Coalesce),
+                tasks: stage.tasks,
+                task_required_bytes: tasks.task_peaks[stage.id].required,
+                task_peak_bytes: tasks.task_peaks[stage.id].required
+                    + tasks.task_peaks[stage.id].spillable,
+            })
+            .collect();
+        if !distributed.staged {
+            // Every stage runs at once: each node holds its share of all.
+            let (owner, _) = walk(Whose::Owner);
+            let (member, _) = walk(Whose::Member);
+            let native_bytes = owner.native.max(member.native);
+            let (owner, member) = (memory(owner, pool), memory(member, pool));
+            let spill =
+                2.0 * owner.spill_bytes.max(member.spill_bytes) / budget.spill_bytes_per_second;
+            let held = StageMemory {
+                owner,
+                member,
+                native_bytes,
+                tasks_at_once: 0,
+                stages: peaks,
+            };
+            return (held, spill);
+        }
+        // Staged: a member runs `k` tasks at once (the coordinator places
+        // each on the member running the fewest of the query's tasks), of
+        // one stage or of stages that do not depend on each other; a
+        // task's state is gone when it commits. The owner also runs the
+        // head stage after the others, holding the manifests of their
+        // outputs.
+        let members = distributed.members;
+        let slots = match distributed.shape.staged_slots {
+            0 => members,
+            slots => slots,
+        };
+        let k = slots.div_ceil(members).max(1);
+        let task_peaks = &tasks.task_peaks[..head_stage];
+        let mut member = Peak::default();
+        for s in 0..head_stage {
+            // Ranked by all they hold, and by what they cannot spill.
+            member = member
+                .max(at_once(stages, task_peaks, s, k, Peak::total))
+                .max(at_once(stages, task_peaks, s, k, |peak: Peak| {
+                    peak.required
+                }));
+        }
+        let manifests: f64 = stages.stages[..head_stage]
+            .iter()
+            .map(|stage| stage.tasks as f64 * tasks.outputs[stage.id] as f64)
+            .sum::<f64>()
+            * PARTITION_METADATA_BYTES;
+        let head = head.plus(Peak::required(manifests));
+        let owner = member.max(head);
+        // Each task spills what its share of the pool does not hold, one
+        // after another on its member.
+        let share = pool.map(|pool| pool / k as f64);
+        let spilled: f64 = stages.stages[..head_stage]
+            .iter()
+            .map(|stage| {
+                stage.tasks.div_ceil(members) as f64
+                    * memory(tasks.task_peaks[stage.id], share).spill_bytes
+            })
+            .sum::<f64>()
+            + memory(head, pool).spill_bytes;
+        let held = StageMemory {
+            owner: memory(owner, pool),
+            member: memory(member, pool),
+            native_bytes: owner.native.max(member.native),
+            tasks_at_once: k,
+            stages: peaks,
+        };
+        (held, 2.0 * spilled / budget.spill_bytes_per_second)
+    }
+}
+
+/// What a member holds running `k` staged tasks at once, one of them of
+/// stage `s`, each task of stage `t` holding `peaks[t]`. The others are
+/// chosen greedily, the largest by `key` first, from stages that neither
+/// read nor are read by a stage already chosen: at most `k` tasks of a
+/// stage, and no more than it has.
+fn at_once(
+    stages: &StagePlan,
+    peaks: &[Peak],
+    s: usize,
+    k: usize,
+    key: impl Fn(Peak) -> f64,
+) -> Peak {
+    let mut chosen = vec![s];
+    let mut copies = vec![0; peaks.len()];
+    copies[s] = 1;
+    let mut held = peaks[s];
+    let mut left = k.saturating_sub(1);
+    let mut order: Vec<usize> = (0..peaks.len()).collect();
+    order.sort_by(|&a, &b| key(peaks[b]).total_cmp(&key(peaks[a])));
+    for t in order {
+        if left == 0 {
+            break;
+        }
+        let independent = chosen
+            .iter()
+            .all(|&c| c == t || (!stages.reads(c, t) && !stages.reads(t, c)));
+        let take = stages.stages[t]
+            .tasks
+            .min(k)
+            .saturating_sub(copies[t])
+            .min(left);
+        if !independent || take == 0 {
+            continue;
+        }
+        for _ in 0..take {
+            held = held.plus(peaks[t]);
+        }
+        copies[t] += take;
+        left -= take;
+        if !chosen.contains(&t) {
+            chosen.push(t);
+        }
+    }
+    held
+}
+
+impl StageMemory {
+    /// The larger of the owner's and the member's, lane by lane.
+    fn larger(&self) -> MemoryEstimate {
+        MemoryEstimate {
+            required_bytes: self.owner.required_bytes.max(self.member.required_bytes),
+            peak_bytes: self.owner.peak_bytes.max(self.member.peak_bytes),
+            spill_bytes: self.owner.spill_bytes.max(self.member.spill_bytes),
+        }
+    }
+}
+
+/// `peak` as an estimate on a node whose pool holds `pool` bytes: state
+/// beyond the pool spills, except state that cannot.
+fn memory(peak: Peak, pool: Option<f64>) -> MemoryEstimate {
+    let spill_bytes = match pool {
+        Some(pool) => (peak.required + peak.spillable - pool.max(peak.required)).max(0.0),
+        None => 0.0,
+    };
+    MemoryEstimate {
+        required_bytes: peak.required,
+        peak_bytes: peak.required + peak.spillable,
+        spill_bytes,
+    }
+}
+
+/// A distributed execution, for its memory.
+struct Distributed<'a> {
+    stages: StagePlan,
+    shape: &'a StageShape,
+    /// Ready members, the owner included.
+    members: usize,
+    staged: bool,
+    /// Bytes each exchange connection buffers.
+    connection_bytes: f64,
+}
+
+impl<'a> Distributed<'a> {
+    /// `execution` (a distributed one) in `stages`, where the query may
+    /// hold `limit_bytes` on each node: the smaller of its own limit and
+    /// the node's pool, when either is bounded.
+    fn new(
+        stages: StagePlan,
+        shape: &'a StageShape,
+        execution: Execution,
+        limit_bytes: Option<f64>,
+    ) -> Self {
+        // A connection buffers at most a sixteenth of what the query may
+        // hold (`service::streaming::connection_buffer_budget`), and at
+        // least a byte.
+        let connection = match limit_bytes {
+            Some(limit) => (shape.connection_buffer_bytes as f64).min(limit / 16.0),
+            None => shape.connection_buffer_bytes as f64,
+        };
+        Self {
+            stages,
+            shape,
+            members: execution.workers(),
+            staged: matches!(execution, Execution::Staged { .. }),
+            connection_bytes: connection.max(1.0),
+        }
+    }
+}
+
+/// Whose state a walk of a distributed execution adds up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// The query's owner.
+    Owner,
+    /// The busiest other member.
+    Member,
+    /// One task of each stage, a stage at a time.
+    Task,
+}
+
+/// A walk's view of a distributed execution.
+struct View<'a> {
+    distributed: &'a Distributed<'a>,
+    whose: Whose,
+    /// The largest peak one task of each stage reached (task view).
+    task_peaks: Vec<Peak>,
+    /// The output partitions of each stage (task view).
+    outputs: Vec<usize>,
+}
+
+impl View<'_> {
+    /// Tasks of `stage` that the node this view adds up runs at once, of
+    /// the `tasks` a node of the stage runs in (below a union, its input's
+    /// share of the stage's tasks). Tasks go round-robin over the members,
+    /// a stage of one task and the head stage to the owner.
+    fn tasks_on(&self, stage: usize, tasks: usize) -> f64 {
+        let stages = &self.distributed.stages;
+        let on_owner = stages.stages[stage].tasks <= 1 || stage == stages.head();
+        match self.whose {
+            Whose::Task => 1.0,
+            Whose::Owner if on_owner => 1.0,
+            Whose::Member if on_owner => 0.0,
+            Whose::Owner | Whose::Member => tasks.max(1).div_ceil(self.distributed.members) as f64,
         }
     }
 }
@@ -372,6 +757,8 @@ struct Peak {
     required: f64,
     /// State that can.
     spillable: f64,
+    /// Lance read-ahead, in the native memory pool (distributed views only).
+    native: f64,
 }
 
 impl Peak {
@@ -379,6 +766,7 @@ impl Peak {
         Peak {
             required: self.required + other.required,
             spillable: self.spillable + other.spillable,
+            native: self.native + other.native,
         }
     }
 
@@ -386,27 +774,36 @@ impl Peak {
         Peak {
             required: self.required.max(other.required),
             spillable: self.spillable.max(other.spillable),
+            native: self.native.max(other.native),
         }
     }
 
     fn required(bytes: f64) -> Peak {
         Peak {
             required: bytes,
-            spillable: 0.0,
+            ..Default::default()
         }
     }
 
     fn spillable(bytes: f64) -> Peak {
         Peak {
-            required: 0.0,
             spillable: bytes,
+            ..Default::default()
         }
+    }
+
+    fn total(self) -> f64 {
+        self.required + self.spillable
     }
 }
 
 struct Visited {
     estimate: NodeEstimate,
     peak: Peak,
+    /// The node's position in post-order.
+    index: usize,
+    /// Its output partitions.
+    partitions: usize,
 }
 
 /// One bottom-up pass over a plan, with every estimate taken `z` spreads
@@ -429,6 +826,10 @@ struct Walk<'a> {
     exchange_bytes: f64,
     exchanges: usize,
     basis: Basis,
+    /// A distributed execution's view, in walks that add up its memory.
+    held: Option<View<'a>>,
+    /// The post-order position of the next node.
+    index: usize,
 }
 
 impl<'a> Walk<'a> {
@@ -447,6 +848,8 @@ impl<'a> Walk<'a> {
             exchange_bytes: 0.0,
             exchanges: 0,
             basis: Basis::default(),
+            held: None,
+            index: 0,
         }
     }
 
@@ -491,16 +894,100 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// State the node at `index` holds, as [`Walk::per_worker`]; in a view
+    /// of a distributed execution, per task the node runs in (spread over
+    /// partitions it divides among those tasks; replicated or in one
+    /// partition, each task holds it whole), times those tasks the view's
+    /// node runs.
+    fn share(&self, bytes: f64, divides: bool, index: usize) -> f64 {
+        let Some(view) = &self.held else {
+            return self.per_worker(bytes, divides);
+        };
+        let Some(node) = view.distributed.stages.node(index) else {
+            return bytes;
+        };
+        let tasks = node.tasks.max(1);
+        let per_task = if divides { bytes / tasks as f64 } else { bytes };
+        view.tasks_on(node.stage, tasks) * per_task
+    }
+
+    /// `child`, read by the node at `index` with `partitions` partitions,
+    /// across a stage boundary when there is one. Streaming: every consumer
+    /// task holds a connection to every producer task while it reads it, and
+    /// a broadcast producer caches its output for its consumers. Task view:
+    /// the producer's task ends here (and, staged, uploads its output); the
+    /// consumer's task holds what it reads with.
+    fn cross(&mut self, child: Visited, index: usize, partitions: usize) -> Visited {
+        let Some(view) = &self.held else {
+            return child;
+        };
+        let distributed = view.distributed;
+        let stages = &distributed.stages;
+        let Some((producer, boundary)) = stages
+            .node(child.index)
+            .and_then(|node| node.above.map(|boundary| (node.stage, boundary)))
+        else {
+            return child;
+        };
+        let (consumer, consumers) = stages
+            .node(index)
+            .map_or((stages.head(), 1), |node| (node.stage, node.tasks));
+        let producer_tasks = stages.stages[producer].tasks.max(1);
+        let producers = producer_tasks as f64;
+        let output = self.bytes(&child.estimate);
+        let cache = if boundary == Boundary::Broadcast {
+            output / producers
+        } else {
+            0.0
+        };
+        let mut child = child;
+        if view.whose != Whose::Task {
+            let connections =
+                view.tasks_on(consumer, consumers) * producers * distributed.connection_bytes;
+            let cached = view.tasks_on(producer, producer_tasks) * cache;
+            child.peak = child.peak.plus(Peak::required(connections + cached));
+            return child;
+        }
+        let (task, reading) = if distributed.staged {
+            let upload = distributed.shape.attempt_buffer_bytes as f64
+                + child.partitions as f64 * PARTITION_METADATA_BYTES;
+            // A reader fetches a frame in chunks and decodes it, one frame
+            // per partition at a time (`scales::indexed::reader`).
+            let width = if child.estimate.rows >= 1.0 {
+                child.estimate.bytes / child.estimate.rows
+            } else {
+                0.0
+            };
+            let frame = distributed.shape.batch_rows as f64 * width;
+            let working = 2.0 * frame.min(READ_CHUNK_BYTES as f64) + 2.0 * frame;
+            (upload, partitions as f64 * working)
+        } else {
+            (cache, producers * distributed.connection_bytes)
+        };
+        let finished = child.peak.plus(Peak::required(task));
+        let view = self.held.as_mut().expect("checked above");
+        view.task_peaks[producer] = view.task_peaks[producer].max(finished);
+        view.outputs[producer] = child.partitions;
+        child.peak = Peak::required(reading);
+        child
+    }
+
     fn node(&mut self, node: &Arc<dyn ExecutionPlan>) -> Visited {
         let children: Vec<Visited> = node
             .children()
             .into_iter()
             .map(|child| self.node(child))
             .collect();
+        let index = self.index;
+        self.index += 1;
+        let partitions = node.output_partitioning().partition_count();
+        let children: Vec<Visited> = children
+            .into_iter()
+            .map(|child| self.cross(child, index, partitions))
+            .collect();
         let estimates: Vec<NodeEstimate> = children.iter().map(|c| c.estimate.clone()).collect();
         let estimate = estimate_node(node.as_ref(), &estimates);
         self.basis = self.basis.union(estimate.basis);
-        let partitions = node.output_partitioning().partition_count();
         let divides = partitions > 1;
         let budget = self.budget;
         let weights = &budget.weights;
@@ -510,7 +997,12 @@ impl<'a> Walk<'a> {
         let below = children
             .iter()
             .fold(Peak::default(), |peak, child| peak.plus(child.peak));
-        let visited = |estimate, peak| Visited { estimate, peak };
+        let visited = |estimate, peak| Visited {
+            estimate,
+            peak,
+            index,
+            partitions,
+        };
 
         if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
             let bytes = scan
@@ -533,11 +1025,26 @@ impl<'a> Walk<'a> {
             } else {
                 self.serial_scan_bytes += bytes;
             }
-            return visited(estimate, Peak::default());
+            // Every task of the scan reads ahead on each of its streams, in
+            // the native pool (distributed views only).
+            let stream = self
+                .held
+                .as_ref()
+                .and_then(|view| view.distributed.shape.stream_buffer_bytes);
+            let native = stream.map_or(0.0, |stream| {
+                self.share(active as f64 * stream as f64, false, index)
+            });
+            return visited(
+                estimate,
+                Peak {
+                    native,
+                    ..Default::default()
+                },
+            );
         }
         if let Some(join) = node.downcast_ref::<HashJoinExec>() {
             let [build, probe] = &children[..] else {
-                return self.other(node, estimate, below, input_rows, partitions);
+                return self.other(node, estimate, below, input_rows, index, partitions);
             };
             let build_rows = self.rows(&build.estimate);
             let build_bytes = self.bytes(&build.estimate);
@@ -552,9 +1059,16 @@ impl<'a> Walk<'a> {
                 self.rows(&probe.estimate) * weights.hash_probe + output_rows * weights.join_output,
                 partitions,
             );
-            let divides = divides && !collected;
-            let held = self.per_worker(build_bytes + build_rows * HASH_ENTRY_BYTES, divides);
-            let building = self.per_worker(build_bytes, divides);
+            // A join that collects its build side may run partitioned when
+            // distributed, its build side divided among its tasks.
+            let partitioned = self
+                .held
+                .as_ref()
+                .and_then(|view| view.distributed.stages.node(index))
+                .is_some_and(|node| node.partitioned_join);
+            let divides = (divides && !collected) || partitioned;
+            let held = self.share(build_bytes + build_rows * HASH_ENTRY_BYTES, divides, index);
+            let building = self.share(build_bytes, divides, index);
             // Collecting the build side, concatenating it, then probing.
             let peak = build
                 .peak
@@ -567,20 +1081,31 @@ impl<'a> Walk<'a> {
             || node.downcast_ref::<CrossJoinExec>().is_some()
         {
             let [left, right] = &children[..] else {
-                return self.other(node, estimate, below, input_rows, partitions);
+                return self.other(node, estimate, below, input_rows, index, partitions);
             };
             let pairs = self.rows(&left.estimate) * self.rows(&right.estimate);
             self.charge(
                 pairs * weights.nested_loop_pair + output_rows * weights.join_output,
                 partitions,
             );
-            // The left side is collected into one batch, on every worker.
-            let held = self.bytes(&left.estimate);
-            let peak = left
+            // The left side is collected into one batch, on every worker
+            // (the right side when a distributed plan swaps them).
+            let swapped = self
+                .held
+                .as_ref()
+                .and_then(|view| view.distributed.stages.node(index))
+                .is_some_and(|node| node.swapped);
+            let (build, probe) = if swapped {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let held = self.share(self.bytes(&build.estimate), false, index);
+            let peak = build
                 .peak
                 .plus(Peak::required(held))
                 .max(Peak::required(2.0 * held))
-                .max(right.peak.plus(Peak::required(held)));
+                .max(probe.peak.plus(Peak::required(held)));
             return visited(estimate, peak);
         }
         if node.downcast_ref::<SortMergeJoinExec>().is_some()
@@ -608,7 +1133,7 @@ impl<'a> Walk<'a> {
             } else {
                 0.0
             };
-            let peak = below.plus(Peak::spillable(self.per_worker(state, divides)));
+            let peak = below.plus(Peak::spillable(self.share(state, divides, index)));
             return visited(estimate, peak);
         }
         if let Some(sort) = node.downcast_ref::<SortExec>() {
@@ -621,7 +1146,7 @@ impl<'a> Walk<'a> {
                 self.charge(input_rows * doublings * weights.sort, partitions);
                 input_bytes
             };
-            let peak = below.plus(Peak::spillable(self.per_worker(state, divides)));
+            let peak = below.plus(Peak::spillable(self.share(state, divides, index)));
             return visited(estimate, peak);
         }
         if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
@@ -630,6 +1155,10 @@ impl<'a> Walk<'a> {
             self.charge_serial(input_rows * doublings * weights.merge);
             return visited(estimate, below);
         }
+        if node.downcast_ref::<UnionExec>().is_some() {
+            let peak = self.union_task_peak(&children).unwrap_or(below);
+            return self.other(node, estimate, peak, input_rows, index, partitions);
+        }
         if node.downcast_ref::<BoundedWindowAggExec>().is_some() {
             self.charge(input_rows * weights.window, partitions);
             return visited(estimate, below);
@@ -637,7 +1166,7 @@ impl<'a> Walk<'a> {
         if node.downcast_ref::<WindowAggExec>().is_some() {
             self.charge(input_rows * weights.window, partitions);
             // Holds each partition's rows until its input ends.
-            let held = self.per_worker(input_bytes, divides);
+            let held = self.share(input_bytes, divides, index);
             return visited(estimate, below.plus(Peak::required(held)));
         }
         if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
@@ -662,7 +1191,35 @@ impl<'a> Walk<'a> {
             }
             return visited(estimate, below);
         }
-        self.other(node, estimate, below, input_rows, partitions)
+        self.other(node, estimate, below, input_rows, index, partitions)
+    }
+
+    /// In a task view, the most one task of a distributed union holds. DFD
+    /// runs each input in its share of the union's tasks, and an input
+    /// without a share as one task inside a task of another input (see
+    /// [`StagePlan`]), so a task holds the inputs it runs, not all of them.
+    fn union_task_peak(&self, inputs: &[Visited]) -> Option<Peak> {
+        let view = self
+            .held
+            .as_ref()
+            .filter(|view| view.whose == Whose::Task)?;
+        let stages = &view.distributed.stages;
+        let mut tasks = Vec::new();
+        let mut packed = Vec::new();
+        for input in inputs {
+            match stages.node(input.index)?.share? {
+                0 => packed.push(input.peak),
+                share => tasks.extend(std::iter::repeat_n(input.peak, share)),
+            }
+        }
+        if tasks.is_empty() {
+            return None;
+        }
+        let count = tasks.len();
+        for (i, peak) in packed.into_iter().enumerate() {
+            tasks[i % count] = tasks[i % count].plus(peak);
+        }
+        Some(tasks.into_iter().fold(Peak::default(), Peak::max))
     }
 
     fn other(
@@ -671,6 +1228,7 @@ impl<'a> Walk<'a> {
         estimate: NodeEstimate,
         peak: Peak,
         input_rows: f64,
+        index: usize,
         partitions: usize,
     ) -> Visited {
         // Forwarding operators cost nothing worth estimating.
@@ -686,7 +1244,12 @@ impl<'a> Walk<'a> {
         ) {
             self.charge(input_rows * self.budget.weights.other, partitions);
         }
-        Visited { estimate, peak }
+        Visited {
+            estimate,
+            peak,
+            index,
+            partitions,
+        }
     }
 
     /// The time and memory of the walked plan, which returned `root`, on
@@ -769,5 +1332,551 @@ mod tests {
             ReferenceBudget::default().scan_bytes_per_second
         );
         assert!(serde_json::from_str::<ReferenceBudget>(r#"{"core": 8}"#).is_err());
+    }
+
+    use std::fmt;
+
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::common::stats::Precision;
+    use datafusion::common::{JoinType, NullEquality, Statistics};
+    use datafusion::execution::TaskContext;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{binary, lit};
+    use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+    use datafusion::physical_plan::{
+        DisplayAs, DisplayFormatType, PlanProperties, SendableRecordBatchStream,
+    };
+
+    /// A leaf of `rows` rows of one 8-byte column, which is never executed.
+    #[derive(Debug)]
+    struct Rows {
+        schema: SchemaRef,
+        rows: usize,
+        properties: Arc<PlanProperties>,
+    }
+
+    /// `rows` rows in `partitions` partitions, of one column named
+    /// `<name>_<tasks>`: a distributed plan scans them in `tasks` tasks.
+    fn rows(name: &str, tasks: usize, rows: usize, partitions: usize) -> Arc<dyn ExecutionPlan> {
+        let field = Field::new(format!("{name}_{tasks}"), DataType::Int64, false);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(partitions),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Arc::new(Rows {
+            schema,
+            rows,
+            properties,
+        })
+    }
+
+    fn leaf_tasks(node: &dyn ExecutionPlan) -> Option<usize> {
+        node.schema()
+            .field(0)
+            .name()
+            .rsplit('_')
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    impl DisplayAs for Rows {
+        fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "Rows: {}", self.rows)
+        }
+    }
+
+    impl ExecutionPlan for Rows {
+        fn name(&self) -> &str {
+            "Rows"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            Vec::new()
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _: usize,
+            _: Arc<TaskContext>,
+        ) -> datafusion::common::Result<SendableRecordBatchStream> {
+            unreachable!("only costed")
+        }
+
+        fn partition_statistics(
+            &self,
+            _: Option<usize>,
+        ) -> datafusion::common::Result<Arc<Statistics>> {
+            let mut statistics = Statistics::new_unknown(&self.schema);
+            statistics.num_rows = Precision::Exact(self.rows);
+            Ok(Arc::new(statistics))
+        }
+    }
+
+    fn key(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn PhysicalExpr> {
+        Arc::new(Column::new(plan.schema().field(0).name(), 0))
+    }
+
+    fn shuffle(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let key = key(&input);
+        Arc::new(RepartitionExec::try_new(input, Partitioning::Hash(vec![key], 8)).unwrap())
+    }
+
+    fn join(
+        build: Arc<dyn ExecutionPlan>,
+        probe: Arc<dyn ExecutionPlan>,
+        join_type: JoinType,
+        mode: PartitionMode,
+    ) -> Arc<dyn ExecutionPlan> {
+        let on = vec![(key(&build), key(&probe))];
+        Arc::new(
+            HashJoinExec::try_new(
+                build,
+                probe,
+                on,
+                None,
+                &join_type,
+                None,
+                mode,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn coalesce(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        Arc::new(CoalescePartitionsExec::new(input))
+    }
+
+    /// Two partitioned joins, every scan in `tasks` tasks. The first builds
+    /// 8M rows (192 MB held, 64 MB more while it collects them) and keeps
+    /// the probe rows of 4M that pass a guessed filter and match (a semi
+    /// join); the second builds those. Streaming, the first join's table is
+    /// live while the second builds; staged, the first join's stage has
+    /// committed by then.
+    fn joins(tasks: usize) -> Arc<dyn ExecutionPlan> {
+        let probe = rows("b", tasks, 4_000_000, 4);
+        let positive = binary(key(&probe), Operator::Gt, lit(0i64), &probe.schema()).unwrap();
+        let probe: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(positive, probe).unwrap());
+        let first = join(
+            shuffle(rows("a", tasks, 8_000_000, 4)),
+            shuffle(probe),
+            JoinType::RightSemi,
+            PartitionMode::Partitioned,
+        );
+        let second = join(
+            shuffle(first),
+            shuffle(rows("c", tasks, 8_000_000, 4)),
+            JoinType::Inner,
+            PartitionMode::Partitioned,
+        );
+        coalesce(second)
+    }
+
+    /// Distribution settings whose buffers are a byte or nothing.
+    fn unbuffered() -> StageShape {
+        StageShape {
+            connection_buffer_bytes: 1,
+            attempt_buffer_bytes: 0,
+            batch_rows: 0,
+            ..Default::default()
+        }
+    }
+
+    fn distributed(
+        plan: &Arc<dyn ExecutionPlan>,
+        execution: Execution,
+        shape: &StageShape,
+        pool: Option<f64>,
+    ) -> ModeCost {
+        let stages = StagePlan::with_leaf_tasks(plan, shape, execution.workers(), &leaf_tasks);
+        let distributed = Distributed::new(stages, shape, execution, None);
+        PlanCost::of(plan).mode_in(
+            &ReferenceBudget::default(),
+            execution,
+            Some(&distributed),
+            pool,
+        )
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1024.0
+    }
+
+    #[test]
+    fn streaming_holds_every_stage_and_staged_one_task_at_a_time() {
+        let plan = joins(2);
+        let budget = ReferenceBudget::default();
+        let single = PlanCost::of(&plan).mode(&budget, Execution::Single, None);
+        let shape = unbuffered();
+        let streaming = distributed(&plan, Execution::Streaming { workers: 2 }, &shape, None);
+        let held = streaming.stages.clone().unwrap();
+        // Every stage runs two tasks, one on each member, holding half of
+        // its state: half of what one node holds.
+        let half = single.memory.required_bytes / 2.0;
+        assert!(close(held.member.required_bytes, half), "{held:?} {half}");
+        assert!(close(held.owner.required_bytes, half), "{held:?} {half}");
+        assert_eq!(held.tasks_at_once, 0);
+        assert_eq!(held.stages.len(), 5, "{held:?}");
+        assert_eq!(
+            streaming.memory.required_bytes,
+            held.owner.required_bytes.max(held.member.required_bytes)
+        );
+
+        // Staged, a member runs one task at a time, and the first join's
+        // table is gone before the second builds.
+        let staged = distributed(&plan, Execution::Staged { workers: 2 }, &shape, None);
+        let held = staged.stages.clone().unwrap();
+        assert_eq!(held.tasks_at_once, 1);
+        let largest = held
+            .stages
+            .iter()
+            .map(|stage| stage.task_required_bytes)
+            .fold(0.0, f64::max);
+        assert_eq!(held.member.required_bytes, largest);
+        assert!(
+            held.member.required_bytes < streaming.memory.required_bytes - 1e6,
+            "{held:?} {streaming:?}"
+        );
+        // The owner also runs the head stage, with the stages' manifests.
+        assert!(held.owner.required_bytes >= held.member.required_bytes);
+
+        // Two slots per member: two tasks at once, of one stage or of
+        // stages that do not read each other.
+        let two = StageShape {
+            staged_slots: 4,
+            ..shape
+        };
+        let wider = distributed(&plan, Execution::Staged { workers: 2 }, &two, None);
+        let wider = wider.stages.unwrap();
+        assert_eq!(wider.tasks_at_once, 2);
+        assert!(
+            close(wider.member.required_bytes, 2.0 * largest),
+            "{wider:?}"
+        );
+
+        // Estimates at the ends of the range bracket the expected one. The
+        // filter is guessed: the second join's build side is uncertain, so
+        // the streaming peak, which holds both joins, is.
+        let views: [fn(&StageMemory) -> MemoryEstimate; 2] = [|m| m.owner, |m| m.member];
+        for cost in [&streaming, &staged] {
+            let (low, expected, high) = (
+                cost.low_stages.as_ref().unwrap(),
+                cost.stages.as_ref().unwrap(),
+                cost.high_stages.as_ref().unwrap(),
+            );
+            for view in views {
+                assert!(view(low).peak_bytes <= view(expected).peak_bytes);
+                assert!(view(expected).peak_bytes <= view(high).peak_bytes);
+            }
+        }
+        assert!(streaming.low_memory.peak_bytes < streaming.high_memory.peak_bytes);
+
+        // The single node's estimate does not depend on any of this.
+        assert_eq!(
+            PlanCost::of(&plan).mode(&budget, Execution::Single, None),
+            single
+        );
+        assert!(single.stages.is_none());
+    }
+
+    #[test]
+    fn members_hold_the_tasks_they_run() {
+        let budget = ReferenceBudget::default();
+        let shape = unbuffered();
+        let single = PlanCost::of(&joins(2)).mode(&budget, Execution::Single, None);
+        let half = single.memory.required_bytes / 2.0;
+        // Two tasks per stage on four members: a member runs at most one,
+        // so it holds half of each stage's state, not a quarter.
+        let four = distributed(&joins(2), Execution::Streaming { workers: 4 }, &shape, None);
+        let held = four.stages.unwrap();
+        assert!(close(held.member.required_bytes, half), "{held:?} {half}");
+        // Four tasks per stage on two members: two each, of a quarter.
+        let wide = StageShape {
+            max_tasks_per_stage: 4,
+            ..shape
+        };
+        let four = distributed(&joins(4), Execution::Streaming { workers: 2 }, &wide, None);
+        let held = four.stages.unwrap();
+        assert!(close(held.member.required_bytes, half), "{held:?} {half}");
+        assert!(held.stages.iter().all(|stage| stage.tasks == 4));
+        // Scans of one task each: every boundary joins its one-task stages,
+        // nothing is distributed, and the owner holds what one node does.
+        let one = distributed(&joins(1), Execution::Streaming { workers: 2 }, &shape, None);
+        let held = one.stages.unwrap();
+        assert_eq!(held.owner, single.memory);
+        assert_eq!(held.member, MemoryEstimate::default());
+        assert!(held.stages.is_empty());
+        assert_eq!(one.memory, single.memory);
+    }
+
+    #[test]
+    fn builds_collected_whole_are_held_by_every_task() {
+        // An inner join collecting 1M build rows, probed by a scan of two
+        // tasks: the build side is broadcast and every task builds it all.
+        let plan = coalesce(join(
+            coalesce(rows("d", 1, 1_000_000, 2)),
+            rows("f", 2, 8_000_000, 4),
+            JoinType::Inner,
+            PartitionMode::CollectLeft,
+        ));
+        let budget = ReferenceBudget::default();
+        let single = PlanCost::of(&plan).mode(&budget, Execution::Single, None);
+        let shape = unbuffered();
+        let streaming = distributed(&plan, Execution::Streaming { workers: 2 }, &shape, None);
+        let held = streaming.stages.unwrap();
+        assert_eq!(held.stages.len(), 2, "{held:?}");
+        assert_eq!(held.stages[0].boundary, Boundary::Broadcast);
+        assert!(
+            close(held.member.required_bytes, single.memory.required_bytes),
+            "{held:?} {single:?}"
+        );
+        assert!(held.owner.required_bytes >= held.member.required_bytes);
+        // Without broadcasts the join runs in one task with its inputs: on
+        // the owner, as on one node.
+        let off = StageShape {
+            broadcast_joins: false,
+            ..shape
+        };
+        let one = distributed(&plan, Execution::Streaming { workers: 2 }, &off, None);
+        assert_eq!(one.memory, single.memory);
+        assert_eq!(one.stages.unwrap().member, MemoryEstimate::default());
+    }
+
+    #[test]
+    fn the_head_reads_a_root_of_several_partitions() {
+        // A partitioned join of two tasks per stage on two members whose
+        // eight partitions are the routed root: DFD coalesces them into the
+        // head, which reads both join tasks, as when the plan coalesces them.
+        let joined = join(
+            shuffle(rows("a", 2, 1, 4)),
+            shuffle(rows("b", 2, 1000, 4)),
+            JoinType::Inner,
+            PartitionMode::Partitioned,
+        );
+        assert_eq!(joined.output_partitioning().partition_count(), 8);
+        let mib = 1024.0 * 1024.0;
+        let held = |plan: &Arc<dyn ExecutionPlan>, shape: &StageShape, execution| {
+            distributed(plan, execution, shape, None).stages.unwrap()
+        };
+        let streaming = Execution::Streaming { workers: 2 };
+        let buffered = StageShape {
+            connection_buffer_bytes: 64 * 1024 * 1024,
+            ..unbuffered()
+        };
+        let bare = held(&joined, &unbuffered(), streaming);
+        let full = held(&joined, &buffered, streaming);
+        assert!(
+            close(
+                full.owner.required_bytes - bare.owner.required_bytes,
+                4.0 * 64.0 * mib
+            ),
+            "{full:?} {bare:?}"
+        );
+        assert_eq!(
+            full,
+            held(&coalesce(Arc::clone(&joined)), &buffered, streaming)
+        );
+        // Staged, the join's stage below the head holds its tasks' state.
+        let staged = held(&joined, &unbuffered(), Execution::Staged { workers: 2 });
+        let top = staged.stages.last().unwrap();
+        assert_eq!((top.boundary, top.tasks), (Boundary::Coalesce, 2));
+        assert!(top.task_required_bytes > 0.0, "{staged:?}");
+        assert!(staged.member.required_bytes >= top.task_required_bytes);
+    }
+
+    #[test]
+    fn a_member_runs_each_stage_s_task_beside_tasks_that_can_run_with_it() {
+        use super::super::stages::Stage;
+
+        let stage = |id: usize, tasks: usize, inputs: &[usize]| Stage {
+            id,
+            boundary: Some(Boundary::Shuffle),
+            tasks,
+            inputs: inputs.to_vec(),
+        };
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        // Stages 0 and 1 read nothing; stage 2 reads both.
+        let plan = StagePlan {
+            stages: vec![
+                stage(0, 4, &[]),
+                stage(1, 4, &[]),
+                stage(2, 4, &[0, 1]),
+                stage(3, 1, &[2]),
+            ],
+            nodes: Vec::new(),
+        };
+        let peaks = [
+            Peak::required(gib),
+            Peak::spillable(2.0 * gib),
+            Peak::required(gib / 2.0),
+        ];
+        let lanes = |peak: Peak| (peak.required, peak.spillable);
+        // One task at a time: each stage's own task, though another holds
+        // more.
+        assert_eq!(lanes(at_once(&plan, &peaks, 0, 1, Peak::total)), (gib, 0.0));
+        // Two at once: stage 0's task beside stage 1's, which does not read
+        // it; stage 2's only beside another of its own.
+        assert_eq!(
+            lanes(at_once(&plan, &peaks, 0, 2, Peak::total)),
+            (gib, 2.0 * gib)
+        );
+        assert_eq!(lanes(at_once(&plan, &peaks, 2, 2, Peak::total)), (gib, 0.0));
+        // Ranked by what cannot spill, stage 0's second task goes first.
+        assert_eq!(
+            lanes(at_once(&plan, &peaks, 0, 2, |peak: Peak| peak.required)),
+            (2.0 * gib, 0.0)
+        );
+
+        // Stage 1 of one task reads stage 2; stage 0 reads neither. Three
+        // at once with one of stage 0: stage 1's task, then not stage 2's,
+        // which stage 1 reads, but another of stage 0's.
+        let plan = StagePlan {
+            stages: vec![
+                stage(0, 4, &[]),
+                stage(1, 1, &[2]),
+                stage(2, 4, &[]),
+                stage(3, 1, &[0, 1]),
+            ],
+            nodes: Vec::new(),
+        };
+        let peaks = [
+            Peak::required(1.0),
+            Peak::required(4.0 * gib),
+            Peak::required(3.0 * gib),
+        ];
+        assert_eq!(
+            lanes(at_once(&plan, &peaks, 0, 3, Peak::total)),
+            (2.0 + 4.0 * gib, 0.0)
+        );
+    }
+
+    #[test]
+    fn union_inputs_hold_their_state_in_their_share_of_tasks() {
+        // A join of scans of two tasks beside a join of scans of six on
+        // eight members: the union runs 8 tasks, 2 for the first join and 6
+        // for the second, so the first join's build side divides among 2.
+        let first = join(
+            shuffle(rows("a", 2, 8_000_000, 4)),
+            shuffle(rows("b", 2, 1000, 4)),
+            JoinType::Inner,
+            PartitionMode::Partitioned,
+        );
+        let second = join(
+            shuffle(rows("c", 6, 1000, 4)),
+            shuffle(rows("d", 6, 1000, 4)),
+            JoinType::Inner,
+            PartitionMode::Partitioned,
+        );
+        let union = UnionExec::try_new(vec![Arc::clone(&first), second]).unwrap();
+        let staged = Execution::Staged { workers: 8 };
+        let held = distributed(&union, staged, &unbuffered(), None)
+            .stages
+            .unwrap();
+        let top = held.stages.last().unwrap();
+        assert_eq!(top.tasks, 8, "{held:?}");
+        // One task of the union holds one task of the first join, as the
+        // join's own two tasks do (each also keeps a little per output
+        // partition, of which the union has twice the join's).
+        let alone = distributed(&coalesce(first), staged, &unbuffered(), None)
+            .stages
+            .unwrap();
+        let own = alone.stages.last().unwrap();
+        assert_eq!(own.tasks, 2, "{alone:?}");
+        let (union_task, join_task) = (top.task_required_bytes, own.task_required_bytes);
+        assert!(
+            (union_task - join_task).abs() < join_task / 1000.0,
+            "{held:?} {alone:?}"
+        );
+        assert!(join_task > 64.0 * 1024.0 * 1024.0 / 2.0, "{alone:?}");
+    }
+
+    #[test]
+    fn exchange_buffers_are_held_while_their_input_is_read() {
+        // One partitioned join of two tasks per stage on two members, with
+        // a build side of one row: buffers are nearly all it holds.
+        let plan = coalesce(join(
+            shuffle(rows("a", 2, 1, 4)),
+            shuffle(rows("b", 2, 1000, 4)),
+            JoinType::Inner,
+            PartitionMode::Partitioned,
+        ));
+        let mib = 1024.0 * 1024.0;
+        let streaming = |shape: &StageShape, query: Option<f64>| {
+            let execution = Execution::Streaming { workers: 2 };
+            let stages = StagePlan::with_leaf_tasks(&plan, shape, 2, &leaf_tasks);
+            let distributed = Distributed::new(stages, shape, execution, query);
+            let budget = ReferenceBudget::default();
+            let cost = PlanCost::of(&plan).mode_in(&budget, execution, Some(&distributed), None);
+            let held = cost.stages.unwrap();
+            (held.owner.required_bytes, held.member.required_bytes)
+        };
+        let (owner, member) = streaming(&unbuffered(), None);
+        // A member's join task reads two producers on each side, one side at
+        // a time; the owner's also sends its output to the head stage, which
+        // reads both join tasks at once.
+        let buffered = StageShape {
+            connection_buffer_bytes: 64 * 1024 * 1024,
+            ..unbuffered()
+        };
+        let (full_owner, full_member) = streaming(&buffered, None);
+        assert!(
+            close(full_member - member, 2.0 * 64.0 * mib),
+            "{full_member} {member}"
+        );
+        assert!(
+            close(full_owner - owner, 4.0 * 64.0 * mib),
+            "{full_owner} {owner}"
+        );
+        // A query limit of 160 MiB caps each connection at 10 MiB.
+        let (limited_owner, limited_member) = streaming(&buffered, Some(160.0 * mib));
+        assert!(
+            close(limited_member - member, 2.0 * 10.0 * mib),
+            "{limited_member}"
+        );
+        assert!(
+            close(limited_owner - owner, 4.0 * 10.0 * mib),
+            "{limited_owner}"
+        );
+
+        // Staged tasks reserve uploads for their outputs instead.
+        let staged = |shape: &StageShape| {
+            let cost = distributed(&plan, Execution::Staged { workers: 2 }, shape, None);
+            cost.stages.unwrap()
+        };
+        let bare = staged(&unbuffered());
+        let uploads = StageShape {
+            attempt_buffer_bytes: 16 * 1024 * 1024,
+            ..unbuffered()
+        };
+        let with = staged(&uploads);
+        assert_eq!(with.stages.len(), 3);
+        for (a, b) in with.stages.iter().zip(&bare.stages) {
+            assert!(close(
+                a.task_required_bytes - b.task_required_bytes,
+                16.0 * mib
+            ));
+        }
+        assert!(close(
+            with.member.required_bytes - bare.member.required_bytes,
+            16.0 * mib
+        ));
     }
 }

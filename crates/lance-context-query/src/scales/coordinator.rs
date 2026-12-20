@@ -1015,6 +1015,8 @@ struct Coordinator {
     stages: StagePlans,
     slots: Semaphore,
     next_worker: AtomicUsize,
+    /// The query's attempts running on each member.
+    running: Mutex<HashMap<Url, usize>>,
     /// The current generation of every committed stage.
     manifests: Mutex<ManifestIndex>,
     /// The next attempt number of every task, so that no two attempts of a
@@ -1669,7 +1671,8 @@ impl Coordinator {
         loop {
             self.output_budget.budget().ensure_available()?;
             let attempt = self.attempt_id(stage.num, task)?;
-            let worker = self.place(&failed_on).await?;
+            let placed = self.place(&failed_on).await?;
+            let worker = placed.worker.clone();
             let duplicate = self
                 .runtime
                 .faults()
@@ -1677,7 +1680,8 @@ impl Coordinator {
             let result = if duplicate {
                 let mut avoid = failed_on.clone();
                 avoid.push(worker.clone());
-                let other = self.place(&avoid).await?;
+                let twin_placed = self.place(&avoid).await?;
+                let other = twin_placed.worker.clone();
                 let twin = self.attempt_id(stage.num, task)?;
                 tracing::info!(
                     query = %self.query,
@@ -1716,6 +1720,8 @@ impl Coordinator {
                 self.attempt(stage, attempt, worker, Arc::clone(&plan), context, metadata)
                     .await
             };
+            // The attempt no longer runs on its member.
+            drop(placed);
             // A successful duplicate must not conceal another attempt's
             // query-wide quota refusal, nor may an uncertain RPC retry it.
             self.output_budget.budget().ensure_available()?;
@@ -1929,10 +1935,12 @@ impl Coordinator {
         }
     }
 
-    /// The member for a task's next attempt: round robin over the ready
-    /// members, avoiding those the task already failed on while others are
-    /// ready. When none is ready, it waits for one (see [`ready_members`]).
-    async fn place(&self, failed_on: &[Url]) -> Result<Url, QueryError> {
+    /// The member for a task's next attempt: of the ready members, avoiding
+    /// those the task already failed on while others are ready, the one
+    /// running the fewest of the query's attempts, round robin among equals.
+    /// When none is ready, it waits for one (see [`ready_members`]). The
+    /// attempt counts as running there until the placement is dropped.
+    async fn place(&self, failed_on: &[Url]) -> Result<Placed<'_>, QueryError> {
         let ready = ready_members(self.placement.as_ref(), &self.progress, &self.query).await?;
         let fresh: Vec<&Url> = ready
             .iter()
@@ -1944,7 +1952,7 @@ impl Coordinator {
             fresh
         };
         let next = self.next_worker.fetch_add(1, Ordering::Relaxed);
-        Ok(candidates[next % candidates.len()].clone())
+        Ok(Placed::on(&self.running, &candidates, next))
     }
 
     /// Remove an attempt's objects in the background (the query's
@@ -1962,6 +1970,50 @@ impl Coordinator {
             });
         }
     }
+}
+
+/// An attempt placed on `worker`, counted among the query's attempts
+/// running there until it is dropped.
+struct Placed<'a> {
+    worker: Url,
+    running: &'a Mutex<HashMap<Url, usize>>,
+}
+
+impl<'a> Placed<'a> {
+    /// Place an attempt on the one of `candidates` (at least one) running
+    /// the fewest attempts, the first from `start` among equals.
+    fn on(running: &'a Mutex<HashMap<Url, usize>>, candidates: &[&Url], start: usize) -> Self {
+        let mut counts = running.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = least_loaded(candidates, &counts, start).clone();
+        *counts.entry(worker.clone()).or_default() += 1;
+        Self { worker, running }
+    }
+}
+
+impl Drop for Placed<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.worker) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.worker);
+            }
+        }
+    }
+}
+
+/// Of `candidates` (at least one), the one with the fewest attempts in
+/// `running`: the first from `start`, cycling, among equals.
+fn least_loaded<'a>(
+    candidates: &[&'a Url],
+    running: &HashMap<Url, usize>,
+    start: usize,
+) -> &'a Url {
+    let count = candidates.len();
+    (0..count)
+        .map(|offset| candidates[(start + offset) % count])
+        .min_by_key(|url| running.get(*url).copied().unwrap_or(0))
+        .expect("at least one candidate")
 }
 
 /// The members ready to run a task. When none is, as for a moment after the
@@ -2562,6 +2614,7 @@ impl ExecutionPlan for ScalesExec {
             stages,
             slots: Semaphore::new(slots),
             next_worker: AtomicUsize::new(0),
+            running: Mutex::new(HashMap::new()),
             manifests: Mutex::new(manifests),
             next_attempts: Mutex::new(next_attempts),
             repairing: tokio::sync::Mutex::new(()),
@@ -2966,6 +3019,48 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ResourcesExhausted, "{error:?}");
         assert_eq!(waits(), 3);
+    }
+
+    #[test]
+    fn attempts_go_to_the_member_running_the_fewest() {
+        let urls: Vec<Url> = (0..3)
+            .map(|index| Url::parse(&format!("http://127.0.0.1:{}", 1000 + index)).unwrap())
+            .collect();
+        let candidates: Vec<&Url> = urls.iter().collect();
+        let running = Mutex::new(HashMap::new());
+        let counts = || {
+            let counts = running.lock().unwrap();
+            urls.iter()
+                .map(|url| counts.get(url).copied().unwrap_or(0))
+                .collect::<Vec<_>>()
+        };
+        // Among equals, round robin from the start.
+        let first = Placed::on(&running, &candidates, 4);
+        assert_eq!(first.worker, urls[1]);
+        // The others run fewer than member 1, whatever the start.
+        let second = Placed::on(&running, &candidates, 1);
+        assert_eq!(second.worker, urls[2]);
+        let third = Placed::on(&running, &candidates, 1);
+        assert_eq!(third.worker, urls[0]);
+        let fourth = Placed::on(&running, &candidates, 0);
+        assert_eq!(fourth.worker, urls[0]);
+        assert_eq!(counts(), [2, 1, 1]);
+        // A round-robin placement would put the next attempt on member 0
+        // again (start 3); it goes to a member running one.
+        let fifth = Placed::on(&running, &candidates, 3);
+        assert_eq!(fifth.worker, urls[1]);
+        // An attempt that ends frees its member.
+        drop(second);
+        assert_eq!(counts(), [2, 2, 0]);
+        let sixth = Placed::on(&running, &candidates, 0);
+        assert_eq!(sixth.worker, urls[2]);
+        drop((first, third, fourth, fifth, sixth));
+        assert!(running.lock().unwrap().is_empty());
+        // Only one candidate: it is placed whatever it runs.
+        let only = [&urls[0]];
+        let mut busy = HashMap::new();
+        busy.insert(urls[0].clone(), 5);
+        assert_eq!(least_loaded(&only, &busy, 7), &urls[0]);
     }
 
     #[test]

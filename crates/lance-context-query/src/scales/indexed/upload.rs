@@ -21,6 +21,11 @@ pub(super) const MAX_PARTS: usize = 10_000;
 const PART_METADATA_BYTES: usize = MAX_PARTS * 128;
 const ABORT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Memory an upload of `part_bytes` parts reserves ([`Upload::new`]).
+pub(super) fn reserved_bytes(part_bytes: usize) -> usize {
+    part_bytes.saturating_add(PART_METADATA_BYTES)
+}
+
 pub(super) struct Upload {
     store: Arc<dyn ObjectStore>,
     path: Path,
