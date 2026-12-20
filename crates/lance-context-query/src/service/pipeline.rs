@@ -72,6 +72,9 @@ pub(crate) struct PipelineRoutes {
     /// For each worker, the slots of the pipeline's share there that no
     /// task registration the worker accepted has claimed yet.
     unclaimed: Mutex<HashMap<Url, Arc<AtomicU32>>>,
+    /// While the pipeline runs, where a failed task registration fails its
+    /// query (see [`PipelineRoutes::registration_failed`]).
+    failures: Mutex<Option<mpsc::Sender<QueryError>>>,
 }
 
 impl PipelineRoutes {
@@ -98,6 +101,21 @@ impl PipelineRoutes {
             let _ = unclaimed.try_update(Ordering::AcqRel, Ordering::Acquire, |slots| {
                 slots.checked_sub(1)
             });
+        }
+    }
+
+    /// Fail the running pipeline's query: a task's registration failed.
+    /// DataFusion Distributed sends each task's plan from a task of its own
+    /// and drops what fails there, so the task's readers would wait out
+    /// their plan timeout before the query failed.
+    fn registration_failed(&self, error: QueryError) {
+        if let Some(failures) = self
+            .failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let _ = failures.try_send(error);
         }
     }
 
@@ -143,7 +161,7 @@ impl ChannelResolver for PipelineChannels {
 }
 
 /// A worker client that counts each task registration (coordinator channel)
-/// the worker accepted.
+/// the worker accepted, and fails the query when one fails.
 struct ClaimingChannel {
     inner: Box<dyn WorkerChannel>,
     url: Url,
@@ -159,9 +177,30 @@ impl WorkerChannel for ClaimingChannel {
     ) -> datafusion::common::Result<
         BoxStream<'static, datafusion::common::Result<WorkerToCoordinatorMsg>>,
     > {
-        let replies = self.inner.coordinator_channel(headers, c2w_stream).await?;
-        self.routes.claimed(&self.url);
-        Ok(replies)
+        match self.inner.coordinator_channel(headers, c2w_stream).await {
+            Ok(replies) => {
+                self.routes.claimed(&self.url);
+                Ok(replies)
+            }
+            Err(error) => {
+                // Named after its worker (see crate::pool::NamedWorkerChannel).
+                let failure = QueryError::from_datafusion(&error);
+                tracing::warn!(
+                    worker = %self.url,
+                    code = %failure.code.as_str(),
+                    error = %failure.message,
+                    "a streaming task could not be registered with its worker; the query fails"
+                );
+                self.routes.registration_failed(QueryError::new(
+                    failure.code,
+                    format!(
+                        "a streaming task could not be registered: {}",
+                        failure.message
+                    ),
+                ));
+                Err(error)
+            }
+        }
     }
 
     async fn execute_task(
@@ -454,6 +493,11 @@ impl PipelineAdmission {
         if let Ok(error) = active.errors.try_recv() {
             return Err(error);
         }
+        *self
+            .routes
+            .failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(errors_tx);
         Ok(Reserved::Granted(active))
     }
 }
@@ -749,6 +793,11 @@ impl ActivePipeline {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        self.routes
+            .failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         self.cancel.cancel();
     }
 }
@@ -2149,12 +2198,13 @@ mod tests {
     /// worker's lease ends. The worker would refuse it, so the stream fails
     /// as it always did, although every task on the other worker registered.
     /// A registration the worker refused (for another query, here) claimed
-    /// nothing and does not count.
+    /// nothing and does not count. Sent on the query's channels, it reports
+    /// its own failure to the query, which the test takes first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_renewal_before_every_task_registered_fails_the_stream() {
         let workers = Workers::start().await;
         let admission = workers.admission("partly-registered");
-        let active = admission.acquire().await.unwrap();
+        let mut active = admission.acquire().await.unwrap();
         let channels = admission.routes.channels(&workers.pool.channels());
         let plan = one_row().await;
         let urls = workers.pool.ready_workers();
@@ -2183,6 +2233,15 @@ mod tests {
             ),
             (1, 1, 1),
             "{partly:?}"
+        );
+        let reported = active.errors.try_recv().unwrap();
+        assert_eq!(reported.code, ErrorCode::ResourcesExhausted, "{reported:?}");
+        assert!(
+            reported
+                .message
+                .starts_with("a streaming task could not be registered: ")
+                && reported.message.contains("pipeline reservation"),
+            "{reported:?}"
         );
 
         workers
@@ -2229,5 +2288,79 @@ mod tests {
         assert_eq!(observed[&a], 1);
         assert_eq!(observed[&b], 4);
         assert!(place(&[2, 2, 2], &capacity, &a, &AtomicUsize::new(0)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_task_registration_fails_the_query_at_once() {
+        struct Refusing;
+
+        #[async_trait]
+        impl WorkerChannel for Refusing {
+            async fn coordinator_channel(
+                &mut self,
+                _headers: HeaderMap,
+                _c2w_stream: BoxStream<'static, CoordinatorToWorkerMsg>,
+            ) -> datafusion::common::Result<
+                BoxStream<'static, datafusion::common::Result<WorkerToCoordinatorMsg>>,
+            > {
+                Err(QueryError::new(
+                    ErrorCode::PoolUnavailable,
+                    "connection refused from query worker b at 127.0.0.1:1",
+                )
+                .into_datafusion())
+            }
+
+            async fn execute_task(
+                &mut self,
+                _headers: HeaderMap,
+                _request: ExecuteTaskRequest,
+                _metrics: ExecutionPlanMetricsSet,
+                _task_ctx: &Arc<TaskContext>,
+            ) -> datafusion::common::Result<
+                Vec<BoxStream<'static, datafusion::common::Result<RecordBatch>>>,
+            > {
+                unreachable!("only registrations are sent")
+            }
+
+            async fn get_worker_info(
+                &mut self,
+                _request: GetWorkerInfoRequest,
+            ) -> datafusion::common::Result<GetWorkerInfoResponse> {
+                unreachable!("only registrations are sent")
+            }
+        }
+
+        let routes = Arc::new(PipelineRoutes::default());
+        let (failures, mut failed) = mpsc::channel(1);
+        *routes.failures.lock().unwrap() = Some(failures);
+        let mut channel = ClaimingChannel {
+            inner: Box::new(Refusing),
+            url: Url::parse("http://127.0.0.1:1/").unwrap(),
+            routes: Arc::clone(&routes),
+        };
+        async fn register(channel: &mut ClaimingChannel) -> Option<DataFusionError> {
+            let messages = futures::stream::empty().boxed();
+            channel
+                .coordinator_channel(HeaderMap::new(), messages)
+                .await
+                .err()
+        }
+        assert!(register(&mut channel).await.is_some());
+        // The query's stream fails with it, naming the worker, instead of
+        // its readers waiting out their plan timeout.
+        let error = failed.try_recv().unwrap();
+        assert_eq!(error.code, ErrorCode::PoolUnavailable);
+        assert!(
+            error
+                .message
+                .starts_with("a streaming task could not be registered: ")
+                && error.message.contains("query worker b at 127.0.0.1:1"),
+            "{}",
+            error.message
+        );
+        // Once the pipeline closed, a failure fails nothing.
+        routes.failures.lock().unwrap().take();
+        assert!(register(&mut channel).await.is_some());
+        assert!(failed.try_recv().is_err());
     }
 }
