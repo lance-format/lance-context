@@ -627,6 +627,19 @@ fn describe_metrics() {
         "sql_scales_attempt_io_requests_total",
         "Intermediate storage requests of staged SQL task attempts, by how the attempt ended. Label: outcome (succeeded | failed | cancelled)."
     );
+    describe_counter!(
+        "sql_spill_swept_directories_total",
+        "SQL spill directories of stopped processes that this node's sweeps removed."
+    );
+    describe_counter!(
+        "sql_spill_swept_bytes_total",
+        Unit::Bytes,
+        "Bytes of the files in the SQL spill directories this node's sweeps removed."
+    );
+    describe_counter!(
+        "sql_spill_sweep_errors_total",
+        "SQL spill roots or directories this node's sweeps could not list, lock or remove; each is tried again at the next sweep."
+    );
 }
 
 /// Process metrics and fresh, read-only cgroup observations for recovery admission.

@@ -29,7 +29,9 @@
 //! - [`scales`]: staged execution: the intermediate storage of stage
 //!   outputs, the task head that writes them and the leaves that read them.
 //! - [`result`]: lossless JSON encoding of results.
-//! - [`resources`]: the node's shared query memory pool and spill budget.
+//! - [`resources`]: the node's shared query memory pool and spill budget,
+//!   and the locked spill directories that let a killed server's files be
+//!   removed.
 //! - [`http`]: the REST adapter (`/api/v1/sql`, `/api/v1/queries/...`).
 
 pub mod catalog;

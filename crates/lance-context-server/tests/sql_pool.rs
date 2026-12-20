@@ -49,6 +49,10 @@ use port_reservations::ReservedPort;
 #[path = "sql_pool_scales_io/mod.rs"]
 mod scales_io;
 
+#[cfg(unix)]
+#[path = "sql_pool_spill/mod.rs"]
+mod spill_cleanup;
+
 fn free_port() -> ReservedPort {
     ReservedPort::new()
 }

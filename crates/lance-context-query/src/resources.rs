@@ -8,17 +8,25 @@
 //! [`LanceNativeMemoryPool`] separately admits Lance read, decode and index
 //! allocations across the node's SQL session. Neither pool is a process RSS
 //! limit; cache weights and result/exchange buffer limits still apply.
+//!
+//! A server spills into [`SpillDirectories`] of its own, which it holds
+//! locked while it runs, so the files a killed server left are removed when
+//! a server next sweeps the spill roots.
 
 mod limits;
 mod native;
 mod observed;
 mod registry;
+mod spill_dirs;
 
 pub use limits::{default_memory_limit, effective_memory_bytes, DEFAULT_MEMORY_FRACTION};
 pub use native::{
     default_native_memory_limit, default_scan_io_buffer_bytes, LanceNativeMemoryPool,
 };
 pub(crate) use registry::QueryMemoryRegistry;
+pub use spill_dirs::{
+    SpillDirectories, SpillSweep, SpillSweeper, SPILL_DIR_PREFIX, SPILL_SWEEP_INTERVAL,
+};
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -56,8 +64,20 @@ impl Default for ResourceConfig {
     }
 }
 
-/// The DataFusion runtime shared by every query on the node.
+/// The DataFusion runtime shared by every query on the node, spilling into
+/// the configured roots (or a directory DataFusion creates in the OS
+/// temporary directory).
 pub fn runtime_env(config: &ResourceConfig) -> Result<Arc<RuntimeEnv>, QueryError> {
+    runtime_env_with_spill(config, None)
+}
+
+/// [`runtime_env`], spilling into `spill`'s directories instead of the
+/// configured roots when it is given. `spill` keeps its directories locked
+/// while the runtime's disk manager lives.
+pub fn runtime_env_with_spill(
+    config: &ResourceConfig,
+    spill: Option<&SpillDirectories>,
+) -> Result<Arc<RuntimeEnv>, QueryError> {
     if config.memory_limit == 0 {
         return Err(QueryError::invalid_request(
             "the query memory limit must be positive",
@@ -69,6 +89,8 @@ pub fn runtime_env(config: &ResourceConfig) -> Result<Arc<RuntimeEnv>, QueryErro
     );
     let mode = if config.spill_limit == 0 {
         DiskManagerMode::Disabled
+    } else if let Some(spill) = spill {
+        DiskManagerMode::Directories(spill.paths())
     } else if config.spill_dirs.is_empty() {
         DiskManagerMode::OsTmpDirectory
     } else {
@@ -91,6 +113,11 @@ pub fn runtime_env(config: &ResourceConfig) -> Result<Arc<RuntimeEnv>, QueryErro
                 ErrorCode::InvalidRequest,
                 format!("invalid query resource configuration: {error}"),
             )
+        })
+        .inspect(|runtime| {
+            if let Some(spill) = spill {
+                spill.track(&runtime.disk_manager);
+            }
         })
 }
 
