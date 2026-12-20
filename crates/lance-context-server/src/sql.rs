@@ -37,7 +37,8 @@ use lance_context_query::history::HistoryConfig;
 use lance_context_query::pool::{NodePool, PoolConfig, PoolMember, PoolSecret, PROTOCOL_VERSION};
 use lance_context_query::pool_registration::{RegistrationConfig, WorkerRegistry};
 use lance_context_query::resources::{
-    default_memory_limit, default_native_memory_limit, runtime_env, ResourceConfig,
+    default_memory_limit, default_native_memory_limit, runtime_env_with_spill, ResourceConfig,
+    SpillDirectories, SPILL_SWEEP_INTERVAL,
 };
 use lance_context_query::scales::{ObjectCompression, ScalesConfig, StageCacheConfig};
 use lance_context_query::service::{
@@ -135,6 +136,8 @@ pub struct SqlArgs {
     )]
     pub sql_scan_io_buffer_bytes: u64,
     /// Directory for spill files; the OS temporary directory by default.
+    /// Each server spills into a locked directory of its own in it, and
+    /// removes the directories that stopped servers left there.
     #[arg(long = "sql-spill-dir", env = "SQL_SPILL_DIR")]
     pub sql_spill_dir: Option<String>,
     /// Bytes of spill files across all queries; 0 disables spilling.
@@ -896,7 +899,11 @@ pub fn start(
         spill_dirs: args.sql_spill_dir.iter().map(Into::into).collect(),
         spill_limit: args.sql_spill_limit_bytes,
     };
-    let runtime_env = runtime_env(&resources).map_err(|error| error.message)?;
+    let spill = SpillDirectories::for_config(&resources)
+        .map_err(|error| error.message)?
+        .map(Arc::new);
+    let runtime_env =
+        runtime_env_with_spill(&resources, spill.as_deref()).map_err(|error| error.message)?;
     let directory = RegistryDirectory::from_state(state);
     if !directory.kinds().contains(&engine_config.default_schema) {
         return Err(format!(
@@ -925,7 +932,8 @@ pub fn start(
         Arc::new(directory),
         Arc::new(opener),
         runtime_env,
-    );
+    )
+    .with_spill_directories(spill.clone());
     let mut config = ServiceConfig::new(node_id.clone());
     if args.sql_max_running_queries > 0 {
         config.max_running_queries = args.sql_max_running_queries;
@@ -992,6 +1000,13 @@ pub fn start(
         None => QueryService::new(engine, runtime, config),
     }
     .map_err(|error| error.message)?;
+    // Removing a stopped server's spill files can take a while: never hold
+    // up startup for it.
+    if let Some(spill) = &spill {
+        spill
+            .sweep_in_background(SPILL_SWEEP_INTERVAL)
+            .map_err(|error| format!("cannot start the spill directory sweep: {error}"))?;
+    }
     tracing::info!(
         node_id = service.node_id(),
         instance = service.instance_id(),
@@ -999,6 +1014,7 @@ pub fn start(
         memory_limit = resources.memory_limit,
         native_memory_limit,
         scan_io_buffer_bytes = ?scan_io_buffer_bytes,
+        spill_dirs = ?spill.as_ref().map(|spill| spill.paths()),
         pool_members = members,
         "SQL query service enabled"
     );
@@ -1496,6 +1512,18 @@ mod tests {
             !unused.exists(),
             "disabled SQL must not open a history writer"
         );
+        let spill = dir.path().join("disabled-spill");
+        assert!(start(
+            &args(&["--sql-spill-dir", spill.to_str().unwrap()]),
+            &state,
+            None
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            !spill.exists(),
+            "disabled SQL must not create spill directories"
+        );
         let app = mount(routes::router().with_state(state.clone()), None);
         let (status, _) = call(
             &app,
@@ -1507,6 +1535,78 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = call(&app, "GET", "/api/v1/health", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spill_directories_are_per_process_and_swept_in_the_background() {
+        let (state, dir) = test_state().await;
+        let spill = dir.path().join("spill");
+        std::fs::create_dir(&spill).unwrap();
+        // What a stopped server left: its directory, unlocked, with a file.
+        let left = spill.join("lance-sql-spill-4242-0123456789abcdef");
+        std::fs::create_dir_all(left.join("datafusion-x")).unwrap();
+        std::fs::write(left.join("datafusion-x/.tmpA"), b"left").unwrap();
+        let service = start(
+            &args(&[
+                "--sql-enabled",
+                "--sql-threads",
+                "2",
+                "--sql-spill-dir",
+                spill.to_str().unwrap(),
+            ]),
+            &state,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let engine = service.engine();
+        let own = engine
+            .spill_directories()
+            .expect("the server's own spill directory")
+            .paths();
+        assert_eq!(own.len(), 1);
+        let name = own[0].file_name().unwrap().to_str().unwrap();
+        assert!(own[0].starts_with(&spill));
+        assert!(
+            name.starts_with(&format!("lance-sql-spill-{}-", std::process::id())),
+            "{name}"
+        );
+        let temp = engine.runtime().disk_manager.temp_dir_paths();
+        assert!(
+            !temp.is_empty() && temp.iter().all(|path| path.starts_with(&own[0])),
+            "{temp:?}"
+        );
+        // The sweep at startup runs on its own thread.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while left.exists() {
+            assert!(std::time::Instant::now() < deadline, "not swept: {left:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(own[0].exists());
+        service.shutdown();
+        drop(service);
+
+        // Spilling disabled: nothing is created.
+        let unused = dir.path().join("no-spill");
+        let service = start(
+            &args(&[
+                "--sql-enabled",
+                "--sql-threads",
+                "2",
+                "--sql-spill-limit-bytes",
+                "0",
+                "--sql-spill-dir",
+                unused.to_str().unwrap(),
+            ]),
+            &state,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(service.engine().spill_directories().is_none());
+        assert!(!unused.exists());
+        service.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

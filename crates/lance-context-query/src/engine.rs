@@ -23,7 +23,7 @@ use crate::catalog::{
 use crate::codec::EmptyJoinProjections;
 use crate::distributed::Compression;
 use crate::error::QueryError;
-use crate::resources::{query_runtime_env, QueryMemoryPool};
+use crate::resources::{query_runtime_env, QueryMemoryPool, SpillDirectories};
 use crate::source::{
     DatasetOpener, LanceScanExec, NullEqualJoinFilters, RuntimeFilterCarry, RuntimeFilterOptions,
     ScanConfig,
@@ -299,6 +299,9 @@ pub struct QueryEngine {
     directory: Arc<dyn TableDirectory>,
     opener: Arc<dyn DatasetOpener>,
     runtime: Arc<RuntimeEnv>,
+    /// The spill directories `runtime` spills into, when the node has its
+    /// own. Last, so that the last engine drops the runtime first.
+    spill: Option<Arc<SpillDirectories>>,
 }
 
 impl QueryEngine {
@@ -314,7 +317,16 @@ impl QueryEngine {
             directory,
             opener,
             runtime,
+            spill: None,
         }
+    }
+
+    /// Keep `spill`, the directories this engine's runtime spills into
+    /// (see [`crate::resources::runtime_env_with_spill`]), while the engine
+    /// lives.
+    pub fn with_spill_directories(mut self, spill: Option<Arc<SpillDirectories>>) -> Self {
+        self.spill = spill;
+        self
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -331,6 +343,11 @@ impl QueryEngine {
 
     pub fn runtime(&self) -> &Arc<RuntimeEnv> {
         &self.runtime
+    }
+
+    /// The node's own spill directories, when it has them.
+    pub fn spill_directories(&self) -> Option<&Arc<SpillDirectories>> {
+        self.spill.as_ref()
     }
 
     /// Validate, bind and plan one query.

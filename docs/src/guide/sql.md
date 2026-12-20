@@ -28,7 +28,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory one query may hold in this node's DataFusion pool, shared by its coordinator and all worker tasks on the node; within it, too, operators that can spill leave the last eighth to those that cannot, and the query fails with `resources_exhausted` at the limit. |
 | `SQL_NATIVE_MEMORY_LIMIT_BYTES` | 12.5% of the effective memory limit | Separate admission for Lance read, decode and index allocations across this node's SQL queries and worker tasks; `0` selects the default. Required allocations fail with `resources_exhausted` when they do not fit. |
 | `SQL_SCAN_IO_BUFFER_BYTES` | a share of the native budget, 8-512 MiB | Bytes each Lance scan stream reads ahead of decoding. `0` uses `LANCE_DEFAULT_IO_BUFFER_SIZE` when set, otherwise gives each stream an equal share of half of `SQL_NATIVE_MEMORY_LIMIT_BYTES` for four concurrent scans of `SQL_TARGET_PARTITIONS` streams (see below). |
-| `SQL_SPILL_DIR` / `SQL_SPILL_LIMIT_BYTES` | OS temp dir / 10 GiB | Spill location and budget across all queries; `0` disables spilling. |
+| `SQL_SPILL_DIR` / `SQL_SPILL_LIMIT_BYTES` | OS temp dir / 10 GiB | Spill location and budget across all queries; `0` disables spilling. Each server spills into a locked directory of its own there and removes the directories stopped servers left (see **Spill directories** under [Enabling SQL](#enabling-sql)). |
 | `SQL_INDEX_CACHE_BYTES` / `SQL_METADATA_CACHE_BYTES` | 512 MiB / 256 MiB | Lance caches shared by all queries. |
 | `SQL_MAX_RUNNING_QUERIES` | CPUs, at most 8 | Queries executing at once. |
 | `SQL_MAX_QUEUED_QUERIES` | `64` | Admitted queries waiting for a slot; more are rejected with `503 overloaded`. |
@@ -176,6 +176,29 @@ is not a filesystem hard quota: an in-progress write can temporarily exceed
 the limit. Leave disk headroom for concurrent writes and other server work.
 Setting the limit to zero disables local spilling. This budget does not govern
 the committed shared-storage outputs of `scales`.
+
+**Spill directories.** Each server spills into a directory of its own,
+`lance-sql-spill-<pid>-<16 hex digits>` in `SQL_SPILL_DIR` (or in the OS
+temporary directory when it is unset), created when the server starts with
+mode 0700. The server holds a lock on that directory (`flock`) while it may
+spill into it; when it stops, it removes the directory if nothing can spill
+there any more, and otherwise keeps the lock until the process ends. A server
+killed while spilling cannot remove its files, but the kernel releases its
+lock however the process ends, so a directory of this name that nobody holds
+belongs to a stopped server: every server sweeps its spill directory when it
+starts, and then every 5 minutes, removing such directories while it holds
+their locks. Removal runs in the background and
+never delays startup; a directory it cannot remove is counted in
+`sql_spill_sweep_errors_total`, logged, and tried again at the next sweep.
+Several servers may share one `SQL_SPILL_DIR`: each keeps its own directory
+and its own `SQL_SPILL_LIMIT_BYTES`, and none removes a directory another
+holds. A sweep touches nothing else: no other names, no symbolic links, no
+directories of other users, and not the `datafusion-*` directories that
+servers from before this layout left directly in `SQL_SPILL_DIR` (remove
+those by hand once no older server uses the directory). Locks need a local
+file system: on one that cannot lock directories (such as NFS), a server
+warns and spills directly into `SQL_SPILL_DIR` without crash cleanup. When
+spilling is disabled, nothing is created or swept.
 
 ### Join planning
 
@@ -2074,6 +2097,9 @@ in labels.
 | `sql_scales_io_reader_events_total{phase, event}` | counter | What the readers of intermediate outputs did: `open` (opened an object), `empty_open` (for a partition without rows), `index_read` (one pass over an index), `frame` (delivered a frame), `restart` (started a read over). |
 | `sql_scales_io_delivered_bytes_total{phase, delivery}` | counter | Frame bytes the readers delivered: `first`, or `again` after a read started over. GET bytes of `data` objects over `first` bytes is the data read amplification. |
 | `sql_scales_attempt_io_requests_total{outcome}` | counter | The intermediate storage requests of task attempts by how the attempt ended: `succeeded`, `failed` or `cancelled`. |
+| `sql_spill_swept_directories_total` | counter | Spill directories of stopped servers that this server's sweeps removed (see **Spill directories** under [Enabling SQL](#enabling-sql)). |
+| `sql_spill_swept_bytes_total` | counter | Bytes of the files in the spill directories this server's sweeps removed. |
+| `sql_spill_sweep_errors_total` | counter | Spill directories or roots a sweep could not list, lock or remove; each is tried again at the next sweep. |
 
 Process memory (`process_resident_memory_bytes`) and CPU are exported as
 well, for watching a node's footprint while it runs queries.

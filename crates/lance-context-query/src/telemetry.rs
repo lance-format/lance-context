@@ -112,6 +112,24 @@ pub const SCALES_IO_DELIVERED_BYTES: &str = "sql_scales_io_delivered_bytes_total
 /// The intermediate storage requests of staged task attempts, by how the
 /// attempt ended. Label `outcome`: `succeeded` | `failed` | `cancelled`.
 pub const SCALES_ATTEMPT_IO_REQUESTS: &str = "sql_scales_attempt_io_requests_total";
+/// Spill directories of stopped processes that this node's sweeps removed.
+pub const SPILL_SWEPT_DIRECTORIES: &str = "sql_spill_swept_directories_total";
+/// Bytes of the files in the spill directories this node's sweeps removed.
+pub const SPILL_SWEPT_BYTES: &str = "sql_spill_swept_bytes_total";
+/// Spill roots or directories this node's sweeps could not list, lock or
+/// remove (each tried again at the next sweep).
+pub const SPILL_SWEEP_ERRORS: &str = "sql_spill_sweep_errors_total";
+
+/// A sweep of the spill roots ended.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+pub(crate) fn spill_swept(sweep: &crate::resources::SpillSweep) {
+    #[cfg(feature = "metrics")]
+    {
+        metrics::counter!(SPILL_SWEPT_DIRECTORIES).increment(sweep.removed_directories);
+        metrics::counter!(SPILL_SWEPT_BYTES).increment(sweep.removed_bytes);
+        metrics::counter!(SPILL_SWEEP_ERRORS).increment(sweep.errors);
+    }
+}
 
 /// A query finished executing.
 #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
