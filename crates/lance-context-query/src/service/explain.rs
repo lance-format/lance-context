@@ -24,6 +24,7 @@ use datafusion::physical_plan::{
 use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
 
+use super::build::BuildFinalization;
 use super::routing::{format_bytes, Backend, Candidate, RoutingDecision};
 use super::topology::Finalization;
 use crate::cost::StageMemory;
@@ -137,6 +138,9 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
     if let Some(topology) = &decision.topology {
         let _ = writeln!(text, "{}", describe_topology(topology));
     }
+    if let Some(build) = &decision.build {
+        let _ = writeln!(text, "{}", describe_build(build));
+    }
     for warning in &decision.warnings {
         let _ = writeln!(text, "warning: {warning}");
     }
@@ -209,6 +213,45 @@ fn describe_topology(topology: &Finalization) -> String {
         topology.members,
         topology.free_slots,
         topology.task_slots,
+        priced.join("; ")
+    )
+}
+
+/// How a streaming query's hash joins build: the plan it runs and why, and
+/// every plan priced.
+fn describe_build(build: &BuildFinalization) -> String {
+    let chosen = (build.chosen != build.initial).then_some(&build.chosen);
+    let priced: Vec<String> = std::iter::once(&build.initial)
+        .chain(chosen)
+        .chain(&build.alternatives)
+        .map(|variant| {
+            let topology = &variant.topology;
+            let mut line = format!(
+                "{} {:.3} s, {} per member that cannot spill",
+                super::build::describe(variant),
+                topology.seconds,
+                format_bytes(topology.required_bytes)
+            );
+            if let Some(why) = &topology.infeasible {
+                line.push_str(&format!(" (infeasible: {why})"));
+            } else if !topology.fits_free_slots {
+                line.push_str(" (more than the free slots)");
+            }
+            line
+        })
+        .collect();
+    let revalidated = match build.revalidated {
+        Some(true) => "; its plan has the predicted stages",
+        _ => "",
+    };
+    format!(
+        "build: {}{revalidated}
+builds priced with up to {} tasks per stage, planned in {} \
+         and priced in {} microseconds: {}",
+        build.reason,
+        build.tasks_per_stage,
+        build.planning_micros,
+        build.pricing_micros,
         priced.join("; ")
     )
 }

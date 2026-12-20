@@ -39,6 +39,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 
 use super::admission::memory_budget;
+use super::build::BuildFinalization;
 use super::handle::{
     AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, CachedStageStats, ExchangeStats,
     ExecutionCounters, KeptRangeWindowStats, RangeStageStats, ReusedStageStats, StageStats,
@@ -48,8 +49,8 @@ use super::topology::{Finalization, StageCap};
 use crate::codec::window_filter;
 pub use crate::cost::ReferenceBudget;
 use crate::cost::{
-    Basis, Committed, CpuSpread, Execution, MemoryEstimate, ModeCost, PlanCost, StageMemory,
-    StageShape, TimeBreakdown,
+    Basis, Boundary, Committed, CpuSpread, Execution, MemoryEstimate, ModeCost, PlanCost,
+    StageMemory, StageShape, TimeBreakdown,
 };
 use crate::distributed::Compression;
 use crate::engine::PreparedQuery;
@@ -98,6 +99,10 @@ impl fmt::Display for Backend {
 pub struct StageInfo {
     pub stage: usize,
     pub tasks: usize,
+    /// How its output reaches the stage that reads it, when the boundary
+    /// is one DataFusion Distributed is known to plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<Boundary>,
 }
 
 /// The shape of a distributed plan when the query starts.
@@ -444,6 +449,19 @@ pub trait ExecutionBackend: fmt::Debug + Send + Sync {
         let _ = cap;
         self.plan(prepared, query_id).await
     }
+
+    /// Plan `prepared` with up to `cap`'s tasks in each stage, and return
+    /// the plan only when it has the stages predicted for it: `None` when
+    /// it does not, or when the backend does not distribute plans.
+    async fn plan_predicted(
+        &self,
+        prepared: &PreparedQuery,
+        query_id: &str,
+        cap: &StageCap,
+    ) -> Result<Option<PlannedExecution>, QueryError> {
+        let _ = (prepared, query_id, cap);
+        Ok(None)
+    }
 }
 
 /// Local DataFusion execution.
@@ -545,6 +563,14 @@ pub struct RoutingPolicy {
     /// routed one (one task per ready member) included (see
     /// [`super::topology`]); 1 plans every streaming query as routed.
     pub topology_candidates: usize,
+    /// Hash join plans a streaming query's build strategy is chosen among,
+    /// the routed one included (see [`super::build`]); 1 plans every
+    /// streaming query's joins as routed.
+    pub build_candidates: usize,
+    /// The largest build side, in estimated bytes, another plan may collect
+    /// into one hash table in every task that reads it (see
+    /// [`super::build`]).
+    pub build_collect_max_bytes: u64,
     /// Whether distributed candidates are priced on the CPUs the ready
     /// members report they share (see [`crate::cost::cpus`]), and auto
     /// runs on one node a query a distributed mode is estimated slower at;
@@ -562,6 +588,8 @@ impl Default for RoutingPolicy {
             uncertainty: UncertaintyPolicy::Expected,
             reference: ReferenceBudget::default(),
             topology_candidates: 3,
+            build_candidates: 3,
+            build_collect_max_bytes: 256 * 1024 * 1024,
             shared_cpus: true,
         }
     }
@@ -590,6 +618,12 @@ impl RoutingPolicy {
         if self.topology_candidates == 0 {
             return Err(QueryError::invalid_request(
                 "a streaming query's topology needs at least one candidate, the routed one",
+            ));
+        }
+        if self.build_candidates == 0 {
+            return Err(QueryError::invalid_request(
+                "a streaming query's hash join builds need at least one candidate, the routed \
+                 one",
             ));
         }
         Ok(())
@@ -691,6 +725,10 @@ pub struct RoutingDecision {
     /// the ready members (see [`super::topology`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology: Option<Finalization>,
+    /// How a streaming query's hash joins build, chosen for its topology
+    /// and the members' memory (see [`super::build`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildFinalization>,
     /// How the ready members share CPUs, when they do and distributed
     /// candidates were priced on them (see [`crate::cost::cpus`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -777,6 +815,7 @@ pub fn route(
             distribution: None,
             admission: None,
             topology: None,
+            build: None,
             cpus: capacity.cpus.cloned(),
         };
         if let Some(costed) = &costed {

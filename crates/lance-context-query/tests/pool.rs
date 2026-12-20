@@ -53,6 +53,9 @@ mod topology;
 #[path = "pool_cpus/mod.rs"]
 mod cpus;
 
+#[path = "pool_build/mod.rs"]
+mod build;
+
 #[path = "pool_source_cleanup/mod.rs"]
 mod source_cleanup;
 
@@ -236,13 +239,14 @@ impl Fixture {
     }
 
     /// An engine over the fixture's tables, and the operator memory pool it
-    /// runs in.
+    /// runs in. `join_collect_max_bytes` replaces the engine's default; 0
+    /// partitions every hash join that can be, whatever its rows.
     fn engine(
         &self,
         opener: Arc<CountingOpener>,
         query_memory_limit: Option<usize>,
         target_partitions: usize,
-        partition_joins: bool,
+        join_collect_max_bytes: Option<usize>,
         runtime_filters: bool,
         time_zone: Option<&str>,
     ) -> (QueryEngine, TrackedMemory) {
@@ -259,9 +263,11 @@ impl Fixture {
             runtime_filters,
             ..Default::default()
         };
-        if partition_joins {
-            config.join_collect_max_bytes = 0;
-            config.join_collect_max_rows = 0;
+        if let Some(bytes) = join_collect_max_bytes {
+            config.join_collect_max_bytes = bytes;
+            if bytes == 0 {
+                config.join_collect_max_rows = 0;
+            }
         }
         if let Some(time_zone) = time_zone {
             config.time_zone = time_zone.to_string();
@@ -356,6 +362,14 @@ struct PoolOptions {
     /// Whether routing prices the CPUs members share, when not the routing
     /// default.
     shared_cpus: Option<bool>,
+    /// Plans of a streaming query's hash joins its build strategy is chosen
+    /// among, when not the routing default.
+    build_candidates: Option<usize>,
+    /// The engine's `join_collect_max_bytes`, when not its default (and
+    /// `partition_joins` is off).
+    join_collect_max_bytes: Option<usize>,
+    /// The reference node's network bytes per second, when not its default.
+    network_bytes_per_second: Option<f64>,
 }
 
 impl Default for PoolOptions {
@@ -392,6 +406,9 @@ impl Default for PoolOptions {
             topology_candidates: None,
             cpus: Vec::new(),
             shared_cpus: None,
+            build_candidates: None,
+            join_collect_max_bytes: None,
+            network_bytes_per_second: None,
         }
     }
 }
@@ -438,6 +455,12 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     }
     if let Some(candidates) = options.topology_candidates {
         config.routing.topology_candidates = candidates;
+    }
+    if let Some(candidates) = options.build_candidates {
+        config.routing.build_candidates = candidates;
+    }
+    if let Some(network) = options.network_bytes_per_second {
+        config.routing.reference.network_bytes_per_second = network;
     }
     // Tiny reference throughputs make the fixture's scans "large".
     config.routing.reference.scan_bytes_per_second = 1.0;
@@ -835,7 +858,11 @@ async fn start_node(
         Arc::clone(&opener),
         options.query_memory_limits.get(index).copied().flatten(),
         options.target_partitions,
-        options.partition_joins,
+        if options.partition_joins {
+            Some(0)
+        } else {
+            options.join_collect_max_bytes
+        },
         options.runtime_filters,
         options.time_zones.get(index).copied(),
     );

@@ -32,8 +32,9 @@ use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
     rewrite_distributed_plan_with_metrics, CompressionType, DistributedConfig, DistributedExec,
-    DistributedExt, DistributedMetricsFormat, NetworkBoundaryExt, RouteTasksEvent,
-    RouteTasksHandler, SessionStateBuilderExt, TaskKey, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
+    DistributedExt, DistributedMetricsFormat, NetworkBoundaryExt, NetworkBroadcastExec,
+    NetworkCoalesceExec, NetworkShuffleExec, RouteTasksEvent, RouteTasksHandler,
+    SessionStateBuilderExt, TaskKey, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
 };
 use url::Url;
 
@@ -42,6 +43,7 @@ use super::pipeline::{PipelineAdmission, PipelineRoutes};
 use super::routing::{Backend, DistributionInfo, ExecutionBackend, PlannedExecution, StageInfo};
 use super::topology::StageCap;
 use crate::codec::{task_window_filter, LanceQueryCodec};
+use crate::cost::Boundary;
 use crate::distributed::{
     lance_desired_task_count, lance_scale_up_leaf_node, LanceDistributedConfig, LanceSessionOptions,
 };
@@ -415,6 +417,24 @@ impl ExecutionBackend for StreamingBackend {
         }
         self.plan_capped(prepared, query_id, None).await
     }
+
+    /// Plan with up to `cap`'s tasks per stage (as configured when that is
+    /// one per ready member), and keep the plan only when it has `cap`'s
+    /// stages.
+    async fn plan_predicted(
+        &self,
+        prepared: &PreparedQuery,
+        query_id: &str,
+        cap: &StageCap,
+    ) -> Result<Option<PlannedExecution>, QueryError> {
+        let ready = self.context.pool.ready_workers().len();
+        let tasks = (cap.tasks_per_stage < ready).then_some(cap.tasks_per_stage);
+        let planned = self.plan_capped(prepared, query_id, tasks).await?;
+        Ok(planned
+            .distribution()
+            .is_some_and(|planned| planned.stages == cap.stages)
+            .then_some(planned))
+    }
 }
 
 impl StreamingBackend {
@@ -487,7 +507,16 @@ pub fn describe(plan: &Arc<dyn ExecutionPlan>, ready_workers: usize) -> Distribu
     let _ = plan.apply(|node| {
         if let Some(boundary) = node.as_network_boundary() {
             let stage = boundary.input_stage();
-            stages.insert(stage.num(), stage.task_count());
+            let kind = if node.downcast_ref::<NetworkShuffleExec>().is_some() {
+                Some(Boundary::Shuffle)
+            } else if node.downcast_ref::<NetworkBroadcastExec>().is_some() {
+                Some(Boundary::Broadcast)
+            } else if node.downcast_ref::<NetworkCoalesceExec>().is_some() {
+                Some(Boundary::Coalesce)
+            } else {
+                None
+            };
+            stages.insert(stage.num(), (stage.task_count(), kind));
         }
         Ok(TreeNodeRecursion::Continue)
     });
@@ -495,7 +524,11 @@ pub fn describe(plan: &Arc<dyn ExecutionPlan>, ready_workers: usize) -> Distribu
         distributed: plan_is_distributed(plan),
         stages: stages
             .into_iter()
-            .map(|(stage, tasks)| StageInfo { stage, tasks })
+            .map(|(stage, (tasks, boundary))| StageInfo {
+                stage,
+                tasks,
+                boundary,
+            })
             .collect(),
         ready_workers,
         exchange_compression: None,

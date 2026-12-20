@@ -529,8 +529,39 @@ impl Builder<'_> {
     }
 }
 
+/// How a distributed plan holds a hash join's build side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinBuild {
+    /// Whole in every task of the join's stage, broadcast to them.
+    Broadcast,
+    /// Divided by key among the join's tasks: a partitioned join, or a
+    /// collected one DFD partitions because it emits build rows.
+    Partitioned,
+    /// Whole in the one task the join runs in.
+    OneTask,
+}
+
+/// How a distributed plan holds the build side of `node`, a hash join, with
+/// broadcasts on or off, as [`StagePlan`] predicts it (step 1 and 3 of the
+/// module documentation); `None` for any other node.
+pub fn hash_join_build(node: &Arc<dyn ExecutionPlan>, broadcasts: bool) -> Option<JoinBuild> {
+    let join = node.downcast_ref::<HashJoinExec>()?;
+    if join.mode != PartitionMode::CollectLeft {
+        return Some(JoinBuild::Partitioned);
+    }
+    let safe = broadcast_safe(join.join_type());
+    Some(if !safe && !join.null_aware && !one_partition_each(node) {
+        JoinBuild::Partitioned
+    } else if broadcasts && safe {
+        JoinBuild::Broadcast
+    } else {
+        JoinBuild::OneTask
+    })
+}
+
 /// Join types whose build side DFD can broadcast: they emit probe rows only.
-fn broadcast_safe(join_type: &JoinType) -> bool {
+pub(crate) fn broadcast_safe(join_type: &JoinType) -> bool {
     matches!(
         join_type,
         JoinType::Inner

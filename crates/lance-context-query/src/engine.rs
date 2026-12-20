@@ -147,11 +147,28 @@ pub struct WorkEstimate {
     pub bytes: Option<u64>,
 }
 
+/// How a query's hash joins are planned: DataFusion's
+/// `hash_join_single_partition_threshold` and `..._rows`. A join collects
+/// its build input into one hash table (broadcast to every task of a
+/// distributed plan) when the input is estimated below `collect_max_bytes`
+/// or, without a byte estimate, below `collect_max_rows` rows; otherwise it
+/// partitions both inputs by key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct JoinPlanning {
+    pub collect_max_bytes: usize,
+    pub collect_max_rows: usize,
+}
+
 /// A validated, bound and planned query, ready to execute.
 pub struct PreparedQuery {
     session: SessionContext,
     kind: StatementKind,
     logical_plan: LogicalPlan,
+    /// `logical_plan` as DataFusion's optimizer rewrote it. Planning again
+    /// starts here, so it repeats no logical rewrite: the bound versions,
+    /// parameters and constants folded from the query's clock stay as they
+    /// were.
+    optimized_plan: LogicalPlan,
     physical_plan: Arc<dyn ExecutionPlan>,
     bindings: Vec<TableBinding>,
     /// For `EXPLAIN`, the explained statement, planned as if it ran.
@@ -227,7 +244,37 @@ impl PreparedQuery {
             .map_err(QueryError::from)
     }
 
-    /// The query planned again from its logical plan, in its session: the
+    /// How the query's hash joins were planned.
+    pub fn join_planning(&self) -> JoinPlanning {
+        let state = self.session.state_ref();
+        let state = state.read();
+        let optimizer = &state.config().options().optimizer;
+        JoinPlanning {
+            collect_max_bytes: optimizer.hash_join_single_partition_threshold,
+            collect_max_rows: optimizer.hash_join_single_partition_threshold_rows,
+        }
+    }
+
+    /// Whether the [`JoinPlanning`] thresholds decide how the query's hash
+    /// joins build, against the byte estimates of [`crate::cost`]: the
+    /// session plans joins on those estimates (`cost_based_joins`), prefers
+    /// hash joins, may partition them and may swap their inputs to build on
+    /// the smaller one, with more than one target partition. Otherwise
+    /// every join is planned the same way whatever the thresholds are, or
+    /// builds on an input other than the one the thresholds are compared
+    /// with.
+    pub fn joins_follow_planning(&self) -> bool {
+        let state = self.session.state_ref();
+        let state = state.read();
+        let options = state.config().options();
+        options.optimizer.use_statistics_registry
+            && options.optimizer.prefer_hash_join
+            && options.optimizer.repartition_joins
+            && options.optimizer.join_reordering
+            && options.execution.target_partitions > 1
+    }
+
+    /// The query planned again from its optimized plan, in its session: the
     /// copy reads the same bound table versions with the same parameters,
     /// settings, clock (`now()`), memory pool, bindings, authorization scope
     /// and exchange compression, but its physical plan shares no operator
@@ -243,27 +290,108 @@ impl PreparedQuery {
         // query's clock again.
         let state = self.session.state_ref().read().clone();
         let session = self.session.clone();
-        let kind = self.kind;
-        let logical_plan = self.logical_plan.clone();
-        let bindings = self.bindings.clone();
-        let memory = Arc::clone(&self.memory);
-        let authorization_scope = self.authorization_scope.clone();
-        let exchange_compression = self.exchange_compression;
+        let copy = self.parts();
         async move {
-            let physical_plan = state.create_physical_plan(&logical_plan).await?;
-            Ok(PreparedQuery {
-                session,
-                kind,
-                logical_plan,
-                physical_plan,
-                bindings,
-                explained: None,
-                memory,
-                authorization_scope,
-                exchange_compression,
-            })
+            let physical_plan = plan_physically(&state, &copy.optimized_plan).await?;
+            Ok(copy.into_query(session, physical_plan, None))
         }
     }
+
+    /// The query planned again from its optimized plan with its hash joins
+    /// planned as `joins` asks, in a copy of its session that keeps `joins`:
+    /// its distributed plan, and any copy [`PreparedQuery::replanned`] makes
+    /// of it, plan with them too. Everything else is as
+    /// [`PreparedQuery::replanned`] keeps it, and the statement an `EXPLAIN`
+    /// explains is planned again alike, so the explanation describes the
+    /// plan that would run. Physical planning reads no data: a scan's
+    /// filter sample is taken once per query
+    /// ([`crate::source::LanceSqlTableProvider`]).
+    pub fn replanned_with(
+        &self,
+        joins: JoinPlanning,
+    ) -> impl std::future::Future<Output = Result<PreparedQuery, QueryError>> + Send + 'static {
+        let mut state = self.session.state_ref().read().clone();
+        let optimizer = &mut state.config_mut().options_mut().optimizer;
+        optimizer.hash_join_single_partition_threshold = joins.collect_max_bytes;
+        optimizer.hash_join_single_partition_threshold_rows = joins.collect_max_rows;
+        let copy = self.parts();
+        let explained = self.explained.as_ref().map(|explained| explained.parts());
+        async move {
+            let physical_plan = plan_physically(&state, &copy.optimized_plan).await?;
+            let explained = match explained {
+                Some(explained) => {
+                    let physical_plan = plan_physically(&state, &explained.optimized_plan).await?;
+                    Some((explained, physical_plan))
+                }
+                None => None,
+            };
+            let session = SessionContext::new_with_state(state);
+            let explained = explained.map(|(explained, physical_plan)| {
+                Box::new(explained.into_query(session.clone(), physical_plan, None))
+            });
+            Ok(copy.into_query(session, physical_plan, explained))
+        }
+    }
+
+    /// What a copy of this query keeps, without its session, physical plan
+    /// or explained statement.
+    fn parts(&self) -> QueryParts {
+        QueryParts {
+            kind: self.kind,
+            logical_plan: self.logical_plan.clone(),
+            optimized_plan: self.optimized_plan.clone(),
+            bindings: self.bindings.clone(),
+            memory: Arc::clone(&self.memory),
+            authorization_scope: self.authorization_scope.clone(),
+            exchange_compression: self.exchange_compression,
+        }
+    }
+}
+
+/// See [`PreparedQuery::parts`].
+struct QueryParts {
+    kind: StatementKind,
+    logical_plan: LogicalPlan,
+    optimized_plan: LogicalPlan,
+    bindings: Vec<TableBinding>,
+    memory: Arc<QueryMemoryPool>,
+    authorization_scope: Option<String>,
+    exchange_compression: Option<Compression>,
+}
+
+impl QueryParts {
+    fn into_query(
+        self,
+        session: SessionContext,
+        physical_plan: Arc<dyn ExecutionPlan>,
+        explained: Option<Box<PreparedQuery>>,
+    ) -> PreparedQuery {
+        PreparedQuery {
+            session,
+            kind: self.kind,
+            logical_plan: self.logical_plan,
+            optimized_plan: self.optimized_plan,
+            physical_plan,
+            bindings: self.bindings,
+            explained,
+            memory: self.memory,
+            authorization_scope: self.authorization_scope,
+            exchange_compression: self.exchange_compression,
+        }
+    }
+}
+
+/// The physical plan of `optimized`, a plan `state`'s optimizer already
+/// rewrote: [`SessionState::create_physical_plan`] without the logical
+/// optimization.
+async fn plan_physically(
+    state: &SessionState,
+    optimized: &LogicalPlan,
+) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
+    Ok(state
+        .query_planner()
+        .create_physical_plan(optimized, state)
+        .await?)
 }
 
 /// Sum the planning estimates of every Lance scan in `plan`.
@@ -424,14 +552,16 @@ impl QueryEngine {
                 unbound.join(", ")
             )));
         }
-        let physical_plan = state.create_physical_plan(&plan).await?;
+        let optimized_plan = state.optimize(&plan)?;
+        let physical_plan = plan_physically(&state, &optimized_plan).await?;
         let explained = match (&plan, explained_kind) {
             (LogicalPlan::Explain(explain), Some(explained_kind))
                 if kind == StatementKind::Explain =>
             {
                 let logical_plan = explain.plan.as_ref().clone();
-                let physical_plan = state.create_physical_plan(&logical_plan).await?;
-                Some((explained_kind, logical_plan, physical_plan))
+                let optimized_plan = state.optimize(&logical_plan)?;
+                let physical_plan = plan_physically(&state, &optimized_plan).await?;
+                Some((explained_kind, logical_plan, optimized_plan, physical_plan))
             }
             _ => None,
         };
@@ -451,11 +581,12 @@ impl QueryEngine {
         }
         let bindings = bindings.bindings().await;
         let session = SessionContext::new_with_state(state);
-        let explained = explained.map(|(kind, logical_plan, physical_plan)| {
+        let explained = explained.map(|(kind, logical_plan, optimized_plan, physical_plan)| {
             Box::new(PreparedQuery {
                 session: session.clone(),
                 kind,
                 logical_plan,
+                optimized_plan,
                 physical_plan,
                 bindings: bindings.clone(),
                 explained: None,
@@ -468,6 +599,7 @@ impl QueryEngine {
             session,
             kind,
             logical_plan: plan,
+            optimized_plan,
             physical_plan,
             bindings,
             explained,
@@ -626,12 +758,13 @@ mod tests {
     use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
     use futures::TryStreamExt as _;
     use lance::dataset::{Dataset, WriteMode, WriteParams};
 
     use super::*;
     use crate::catalog::StaticDirectory;
-    use crate::source::{DatasetOpenerConfig, LanceDatasetOpener};
+    use crate::source::{DatasetOpenerConfig, FilterSample, LanceDatasetOpener};
 
     fn engine(directory: StaticDirectory) -> QueryEngine {
         QueryEngine::new(
@@ -817,5 +950,123 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2)).await;
         let copy = prepared.replanned().await.unwrap();
         assert_eq!(rows(&copy).await, rows(&prepared).await);
+    }
+
+    /// The hash joins of `plan`, by how they are planned.
+    fn join_modes(plan: &Arc<dyn ExecutionPlan>) -> Vec<PartitionMode> {
+        operators(plan)
+            .iter()
+            .filter_map(|node| node.downcast_ref::<HashJoinExec>())
+            .map(|join| *join.partition_mode())
+            .collect()
+    }
+
+    /// The filter samples `plan`'s scans estimate with.
+    fn samples(plan: &Arc<dyn ExecutionPlan>) -> Vec<Option<FilterSample>> {
+        operators(plan)
+            .iter()
+            .filter_map(|node| node.downcast_ref::<LanceScanExec>())
+            .map(|scan| scan.work().and_then(|work| work.filter_sample))
+            .collect()
+    }
+
+    /// A query planned again with other join options plans its joins as
+    /// they ask, in a session that keeps them, and changes nothing else: it
+    /// reads nothing (its scans estimate with the samples the first planning
+    /// took), and binds the same versions with the same memory pool,
+    /// authorization scope and exchange compression. An `EXPLAIN` explains
+    /// the plan with the new options.
+    #[tokio::test]
+    async fn a_query_planned_with_other_join_options_reads_nothing_and_keeps_its_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+        write(&uri, 0, WriteMode::Create).await;
+        let mut config = EngineConfig {
+            target_partitions: 4,
+            ..Default::default()
+        };
+        // Sample the filter of a table this small.
+        config.scan.sample.min_table_rows = 0;
+        let engine = QueryEngine::new(
+            config,
+            Arc::new(StaticDirectory::new().with_table("generic", "t", uri.as_str())),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        );
+        let sql = "SELECT a.k, count(*) AS n FROM t a JOIN t b ON a.k = b.k \
+                   WHERE b.id % 3 = 0 GROUP BY a.k";
+        let request = |sql: String| QueryRequest {
+            sql,
+            authorization_scope: Some("reader".to_string()),
+            exchange_compression: Some(Compression::Zstd),
+            ..Default::default()
+        };
+        let prepared = engine.prepare(&request(sql.to_string())).await.unwrap();
+        let explain = engine
+            .prepare(&request(format!("EXPLAIN {sql}")))
+            .await
+            .unwrap();
+        let configured = JoinPlanning {
+            collect_max_bytes: 1024 * 1024,
+            collect_max_rows: 128 * 1024,
+        };
+        assert_eq!(prepared.join_planning(), configured);
+        // The filtered side is far below the configured limit: collected.
+        assert_eq!(
+            join_modes(prepared.physical_plan()),
+            vec![PartitionMode::CollectLeft]
+        );
+        let sampled = samples(prepared.physical_plan());
+        assert!(sampled.iter().any(Option::is_some), "{sampled:?}");
+        let partitioned = JoinPlanning {
+            collect_max_bytes: 0,
+            collect_max_rows: 0,
+        };
+        // Both plans return the same rows.
+        let copy = prepared.replanned_with(partitioned).await.unwrap();
+        assert_eq!(rows(&copy).await, rows(&prepared).await);
+
+        // With the table's data files gone, a sample would find nothing.
+        for entry in std::fs::read_dir(format!("{uri}/data")).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let copy = prepared.replanned_with(partitioned).await.unwrap();
+        assert_eq!(
+            join_modes(copy.physical_plan()),
+            vec![PartitionMode::Partitioned]
+        );
+        assert_eq!(samples(copy.physical_plan()), sampled);
+        assert_eq!(copy.join_planning(), partitioned);
+        assert_eq!(prepared.join_planning(), configured);
+        assert_eq!(copy.bindings(), prepared.bindings());
+        assert!(Arc::ptr_eq(copy.memory(), prepared.memory()));
+        assert_eq!(copy.authorization_scope(), Some("reader"));
+        assert_eq!(copy.exchange_compression(), Some(Compression::Zstd));
+        assert_eq!(copy.kind(), prepared.kind());
+        assert_eq!(copy.schema(), prepared.schema());
+        // A copy of the copy, as a race makes, plans with its options.
+        let again = copy.replanned().await.unwrap();
+        assert_eq!(
+            join_modes(again.physical_plan()),
+            vec![PartitionMode::Partitioned]
+        );
+        // Planned with the configured options again, the query is as it was.
+        let back = copy.replanned_with(configured).await.unwrap();
+        assert_eq!(
+            join_modes(back.physical_plan()),
+            vec![PartitionMode::CollectLeft]
+        );
+        assert_eq!(samples(back.physical_plan()), sampled);
+
+        // The explained statement is planned again with the options, and the
+        // explanation shows its plan.
+        let explained = explain.replanned_with(partitioned).await.unwrap();
+        assert_eq!(
+            join_modes(explained.explained().unwrap().physical_plan()),
+            vec![PartitionMode::Partitioned]
+        );
+        let text = rows(&explained).await.join("\n");
+        assert!(text.contains("mode=Partitioned"), "{text}");
+        assert!(!text.contains("mode=CollectLeft"), "{text}");
     }
 }

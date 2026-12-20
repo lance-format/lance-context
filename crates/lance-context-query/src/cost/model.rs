@@ -35,7 +35,10 @@
 //! keep serial work and output on the owner, and add moving the bytes of
 //! every hash repartition between workers (over the network for streaming;
 //! for staged execution, written to and read back from intermediate
-//! storage) and an overhead per stage. Members that share CPUs divide that
+//! storage) and an overhead per stage. Streaming also moves a broadcast's
+//! bytes to every task that reads it, and partitions a collected hash join
+//! it cannot broadcast: both its inputs are shuffled by key, and its build
+//! side is built in parallel. Members that share CPUs divide that
 //! work among the reference nodes' worth of CPUs they have instead
 //! ([`super::cpus`]). Every node's row estimate has a
 //! log-normal spread; evaluating the plan with every estimate at the low or
@@ -85,12 +88,12 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitio
 
 use super::cpus::CpuSpread;
 use super::estimate::{estimate_node, row_width, Basis, NodeEstimate};
-use super::stages::{Boundary, StagePlan, StageShape};
+use super::stages::{Boundary, NodeStage, StagePlan, StageShape};
 use crate::scales::READ_CHUNK_BYTES;
 use crate::source::LanceScanExec;
 
 /// Bytes a hash table spends per build row besides the row itself.
-const HASH_ENTRY_BYTES: f64 = 16.0;
+pub(crate) const HASH_ENTRY_BYTES: f64 = 16.0;
 /// Bytes an aggregation spends per group besides the group's values.
 const GROUP_OVERHEAD_BYTES: f64 = 32.0;
 /// Bytes a staged task keeps per output partition while it writes them,
@@ -947,6 +950,10 @@ struct Walk<'a> {
     stored_scan_bytes: f64,
     exchange_bytes: f64,
     exchanges: usize,
+    /// Streaming: the bytes broadcast, once for every task that reads them,
+    /// and the broadcasts.
+    broadcast_bytes: f64,
+    broadcasts: usize,
     basis: Basis,
     /// A distributed execution's view, in walks that add up its memory.
     held: Option<View<'a>>,
@@ -979,6 +986,8 @@ impl<'a> Walk<'a> {
             stored_scan_bytes: 0.0,
             exchange_bytes: 0.0,
             exchanges: 0,
+            broadcast_bytes: 0.0,
+            broadcasts: 0,
             basis: Basis::default(),
             held: None,
             stages: None,
@@ -1035,6 +1044,15 @@ impl<'a> Walk<'a> {
     /// The distributed execution's members (one for a single node).
     fn members(&self) -> usize {
         self.workers as usize
+    }
+
+    /// Where the node at `index` runs, in a walk that adds up a streaming
+    /// execution's time.
+    fn streaming_node(&self, index: usize) -> Option<&'a NodeStage> {
+        if self.staged {
+            return None;
+        }
+        self.stages.and_then(|stages| stages.node(index))
     }
 
     /// The reference nodes the members' tasks run on: one per member,
@@ -1193,6 +1211,18 @@ impl<'a> Walk<'a> {
             .into_iter()
             .map(|child| self.cross(child, index, partitions))
             .collect();
+        if let Some(node) = self.streaming_node(index) {
+            // Every task that reads a broadcast receives all of it.
+            for child in &children {
+                let broadcast = self
+                    .streaming_node(child.index)
+                    .is_some_and(|child| child.above == Some(Boundary::Broadcast));
+                if broadcast {
+                    self.broadcasts += 1;
+                    self.broadcast_bytes += self.bytes(&child.estimate) * node.tasks.max(1) as f64;
+                }
+            }
+        }
         let estimates: Vec<NodeEstimate> = children.iter().map(|c| c.estimate.clone()).collect();
         let estimate = estimate_node(node.as_ref(), &estimates);
         self.basis = self.basis.union(estimate.basis);
@@ -1259,7 +1289,16 @@ impl<'a> Walk<'a> {
             let build_rows = self.rows(&build.estimate);
             let build_bytes = self.bytes(&build.estimate);
             let collected = matches!(join.partition_mode(), PartitionMode::CollectLeft);
-            if collected {
+            // Streaming partitions a collected join it cannot broadcast: it
+            // shuffles both inputs by key and builds in every partition.
+            let normalized = self
+                .streaming_node(index)
+                .is_some_and(|node| node.partitioned_join);
+            if normalized {
+                self.exchanges += 2;
+                self.exchange_bytes += build_bytes + self.bytes(&probe.estimate);
+            }
+            if collected && !normalized {
                 // One hash table, built on one thread (and on every worker).
                 self.charge_serial(build_rows * weights.hash_build);
             } else {
@@ -1493,10 +1532,12 @@ impl<'a> Walk<'a> {
                 time.stages = stages * budget.scales_stage_seconds;
             } else {
                 // Each worker sends (and receives) the share of its rows
-                // that belongs to the others.
-                let sent = self.exchange_bytes * (workers - 1.0) / (workers * nodes);
+                // that belongs to the others, and of every broadcast its
+                // tasks read.
+                let moved = self.exchange_bytes + self.broadcast_bytes;
+                let sent = moved * (workers - 1.0) / (workers * nodes);
                 time.exchange = sent / budget.network_bytes_per_second;
-                time.stages = stages * budget.streaming_stage_seconds;
+                time.stages = (stages + self.broadcasts as f64) * budget.streaming_stage_seconds;
             }
         }
         let memory = MemoryEstimate {
@@ -2010,6 +2051,99 @@ mod tests {
         let one = distributed(&plan, Execution::Streaming { workers: 2 }, &off, None);
         assert_eq!(one.memory, single.memory);
         assert_eq!(one.stages.unwrap().member, MemoryEstimate::default());
+    }
+
+    /// `a` within a millionth of `b`.
+    fn nearly(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
+    }
+
+    #[test]
+    fn streaming_sends_a_broadcast_to_every_task_that_reads_it() {
+        // An inner join collecting 1M build rows, probed by a scan of
+        // `tasks` tasks on four members: every probing task receives the
+        // whole build side, which is the plan's only exchange.
+        let plan = |tasks: usize| {
+            coalesce(join(
+                coalesce(rows("d", 1, 1_000_000, 2)),
+                rows("f", tasks, 8_000_000, 4),
+                JoinType::Inner,
+                PartitionMode::CollectLeft,
+            ))
+        };
+        let budget = ReferenceBudget::default();
+        let shape = unbuffered();
+        let single = PlanCost::of(&plan(4)).mode(&budget, Execution::Single, None);
+        assert_eq!(single.breakdown.exchange, 0.0);
+        let streaming = Execution::Streaming { workers: 4 };
+        let two = distributed(&plan(2), streaming, &shape, None);
+        let four = distributed(&plan(4), streaming, &shape, None);
+        assert_eq!(
+            four.stages.as_ref().unwrap().stages[0].boundary,
+            Boundary::Broadcast
+        );
+        assert!(two.breakdown.exchange > 0.0, "{two:?}");
+        assert!(
+            nearly(four.breakdown.exchange, 2.0 * two.breakdown.exchange),
+            "{four:?} {two:?}"
+        );
+        // The broadcast's stage, beside the head.
+        assert!(nearly(
+            four.breakdown.stages,
+            2.0 * budget.streaming_stage_seconds
+        ));
+        // Staged executions price their exchanges as before.
+        let staged = distributed(&plan(4), Execution::Staged { workers: 4 }, &shape, None);
+        assert_eq!(staged.breakdown.exchange, 0.0);
+    }
+
+    #[test]
+    fn streaming_partitions_a_collected_join_it_cannot_broadcast() {
+        // A left join collecting its 1M build rows emits the build rows no
+        // probe row matched, so DataFusion Distributed cannot broadcast
+        // them: it shuffles both inputs by key, and every task builds its
+        // partitions in parallel. An inner join broadcasts the same rows.
+        let plan = |join_type: JoinType| {
+            coalesce(join(
+                coalesce(rows("d", 2, 1_000_000, 2)),
+                rows("f", 2, 8_000_000, 4),
+                join_type,
+                PartitionMode::CollectLeft,
+            ))
+        };
+        let shape = unbuffered();
+        let streaming = Execution::Streaming { workers: 2 };
+        let left = distributed(&plan(JoinType::Left), streaming, &shape, None);
+        let inner = distributed(&plan(JoinType::Inner), streaming, &shape, None);
+        let boundaries: Vec<Boundary> = left.stages.as_ref().unwrap().stages[..2]
+            .iter()
+            .map(|stage| stage.boundary)
+            .collect();
+        assert_eq!(boundaries, vec![Boundary::Shuffle, Boundary::Shuffle]);
+        // Both inputs move: more than the build side sent to each task.
+        assert!(
+            left.breakdown.exchange > inner.breakdown.exchange,
+            "{left:?} {inner:?}"
+        );
+        // Built in parallel rather than on one thread.
+        assert!(
+            left.breakdown.serial < inner.breakdown.serial,
+            "{left:?} {inner:?}"
+        );
+        // A stage for each shuffle, beside the head.
+        let budget = ReferenceBudget::default();
+        assert!(nearly(
+            left.breakdown.stages,
+            3.0 * budget.streaming_stage_seconds
+        ));
+        // Staged executions price their exchanges as before.
+        let staged = distributed(
+            &plan(JoinType::Left),
+            Execution::Staged { workers: 2 },
+            &shape,
+            None,
+        );
+        assert_eq!(staged.breakdown.exchange, 0.0);
     }
 
     #[test]

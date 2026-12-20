@@ -241,7 +241,7 @@ fn caps(
 /// The topology of up to `tasks` tasks per stage, priced as routing prices
 /// streaming on `tasks` members: each member holds up to one task of every
 /// stage, as on the members with free slots when the others are busy.
-fn price(
+pub(super) fn price(
     cost: &PlanCost,
     tasks: usize,
     capacity: &Capacity,
@@ -269,6 +269,7 @@ fn price(
                 .map(|stage| StageInfo {
                     stage: stage.stage,
                     tasks: stage.tasks,
+                    boundary: Some(stage.boundary),
                 })
                 .collect()
         })
