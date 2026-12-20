@@ -1,6 +1,7 @@
 //! The lifecycle metadata around DFD's pinned worker protocol. DFD carries
 //! worker URLs verbatim in plans; their fragments identify the selected
-//! process, while connections are cached by the configured network address.
+//! process. Connections go to the configured network address, and are cached
+//! by process: a pinned URL's channel is never another process's.
 
 use tonic::codegen::http::{HeaderMap, HeaderValue};
 use url::Url;

@@ -1181,6 +1181,8 @@ struct ChannelsInner {
     max_response_bytes: usize,
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
+    /// Channels by worker process: by pinned URL (address and instance),
+    /// or by address for calls that pin none (see [`PoolChannels::cached_channel`]).
     channels: Mutex<lru::LruCache<Url, Channel>>,
     control_channels: Mutex<lru::LruCache<Url, Channel>>,
 }
@@ -1205,11 +1207,13 @@ impl PoolChannels {
     fn new(config: &PoolConfig, allowed: WorkerNames, version: &str) -> Result<Self, QueryError> {
         let protocol = http::HeaderValue::try_from(version)
             .map_err(|_| QueryError::invalid_request("invalid worker protocol version"))?;
+        // Each member's unpinned channel and those of its latest processes.
         let capacity = NonZeroUsize::new(
             config
                 .registration
                 .as_ref()
-                .map_or(allowed.len(), |config| config.max_members),
+                .map_or(allowed.len(), |config| config.max_members)
+                .saturating_mul(3),
         )
         .unwrap_or(NonZeroUsize::MIN);
         Ok(Self {
@@ -1448,13 +1452,27 @@ impl PoolChannels {
         self.cached_channel(url, &self.inner.control_channels)
     }
 
+    /// The channel to the worker process `url` names. A channel never spans
+    /// two processes of a worker: a URL that pins a process instance has a
+    /// channel of its own, connected to the worker's address. A lazy channel
+    /// keeps a failed (re)connect for its next call, so a call cancelled
+    /// while it reconnected (a query torn down while its worker was down)
+    /// leaves that failure to whichever call comes next. Shared by address,
+    /// that was the worker's next process's first task registration, which
+    /// DataFusion Distributed does not report: the task's readers waited out
+    /// their plan timeout.
     fn cached_channel(
         &self,
         url: &Url,
         cache: &Mutex<lru::LruCache<Url, Channel>>,
     ) -> Result<Channel, DataFusionError> {
         let control_runtime = self.control_runtime();
-        let (address, _) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
+        let (address, instance) = split_worker_url(url).map_err(QueryError::into_datafusion)?;
+        let key = if instance.is_some() {
+            url.clone()
+        } else {
+            address.clone()
+        };
         let url = &address;
         if !self
             .retained
@@ -1476,7 +1494,7 @@ impl PoolChannels {
         let mut channels = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(channel) = channels.get(url) {
+        if let Some(channel) = channels.get(&key) {
             return Ok(channel.clone());
         }
         let endpoint = Endpoint::from_shared(url.to_string())
@@ -1497,7 +1515,7 @@ impl PoolChannels {
         // driver off the query threads even when a task opens a new channel.
         let _entered = control_runtime.as_ref().map(tokio::runtime::Handle::enter);
         let channel = endpoint.connect_lazy();
-        channels.put(url.clone(), channel.clone());
+        channels.put(key, channel.clone());
         Ok(channel)
     }
 
@@ -2109,6 +2127,37 @@ mod tests {
         assert_eq!(started.worker_name(&pinned(&a)), "a at 127.0.0.1:7");
         let outside = Url::parse("http://127.0.0.1:5/").unwrap();
         assert_eq!(started.worker_name(&outside), "at 127.0.0.1:5");
+    }
+
+    #[tokio::test]
+    async fn each_worker_process_has_channels_of_its_own() {
+        let a = member("a=http://127.0.0.1:9,http://127.0.0.1:7");
+        let b = member("b=http://127.0.0.1:8,http://127.0.0.1:1");
+        let pool = NodePool::new("a", "v", PoolConfig::new(vec![a.clone(), b])).unwrap();
+        let channels = pool.channels();
+        let first = pin_worker_url(a.worker_url.clone(), uuid::Uuid::new_v4());
+        let restarted = pin_worker_url(a.worker_url.clone(), uuid::Uuid::new_v4());
+        for cache in [&channels.inner.channels, &channels.inner.control_channels] {
+            for url in [&first, &first, &restarted, &a.worker_url, &a.worker_url] {
+                channels.cached_channel(url, cache).unwrap();
+            }
+            // A process's calls share its channel, its next process has one
+            // of its own, and calls that pin no process share the address's.
+            let cache = cache.lock().unwrap();
+            let mut keys: Vec<&Url> = cache.iter().map(|(key, _)| key).collect();
+            keys.sort();
+            let mut expected = vec![&first, &restarted, &a.worker_url];
+            expected.sort();
+            assert_eq!(keys, expected);
+            // Each member's unpinned channel and its latest two processes'.
+            assert_eq!(cache.cap().get(), 6);
+        }
+        // A worker outside the pool is refused, pinned or not.
+        let outside = Url::parse("http://127.0.0.1:5/").unwrap();
+        assert!(channels
+            .channel(&pin_worker_url(outside.clone(), uuid::Uuid::new_v4()))
+            .is_err());
+        assert!(channels.channel(&outside).is_err());
     }
 
     #[tokio::test]
