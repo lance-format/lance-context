@@ -43,7 +43,7 @@ const ALL_MODES: [ExecutionMode; 4] = [
 /// holds operator memory or a spill file, and `dir` holds the directories
 /// of `kept` and no others: what every query leaves when it ended, however
 /// it ended.
-async fn settled(pool: &Pool, dir: &std::path::Path, kept: &[String]) {
+pub(crate) async fn settled(pool: &Pool, dir: &std::path::Path, kept: &[String]) {
     let start = Instant::now();
     loop {
         let held: Vec<String> = pool
@@ -67,7 +67,13 @@ async fn settled(pool: &Pool, dir: &std::path::Path, kept: &[String]) {
                     ("spill files", spill.active_files_count),
                 ];
                 let busy: Vec<_> = state.iter().filter(|(_, value)| *value > 0).collect();
-                (!busy.is_empty()).then(|| format!("{}: {busy:?}", node.id))
+                (!busy.is_empty()).then(|| {
+                    format!(
+                        "{}: {busy:?}; memory: {}",
+                        node.id,
+                        node.memory.report_top(8)
+                    )
+                })
             })
             .collect();
         let mut left: Vec<String> = std::fs::read_dir(dir)
@@ -88,7 +94,11 @@ async fn settled(pool: &Pool, dir: &std::path::Path, kept: &[String]) {
 
 /// The backend `requested` runs in, checked against what the query reports:
 /// an explicit mode is never replaced, and `auto` explains its selection.
-fn checked_backend(context: &str, requested: ExecutionMode, info: &QueryInfo) -> Backend {
+pub(crate) fn checked_backend(
+    context: &str,
+    requested: ExecutionMode,
+    info: &QueryInfo,
+) -> Backend {
     let execution = &info.execution;
     assert_eq!(execution.requested, requested, "{context}");
     let explicit = match requested {

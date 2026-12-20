@@ -88,7 +88,17 @@ fn values(batches: &[RecordBatch]) -> Vec<i64> {
 async fn lazy_shuffle_consumer(case: LazyConsumer) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool = pool(listener.local_addr().unwrap().port());
-    let server = Server::start(listener, &pool);
+    // Small Flight chunks give each partition several messages, each larger
+    // than the connection budget below.
+    let server = Server::start_with_config(
+        listener,
+        &pool,
+        WorkerConfig {
+            max_tasks: 4,
+            max_message_bytes: 512,
+            ..Default::default()
+        },
+    );
     pool.probe().await;
     let url = pool.ready_workers().remove(0);
     let mut client = pool
@@ -167,45 +177,63 @@ async fn lazy_shuffle_consumer(case: LazyConsumer) {
         })
         .build();
     // Keep the plan and its connection cache alive throughout the assertions.
-    // The returned partition is deliberately never polled.
+    // The idle partition is deliberately not polled until the active one ends.
     let mut idle = Some(shuffle.execute(0, state.task_ctx()).unwrap());
-    let mut active = Box::pin(
-        shuffle
-            .execute(1, state.task_ctx())
-            .unwrap()
-            .try_collect::<Vec<_>>(),
-    );
+    let mut active = shuffle.execute(1, state.task_ctx()).unwrap();
     if matches!(case, LazyConsumer::DropBeforeSetup) {
         drop(idle.take());
     }
     setup_allowed.cancel();
+    let mut active_values = vec![];
+    let mut paused = 0;
     if !matches!(case, LazyConsumer::DropBeforeSetup) {
+        let first = tokio::time::timeout(Duration::from_secs(5), active.next())
+            .await
+            .expect("the active partition received no batch")
+            .expect("the active partition ended without rows")
+            .unwrap();
+        let active_rows = reference_active
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>();
         assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut active)
-                .await
-                .is_err(),
-            "a live unpolled partition must keep applying connection backpressure"
+            first.num_rows() * 2 <= active_rows,
+            "the fixture must split each partition into several messages"
         );
-        assert!(memory.reserved() >= 128);
+        active_values.extend(values(&[first]));
+        // Neither reader waits now: the connection must stop at its budget
+        // although the idle partition never reads its queue.
+        paused = paused_reservation(memory.as_ref()).await;
+        assert!(
+            paused >= 128,
+            "the connection paused below its budget: {paused} bytes"
+        );
     }
     if matches!(case, LazyConsumer::DropAfterBuffering) {
         drop(idle.take());
     }
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        if let Some(idle) = idle.take() {
-            let (idle, active) = futures::try_join!(idle.try_collect::<Vec<_>>(), &mut active)?;
-            assert_eq!(values(&idle), values(&reference_idle));
-            Ok::<_, DataFusionError>(active)
-        } else {
-            (&mut active).await
-        }
-    })
+    // A live idle sibling cannot starve the active partition: once its reader
+    // waits behind messages that nobody consumes, the connection reads past
+    // the budget.
+    let rest = tokio::time::timeout(
+        Duration::from_secs(5),
+        active.by_ref().try_collect::<Vec<_>>(),
+    )
     .await;
     let decoded_charge = memory.reserved();
     // Keep the values for correctness checks, but release the decoded backing
-    // before checking queue cleanup. Results now own their memory admission.
-    // The plan, connection cache and completed collect future remain alive.
-    let result = result.map(|result| result.map(|batches| values(&batches)));
+    // before checking the queues. Results own their memory admission. The plan,
+    // connection cache and completed active stream remain alive.
+    let rest = rest.map(|rest| rest.map(|batches| values(&batches)));
+    let idle_queue = memory.reserved();
+    let idle_rows = match idle.take() {
+        Some(idle) => Some(
+            tokio::time::timeout(Duration::from_secs(5), idle.try_collect::<Vec<_>>())
+                .await
+                .map(|rows| rows.map(|batches| values(&batches))),
+        ),
+        None => None,
+    };
     let retained = memory.reserved();
     drop(active);
     drop(shuffle);
@@ -213,19 +241,55 @@ async fn lazy_shuffle_consumer(case: LazyConsumer) {
     drop(task);
     drop(client);
     server.stop().await;
-    let rows = result
-        .expect("an abandoned lazy receiver blocked its live sibling")
-        .unwrap();
-    assert_eq!(rows, values(&reference_active));
+    active_values.extend(
+        rest.expect("a lazy sibling blocked the waiting partition")
+            .unwrap(),
+    );
+    active_values.sort_unstable();
+    assert_eq!(active_values, values(&reference_active));
     assert!(
-        decoded_charge > 0,
-        "live results must retain their memory charge"
+        decoded_charge > idle_queue,
+        "live results must retain their memory charge: {decoded_charge} <= {idle_queue} bytes \
+         ({} active values, {paused} bytes paused)",
+        active_values.len()
     );
-    assert_eq!(
-        retained, 0,
-        "queued bytes outlived their consumers while the plan stayed alive"
-    );
+    match idle_rows {
+        Some(rows) => {
+            assert!(
+                idle_queue > paused,
+                "the idle queue read past the budget must stay charged to the query: \
+                 {idle_queue} <= {paused} bytes"
+            );
+            assert_eq!(
+                rows.expect("the idle partition did not finish").unwrap(),
+                values(&reference_idle)
+            );
+        }
+        None => assert_eq!(
+            idle_queue, 0,
+            "queued bytes outlived their consumers while the plan stayed alive"
+        ),
+    }
+    assert_eq!(retained, 0, "released results left queued bytes behind");
     assert_eq!(memory.reserved(), 0);
+}
+
+/// The reservation once it has not changed for 300 ms.
+async fn paused_reservation(memory: &dyn MemoryPool) -> usize {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut last = (memory.reserved(), tokio::time::Instant::now());
+        loop {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let reserved = memory.reserved();
+            if reserved != last.0 {
+                last = (reserved, tokio::time::Instant::now());
+            } else if last.1.elapsed() >= Duration::from_millis(300) {
+                return reserved;
+            }
+        }
+    })
+    .await
+    .expect("the connection kept reading while no partition waited")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -239,7 +303,7 @@ async fn dropped_lazy_partition_after_buffering_releases_its_receiver() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_lazy_partition_preserves_backpressure_and_all_rows() {
+async fn live_lazy_partition_cannot_starve_a_waiting_sibling() {
     lazy_shuffle_consumer(LazyConsumer::Keep).await;
 }
 

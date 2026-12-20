@@ -85,8 +85,12 @@ pub struct StreamingConfig {
     pub compression: Compression,
     /// Bytes a worker connection buffers before it stops pulling more
     /// (a soft limit: one message larger than the budget is still admitted).
-    /// A query's connections buffer at most a sixteenth of the memory it may
-    /// hold on the node, when that is less ([`connection_buffer_budget`]).
+    /// When the buffered messages wait for partitions nobody reads yet while
+    /// another partition of the connection waits for data, the connection
+    /// reads past this after 50 ms; every message stays charged to the
+    /// query's memory pool. A query's connections buffer at most a sixteenth
+    /// of the memory it may hold on the node, when that is less
+    /// ([`connection_buffer_budget`]).
     pub connection_buffer_bytes: usize,
     /// Send the build side of small hash joins to every probe task instead
     /// of shuffling both sides.

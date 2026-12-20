@@ -45,6 +45,9 @@ mod routing;
 #[path = "pool_source_cleanup/mod.rs"]
 mod source_cleanup;
 
+#[path = "pool_progress/mod.rs"]
+mod progress;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,7 +55,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::Result;
-use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::execution::memory_pool::{TrackConsumersPool, UnboundedMemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::grpc::{create_worker_client, BoxCloneSyncChannel};
 use datafusion_distributed::GetWorkerInfoRequest;
@@ -225,6 +229,7 @@ impl Fixture {
         partition_joins: bool,
         runtime_filters: bool,
         time_zone: Option<&str>,
+        memory: Arc<TrackConsumersPool<UnboundedMemoryPool>>,
     ) -> QueryEngine {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
@@ -250,9 +255,23 @@ impl Fixture {
             config,
             Arc::new(directory),
             opener,
-            Arc::new(RuntimeEnv::default()),
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(memory)
+                .build_arc()
+                .unwrap(),
         )
     }
+}
+
+/// A node's operator memory pool, which names the consumers that hold
+/// memory when a test finds some held.
+type TrackedMemory = Arc<TrackConsumersPool<UnboundedMemoryPool>>;
+
+fn tracked_memory() -> TrackedMemory {
+    Arc::new(TrackConsumersPool::new(
+        UnboundedMemoryPool::default(),
+        std::num::NonZeroUsize::new(8).unwrap(),
+    ))
 }
 
 /// Settings shared by every node of a test pool.
@@ -297,6 +316,9 @@ struct PoolOptions {
     broadcast_joins: bool,
     /// Rows per batch of worker stages; 0 uses the query's batch size.
     shuffle_batch_size: usize,
+    /// Bytes each worker connection of a streaming query buffers, when not
+    /// the default (`StreamingConfig::connection_buffer_bytes`).
+    connection_buffer_bytes: Option<usize>,
     /// Node `i`'s session time zone; the engine's (UTC) for nodes past the
     /// end.
     time_zones: Vec<&'static str>,
@@ -334,6 +356,7 @@ impl Default for PoolOptions {
             partial_reduce: false,
             broadcast_joins: true,
             shuffle_batch_size: 0,
+            connection_buffer_bytes: None,
             time_zones: Vec::new(),
             race: RaceConfig::default(),
             probe_interval: None,
@@ -347,6 +370,7 @@ struct Node {
     base: String,
     service: QueryService,
     opener: Arc<CountingOpener>,
+    memory: TrackedMemory,
     http: tokio::task::JoinHandle<()>,
 }
 
@@ -626,6 +650,9 @@ async fn start_node(
             config.partial_reduce = options.partial_reduce;
             config.broadcast_joins = options.broadcast_joins;
             config.shuffle_batch_size = options.shuffle_batch_size;
+            if let Some(bytes) = options.connection_buffer_bytes {
+                config.connection_buffer_bytes = bytes;
+            }
             config
         },
         scales: options
@@ -641,6 +668,7 @@ async fn start_node(
         listener: worker,
     };
     let runtime = QueryRuntime::dedicated(&format!("pool-{id}"), 2).unwrap();
+    let memory = tracked_memory();
     let service = QueryService::with_pool(
         fixture.engine(
             Arc::clone(&opener),
@@ -649,6 +677,7 @@ async fn start_node(
             options.partition_joins,
             options.runtime_filters,
             options.time_zones.get(index).copied(),
+            Arc::clone(&memory),
         ),
         runtime,
         service_config(&id, options),
@@ -665,6 +694,7 @@ async fn start_node(
         base,
         service,
         opener,
+        memory,
         http,
     }
 }

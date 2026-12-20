@@ -321,7 +321,14 @@ Receive queues charge encoded Arrow Flight messages to the receiving query's
 DataFusion memory pool. A message that exceeds the remaining query or node
 budget fails explicitly with `resources_exhausted`; dropping a partition
 releases its queued bytes even when that partition was never polled. A live
-unpolled partition still applies backpressure to its shared connection.
+partition that is not being read holds its shared connection at the
+`SQL_EXCHANGE_BUFFER_BYTES` threshold. When a reader that takes partitions in
+a data-dependent order, such as a sort-preserving merge, waits for a sibling
+whose next message is behind those queued bytes, and no message queued within
+the threshold has been consumed for 50 ms, the connection reads past the
+threshold until the waiting partition receives data. Those messages are still
+charged to the query's memory pool, so a reader that never catches up fails with
+`resources_exhausted` instead of waiting forever.
 
 Sending also admits encoded Flight messages against the producing query's
 DataFusion memory pool. Queued and yielded byte buffers keep their charge
@@ -374,7 +381,7 @@ incremental chunk encoding, staged attempt measurements and staged query output
 budget calls. Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
 listener.
-The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/0885279beabebce3cecc6bcc0d93fbf17362a3ae/BACKPORT.md)
+The workspace pins a narrow [DFD 3.0.0 compatibility backport](https://github.com/jja725/datafusion-distributed/blob/356d29f48c067f09e361e0fe372402897d95c4de/BACKPORT.md)
 without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 It also includes [upstream task-cache cleanup](https://github.com/datafusion-contrib/datafusion-distributed/pull/780):
 closing a coordinator channel releases the worker cache's plan and session
@@ -395,7 +402,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
 | `SQL_SCAN_CPU_ROWS_PER_TASK` | `0` | Optional pre-filter live rows per scan task as a CPU-work target, including when projected byte sizes are known. The larger byte/row estimate requests tasks, subject to fragment and stage limits. When both statistics are known, assignment balances each fragment's larger normalized byte/row weight. Zero preserves byte-first sizing. This is a work proxy, not measured CPU time or a memory guarantee; whole fragments remain indivisible. |
 | `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
-| `SQL_EXCHANGE_BUFFER_BYTES` | 64 MiB | Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted. A query's connections buffer at most a sixteenth of the memory the query may hold on the node (its `SQL_QUERY_MEMORY_LIMIT_BYTES`, or the pool), half the eighth that spilling operators leave (see **Memory**), and at least one byte. |
+| `SQL_EXCHANGE_BUFFER_BYTES` | 64 MiB | Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted and a partition waiting behind messages that nobody consumes reads past it (see **Query pools**). A query's connections buffer at most a sixteenth of the memory the query may hold on the node (its `SQL_QUERY_MEMORY_LIMIT_BYTES`, or the pool), half the eighth that spilling operators leave (see **Memory**), and at least one byte. |
 | `SQL_BROADCAST_JOINS` | `true` | Send the build input of a collected hash join (see `SQL_JOIN_COLLECT_MAX_BYTES`) to every task of the stage that probes it; with `false`, that stage runs as one task that reads the whole build input. |
 | `SQL_PARTIAL_REDUCE` | `false` | Aggregate again above each hash repartition that feeds a network shuffle, so a grouping that reduces its input shuffles fewer rows, at the cost of a pass when it does not. |
 | `SQL_SHUFFLE_BATCH_SIZE` | `0` | Rows per batch that the worker stages of a streaming query produce, and so per shuffled message; `0` uses `SQL_BATCH_SIZE`. |
