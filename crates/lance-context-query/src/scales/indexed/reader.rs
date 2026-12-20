@@ -1,5 +1,6 @@
 //! Bounded index scanning and checked range reads of committed IPC frames.
 
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::ops::Range;
 use std::sync::Arc;
@@ -282,8 +283,26 @@ struct Read {
     bytes: u64,
     /// Frames an earlier read of the object delivered: delivered again here.
     delivered: u64,
+    /// Frames this read delivered.
+    sent: u64,
+    /// Adjacent frames of the partition fetched together, not yet delivered.
+    run: Option<Run>,
+    /// Accepted frames of the partition the pool had no room to fetch
+    /// together: fetched one by one.
+    pending: VecDeque<Entry>,
     // Drop the owned range/sequence buffers before returning their admission.
     _index_memory: MemoryReservation,
+}
+
+/// Frames of one partition next to each other in the data object, fetched
+/// in one range: the range's bytes, admitted, and the frames not yet
+/// delivered with their places in it.
+struct Run {
+    bytes: Bytes,
+    frames: VecDeque<(Entry, Range<usize>)>,
+    /// What decoding the first frame takes, admitted with the run.
+    decoding: Option<MemoryReservation>,
+    _memory: MemoryReservation,
 }
 
 impl Read {
@@ -360,6 +379,9 @@ impl Read {
             batches: 0,
             bytes: 0,
             delivered,
+            sent: 0,
+            run: None,
+            pending: VecDeque::new(),
         };
         read.count_index_read();
         read.header().await?;
@@ -504,35 +526,194 @@ impl Read {
     }
 
     async fn next(&mut self) -> Result<Option<RecordBatch>> {
-        while self.consumed < self.index.bytes {
-            let entry = Entry::decode(&self.index_bytes().await?);
-            if self.accept_entry(&entry)? {
-                let batch = self.frame(&entry).await?;
-                self.delivered(&entry);
+        loop {
+            if let Some(batch) = self.next_in_run()? {
                 return Ok(Some(batch));
             }
+            if let Some(entry) = self.pending.pop_front() {
+                return self.single(&entry).await.map(Some);
+            }
+            if self.consumed >= self.index.bytes {
+                self.finish()?;
+                return Ok(None);
+            }
+            let entry = Entry::decode(&self.index_bytes().await?);
+            if !self.accept_entry(&entry)? {
+                continue;
+            }
+            let following = self.adjacent_entries(&entry)?;
+            if following.is_empty() {
+                return self.single(&entry).await.map(Some);
+            }
+            // Holding a run takes up to a read chunk until its last frame is
+            // delivered, beside what decoding a frame takes; without room for
+            // both, fetch frame by frame.
+            let end = following.last().map_or(0, |last| last.offset + last.bytes);
+            let length = usize::try_from(end - entry.offset)
+                .map_err(|_| self.damaged("shuffle run size overflow"))?;
+            let working = self.decoding_bytes(&entry)?;
+            let memory = MemoryConsumer::new("ScalesShuffleRun").register(&self.pool);
+            let decoding = MemoryConsumer::new("ScalesShuffleDecode").register(&self.pool);
+            if memory.try_grow(length).is_err() || decoding.try_grow(working).is_err() {
+                drop((memory, decoding));
+                self.pending.extend(following);
+                return self.single(&entry).await.map(Some);
+            }
+            // The run's first frame is delivered next.
+            self.fetch_run(entry, end, following, memory, decoding)
+                .await?;
         }
-        self.finish()?;
-        Ok(None)
     }
 
-    /// Count the delivery of `entry`, the frame last accepted.
-    fn delivered(&self, entry: &Entry) {
-        if let Some(io) = self.storage.io() {
-            io.frame(entry.bytes, self.batches <= self.delivered);
+    /// Fetch, decode and deliver the frame of `entry` on its own.
+    async fn single(&mut self, entry: &Entry) -> Result<RecordBatch> {
+        let batch = self.frame(entry).await?;
+        self.delivered(entry);
+        Ok(batch)
+    }
+
+    /// The entries right after `first`, which the index buffer holds, that
+    /// are frames of its partition, each starting where the previous one
+    /// ended, and that fit in one read chunk with it. They are accepted
+    /// here, in order, to be fetched with it.
+    fn adjacent_entries(&mut self, first: &Entry) -> Result<Vec<Entry>> {
+        let mut following = Vec::new();
+        let mut end = first.offset.saturating_add(first.bytes);
+        let mut bytes = first.bytes;
+        let chunk = self.storage.read_chunk_bytes as u64;
+        while self.consumed.saturating_add(ENTRY_BYTES as u64) <= self.index.bytes {
+            let start = self.buffer_offset;
+            let Some(next) = self.buffer.get(start..start + ENTRY_BYTES) else {
+                break;
+            };
+            let next = Entry::decode(next.try_into().expect("an entry's bytes"));
+            if next.partition != first.partition
+                || next.offset != end
+                || bytes.saturating_add(next.bytes) > chunk
+            {
+                break;
+            }
+            self.buffer_offset += ENTRY_BYTES;
+            self.consumed += ENTRY_BYTES as u64;
+            if !self.accept_entry(&next)? {
+                return Err(self.damaged("shuffle frame of another partition"));
+            }
+            end = next.offset + next.bytes;
+            bytes += next.bytes;
+            following.push(next);
         }
+        Ok(following)
+    }
+
+    /// Fetch `first` and the adjacent frames `following` it, which end at
+    /// `end`, in one range that `memory` admits; `decoding` admits decoding
+    /// `first`.
+    async fn fetch_run(
+        &mut self,
+        first: Entry,
+        end: u64,
+        following: Vec<Entry>,
+        memory: MemoryReservation,
+        decoding: MemoryReservation,
+    ) -> Result<()> {
+        let start = first.offset;
+        let bytes = self
+            .storage
+            .fetch_pinned(
+                &self.data_path,
+                self.index.data_bytes,
+                &mut self.data_object,
+                start..end,
+            )
+            .await?;
+        let frames = std::iter::once(first)
+            .chain(following)
+            .map(|entry| {
+                let from = (entry.offset - start) as usize;
+                let to = from + entry.bytes as usize;
+                (entry, from..to)
+            })
+            .collect();
+        self.run = Some(Run {
+            bytes,
+            frames,
+            decoding: Some(decoding),
+            _memory: memory,
+        });
+        Ok(())
+    }
+
+    /// Decode and deliver the next frame of the fetched run, if any; the
+    /// run's bytes are released after its last frame. Without room to decode
+    /// a later frame beside the run, the run is released and its frames not
+    /// yet delivered are fetched one by one, which takes less.
+    fn next_in_run(&mut self) -> Result<Option<RecordBatch>> {
+        let Some(run) = self.run.as_mut() else {
+            return Ok(None);
+        };
+        let Some((entry, range)) = run.frames.pop_front() else {
+            self.run = None;
+            return Ok(None);
+        };
+        let encoded = run.bytes.slice(range);
+        let last = run.frames.is_empty();
+        let memory = match run.decoding.take() {
+            Some(memory) => memory,
+            None => {
+                let memory = MemoryConsumer::new("ScalesShuffleDecode").register(&self.pool);
+                if memory.try_grow(self.decoding_bytes(&entry)?).is_err() {
+                    drop((memory, encoded));
+                    let run = self.run.take().expect("the run being delivered");
+                    // Nothing is pending while a run is delivered: its frames
+                    // come first, in order.
+                    debug_assert!(self.pending.is_empty());
+                    for (later, _) in run.frames.into_iter().rev() {
+                        self.pending.push_front(later);
+                    }
+                    self.pending.push_front(entry);
+                    return Ok(None);
+                }
+                memory
+            }
+        };
+        let batch = self.decode(&entry, encoded, memory);
+        if last {
+            self.run = None;
+        }
+        let batch = batch?;
+        self.delivered(&entry);
+        Ok(Some(batch))
+    }
+
+    /// Count the delivery of `entry`.
+    fn delivered(&mut self, entry: &Entry) {
+        self.sent += 1;
+        if let Some(io) = self.storage.io() {
+            io.frame(entry.bytes, self.sent <= self.delivered);
+        }
+    }
+
+    /// What decoding the frame of `entry` takes beside its encoded bytes:
+    /// room for copies of up to a read chunk of them while they are fetched
+    /// and read, and for the decoded batch.
+    fn decoding_bytes(&self, entry: &Entry) -> Result<usize> {
+        let encoded_bytes = usize::try_from(entry.bytes)
+            .map_err(|_| self.damaged("shuffle frame size overflow"))?;
+        let decode_bytes = usize::try_from(entry.decode_bytes)
+            .map_err(|_| self.damaged("shuffle decode size overflow"))?;
+        encoded_bytes
+            .min(self.storage.read_chunk_bytes)
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(decode_bytes))
+            .ok_or_else(|| self.damaged("shuffle frame working memory overflow"))
     }
 
     async fn frame(&mut self, entry: &Entry) -> Result<RecordBatch> {
         let encoded_bytes = usize::try_from(entry.bytes)
             .map_err(|_| self.damaged("shuffle frame size overflow"))?;
-        let decode_bytes = usize::try_from(entry.decode_bytes)
-            .map_err(|_| self.damaged("shuffle decode size overflow"))?;
-        let working = encoded_bytes
-            .min(self.storage.read_chunk_bytes)
-            .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(encoded_bytes))
-            .and_then(|bytes| bytes.checked_add(decode_bytes))
+        let working = self
+            .decoding_bytes(entry)?
+            .checked_add(encoded_bytes)
             .ok_or_else(|| self.damaged("shuffle frame working memory overflow"))?;
         let memory = MemoryConsumer::new("ScalesShuffleDecode").register(&self.pool);
         memory.try_grow(working)?;
@@ -555,8 +736,25 @@ impl Read {
             encoded.extend_from_slice(&chunk);
             offset = next;
         }
-        let checksum: [u8; 32] = Sha256::digest(&encoded).into();
-        if checksum != entry.sha256 || !encoded.ends_with(&[255, 255, 255, 255, 0, 0, 0, 0]) {
+        self.decode(entry, encoded, memory)
+    }
+
+    /// Check and decode the frame of `entry`, whose bytes are `encoded`;
+    /// `memory` admits at least its decoded batch, which keeps that much.
+    fn decode(
+        &self,
+        entry: &Entry,
+        encoded: impl AsRef<[u8]>,
+        memory: MemoryReservation,
+    ) -> Result<RecordBatch> {
+        let decode_bytes = usize::try_from(entry.decode_bytes)
+            .map_err(|_| self.damaged("shuffle decode size overflow"))?;
+        let checksum: [u8; 32] = Sha256::digest(encoded.as_ref()).into();
+        if checksum != entry.sha256
+            || !encoded
+                .as_ref()
+                .ends_with(&[255, 255, 255, 255, 0, 0, 0, 0])
+        {
             return Err(read_failure(
                 &self.data_path,
                 true,
@@ -566,7 +764,8 @@ impl Read {
         // Check the checksum before Arrow reads compressed lengths or allocates
         // decode buffers. Each immutable frame is one independent IPC stream.
         let invalid = |error| read_failure(&self.data_path, true, error);
-        let mut reader = StreamReader::try_new(Cursor::new(&encoded), None).map_err(invalid)?;
+        let mut reader =
+            StreamReader::try_new(Cursor::new(encoded.as_ref()), None).map_err(invalid)?;
         if reader.schema() != self.schema {
             return Err(self.damaged("shuffle frame schema differs from the committed plan"));
         }

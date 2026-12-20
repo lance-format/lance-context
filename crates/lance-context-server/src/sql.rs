@@ -599,6 +599,16 @@ pub struct SqlArgs {
         default_value_t = 8
     )]
     pub sql_scales_max_fetches: usize,
+    /// Encoded frames one staged task attempt holds in memory so it can
+    /// write each output partition's frames together, so readers fetch them
+    /// in fewer requests; at most 1 GiB, 0 writes each frame as it is
+    /// encoded.
+    #[arg(
+        long = "sql-scales-group-bytes",
+        env = "SQL_SCALES_GROUP_BYTES",
+        default_value_t = 32 * 1024 * 1024
+    )]
+    pub sql_scales_group_bytes: u64,
     /// Attempts a staged task gets before its query fails (1: no retries).
     #[arg(
         long = "sql-scales-task-attempts",
@@ -1181,6 +1191,7 @@ fn pool_setup(
             scales.shuffle.max_task_output_bytes = args.sql_scales_task_output_limit_bytes;
             scales.max_query_output_bytes = args.sql_scales_query_output_limit_bytes;
             scales.shuffle.max_fetches = args.sql_scales_max_fetches;
+            scales.shuffle.group_bytes = args.sql_scales_group_bytes;
             scales.retention = Duration::from_secs(args.sql_scales_retention_seconds);
             #[cfg(feature = "sql-fault-injection")]
             if let Some(spec) = &args.sql_scales_faults {
@@ -2009,6 +2020,17 @@ mod tests {
                     "0",
                 ],
                 "between 1 and 1024",
+            ),
+            (
+                vec![
+                    "--sql-pool",
+                    one,
+                    "--sql-scales-storage",
+                    "/tmp/intermediate",
+                    "--sql-scales-group-bytes",
+                    "1073741825",
+                ],
+                "grouping budget must be at most 1 GiB",
             ),
             (
                 vec![
