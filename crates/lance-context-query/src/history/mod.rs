@@ -8,6 +8,7 @@
 mod profile;
 mod series;
 mod storage;
+mod stream_tasks;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ pub use series::{
     SeriesConfig, SeriesNode, SeriesPlan, SeriesStatus, Unobserved, UnobservedReason,
     MIN_SAMPLE_BYTES, SERIES_VERSION,
 };
+pub use stream_tasks::{StreamTaskMissing, StreamTaskSeries};
 pub(crate) use tasks::TaskSampler;
 pub use tasks::{
     TaskMissing, TaskSampling, TaskSeries, TaskStatus, MAX_REPORTED_SAMPLE_BYTES,
@@ -693,8 +695,8 @@ impl Recorder {
         self.series.as_ref().map(|series| series.block())
     }
 
-    /// What the query's staged task attempts sample, when it asked for
-    /// samples and has not settled.
+    /// What the query's staged task attempts and streaming tasks sample,
+    /// when it asked for samples and has not settled.
     pub(crate) fn task_sampling(&self) -> Option<TaskSampling> {
         if self.sealed.load(Ordering::Acquire) {
             return None;
@@ -716,6 +718,23 @@ impl Recorder {
         }
         if let Some(series) = &self.series {
             series.add_task(task);
+        }
+    }
+
+    /// Whether the query asked for samples and has not settled: whether
+    /// [`Recorder::stream_task_series`] would keep anything.
+    pub(crate) fn takes_task_series(&self) -> bool {
+        self.series.is_some() && !self.sealed.load(Ordering::Acquire)
+    }
+
+    /// Keep a streaming task the query registered, with the samples its
+    /// member took (see [`stream_tasks`]), until the query settles.
+    pub(crate) fn stream_task_series(&self, task: StreamTaskSeries) {
+        if self.sealed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(series) = &self.series {
+            series.add_stream_task(task);
         }
     }
 

@@ -24,6 +24,9 @@
 //! Discovery reports the worker incarnation and task capacity. Every other
 //! RPC must name this incarnation and its compatible protocol before it can
 //! register work, take a task slot, or wait for a task's plan.
+//!
+//! A sampled query's streaming tasks are sampled where they run, and their
+//! owner reads the samples once execution ends ([`crate::worker_series`]).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -60,6 +63,7 @@ use crate::worker_reservations::{
     CapacityPermit, ReservationServer, WorkerReservations, MAX_QUEUE_WAIT, QUERY_ID_HEADER,
     RESERVATION_HEADER,
 };
+use crate::worker_series::{TaskEndBody, TaskSamples, TaskSeriesServer, WorkerTaskSeries};
 
 /// Marks a draining worker's answer to a probe. Members that know it treat
 /// the worker as draining; older ones as unreachable. Either way they place
@@ -160,6 +164,8 @@ pub struct NodeWorker {
     tasks: Arc<Semaphore>,
     reservations: Arc<WorkerReservations>,
     storage_budgets: Option<Arc<crate::scales::quota::StorageBudgets>>,
+    /// The samples of sampled queries' streaming tasks.
+    task_series: Arc<WorkerTaskSeries>,
     counters: Arc<Counters>,
     /// Required on every call when the pool has a secret.
     authorization: Option<http::HeaderValue>,
@@ -247,9 +253,11 @@ impl NodeWorker {
             engine.config().query_memory_limit,
         ));
         let storage_budgets = codec.storage_budgets();
+        let task_series = Arc::new(WorkerTaskSeries::new(config.max_tasks));
         let mut builder = LanceWorkerSessionBuilder::new(codec)
             .with_task_limit(config.max_tasks)
-            .with_query_memory(Arc::clone(&memory));
+            .with_query_memory(Arc::clone(&memory))
+            .with_task_series(Arc::clone(&task_series));
         if let Some(channels) = channels {
             builder = builder.with_channels(channels);
         }
@@ -265,6 +273,7 @@ impl NodeWorker {
             tasks,
             reservations,
             storage_budgets,
+            task_series,
             counters: Arc::default(),
             authorization,
             draining,
@@ -360,6 +369,7 @@ impl NodeWorker {
                 budgets,
             )))
         });
+        let task_series = self.guard(TaskSeriesServer::new(Arc::clone(&self.task_series)));
         let server = tonic::transport::Server::builder()
             .max_concurrent_streams(self.config.max_concurrent_streams)
             .http2_keepalive_interval(Some(self.config.keepalive_interval))
@@ -368,6 +378,7 @@ impl NodeWorker {
             .add_service(service)
             .add_service(reservations)
             .add_optional_service(storage_budgets)
+            .add_service(task_series)
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown);
         tokio::pin!(server);
         let mut reaper = tokio::time::interval(self.reservations.reap_interval());
@@ -397,6 +408,7 @@ impl NodeWorker {
             query_runtime: self.query_runtime.clone(),
             max_tasks: self.config.max_tasks,
             cpus: self.config.cpus,
+            task_series: Arc::clone(&self.task_series),
         }
     }
 }
@@ -406,7 +418,9 @@ impl NodeWorker {
 /// the call's response stream ends or is dropped. Calls beyond queue bounds are
 /// marked rejected; the task's session builder turns that into a
 /// `resources_exhausted` error the coordinator receives. While the node
-/// drains, it answers probes (`GetWorkerInfo`) that it is draining.
+/// drains, it answers probes (`GetWorkerInfo`) that it is draining. An
+/// admitted task of a sampled query ends its samples when the call's request
+/// stream ends ([`TaskEndBody`]).
 #[derive(Clone)]
 struct WorkerGuard<S> {
     inner: S,
@@ -421,6 +435,7 @@ struct WorkerGuard<S> {
     query_runtime: Option<tokio::runtime::Handle>,
     max_tasks: usize,
     cpus: Option<CpuShare>,
+    task_series: Arc<WorkerTaskSeries>,
 }
 
 fn dispatch_query<F, E>(
@@ -481,15 +496,14 @@ impl<S: NamedService> NamedService for WorkerGuard<S> {
     const NAME: &'static str = S::NAME;
 }
 
-impl<S, B> Service<http::Request<B>> for WorkerGuard<S>
+impl<S> Service<http::Request<tonic::body::Body>> for WorkerGuard<S>
 where
-    S: Service<http::Request<B>, Response = http::Response<tonic::body::Body>>
+    S: Service<http::Request<tonic::body::Body>, Response = http::Response<tonic::body::Body>>
         + Clone
         + Send
         + 'static,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
-    B: Send + 'static,
 {
     type Response = http::Response<tonic::body::Body>;
     type Error = S::Error;
@@ -499,7 +513,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+    fn call(&mut self, mut request: http::Request<tonic::body::Body>) -> Self::Future {
         if !self.authorized(request.headers()) {
             self.counters.refused.fetch_add(1, Ordering::Relaxed);
             telemetry::worker_call_refused();
@@ -589,6 +603,7 @@ where
         let counters = Arc::clone(&self.counters);
         let draining = Arc::clone(&self.draining);
         let registration = self.registration.clone();
+        let task_series = Arc::clone(&self.task_series);
         Box::pin(async move {
             let (permit, reason) = if let Some(reservation) = reservation {
                 let permit = reservation.to_str().ok().and_then(|token| {
@@ -627,6 +642,15 @@ where
                     .insert(TASK_REJECTED_HEADER, http::HeaderValue::from_static(reason));
             }
             let permit = permit.map(|permit| RunningTask::new(permit, counters));
+            // A sampled task's samples end with the owner's request stream,
+            // which ends when the query's execution does.
+            let sampled = TaskSamples::from_headers(request.headers());
+            let request = match sampled {
+                Some(samples) if permit.is_some() => request.map(|body| {
+                    tonic::body::Body::new(TaskEndBody::new(body, task_series, samples.key))
+                }),
+                _ => request,
+            };
             dispatch_query(query_runtime, async move {
                 // Keep capacity with the spawned future, including while a
                 // cancelled call finishes a non-yielding operator poll.

@@ -437,7 +437,7 @@ async fn history_samples_export_as_versioned_json_lines() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(!text.contains(&server._fixture.t), "{text}");
     assert_eq!(lines[0]["type"], "header", "{text}");
-    assert_eq!(lines[0]["version"], 2, "{text}");
+    assert_eq!(lines[0]["version"], 3, "{text}");
     assert_eq!(lines[0]["query_id"], id, "{text}");
     assert_eq!(lines[1]["type"], "plan", "{text}");
     assert!(samples(&lines) > 0, "{text}");

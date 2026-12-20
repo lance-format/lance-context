@@ -55,3 +55,4 @@ pub mod telemetry;
 pub mod worker;
 mod worker_protocol;
 mod worker_reservations;
+mod worker_series;

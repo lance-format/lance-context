@@ -38,6 +38,7 @@ pub mod routing;
 pub mod runtime;
 mod scales;
 mod spool;
+mod stream_samples;
 pub mod streaming;
 pub mod topology;
 
@@ -1872,6 +1873,17 @@ async fn produce(
     let counters_for_metrics = counters.clone();
     handle.record_counters(counters);
     planned.record_history_profile();
+    // The members took their last samples of the plan's streaming tasks as
+    // its stream went; the history record keeps them before it settles. A
+    // cancelled query's record no longer takes them.
+    if !handle.cancel.is_cancelled() {
+        let left = handle.deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => {}
+            _ = planned.collect_stream_samples(TASK_METRICS_WAIT.min(left)) => {}
+        }
+    }
     let tx = match sink {
         ResultSink::Channel(tx) => {
             // Record the outcome before closing the channel: a reader that

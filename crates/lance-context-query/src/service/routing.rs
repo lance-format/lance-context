@@ -168,9 +168,15 @@ impl PlannedExecution {
         self
     }
 
+    /// Keep the query's samples and history in `history`. A streaming plan's
+    /// tasks are then sampled where they run, when the query asked for
+    /// samples ([`Self::collect_stream_samples`]).
     pub(crate) fn attach_history(&mut self, history: Arc<crate::history::Recorder>) {
         if let Some(progress) = &self.staged {
             progress.attach_history(&history);
+        }
+        if let (Some(pipeline), Some(sampling)) = (&self.pipeline, history.task_sampling()) {
+            pipeline.arm_samples(sampling, Arc::clone(&history));
         }
         self.history = Some(history);
     }
@@ -230,6 +236,15 @@ impl PlannedExecution {
                 }
                 counters
             }
+        }
+    }
+
+    /// Keep the samples the members took of the plan's streaming tasks in
+    /// the query's history, waiting at most `wait` for them. Call after the
+    /// plan's stream ended, whether or not the query succeeded.
+    pub(crate) async fn collect_stream_samples(&self, wait: Duration) {
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.collect_samples(wait).await;
         }
     }
 
