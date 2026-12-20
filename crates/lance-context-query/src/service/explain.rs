@@ -25,6 +25,7 @@ use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
 
 use super::routing::{format_bytes, Backend, RoutingDecision};
+use crate::distributed::Compression;
 use crate::error::{ErrorCode, QueryError};
 use crate::scales::ScalesExec;
 
@@ -141,9 +142,14 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
         } else {
             "one task on the owner".to_string()
         };
+        let exchanges = match distribution.exchange_compression {
+            Some(Compression::None) => "uncompressed exchanges; ".to_string(),
+            Some(codec) => format!("{} exchanges; ", codec.as_str()),
+            None => String::new(),
+        };
         let _ = writeln!(
             text,
-            "distribution: {shape}; {} ready members",
+            "distribution: {shape}; {exchanges}{} ready members",
             distribution.ready_workers
         );
     }

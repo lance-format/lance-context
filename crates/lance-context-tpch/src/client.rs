@@ -30,6 +30,29 @@ pub struct Submission {
     pub timeout_ms: u64,
     /// `{"table": ..., "version": ...}` pins.
     pub versions: Vec<Value>,
+    /// `lz4`, `zstd` or `none` for the query's exchanges instead of the
+    /// node's setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange_compression: Option<String>,
+}
+
+impl Submission {
+    /// The `POST /api/v1/sql` body.
+    pub fn body(&self) -> Value {
+        let mut body = json!({
+            "sql": self.sql,
+            "execution": self.execution,
+            "format": "ndjson",
+            "timeout_ms": self.timeout_ms,
+        });
+        if !self.versions.is_empty() {
+            body["versions"] = Value::Array(self.versions.clone());
+        }
+        if let Some(codec) = &self.exchange_compression {
+            body["exchange_compression"] = Value::String(codec.clone());
+        }
+        body
+    }
 }
 
 /// What happened to one run.
@@ -173,15 +196,7 @@ impl Client {
         run: &mut QueryRun,
     ) -> anyhow::Result<()> {
         let endpoint = endpoint.trim_end_matches('/');
-        let mut body = json!({
-            "sql": submission.sql,
-            "execution": submission.execution,
-            "format": "ndjson",
-            "timeout_ms": submission.timeout_ms,
-        });
-        if !submission.versions.is_empty() {
-            body["versions"] = Value::Array(submission.versions.clone());
-        }
+        let body = submission.body();
         let response = self
             .http
             .post(format!("{endpoint}/api/v1/sql"))

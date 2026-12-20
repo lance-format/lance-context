@@ -107,6 +107,9 @@ pub struct RunOptions {
     pub streams: usize,
     pub timeout: Duration,
     pub verify: Verify,
+    /// `lz4`, `zstd` or `none` for every query's exchanges instead of the
+    /// nodes' setting; `None` leaves it to the nodes.
+    pub exchange_compression: Option<String>,
 }
 
 /// One run of one query.
@@ -123,6 +126,10 @@ pub struct Sample {
     pub started_at: String,
     #[serde(flatten)]
     pub run: QueryRun,
+    /// The exchange compression the run asked for; absent when it left it to
+    /// the nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_compression: Option<String>,
     /// Whether the results matched the reference; absent without one, or
     /// when the run failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +217,7 @@ pub async fn environment(
             "iterations": options.iterations,
             "streams": options.streams,
             "timeout_ms": u64::try_from(options.timeout.as_millis()).unwrap_or(u64::MAX),
+            "exchange_compression": options.exchange_compression,
             "verify": match &options.verify {
                 Verify::None => "none".to_string(),
                 Verify::Official => "official".to_string(),
@@ -301,8 +309,14 @@ pub async fn run(
                         for (position, query) in order.iter().enumerate() {
                             let endpoint = &options.endpoints
                                 [(stream + position + iteration) % options.endpoints.len()];
-                            let submission =
-                                submission(query, scale_factor, mode, options.timeout, &versions)?;
+                            let submission = submission(
+                                query,
+                                scale_factor,
+                                mode,
+                                options.timeout,
+                                &versions,
+                                options.exchange_compression.as_deref(),
+                            )?;
                             let started_at = chrono::Utc::now().to_rfc3339();
                             let mut run = client.run(endpoint, &submission).await;
                             let (verified, mismatch) = check(
@@ -322,6 +336,7 @@ pub async fn run(
                                 warmup,
                                 started_at,
                                 run,
+                                exchange_compression: options.exchange_compression.clone(),
                                 verified,
                                 mismatch,
                             };
@@ -346,6 +361,7 @@ fn submission(
     mode: &str,
     timeout: Duration,
     versions: &HashMap<String, u64>,
+    exchange_compression: Option<&str>,
 ) -> anyhow::Result<Submission> {
     let pins = query
         .tables
@@ -362,6 +378,7 @@ fn submission(
         execution: mode.to_string(),
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         versions: pins,
+        exchange_compression: exchange_compression.map(str::to_string),
     })
 }
 
@@ -698,9 +715,43 @@ mod tests {
                 execution: json!({"mode": mode}),
                 ..Default::default()
             },
+            exchange_compression: None,
             verified: error.is_none().then_some(true),
             mismatch: None,
         }
+    }
+
+    /// A run that asks for a codec sends it with every query and records it
+    /// with every sample; samples written before the option still parse.
+    #[test]
+    fn exchange_compression_is_submitted_and_recorded() {
+        let mut versions = HashMap::new();
+        for table in [
+            "lineitem", "orders", "customer", "nation", "region", "part", "partsupp", "supplier",
+        ] {
+            versions.insert(table.to_string(), 1);
+        }
+        let query = crate::queries::query(3).unwrap();
+        let timeout = Duration::from_secs(5);
+        let plain = submission(query, 1.0, "streaming", timeout, &versions, None).unwrap();
+        assert!(plain.body().get("exchange_compression").is_none());
+        let zstd = submission(query, 1.0, "streaming", timeout, &versions, Some("zstd")).unwrap();
+        assert_eq!(zstd.body()["exchange_compression"], "zstd");
+        assert_eq!(zstd.body()["execution"], "streaming");
+
+        let mut recorded = sample("streaming", 3, false, 1.0, None);
+        recorded.exchange_compression = Some("none".to_string());
+        let line = serde_json::to_value(&recorded).unwrap();
+        assert_eq!(line["exchange_compression"], "none");
+        let back: Sample = serde_json::from_value(line.clone()).unwrap();
+        assert_eq!(back.exchange_compression.as_deref(), Some("none"));
+        let mut older = line;
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("exchange_compression");
+        let older: Sample = serde_json::from_value(older).unwrap();
+        assert_eq!(older.exchange_compression, None);
     }
 
     #[test]

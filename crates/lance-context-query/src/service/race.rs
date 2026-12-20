@@ -2017,6 +2017,7 @@ mod tests {
             distributed: false,
             stages: Vec::new(),
             ready_workers: 2,
+            exchange_compression: None,
         };
         let planner = Planner::new(
             Backend::Streaming,

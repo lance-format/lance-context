@@ -30,6 +30,8 @@ mod timestamps;
 
 #[path = "pool_contract_matrix/mod.rs"]
 mod contract_matrix;
+#[path = "pool_exchange_codec/mod.rs"]
+mod exchange_codec;
 #[path = "pool_range_windows/mod.rs"]
 mod range_windows;
 
@@ -284,6 +286,8 @@ struct PoolOptions {
     nodes: usize,
     target_partitions: usize,
     scan: Option<LanceDistributedConfig>,
+    /// The codec of every node's streaming exchanges, when not the default.
+    compression: Option<lance_context_query::service::Compression>,
     /// Estimated seconds below which auto runs a query locally.
     single_max_estimated_seconds: f64,
     /// Estimated seconds from which a query is a scales candidate (ten
@@ -341,6 +345,7 @@ impl Default for PoolOptions {
             nodes: 2,
             target_partitions: 2,
             scan: None,
+            compression: None,
             single_max_estimated_seconds: 600.0,
             streaming_max_estimated_seconds: None,
             auto_scales: false,
@@ -649,6 +654,9 @@ async fn start_node(
             let mut config = streaming_config();
             if let Some(scan) = &options.scan {
                 config.scan = scan.clone();
+            }
+            if let Some(compression) = options.compression {
+                config.compression = compression;
             }
             config.partial_reduce = options.partial_reduce;
             config.broadcast_joins = options.broadcast_joins;

@@ -112,6 +112,11 @@ enum Command {
         /// the environment.
         #[arg(long)]
         engine_revision: Option<String>,
+        /// Compress every query's exchanges with `lz4`, `zstd` or `none`
+        /// instead of the nodes' setting, to compare codecs on the same
+        /// processes.
+        #[arg(long, value_parser = ["lz4", "zstd", "none"])]
+        exchange_compression: Option<String>,
     },
     /// Summarize samples files.
     Summarize {
@@ -244,6 +249,7 @@ async fn main() -> anyhow::Result<()> {
             summary,
             environment,
             engine_revision,
+            exchange_compression,
         } => {
             let manifest = Manifest::read(&manifest)?;
             let queries = queries::parse_selection(&queries).map_err(anyhow::Error::msg)?;
@@ -263,6 +269,7 @@ async fn main() -> anyhow::Result<()> {
                 streams,
                 timeout: Duration::from_secs(timeout_secs),
                 verify,
+                exchange_compression,
             };
             if let Some(path) = environment {
                 let described =

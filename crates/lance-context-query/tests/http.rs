@@ -598,6 +598,29 @@ async fn requests_override_the_default_catalog_and_schema() {
     assert_eq!(error_code(&body), "invalid_request");
 }
 
+/// A request may name the codec of its streaming exchanges. A query that
+/// runs on one node exchanges nothing, so the codec changes neither its rows
+/// nor what it reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standalone_node_accepts_every_exchange_codec() {
+    let server = Server::start(config()).await;
+    let sql = "SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY k";
+    let expected = reference_rows(sql).await;
+    for codec in ["lz4", "zstd", "none"] {
+        let submitted = server
+            .submit(json!({"sql": sql, "exchange_compression": codec}))
+            .await;
+        assert_eq!(submitted["execution"]["mode"], "single", "{submitted}");
+        assert!(
+            submitted["execution"]["distribution"]["exchange_compression"].is_null(),
+            "{submitted}"
+        );
+        let (status, body) = server.get(submitted["results_url"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{codec}: {body}");
+        assert_eq!(body["rows"].as_array().unwrap(), &expected, "{codec}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ndjson_streams_every_batch_and_ends_with_complete() {
     let server = Server::start(config()).await;
@@ -810,6 +833,16 @@ async fn errors_have_stable_codes_and_statuses() {
         ),
         (
             json!({"sql": "SELECT 1", "execution": "fastest"}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT 1", "exchange_compression": "brotli"}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"sql": "SELECT 1", "exchange_compression": 3}),
             400,
             "invalid_request",
         ),

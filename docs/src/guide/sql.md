@@ -401,7 +401,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_STAGE_MAX_TASKS` | `0` | Tasks one stage of a query may use; `0` means one per ready member. |
 | `SQL_SCAN_BYTES_PER_TASK` | 256 MiB | Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments. |
 | `SQL_SCAN_CPU_ROWS_PER_TASK` | `0` | Optional pre-filter live rows per scan task as a CPU-work target, including when projected byte sizes are known. The larger byte/row estimate requests tasks, subject to fragment and stage limits. When both statistics are known, assignment balances each fragment's larger normalized byte/row weight. Zero preserves byte-first sizing. This is a work proxy, not measured CPU time or a memory guarantee; whole fragments remain indivisible. |
-| `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` or `none`. |
+| `SQL_EXCHANGE_COMPRESSION` | `lz4` | Compression of exchanged data: `lz4`, `zstd` (Zstandard level 3, which Arrow IPC fixes) or `none`. The query's owner applies its own setting to all of the query's exchanges, unless the request's `exchange_compression` overrides it; readers decode any of them. Staged outputs use `SQL_SCALES_COMPRESSION`. |
 | `SQL_EXCHANGE_BUFFER_BYTES` | 64 MiB | Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted and a partition waiting behind messages that nobody consumes reads past it (see **Query pools**). A query's connections buffer at most a sixteenth of the memory the query may hold on the node (its `SQL_QUERY_MEMORY_LIMIT_BYTES`, or the pool), half the eighth that spilling operators leave (see **Memory**), and at least one byte. |
 | `SQL_BROADCAST_JOINS` | `true` | Send the build input of a collected hash join (see `SQL_JOIN_COLLECT_MAX_BYTES`) to every task of the stage that probes it; with `false`, that stage runs as one task that reads the whole build input. |
 | `SQL_PARTIAL_REDUCE` | `false` | Aggregate again above each hash repartition that feeds a network shuffle, so a grouping that reduces its input shuffles fewer rows, at the cost of a pass when it does not. |
@@ -1562,6 +1562,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `execution` | `auto` (default), `single`, `streaming` or `scales`. `single` runs on the receiving node; `streaming` runs across the ready members of the node's [query pool](#query-pools); `scales` runs across them in stages committed to intermediate storage, retrying failed tasks ([staged execution](#query-pools)); `auto` chooses one of them ([routing](#query-pools)). A mode the node cannot run (`streaming` without a pool, `scales` without intermediate storage, either for metadata statements or for a query whose window aggregate with `FILTER` would run in a distributed task, see [Routing](#routing)) fails with `unsupported_mode`; it is never replaced by another mode. |
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
+| `exchange_compression` | `lz4`, `zstd` or `none`: how this query's streaming exchanges compress their messages, instead of the owner's `SQL_EXCHANGE_COMPRESSION`. A diagnostic override for comparing codecs on the same processes; it has no effect on `single` or `scales` execution. |
 | `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |
 
 The response describes the query:
@@ -1599,7 +1600,10 @@ The response describes the query:
 A query distributed across a pool (streaming or staged) also reports its
 plan's stages, for example `"distribution": {"distributed": true,
 "ready_workers": 2, "stages": [{"stage": 1, "tasks": 2}, {"stage": 2,
-"tasks": 2}]}`.
+"tasks": 2}], "exchange_compression": "lz4"}`. `exchange_compression`, the
+codec its streaming exchanges use, is absent for staged execution and for a
+plan that exchanges nothing; `EXPLAIN` shows it on its `distribution:` line
+(for example `lz4 exchanges`).
 
 `state` is `queued`, `running`, `succeeded`, `failed`, `cancelled` or
 `expired`; `results` is `pending`, `reading`, `streaming`, `delivered`,

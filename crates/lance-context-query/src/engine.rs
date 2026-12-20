@@ -21,6 +21,7 @@ use crate::catalog::{
     LanceCatalog, ListingScope, QueryBindings, TableBinding, TableDirectory, TableKey,
 };
 use crate::codec::EmptyJoinProjections;
+use crate::distributed::Compression;
 use crate::error::QueryError;
 use crate::resources::{query_runtime_env, QueryMemoryPool};
 use crate::source::{
@@ -127,6 +128,10 @@ pub struct QueryRequest {
     /// `Authorization` header); `None` for anonymous requests. Staged
     /// queries share stage cache entries only within one scope.
     pub authorization_scope: Option<String>,
+    /// How the query's streaming exchanges compress their messages, instead
+    /// of the node's setting: a diagnostic override, for comparing codecs on
+    /// the same processes. It has no effect where nothing is exchanged.
+    pub exchange_compression: Option<Compression>,
 }
 
 /// Planning-time estimate of the source data a plan reads.
@@ -155,6 +160,8 @@ pub struct PreparedQuery {
     memory: Arc<QueryMemoryPool>,
     /// See [`QueryRequest::authorization_scope`].
     authorization_scope: Option<String>,
+    /// See [`QueryRequest::exchange_compression`].
+    exchange_compression: Option<Compression>,
 }
 
 impl PreparedQuery {
@@ -190,6 +197,12 @@ impl PreparedQuery {
         self.authorization_scope.as_deref()
     }
 
+    /// The exchange compression the request asked for, if any (see
+    /// [`QueryRequest::exchange_compression`]).
+    pub fn exchange_compression(&self) -> Option<Compression> {
+        self.exchange_compression
+    }
+
     pub fn logical_plan(&self) -> &LogicalPlan {
         &self.logical_plan
     }
@@ -216,13 +229,13 @@ impl PreparedQuery {
 
     /// The query planned again from its logical plan, in its session: the
     /// copy reads the same bound table versions with the same parameters,
-    /// settings, clock (`now()`), memory pool, bindings and authorization
-    /// scope, but its physical plan shares no operator with this one, so
-    /// both can run at once. An operator keeps the state of its execution (a
-    /// repartition's channels, a hash join's collected build side), which
-    /// two executions of one operator would share. The copy explains no
-    /// statement. The future borrows nothing from this query, so it can run
-    /// on another task.
+    /// settings, clock (`now()`), memory pool, bindings, authorization scope
+    /// and exchange compression, but its physical plan shares no operator
+    /// with this one, so both can run at once. An operator keeps the state
+    /// of its execution (a repartition's channels, a hash join's collected
+    /// build side), which two executions of one operator would share. The
+    /// copy explains no statement. The future borrows nothing from this
+    /// query, so it can run on another task.
     pub fn replanned(
         &self,
     ) -> impl std::future::Future<Output = Result<PreparedQuery, QueryError>> + Send + 'static {
@@ -235,6 +248,7 @@ impl PreparedQuery {
         let bindings = self.bindings.clone();
         let memory = Arc::clone(&self.memory);
         let authorization_scope = self.authorization_scope.clone();
+        let exchange_compression = self.exchange_compression;
         async move {
             let physical_plan = state.create_physical_plan(&logical_plan).await?;
             Ok(PreparedQuery {
@@ -246,6 +260,7 @@ impl PreparedQuery {
                 explained: None,
                 memory,
                 authorization_scope,
+                exchange_compression,
             })
         }
     }
@@ -429,6 +444,7 @@ impl QueryEngine {
                 explained: None,
                 memory: Arc::clone(&memory),
                 authorization_scope: request.authorization_scope.clone(),
+                exchange_compression: request.exchange_compression,
             })
         });
         Ok(PreparedQuery {
@@ -440,6 +456,7 @@ impl QueryEngine {
             explained,
             memory,
             authorization_scope: request.authorization_scope.clone(),
+            exchange_compression: request.exchange_compression,
         })
     }
 
@@ -710,6 +727,7 @@ mod tests {
                     version: 1,
                 }],
                 authorization_scope: Some("reader".to_string()),
+                exchange_compression: Some(Compression::Zstd),
                 ..Default::default()
             })
             .await
@@ -732,7 +750,8 @@ mod tests {
                 node.name()
             );
         }
-        // The same versions, memory, authorization scope and result.
+        // The same versions, memory, authorization scope, exchange
+        // compression and result.
         assert_eq!(copy.bindings(), prepared.bindings());
         assert_eq!(prepared.bindings()[0].version, 1);
         let read = versions(prepared.physical_plan());
@@ -743,6 +762,7 @@ mod tests {
         assert_eq!(versions(copy.physical_plan()), read);
         assert!(Arc::ptr_eq(copy.memory(), prepared.memory()));
         assert_eq!(copy.authorization_scope(), Some("reader"));
+        assert_eq!(copy.exchange_compression(), Some(Compression::Zstd));
         assert_eq!(copy.kind(), prepared.kind());
         assert_eq!(copy.schema(), prepared.schema());
         assert!(copy.explained().is_none());

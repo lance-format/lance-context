@@ -51,29 +51,7 @@ use crate::resources::SPILL_HEADROOM_DIVISOR;
 use crate::source::RuntimeFilterOptions;
 use crate::worker::NodeWorker;
 
-/// Exchange compression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Compression {
-    #[default]
-    Lz4,
-    Zstd,
-    None,
-}
-
-impl std::str::FromStr for Compression {
-    type Err = QueryError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "lz4" => Ok(Self::Lz4),
-            "zstd" => Ok(Self::Zstd),
-            "none" => Ok(Self::None),
-            other => Err(QueryError::invalid_request(format!(
-                "unknown exchange compression {other:?}; use lz4, zstd or none"
-            ))),
-        }
-    }
-}
+pub use crate::distributed::Compression;
 
 /// Settings of distributed streaming plans.
 #[derive(Debug, Clone)]
@@ -248,7 +226,7 @@ impl PoolContext {
             0 => options.execution.batch_size,
             rows => rows,
         };
-        let compression = match self.config.compression {
+        let compression = match self.exchange_compression(prepared) {
             Compression::Lz4 => Some(CompressionType::LZ4_FRAME),
             Compression::Zstd => Some(CompressionType::ZSTD),
             Compression::None => None,
@@ -283,6 +261,14 @@ impl PoolContext {
             .extensions
             .insert(self.config.scan.clone());
         Ok(builder.build())
+    }
+
+    /// How `prepared`'s exchanges compress their messages: as its request
+    /// asks, or as this node, the query's owner, is configured.
+    pub(crate) fn exchange_compression(&self, prepared: &PreparedQuery) -> Compression {
+        prepared
+            .exchange_compression()
+            .unwrap_or(self.config.compression)
     }
 
     /// Distribute `prepared`'s plan in `state` for `backend`. A plan whose
@@ -409,7 +395,10 @@ impl ExecutionBackend for StreamingBackend {
             .context
             .distribute(prepared, &state, Backend::Streaming)
             .await?;
-        let distribution = describe(&plan, ready_workers);
+        let mut distribution = describe(&plan, ready_workers);
+        distribution.exchange_compression = distribution
+            .distributed
+            .then(|| self.context.exchange_compression(prepared));
         let admission = if distribution.distributed {
             Some(Arc::new(PipelineAdmission::new(
                 &plan,
@@ -447,6 +436,7 @@ pub fn describe(plan: &Arc<dyn ExecutionPlan>, ready_workers: usize) -> Distribu
             .map(|(stage, tasks)| StageInfo { stage, tasks })
             .collect(),
         ready_workers,
+        exchange_compression: None,
     }
 }
 
