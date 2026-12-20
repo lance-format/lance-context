@@ -85,6 +85,10 @@ fn values(batches: &[RecordBatch]) -> Vec<i64> {
     values
 }
 
+/// The connection budget of [`lazy_shuffle_consumer`]: smaller than any one
+/// of its Flight messages.
+const LAZY_BUDGET: usize = 128;
+
 async fn lazy_shuffle_consumer(case: LazyConsumer) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool = pool(listener.local_addr().unwrap().port());
@@ -166,7 +170,7 @@ async fn lazy_shuffle_consumer(case: LazyConsumer) {
         .unwrap();
     let setup_allowed = CancellationToken::new();
     let mut config = DistributedConfig::default();
-    config.worker_connection_buffer_budget_bytes = 128;
+    config.worker_connection_buffer_budget_bytes = LAZY_BUDGET;
     let state = SessionStateBuilder::new()
         .with_default_features()
         .with_runtime_env(runtime)
@@ -205,7 +209,7 @@ async fn lazy_shuffle_consumer(case: LazyConsumer) {
         // although the idle partition never reads its queue.
         paused = paused_reservation(memory.as_ref()).await;
         assert!(
-            paused >= 128,
+            paused >= LAZY_BUDGET,
             "the connection paused below its budget: {paused} bytes"
         );
     }
@@ -255,10 +259,16 @@ async fn lazy_shuffle_consumer(case: LazyConsumer) {
     );
     match idle_rows {
         Some(rows) => {
+            // The active partition ended with the connection's stream, so
+            // every idle message has been read: what is queued for the idle
+            // partition alone exceeds the budget, and stays charged. (It
+            // need not exceed what was queued at the pause: when the
+            // connection read past its budget before the active partition's
+            // first batch, the pause held most messages of both partitions.)
             assert!(
-                idle_queue > paused,
+                idle_queue > LAZY_BUDGET,
                 "the idle queue read past the budget must stay charged to the query: \
-                 {idle_queue} <= {paused} bytes"
+                 {idle_queue} <= {LAZY_BUDGET} bytes ({paused} bytes paused)"
             );
             assert_eq!(
                 rows.expect("the idle partition did not finish").unwrap(),
