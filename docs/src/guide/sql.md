@@ -1312,20 +1312,27 @@ object. Below the upload part size (at least 5 MiB) each is one conditional
 PUT; above it, one multipart upload of `ceil(bytes / part size)` parts. A
 reader of one output partition of a producer task makes, before its first row:
 
-- two HEAD requests, checking the sizes of the data and index objects;
-- two passes over the producer's whole index, each in ranged GETs of at most
-  the read chunk (8 MiB by default). The first checks the index; the second
-  finds the partition's frames as it delivers them. An index holds 16 bytes
-  plus 80 per frame of every partition of the producer task;
+- two passes over the producer's whole index. The first fetches the index in
+  ranged GETs of at most the read chunk (8 MiB by default) and checks it; the
+  second finds the partition's frames as it delivers them, over the same
+  bytes when the index came in one GET, else by fetching it again. An index
+  holds 16 bytes plus 80 per frame of every partition of the producer task,
+  so one GET holds the index of up to about 100,000 frames;
 - one ranged GET per read chunk of each of its own frames, for exactly their
-  bytes.
+  bytes; a partition without frames reads no data.
+
+The first request a reader makes of each object checks the object's size
+against the committed size and pins the version it returned. Every later
+request is conditional on that version, so a reader never combines two
+versions of an object, and needs no HEAD request.
 
 A consumer partition reads every producer task, so a shuffle stage of `P`
 producer tasks read by `N` consumer partitions opens `P·N` readers, with
-`2·P·N` HEADs and at least `2·P·N` index GETs, empty partitions included. It
-fetches `2·N` times the index bytes and the data bytes once: its read
-amplification, fetched bytes over delivered bytes, is
-`1 + 2·N·(index bytes) / (data bytes)`. A read that starts over after a
+`P·N` index GETs when every index fits in one GET (at least `2·P·N`
+otherwise), empty partitions included. It fetches `N` times the index bytes
+(`2·N` times a larger index) and the data bytes once: its read amplification,
+fetched bytes over delivered bytes, is `1 + N·(index bytes) / (data bytes)`.
+A read that starts over after a
 failure opens a new reader and delivers its frames again from the first. The
 owner's head stage reads like a consumer. The owner also commits each
 manifest (a staging PUT and a rename on local storage, one conditional PUT on
@@ -2071,7 +2078,7 @@ in labels.
 | `sql_scales_io_put_bytes_total{phase, object}` | counter | Bytes of the PUTs and multipart parts. |
 | `sql_scales_io_request_sizes_total{phase, op, size}` | counter | GETs (`op="get"`) and PUTs or parts (`op="put"`), each counted once under the upper bound of its size bucket: `256B`, `1KiB`, `4KiB`, `16KiB`, `64KiB`, `256KiB`, `1MiB`, `4MiB`, `16MiB`, `64MiB` or `larger`. |
 | `sql_scales_io_listed_objects_total{phase}` | counter | Objects the listings returned. |
-| `sql_scales_io_reader_events_total{phase, event}` | counter | What the readers of intermediate outputs did: `open` (opened an object), `empty_open` (for a partition without rows), `index_read` (one pass over an index), `frame` (delivered a frame), `restart` (started a read over). |
+| `sql_scales_io_reader_events_total{phase, event}` | counter | What the readers of intermediate outputs did: `open` (opened an object), `empty_open` (for a partition without rows), `index_read` (one pass over an index that fetched it; a second pass over an index held from the first is not counted), `frame` (delivered a frame), `restart` (started a read over). |
 | `sql_scales_io_delivered_bytes_total{phase, delivery}` | counter | Frame bytes the readers delivered: `first`, or `again` after a read started over. GET bytes of `data` objects over `first` bytes is the data read amplification. |
 | `sql_scales_attempt_io_requests_total{outcome}` | counter | The intermediate storage requests of task attempts by how the attempt ended: `succeeded`, `failed` or `cancelled`. |
 

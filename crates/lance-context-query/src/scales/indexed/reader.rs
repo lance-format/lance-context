@@ -125,34 +125,92 @@ impl ScalesStorage {
         range_bytes(response.into_stream(), expected, path).await
     }
 
-    async fn verify_size(&self, path: &Path, expected: u64) -> Result<ObjectMeta> {
-        let _permit = self
+    /// Fetch `range` of the object at `path`, committed with `size` bytes.
+    /// The first request a read makes of an object (`pinned` empty) checks
+    /// its size and pins the version it returned; every later request must
+    /// reach that version.
+    async fn fetch_pinned(
+        &self,
+        path: &Path,
+        size: u64,
+        pinned: &mut Option<ObjectMeta>,
+        range: Range<u64>,
+    ) -> Result<Bytes> {
+        if let Some(object) = pinned {
+            return self.fetch(object, range).await;
+        }
+        let expected = usize::try_from(range.end - range.start)
+            .map_err(|_| exhausted("shuffle range size overflow"))?;
+        let permit = self
             .fetches
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| exhausted("scales fetch governor is closed"))?;
-        let meta = self
-            .store
-            .inner
-            .head(path)
-            .await
-            .map_err(|error| storage_error(path, error))?;
-        if meta.size != expected {
+        let options = GetOptions {
+            range: Some(GetRange::Bounded(range.clone())),
+            ..Default::default()
+        };
+        let response = match self.store.inner.get_opts(path, options).await {
+            Ok(response) => response,
+            Err(error) => {
+                drop(permit);
+                return Err(self.first_fetch_failure(path, size, error).await);
+            }
+        };
+        if response.meta.size != size {
             return Err(read_failure(
                 path,
                 true,
-                format!("it has {} bytes, {expected} were committed", meta.size),
+                format!("it has {} bytes, {size} were committed", response.meta.size),
             ));
         }
-        if meta.e_tag.is_none() && meta.version.is_none() {
+        if response.meta.e_tag.is_none() && response.meta.version.is_none() {
             return Err(read_failure(
                 path,
                 false,
                 "intermediate store cannot pin an object version",
             ));
         }
-        Ok(meta)
+        if response.range != range {
+            return Err(read_failure(
+                path,
+                true,
+                "intermediate object changed during its read",
+            ));
+        }
+        let object = response.meta.clone();
+        let bytes = range_bytes(response.into_stream(), expected, path).await?;
+        drop(permit);
+        *pinned = Some(object);
+        Ok(bytes)
+    }
+
+    /// Why the first request of an object failed. A range that starts past
+    /// the end of a shorter object fails as a request: its size tells a
+    /// short (lost) object from a request that failed.
+    async fn first_fetch_failure(
+        &self,
+        path: &Path,
+        size: u64,
+        error: object_store::Error,
+    ) -> DataFusionError {
+        if is_missing(&error) {
+            return storage_error(path, error);
+        }
+        let head = match self.fetches.clone().acquire_owned().await {
+            Ok(_permit) => self.store.inner.head(path).await,
+            Err(_) => return storage_error(path, error),
+        };
+        match head {
+            Ok(meta) if meta.size != size => read_failure(
+                path,
+                true,
+                format!("it has {} bytes, {size} were committed", meta.size),
+            ),
+            Err(missing) if is_missing(&missing) => storage_error(path, missing),
+            _ => storage_error(path, error),
+        }
     }
 }
 
@@ -189,11 +247,15 @@ async fn range_bytes(
 }
 
 fn storage_error(path: &Path, error: object_store::Error) -> DataFusionError {
-    let missing = matches!(
+    read_failure(path, is_missing(&error), error)
+}
+
+/// An object that is gone, or no longer the version a read pinned.
+fn is_missing(error: &object_store::Error) -> bool {
+    matches!(
         error,
         object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. }
-    );
-    read_failure(path, missing, error)
+    )
 }
 
 struct Read {
@@ -202,8 +264,10 @@ struct Read {
     index: PartitionIndex,
     data_path: Path,
     index_path: Path,
-    data_object: ObjectMeta,
-    index_object: ObjectMeta,
+    /// The versions of the data and index objects the read's first request
+    /// of each returned: later requests must reach the same versions.
+    data_object: Option<ObjectMeta>,
+    index_object: Option<ObjectMeta>,
     schema: SchemaRef,
     pool: Arc<dyn MemoryPool>,
     sequences: Vec<u64>,
@@ -274,16 +338,14 @@ impl Read {
         if let Some(io) = storage.io() {
             io.reader_opened(object.batches == 0);
         }
-        let data_object = storage.verify_size(&data_path, index.data_bytes).await?;
-        let index_object = storage.verify_size(&index_path, index.bytes).await?;
         let mut read = Self {
             storage,
             object,
             index,
             data_path,
             index_path,
-            data_object,
-            index_object,
+            data_object: None,
+            index_object: None,
             schema,
             pool,
             _index_memory: memory,
@@ -299,20 +361,26 @@ impl Read {
             bytes: 0,
             delivered,
         };
+        read.count_index_read();
         read.header().await?;
         // Validate the entire index before the first row: LIMIT may stop the
-        // consumer early. A second bounded pass uses the same pinned object
-        // identity and fetches only this partition's data frames.
+        // consumer early. A second bounded pass finds this partition's data
+        // frames as it delivers them: over the same bytes when the index
+        // arrived in one range, else over ranges of the same pinned version.
         while read.consumed < read.index.bytes {
             let entry = Entry::decode(&read.index_bytes().await?);
             read.accept_entry(&entry)?;
         }
         read.finish()?;
-        read.buffer = Bytes::new();
+        let held = read.fetched == read.index.bytes && read.buffer.len() as u64 == read.fetched;
         read.buffer_offset = 0;
-        read.fetched = 0;
+        if !held {
+            read.buffer = Bytes::new();
+            read.fetched = 0;
+            read.digest = Sha256::new();
+            read.count_index_read();
+        }
         read.consumed = 0;
-        read.digest = Sha256::new();
         read.data_offset = 0;
         read.rows = 0;
         read.batches = 0;
@@ -322,11 +390,15 @@ impl Read {
         Ok(read)
     }
 
-    /// Start a pass over the index.
-    async fn header(&mut self) -> Result<()> {
+    /// Count a pass over the index that reads it from storage.
+    fn count_index_read(&self) {
         if let Some(io) = self.storage.io() {
             io.index_read();
         }
+    }
+
+    /// Start a pass over the index.
+    async fn header(&mut self) -> Result<()> {
         let header = self.index_bytes::<HEADER_BYTES>().await?;
         if &header[..8] != INDEX_MAGIC
             || u64::from_le_bytes(header[8..].try_into().unwrap()) != self.index.partitions as u64
@@ -360,7 +432,12 @@ impl Read {
                     .min(self.index.bytes);
                 self.buffer = self
                     .storage
-                    .fetch(&self.index_object, self.fetched..end)
+                    .fetch_pinned(
+                        &self.index_path,
+                        self.index.bytes,
+                        &mut self.index_object,
+                        self.fetched..end,
+                    )
                     .await?;
                 self.digest.update(&self.buffer);
                 self.fetched = end;
@@ -446,7 +523,7 @@ impl Read {
         }
     }
 
-    async fn frame(&self, entry: &Entry) -> Result<RecordBatch> {
+    async fn frame(&mut self, entry: &Entry) -> Result<RecordBatch> {
         let encoded_bytes = usize::try_from(entry.bytes)
             .map_err(|_| self.damaged("shuffle frame size overflow"))?;
         let decode_bytes = usize::try_from(entry.decode_bytes)
@@ -466,7 +543,15 @@ impl Read {
             let next = offset
                 .saturating_add(self.storage.read_chunk_bytes as u64)
                 .min(end);
-            let chunk = self.storage.fetch(&self.data_object, offset..next).await?;
+            let chunk = self
+                .storage
+                .fetch_pinned(
+                    &self.data_path,
+                    self.index.data_bytes,
+                    &mut self.data_object,
+                    offset..next,
+                )
+                .await?;
             encoded.extend_from_slice(&chunk);
             offset = next;
         }
