@@ -35,7 +35,9 @@
 //! keep serial work and output on the owner, and add moving the bytes of
 //! every hash repartition between workers (over the network for streaming;
 //! for staged execution, written to and read back from intermediate
-//! storage) and an overhead per stage. Every node's row estimate has a
+//! storage) and an overhead per stage. Members that share CPUs divide that
+//! work among the reference nodes' worth of CPUs they have instead
+//! ([`super::cpus`]). Every node's row estimate has a
 //! log-normal spread; evaluating the plan with every estimate at the low or
 //! the high end of its range bounds the plausible time and memory.
 //!
@@ -81,6 +83,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 
+use super::cpus::CpuSpread;
 use super::estimate::{estimate_node, row_width, Basis, NodeEstimate};
 use super::stages::{Boundary, StagePlan, StageShape};
 use crate::scales::READ_CHUNK_BYTES;
@@ -491,6 +494,23 @@ impl PlanCost {
         pool_bytes: Option<f64>,
         query_bytes: Option<f64>,
     ) -> ModeCost {
+        self.mode_on(budget, execution, shape, pool_bytes, query_bytes, None)
+    }
+
+    /// [`PlanCost::mode_with`] on members that share CPUs as `cpus` spreads
+    /// a stage's tasks over them (see [`super::cpus`]): a distributed
+    /// execution's parallel work and exchanges divide among the reference
+    /// nodes its tasks run on rather than among its tasks. `None` prices
+    /// every task on a reference node of its own.
+    pub fn mode_on(
+        &self,
+        budget: &ReferenceBudget,
+        execution: Execution,
+        shape: &StageShape,
+        pool_bytes: Option<f64>,
+        query_bytes: Option<f64>,
+        cpus: Option<&CpuSpread>,
+    ) -> ModeCost {
         // The query's limit binds it on every node, as the pool does.
         let pool = match (pool_bytes, query_bytes) {
             (Some(pool), Some(query)) => Some(pool.min(query)),
@@ -505,10 +525,10 @@ impl PlanCost {
                 Some(Distributed::new(stages, shape, execution, pool))
             }
         };
-        self.mode_in(budget, execution, distributed.as_ref(), pool)
+        self.mode_in(budget, execution, distributed.as_ref(), pool, cpus)
     }
 
-    /// [`PlanCost::mode_with`] once the stages of a distributed execution
+    /// [`PlanCost::mode_on`] once the stages of a distributed execution
     /// are known, on nodes whose pools hold `pool` bytes.
     fn mode_in(
         &self,
@@ -516,10 +536,12 @@ impl PlanCost {
         execution: Execution,
         distributed: Option<&Distributed>,
         pool: Option<f64>,
+        cpus: Option<&CpuSpread>,
     ) -> ModeCost {
         let evaluate = |z: f64| {
             let mut walk = Walk::new(budget, execution, z);
             walk.stages = distributed.map(|distributed| &distributed.stages);
+            walk.cpus = distributed.and(cpus);
             let root = walk.node(&self.plan);
             let (mut time, memory) = walk.finish(&root, pool);
             let Some(distributed) = distributed else {
@@ -932,6 +954,10 @@ struct Walk<'a> {
     /// node's work divides among the tasks of its stage, which may be fewer
     /// than the members.
     stages: Option<&'a StagePlan>,
+    /// How the members' shared CPUs spread a stage's tasks, in walks that
+    /// add up a distributed execution's time; `None`: a reference node per
+    /// task.
+    cpus: Option<&'a CpuSpread>,
     /// The post-order position of the next node, and of the node whose work
     /// is being charged.
     index: usize,
@@ -956,6 +982,7 @@ impl<'a> Walk<'a> {
             basis: Basis::default(),
             held: None,
             stages: None,
+            cpus: None,
             index: 0,
             current: 0,
         }
@@ -988,11 +1015,34 @@ impl<'a> Walk<'a> {
 
     /// How many times its even share of the members' parallel work the
     /// current node's work takes: its stage runs fewer tasks than there are
-    /// members (as few as one), and its work divides among those tasks.
+    /// members (as few as one), and its work divides among those tasks, or
+    /// among the reference nodes they run on when members share CPUs.
     fn unspread(&self) -> f64 {
-        match self.stages.and_then(|stages| stages.node(self.current)) {
-            Some(node) => self.workers / (node.tasks as f64).clamp(1.0, self.workers),
-            None => 1.0,
+        let tasks = self
+            .stages
+            .and_then(|stages| stages.node(self.current))
+            .map(|node| node.tasks);
+        match (tasks, self.cpus) {
+            (Some(tasks), None) => self.workers / (tasks as f64).clamp(1.0, self.workers),
+            (None, None) => 1.0,
+            (tasks, Some(cpus)) => {
+                let members = self.members();
+                self.workers / cpus.nodes(tasks.unwrap_or(members).clamp(1, members))
+            }
+        }
+    }
+
+    /// The distributed execution's members (one for a single node).
+    fn members(&self) -> usize {
+        self.workers as usize
+    }
+
+    /// The reference nodes the members' tasks run on: one per member,
+    /// unless they share CPUs.
+    fn parallel_nodes(&self) -> f64 {
+        match self.cpus {
+            Some(cpus) => cpus.nodes(self.members()),
+            None => self.workers,
         }
     }
 
@@ -1434,15 +1484,17 @@ impl<'a> Walk<'a> {
         time.spill = 2.0 * spill_bytes / budget.spill_bytes_per_second;
         if self.distributed {
             let stages = (self.exchanges + 1) as f64;
+            // The members move their shares at once, on the reference nodes
+            // their tasks run on.
+            let nodes = self.parallel_nodes();
             if self.staged {
                 // Every repartitioned byte is written once and read once.
-                time.exchange =
-                    2.0 * self.exchange_bytes / workers / budget.storage_bytes_per_second;
+                time.exchange = 2.0 * self.exchange_bytes / nodes / budget.storage_bytes_per_second;
                 time.stages = stages * budget.scales_stage_seconds;
             } else {
                 // Each worker sends (and receives) the share of its rows
                 // that belongs to the others.
-                let sent = self.exchange_bytes * (workers - 1.0) / (workers * workers);
+                let sent = self.exchange_bytes * (workers - 1.0) / (workers * nodes);
                 time.exchange = sent / budget.network_bytes_per_second;
                 time.stages = stages * budget.streaming_stage_seconds;
             }
@@ -1667,6 +1719,17 @@ mod tests {
         shape: &StageShape,
         pool: Option<f64>,
     ) -> ModeCost {
+        distributed_on(plan, execution, shape, pool, None)
+    }
+
+    /// [`distributed`] on members whose CPUs `cpus` spreads tasks over.
+    fn distributed_on(
+        plan: &Arc<dyn ExecutionPlan>,
+        execution: Execution,
+        shape: &StageShape,
+        pool: Option<f64>,
+        cpus: Option<&CpuSpread>,
+    ) -> ModeCost {
         let stages = StagePlan::with_leaf_tasks(plan, shape, execution.workers(), &leaf_tasks);
         let distributed = Distributed::new(stages, shape, execution, None);
         PlanCost::of(plan).mode_in(
@@ -1674,6 +1737,7 @@ mod tests {
             execution,
             Some(&distributed),
             pool,
+            cpus,
         )
     }
 
@@ -2112,7 +2176,8 @@ mod tests {
             let stages = StagePlan::with_leaf_tasks(&plan, shape, 2, &leaf_tasks);
             let distributed = Distributed::new(stages, shape, execution, query);
             let budget = ReferenceBudget::default();
-            let cost = PlanCost::of(&plan).mode_in(&budget, execution, Some(&distributed), None);
+            let cost =
+                PlanCost::of(&plan).mode_in(&budget, execution, Some(&distributed), None, None);
             let held = cost.stages.unwrap();
             (held.owner.required_bytes, held.member.required_bytes)
         };
@@ -2201,5 +2266,64 @@ mod tests {
             capped.breakdown.compute, single.breakdown.compute,
             "{capped:?}"
         );
+    }
+
+    #[test]
+    fn members_that_share_cpus_divide_work_among_the_nodes_they_have() {
+        use crate::resources::{CpuGroup, CpuShare};
+        let member = |host: u64, pool: u64| {
+            Some(CpuShare {
+                millicpus: 15_000,
+                host: CpuGroup {
+                    id: host,
+                    millicpus: 96_000,
+                },
+                pool: CpuGroup {
+                    id: pool,
+                    millicpus: 15_000,
+                },
+            })
+        };
+        // Four members of one container's 15-CPU quota, and two containers
+        // of two members each (placed A A B B).
+        let one = CpuSpread::of(&[member(1, 7); 4]).unwrap();
+        let two = CpuSpread::of(&[member(1, 7), member(1, 7), member(2, 8), member(2, 8)]).unwrap();
+        let plan = joins(4);
+        let shape = StageShape::default();
+        let budget = ReferenceBudget::default();
+        let cost = PlanCost::of(&plan);
+        let single = cost.mode(&budget, Execution::Single, None);
+        for execution in [
+            Execution::Streaming { workers: 4 },
+            Execution::Staged { workers: 4 },
+        ] {
+            // Without a spread, every member is a reference node.
+            assert_eq!(
+                cost.mode_on(&budget, execution, &shape, None, None, None),
+                cost.mode_with(&budget, execution, &shape, None, None)
+            );
+            let apart = distributed(&plan, execution, &shape, None);
+            // On one node's CPUs, the members compute as one node, and
+            // move their shares of the exchanges on it.
+            let shared = distributed_on(&plan, execution, &shape, None, Some(&one));
+            assert_eq!(
+                shared.breakdown.compute, single.breakdown.compute,
+                "{shared:?}"
+            );
+            assert!(apart.breakdown.compute < shared.breakdown.compute);
+            assert!(apart.breakdown.exchange > 0.0);
+            assert_eq!(shared.breakdown.exchange, 4.0 * apart.breakdown.exchange);
+            assert_eq!(shared.breakdown.stages, apart.breakdown.stages);
+            assert!(shared.seconds > single.seconds, "{shared:?} {single:?}");
+            assert!(shared.seconds > apart.seconds);
+            // On two nodes' CPUs, four tasks run on two.
+            let halved = distributed_on(&plan, execution, &shape, None, Some(&two));
+            assert!(apart.breakdown.compute < halved.breakdown.compute);
+            assert!(halved.breakdown.compute < shared.breakdown.compute);
+            assert_eq!(halved.breakdown.exchange, 2.0 * apart.breakdown.exchange);
+            // What the members hold does not depend on their CPUs.
+            assert_eq!(shared.memory, apart.memory);
+            assert_eq!(shared.stages, apart.stages);
+        }
     }
 }

@@ -135,7 +135,7 @@ fn mount(line: &str) -> Option<(Cgroup, PathBuf, PathBuf)> {
     ))
 }
 
-fn absolute_path(value: &str) -> Option<PathBuf> {
+pub(super) fn absolute_path(value: &str) -> Option<PathBuf> {
     let path = Path::new(value);
     (path.is_absolute()
         && path
@@ -145,7 +145,7 @@ fn absolute_path(value: &str) -> Option<PathBuf> {
 }
 
 /// mountinfo escapes whitespace and backslashes as these octal sequences.
-fn mount_path(value: &str) -> Option<PathBuf> {
+pub(super) fn mount_path(value: &str) -> Option<PathBuf> {
     let mut decoded = Vec::with_capacity(value.len());
     let mut remaining = value.as_bytes();
     while let Some((&byte, rest)) = remaining.split_first() {

@@ -118,6 +118,9 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
             })
             .collect();
         let _ = writeln!(text, "candidates: {}", candidates.join("; "));
+        if let Some(cpus) = &decision.cpus {
+            let _ = writeln!(text, "cpus: {}", cpus.describe());
+        }
         for candidate in &decision.candidates {
             if let Some(held) = &candidate.memory {
                 let _ = writeln!(

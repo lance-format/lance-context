@@ -8,12 +8,17 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::QueryError;
+use crate::resources::CpuShare;
 
 pub(crate) const INSTANCE_HEADER: &str = "x-lance-query-instance";
 pub(crate) const MEMBERSHIP_HEADER: &str = "x-lance-query-membership";
 pub(crate) const PROTOCOL_HEADER: &str = "x-lance-query-protocol";
 const TASK_SLOTS_HEADER: &str = "x-lance-query-task-slots";
 const AVAILABLE_SLOTS_HEADER: &str = "x-lance-query-available-slots";
+/// Optional: the CPUs a member can use and the host and CPU pool it shares
+/// them through ([`CpuShare`]'s form). Absent or malformed, the member is
+/// priced as a reference node of its own; it stays a valid heartbeat.
+const CPUS_HEADER: &str = "x-lance-query-cpus";
 const INSTANCE_FRAGMENT: &str = "lance-worker=";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +26,7 @@ pub(crate) struct WorkerHeartbeat {
     pub instance_id: Uuid,
     pub task_slots: usize,
     pub available_slots: usize,
+    pub cpus: Option<CpuShare>,
 }
 
 impl WorkerHeartbeat {
@@ -41,10 +47,15 @@ impl WorkerHeartbeat {
         if instance_id.is_nil() || task_slots == 0 || available_slots > task_slots {
             return Err(invalid());
         }
+        let cpus = headers
+            .get(CPUS_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(CpuShare::parse);
         Ok(Self {
             instance_id,
             task_slots,
             available_slots,
+            cpus,
         })
     }
 
@@ -61,6 +72,17 @@ impl WorkerHeartbeat {
                 .parse()
                 .expect("ASCII integer"),
         );
+        match self.cpus {
+            Some(cpus) => {
+                headers.insert(
+                    CPUS_HEADER,
+                    cpus.to_string().parse().expect("ASCII CPU report"),
+                );
+            }
+            None => {
+                headers.remove(CPUS_HEADER);
+            }
+        }
     }
 }
 
@@ -103,6 +125,7 @@ mod tests {
             instance_id: Uuid::new_v4(),
             task_slots: 4,
             available_slots: 0,
+            cpus: None,
         };
         heartbeat.insert_headers(&mut headers);
         assert_eq!(WorkerHeartbeat::from_headers(&headers).unwrap(), heartbeat);
@@ -115,5 +138,30 @@ mod tests {
             headers.insert(key, value.parse().unwrap());
             assert!(WorkerHeartbeat::from_headers(&headers).is_err());
         }
+    }
+
+    #[test]
+    fn a_cpu_report_is_optional_and_a_malformed_one_is_ignored() {
+        let cpus = CpuShare::parse(
+            "millicpus=15000;host=0123456789abcdef/96000;pool=000000000000002a/15000",
+        )
+        .unwrap();
+        let mut heartbeat = WorkerHeartbeat {
+            instance_id: Uuid::new_v4(),
+            task_slots: 4,
+            available_slots: 2,
+            cpus: Some(cpus),
+        };
+        let mut headers = HeaderMap::new();
+        heartbeat.insert_headers(&mut headers);
+        assert_eq!(WorkerHeartbeat::from_headers(&headers).unwrap(), heartbeat);
+        // A member that reports nothing, or something malformed, is still a
+        // valid heartbeat, priced as before.
+        headers.insert(CPUS_HEADER, "millicpus=0".parse().unwrap());
+        heartbeat.cpus = None;
+        assert_eq!(WorkerHeartbeat::from_headers(&headers).unwrap(), heartbeat);
+        heartbeat.insert_headers(&mut headers);
+        assert!(headers.get(CPUS_HEADER).is_none());
+        assert_eq!(WorkerHeartbeat::from_headers(&headers).unwrap(), heartbeat);
     }
 }

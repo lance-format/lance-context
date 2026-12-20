@@ -49,7 +49,7 @@ use crate::engine::QueryEngine;
 use crate::error::{ErrorCode, QueryError};
 use crate::pool::{PoolChannels, PROTOCOL_VERSION};
 use crate::pool_registration::RegistrationGate;
-use crate::resources::{QueryMemoryPool, QueryMemoryRegistry};
+use crate::resources::{CpuShare, QueryMemoryPool, QueryMemoryRegistry};
 use crate::service::AbortOnDrop;
 use crate::telemetry;
 use crate::worker_protocol::{
@@ -92,6 +92,11 @@ pub struct WorkerConfig {
     /// Unused pipeline slots expire unless the owner renews this lease.
     /// Running tasks retain their own permits until their streams end.
     pub reservation_lease: Duration,
+    /// The CPUs this node can use and the host and CPU pool it shares them
+    /// through, reported in its heartbeats so that owners price members
+    /// that share CPUs as the CPUs they have; `None` reports nothing, and
+    /// owners price the node as a reference node of its own.
+    pub cpus: Option<CpuShare>,
 }
 
 impl Default for WorkerConfig {
@@ -107,6 +112,7 @@ impl Default for WorkerConfig {
             keepalive_interval: Duration::from_secs(10),
             keepalive_timeout: Duration::from_secs(20),
             reservation_lease: Duration::from_secs(15),
+            cpus: None,
         }
     }
 }
@@ -390,6 +396,7 @@ impl NodeWorker {
             registration: self.registration.clone(),
             query_runtime: self.query_runtime.clone(),
             max_tasks: self.config.max_tasks,
+            cpus: self.config.cpus,
         }
     }
 }
@@ -413,6 +420,7 @@ struct WorkerGuard<S> {
     registration: Option<RegistrationGate>,
     query_runtime: Option<tokio::runtime::Handle>,
     max_tasks: usize,
+    cpus: Option<CpuShare>,
 }
 
 fn dispatch_query<F, E>(
@@ -526,6 +534,7 @@ where
                 instance_id: self.instance_id,
                 task_slots: self.max_tasks,
                 available_slots: 0,
+                cpus: self.cpus,
             };
             return Box::pin(async move {
                 let mut response = response.await?;
