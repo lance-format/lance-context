@@ -176,5 +176,16 @@ pub(crate) fn numeric_metric(name: &str) -> bool {
             | "staging_time"
             | "fragments_scanned"
             | "runtime_filtered_rows"
+            | "scan_wait_time"
+            | "scan_downstream_time"
+            | "scan_window_time"
+            | "scan_tail_time"
+            | "scan_idle_time"
+            | "scan_start_skew_time"
+            | "scan_partitions_unfinished"
+            | "lance_bytes_read"
+            | "lance_iops"
+            | "lance_rows_scanned"
+            | "lance_task_wait_time"
     )
 }

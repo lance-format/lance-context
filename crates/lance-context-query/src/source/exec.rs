@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
@@ -18,7 +19,7 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput, Time,
 };
 use datafusion::physical_plan::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::{
@@ -34,6 +35,7 @@ use super::runtime_filter::{self, ResidualFilter};
 use super::sample::FilterSample;
 use super::spec::LanceScanSpec;
 use super::split::{split_for_tasks_with_work_targets, FragmentWork};
+use super::timeline::ScanTimeline;
 use crate::error::{find_error, wire_error, QueryError, SourceError};
 
 /// Planning-time work estimates for the fragments a scan reads.
@@ -105,6 +107,8 @@ pub struct LanceScanExec {
     runtime_filter_carry: HashMap<u64, f64>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    /// When this instance's partitions start and end ([`super::timeline`]).
+    timeline: OnceLock<Arc<ScanTimeline>>,
 }
 
 impl fmt::Debug for LanceScanExec {
@@ -145,6 +149,7 @@ impl LanceScanExec {
             runtime_filter_carry: HashMap::new(),
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            timeline: OnceLock::new(),
         })
     }
 
@@ -174,6 +179,7 @@ impl LanceScanExec {
             runtime_filter_carry: self.runtime_filter_carry.clone(),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            timeline: OnceLock::new(),
         })
     }
 
@@ -201,6 +207,7 @@ impl LanceScanExec {
             runtime_filter_carry: known,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            timeline: OnceLock::new(),
         })
     }
 
@@ -311,6 +318,50 @@ impl LanceScanExec {
     }
 }
 
+/// What Lance's own plan read for a partition, copied when the partition
+/// ends: that plan runs inside the scan, not as its child, so its metrics
+/// would not show. Prefixed, so they never add to another operator's.
+struct LanceMetrics {
+    bytes_read: Count,
+    iops: Count,
+    rows_scanned: Count,
+    task_wait: Time,
+}
+
+impl LanceMetrics {
+    /// Nodes of Lance's plan read at most.
+    const MAX_NODES: usize = 256;
+
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        Self {
+            bytes_read: MetricBuilder::new(metrics).counter("lance_bytes_read", partition),
+            iops: MetricBuilder::new(metrics).counter("lance_iops", partition),
+            rows_scanned: MetricBuilder::new(metrics).counter("lance_rows_scanned", partition),
+            task_wait: MetricBuilder::new(metrics).subset_time("lance_task_wait_time", partition),
+        }
+    }
+
+    fn copy(&self, plan: &Arc<dyn ExecutionPlan>) {
+        let mut pending = vec![Arc::clone(plan)];
+        let mut visited = 0;
+        while let Some(node) = pending.pop() {
+            visited += 1;
+            if visited > Self::MAX_NODES {
+                return;
+            }
+            if let Some(metrics) = node.metrics() {
+                let sum = |name: &str| metrics.sum_by_name(name).map_or(0, |v| v.as_usize());
+                self.bytes_read.add(sum("bytes_read"));
+                self.iops.add(sum("iops"));
+                self.rows_scanned.add(sum("rows_scanned"));
+                self.task_wait
+                    .add_duration(Duration::from_nanos(sum("task_wait_time") as u64));
+            }
+            pending.extend(node.children().into_iter().cloned());
+        }
+    }
+}
+
 impl DisplayAs for LanceScanExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         let spec = &self.spec;
@@ -415,15 +466,20 @@ impl ExecutionPlan for LanceScanExec {
                     .counter("runtime_filter_skipped_rows", partition),
             }
         };
+        let timeline = Arc::clone(self.timeline.get_or_init(|| {
+            Arc::new(ScanTimeline::new(self.spec.partitions.len(), &self.metrics))
+        }));
         if fragment_ids.is_empty() {
             baseline.done();
-            return Ok(Box::pin(EmptyRecordBatchStream::new(schema)));
+            return Ok(timeline.execute(partition, None, None, schema));
         }
         let runtime_filters = self.runtime_filters.clone();
         let runtime_filter_carry = self.runtime_filter_carry.clone();
         // Set when the scan opens, before its first batch.
         let residual = Arc::new(std::sync::OnceLock::<std::sync::Mutex<ResidualFilter>>::new());
         let opened_residual = Arc::clone(&residual);
+        let lance_plan = Arc::new(OnceLock::<Arc<dyn ExecutionPlan>>::new());
+        let opened_plan = Arc::clone(&lance_plan);
 
         let spec = Arc::clone(&self.spec);
         let opener = Arc::clone(&self.opener);
@@ -486,6 +542,7 @@ impl ExecutionPlan for LanceScanExec {
             } else {
                 Arc::new(CoalescePartitionsExec::new(plan))
             };
+            let _ = opened_plan.set(Arc::clone(&plan));
             let stream = plan.execute(0, context)?;
             Ok::<_, DataFusionError>(stream)
         };
@@ -499,7 +556,7 @@ impl ExecutionPlan for LanceScanExec {
                 let batch = batch.map_err(|e| classify_scan_error(&table, &reference, e))?;
                 let batch = conform_batch(&table, batch, &output_schema)?;
                 let Some(filter) = residual.get() else {
-                    baseline.record_output(batch.num_rows());
+                    (&batch).record_output(&baseline);
                     return Ok(Some(batch));
                 };
                 let (batch, removed) = filter
@@ -511,11 +568,19 @@ impl ExecutionPlan for LanceScanExec {
                 if removed > 0 && batch.num_rows() == 0 {
                     return Ok(None);
                 }
-                baseline.record_output(batch.num_rows());
+                (&batch).record_output(&baseline);
                 Ok(Some(batch))
             })
             .try_filter_map(|batch| futures::future::ready(Ok(batch)));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        let lance = LanceMetrics::new(&self.metrics, partition);
+        let on_end = Box::new(move || {
+            if let Some(plan) = lance_plan.get() {
+                lance.copy(plan);
+            }
+        });
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), stream));
+        Ok(timeline.execute(partition, Some(stream), Some(on_end), schema))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -567,6 +632,7 @@ impl ExecutionPlan for LanceScanExec {
             runtime_filter_carry: self.runtime_filter_carry.clone(),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            timeline: OnceLock::new(),
         };
         scan.runtime_filters.extend(accepted);
         Ok(propagation.with_updated_node(Arc::new(scan) as Arc<dyn ExecutionPlan>))

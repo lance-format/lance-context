@@ -7,6 +7,7 @@ mod runtime_filter;
 mod sample;
 mod spec;
 mod split;
+mod timeline;
 
 pub use binding::{
     BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
