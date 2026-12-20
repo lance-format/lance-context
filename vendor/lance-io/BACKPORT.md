@@ -45,5 +45,15 @@ is returned. A recovered connection or timeout failure remains observable even
 when no 429/503 response occurs. Original errors and retry decisions are preserved;
 the counter does not cover failures while consuming a response body.
 
+scheduler.rs counts each scheduler's read detail (`ReadDetail`, read with
+`ScanScheduler::read_detail`): the bytes callers requested before nearby ranges
+are merged and large ones split, physical reads in four size buckets, the
+nanoseconds reads spent queued before being issued, waiting for native memory
+and reading, and the bytes of responses dropped before their caller took them
+(standard queue only). The same counts accumulate process-wide
+(`read_detail_counters`). Counting adds relaxed atomic increments and clock
+reads per physical read; scheduling, priorities, backpressure, admission and
+retries are unchanged.
+
 Remove local compatibility patches only after equivalent upstream behavior
 passes the context cancellation, multipart, and storage-error regressions.

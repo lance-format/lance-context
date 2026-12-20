@@ -10,7 +10,7 @@ use lance_datafusion::utils::{
 };
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_index::metrics::{IndexTiming, MetricsCollector};
-use lance_io::scheduler::{IoStats, ScanScheduler, ScanStats};
+use lance_io::scheduler::{IoStats, ReadDetail, ScanScheduler, ScanStats};
 use lance_table::format::IndexMetadata;
 use pin_project::pin_project;
 use roaring::RoaringBitmap;
@@ -973,6 +973,18 @@ impl ExecutionPlan for ReplayExec {
     }
 }
 
+/// Bytes a scan's reads asked for, before nearby ranges were merged and large
+/// ones split ([`ReadDetail::requested_bytes`]).
+pub const REQUESTED_BYTES_METRIC: &str = "requested_bytes";
+/// A scan's physical reads by size ([`ReadDetail::reads_by_size`]).
+pub const READS_BY_SIZE_METRICS: [&str; 4] =
+    ["reads_le_64k", "reads_le_1m", "reads_le_8m", "reads_gt_8m"];
+/// Nanoseconds a scan's reads waited to be issued, for native memory, and
+/// for storage, summed over reads ([`ReadDetail`]).
+pub const IO_QUEUE_NANOS_METRIC: &str = "io_queue_nanos";
+pub const IO_RESERVE_NANOS_METRIC: &str = "io_reserve_nanos";
+pub const IO_READ_NANOS_METRIC: &str = "io_read_nanos";
+
 #[derive(Debug, Clone)]
 pub struct IoMetrics {
     // We use gauge and not counter here because the underlying ScanScheduler
@@ -981,6 +993,11 @@ pub struct IoMetrics {
     iops: Gauge,
     requests: Gauge,
     bytes_read: Gauge,
+    requested_bytes: Gauge,
+    reads_by_size: [Gauge; 4],
+    queue_nanos: Gauge,
+    reserve_nanos: Gauge,
+    read_nanos: Gauge,
 }
 
 impl IoMetrics {
@@ -992,11 +1009,30 @@ impl IoMetrics {
             iops,
             requests,
             bytes_read,
+            requested_bytes: metrics.new_gauge(REQUESTED_BYTES_METRIC, partition),
+            reads_by_size: READS_BY_SIZE_METRICS.map(|name| metrics.new_gauge(name, partition)),
+            queue_nanos: metrics.new_gauge(IO_QUEUE_NANOS_METRIC, partition),
+            reserve_nanos: metrics.new_gauge(IO_RESERVE_NANOS_METRIC, partition),
+            read_nanos: metrics.new_gauge(IO_READ_NANOS_METRIC, partition),
         }
     }
 
     pub fn record(&self, scan_scheduler: &ScanScheduler) {
         self.record_stats(scan_scheduler.stats());
+        self.record_detail(scan_scheduler.read_detail());
+    }
+
+    /// Record a snapshot of a scheduler's cumulative read detail, as
+    /// [`Self::record_stats`] does its statistics.
+    pub fn record_detail(&self, detail: ReadDetail) {
+        self.requested_bytes
+            .set_max(detail.requested_bytes as usize);
+        for (gauge, reads) in self.reads_by_size.iter().zip(detail.reads_by_size) {
+            gauge.set_max(reads as usize);
+        }
+        self.queue_nanos.set_max(detail.queue_nanos as usize);
+        self.reserve_nanos.set_max(detail.reserve_nanos as usize);
+        self.read_nanos.set_max(detail.read_nanos as usize);
     }
 
     /// Record a snapshot of cumulative I/O statistics.

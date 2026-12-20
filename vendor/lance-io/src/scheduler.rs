@@ -14,7 +14,7 @@ use std::num::NonZero;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use lance_core::utils::io_stats::IoStatsRecorder;
@@ -44,6 +44,18 @@ pub fn iops_counter() -> u64 {
 
 pub fn bytes_read_counter() -> u64 {
     BYTES_READ_COUNTER.load(Ordering::Acquire)
+}
+
+/// Upper bounds of the sizes [`ReadDetail::reads_by_size`] counts physical
+/// reads by: at most 64 KiB, at most 1 MiB, at most 8 MiB, and larger.
+pub const READ_SIZE_BOUNDS: [u64; 3] = [64 * 1024, 1024 * 1024, 8 * 1024 * 1024];
+
+// What every scheduler of the process has counted in `ReadDetail`.
+static READ_DETAIL: DetailCounters = DetailCounters::new();
+
+/// What every scheduler of this process has counted in [`ReadDetail`].
+pub fn read_detail_counters() -> ReadDetail {
+    READ_DETAIL.snapshot()
 }
 
 // We want to allow requests that have a lower priority than any
@@ -315,6 +327,7 @@ impl IoQueue {
                     let event = state.scheduler_state_event();
                     drop(state);
                     emit_scheduler_state_event(event, &self.stats);
+                    self.stats.record_queued(task.queued.elapsed());
                     return Some(task);
                 }
 
@@ -488,6 +501,9 @@ struct IoTask {
     when_done: Box<dyn FnOnce(Result<Bytes>) + Send>,
     priority: u128,
     bypass_backpressure: bool,
+    // The scheduler's counters, and when the read was queued.
+    stats: IoStats,
+    queued: Instant,
 }
 
 fn validate_read_length(
@@ -548,7 +564,12 @@ impl IoTask {
             if self.to_read.start == self.to_read.end {
                 return Ok(Bytes::new());
             }
-            let reservation = reserve_read(&self.native_memory, num_bytes as usize).await?;
+            let reserving = Instant::now();
+            let reservation = reserve_read(&self.native_memory, num_bytes as usize).await;
+            let reading = Instant::now();
+            self.stats
+                .record_reserved(reading.duration_since(reserving));
+            let reservation = reservation?;
             IOPS_COUNTER.fetch_add(1, Ordering::Release);
             let bytes = self
                 .reader
@@ -556,8 +577,9 @@ impl IoTask {
                 .inspect(move |_| {
                     BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
                 })
-                .await
-                .map_err(Error::from)?;
+                .await;
+            self.stats.record_read(reading.elapsed());
+            let bytes = bytes.map_err(Error::from)?;
             let bytes = validate_read_length(self.reader.path(), &self.to_read, bytes)?;
             Ok(retain_bytes(bytes, reservation))
         }
@@ -599,6 +621,7 @@ struct StatsCollector {
     iops: AtomicU64,
     requests: AtomicU64,
     bytes_read: AtomicU64,
+    detail: DetailCounters,
 }
 
 impl StatsCollector {
@@ -607,6 +630,7 @@ impl StatsCollector {
             iops: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
+            detail: DetailCounters::new(),
         }
     }
 
@@ -663,6 +687,86 @@ impl ScanStats {
             bytes_read: stats.bytes_read(),
         }
     }
+}
+
+/// What a scheduler's reads asked for and where their time went, beyond
+/// [`ScanStats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadDetail {
+    /// Bytes callers asked for, before nearby ranges were merged and large
+    /// ones split ([`ScanStats::bytes_read`] counts those read).
+    pub requested_bytes: u64,
+    /// Physical reads by size, up to each of [`READ_SIZE_BOUNDS`] and above
+    /// the last; reads of no bytes are not counted.
+    pub reads_by_size: [u64; 4],
+    /// Nanoseconds, summed over reads, that reads waited to be issued (for an
+    /// I/O slot, the read-ahead budget and reads of higher priority); then for
+    /// native memory; then for storage, retries included.
+    pub queue_nanos: u64,
+    pub reserve_nanos: u64,
+    pub read_nanos: u64,
+    /// Bytes read for requests whose callers had stopped waiting for them
+    /// (read-ahead a scan no longer wanted), counted once every read of the
+    /// request completes. The lite scheduler does not count them.
+    pub discarded_bytes: u64,
+}
+
+#[derive(Debug)]
+struct DetailCounters {
+    requested_bytes: AtomicU64,
+    reads_by_size: [AtomicU64; 4],
+    queue_nanos: AtomicU64,
+    reserve_nanos: AtomicU64,
+    read_nanos: AtomicU64,
+    discarded_bytes: AtomicU64,
+}
+
+impl DetailCounters {
+    const fn new() -> Self {
+        Self {
+            requested_bytes: AtomicU64::new(0),
+            reads_by_size: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            queue_nanos: AtomicU64::new(0),
+            reserve_nanos: AtomicU64::new(0),
+            read_nanos: AtomicU64::new(0),
+            discarded_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> ReadDetail {
+        ReadDetail {
+            requested_bytes: self.requested_bytes.load(Ordering::Relaxed),
+            reads_by_size: std::array::from_fn(|i| self.reads_by_size[i].load(Ordering::Relaxed)),
+            queue_nanos: self.queue_nanos.load(Ordering::Relaxed),
+            reserve_nanos: self.reserve_nanos.load(Ordering::Relaxed),
+            read_nanos: self.read_nanos.load(Ordering::Relaxed),
+            discarded_bytes: self.discarded_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn add_read_sizes(&self, reads: &[Range<u64>]) {
+        for read in reads {
+            let len = read.end.saturating_sub(read.start);
+            if len == 0 {
+                continue;
+            }
+            let bucket = READ_SIZE_BOUNDS
+                .iter()
+                .position(|bound| len <= *bound)
+                .unwrap_or(READ_SIZE_BOUNDS.len());
+            self.reads_by_size[bucket].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn add_nanos(counter: &AtomicU64, elapsed: Duration) {
+    let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    counter.fetch_add(nanos, Ordering::Relaxed);
 }
 
 fn split_priority(priority: Option<u128>) -> (Option<u64>, Option<u64>) {
@@ -786,6 +890,49 @@ impl IoStats {
     pub fn add_scan_stats(&self, stats: &ScanStats) {
         self.0.add(stats.iops, stats.requests, stats.bytes_read);
     }
+
+    /// What this scheduler's reads asked for and where their time went.
+    pub fn read_detail(&self) -> ReadDetail {
+        self.0.detail.snapshot()
+    }
+
+    // Each of these counts for the scheduler and for the process.
+
+    fn record_requested(&self, bytes: u64) {
+        for detail in [&self.0.detail, &READ_DETAIL] {
+            detail.requested_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn record_read_sizes(&self, reads: &[Range<u64>]) {
+        for detail in [&self.0.detail, &READ_DETAIL] {
+            detail.add_read_sizes(reads);
+        }
+    }
+
+    fn record_queued(&self, waited: Duration) {
+        for detail in [&self.0.detail, &READ_DETAIL] {
+            add_nanos(&detail.queue_nanos, waited);
+        }
+    }
+
+    fn record_reserved(&self, waited: Duration) {
+        for detail in [&self.0.detail, &READ_DETAIL] {
+            add_nanos(&detail.reserve_nanos, waited);
+        }
+    }
+
+    fn record_read(&self, took: Duration) {
+        for detail in [&self.0.detail, &READ_DETAIL] {
+            add_nanos(&detail.read_nanos, took);
+        }
+    }
+
+    fn record_discarded(&self, bytes: u64) {
+        for detail in [&self.0.detail, &READ_DETAIL] {
+            detail.discarded_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Default for IoStats {
@@ -837,6 +984,13 @@ struct Response {
 // discarded.  This releases the budget even if the caller drops the future early.
 impl Drop for Response {
     fn drop(&mut self) {
+        // Data still here was never taken: the caller stopped waiting.
+        if let Some(Ok(data)) = &self.data {
+            let bytes = data.iter().map(|bytes| bytes.len() as u64).sum::<u64>();
+            if bytes > 0 {
+                self.io_queue.stats.record_discarded(bytes);
+            }
+        }
         self.io_queue
             .on_bytes_consumed(self.num_bytes, self.priority, self.num_reqs);
     }
@@ -1057,6 +1211,8 @@ impl ScanScheduler {
                 to_read: iop,
                 priority,
                 bypass_backpressure,
+                stats: self.stats.clone(),
+                queued: Instant::now(),
                 when_done: Box::new(move |data| {
                     io_queue_clone.on_iop_complete();
                     let mut dest = dest.lock().unwrap();
@@ -1108,7 +1264,10 @@ impl ScanScheduler {
                 let queue = io_queue.clone();
                 let requested_range = task.clone();
                 let native_memory = self.native_memory.clone();
+                let stats = self.stats.clone();
+                let queued = Instant::now();
                 let run_fn = Box::new(move || {
+                    stats.record_queued(queued.elapsed());
                     // An empty range asks for no bytes, which IoTask::run
                     // answers without a request. Reaching a cloud store with
                     // one is an InvalidGetRange error there.
@@ -1127,19 +1286,26 @@ impl ScanScheduler {
                             .get_range(requested_range.start as usize..requested_range.end as usize)
                     });
                     async move {
-                        let reservation = reserve_read(&native_memory, num_bytes as usize).await?;
+                        let reserving = Instant::now();
+                        let reservation = reserve_read(&native_memory, num_bytes as usize).await;
+                        let reading = Instant::now();
+                        stats.record_reserved(reading.duration_since(reserving));
+                        let reservation = reservation?;
                         let read = eager_read.unwrap_or_else(|| {
                             IOPS_COUNTER.fetch_add(1, Ordering::Release);
                             reader.get_range(
                                 requested_range.start as usize..requested_range.end as usize,
                             )
                         });
+                        // An eager read started before its reservation; its
+                        // time counts from the reservation.
                         let bytes = read
                             .inspect(move |_| {
                                 BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
                             })
-                            .await
-                            .map_err(Error::from)?;
+                            .await;
+                        stats.record_read(reading.elapsed());
+                        let bytes = bytes.map_err(Error::from)?;
                         let bytes = validate_read_length(reader.path(), &requested_range, bytes)?;
                         Ok(retain_bytes(bytes, reservation))
                     }
@@ -1186,6 +1352,11 @@ impl ScanScheduler {
 
     pub fn stats(&self) -> ScanStats {
         self.stats.snapshot()
+    }
+
+    /// What this scheduler's reads asked for and where their time went.
+    pub fn read_detail(&self) -> ReadDetail {
+        self.stats.read_detail()
     }
 
     #[cfg(test)]
@@ -1280,6 +1451,13 @@ impl FileScheduler {
             )))));
         }
 
+        self.root.stats.record_requested(
+            request
+                .iter()
+                .map(|range| range.end.saturating_sub(range.start))
+                .sum(),
+        );
+
         let mut merged_requests = Vec::with_capacity(request.len());
 
         if !request.is_empty() {
@@ -1318,6 +1496,7 @@ impl FileScheduler {
         }
 
         self.root.stats.record_request(&updated_requests);
+        self.root.stats.record_read_sizes(&updated_requests);
         if let Some(extra_stats) = &self.extra_stats {
             extra_stats.record_request(&updated_requests);
         }
@@ -1493,6 +1672,8 @@ mod tests {
             when_done: Box::new(|_| {}),
             priority,
             bypass_backpressure,
+            stats: IoStats::new(),
+            queued: Instant::now(),
         }
     }
 
@@ -1716,6 +1897,110 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    fn size_bucket(len: u64) -> usize {
+        READ_SIZE_BOUNDS
+            .iter()
+            .position(|bound| len <= *bound)
+            .unwrap_or(READ_SIZE_BOUNDS.len())
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn test_read_detail_counts_requests_reads_and_time(#[case] use_lite_scheduler: bool) {
+        let tmp_file = TempObjFile::default();
+        let obj_store = Arc::new(ObjectStore::local());
+        let max_iop = *DEFAULT_MAX_IOP_SIZE;
+        let data_size = 2 * max_iop;
+        let mut some_data = vec![0; data_size as usize];
+        rand::rng().fill_bytes(&mut some_data);
+        obj_store.put(&tmp_file, &some_data).await.unwrap();
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(use_lite_scheduler),
+            ..SchedulerConfig::default_for_testing()
+        };
+        let scheduler = ScanScheduler::new(obj_store, config);
+        let file_scheduler = scheduler
+            .open_file(&tmp_file, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let process_before = read_detail_counters();
+
+        // Three ranges within the local block size of each other are read
+        // at once: 3 000 bytes requested, 5 000 read.
+        file_scheduler
+            .submit_request(vec![50_000..51_000, 52_000..53_000, 54_000..55_000], 0)
+            .await
+            .unwrap();
+        let detail = scheduler.read_detail();
+        assert_eq!(detail.requested_bytes, 3_000);
+        assert_eq!(scheduler.stats().bytes_read, 5_000);
+        let mut expected = [0u64; 4];
+        expected[size_bucket(5_000)] += 1;
+        assert_eq!(detail.reads_by_size, expected);
+
+        // Twice the largest read is split in two.
+        file_scheduler
+            .submit_request(vec![0..data_size], 0)
+            .await
+            .unwrap();
+        let detail = scheduler.read_detail();
+        assert_eq!(detail.requested_bytes, 3_000 + data_size);
+        expected[size_bucket(max_iop)] += 2;
+        assert_eq!(detail.reads_by_size, expected);
+        assert!(detail.read_nanos > 0, "{detail:?}");
+        assert_eq!(detail.discarded_bytes, 0);
+
+        // Other tests share the process-wide counters, which grow at least
+        // as much.
+        let process = read_detail_counters();
+        assert!(process.requested_bytes - process_before.requested_bytes >= detail.requested_bytes);
+        assert!(process.read_nanos - process_before.read_nanos >= detail.read_nanos);
+        for (bucket, count) in detail.reads_by_size.iter().enumerate() {
+            assert!(process.reads_by_size[bucket] - process_before.reads_by_size[bucket] >= *count);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_detail_counts_reads_their_callers_dropped() {
+        let tmp_file = TempObjFile::default();
+        let obj_store = Arc::new(ObjectStore::local());
+        const DATA_SIZE: u64 = 4 * 1024 * 1024;
+        let mut some_data = vec![0; DATA_SIZE as usize];
+        rand::rng().fill_bytes(&mut some_data);
+        obj_store.put(&tmp_file, &some_data).await.unwrap();
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(false),
+            ..SchedulerConfig::default_for_testing()
+        };
+        let scheduler = ScanScheduler::new(obj_store, config);
+        let file_scheduler = scheduler
+            .open_file(&tmp_file, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+
+        // A request taken is not discarded.
+        file_scheduler
+            .submit_request(vec![0..1_000], 0)
+            .await
+            .unwrap();
+        assert_eq!(scheduler.read_detail().discarded_bytes, 0);
+
+        // The request is queued when submitted; its caller stops waiting
+        // before it is read.
+        drop(file_scheduler.submit_request(vec![0..DATA_SIZE], 0));
+        timeout(Duration::from_secs(10), async {
+            while scheduler.read_detail().discarded_bytes == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the dropped request is read and discarded");
+        assert_eq!(scheduler.read_detail().discarded_bytes, DATA_SIZE);
+        assert_eq!(scheduler.read_detail().requested_bytes, 1_000 + DATA_SIZE);
     }
 
     #[tokio::test]

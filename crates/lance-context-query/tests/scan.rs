@@ -534,6 +534,24 @@ async fn a_scan_reports_when_its_partitions_end_and_what_lance_read() {
     assert!(sum("lance_rows_scanned").unwrap() >= rows);
     assert!(sum("lance_bytes_read").unwrap() > 0);
     assert!(sum("lance_iops").is_some() && sum("lance_task_wait_time").is_some());
+    // What its reads asked for, how large they were and where their time
+    // went. Every physical read of some bytes counts in one size.
+    assert!(sum("lance_requested_bytes").unwrap() > 0);
+    let reads: usize = [
+        "lance_reads_le_64k",
+        "lance_reads_le_1m",
+        "lance_reads_le_8m",
+        "lance_reads_gt_8m",
+    ]
+    .into_iter()
+    .map(|name| sum(name).unwrap())
+    .sum();
+    assert!(
+        reads > 0 && reads <= sum("lance_iops").unwrap(),
+        "{reads} reads"
+    );
+    assert!(sum("lance_io_read_time").unwrap() > 0);
+    assert!(sum("lance_io_queue_time").is_some() && sum("lance_io_reserve_time").is_some());
 }
 
 fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {

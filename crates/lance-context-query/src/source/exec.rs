@@ -326,7 +326,23 @@ struct LanceMetrics {
     iops: Count,
     rows_scanned: Count,
     task_wait: Time,
+    /// What its reads asked for, before nearby ranges were merged and large
+    /// ones split; its reads by size; and the time they waited to be issued,
+    /// for native memory, and for storage.
+    requested_bytes: Count,
+    reads_by_size: [Count; 4],
+    io_queue: Time,
+    io_reserve: Time,
+    io_read: Time,
 }
+
+/// Lance's names of its reads by size, and the names they are copied to.
+const READS_BY_SIZE: [(&str, &str); 4] = [
+    ("reads_le_64k", "lance_reads_le_64k"),
+    ("reads_le_1m", "lance_reads_le_1m"),
+    ("reads_le_8m", "lance_reads_le_8m"),
+    ("reads_gt_8m", "lance_reads_gt_8m"),
+];
 
 impl LanceMetrics {
     /// Nodes of Lance's plan read at most.
@@ -338,6 +354,13 @@ impl LanceMetrics {
             iops: MetricBuilder::new(metrics).counter("lance_iops", partition),
             rows_scanned: MetricBuilder::new(metrics).counter("lance_rows_scanned", partition),
             task_wait: MetricBuilder::new(metrics).subset_time("lance_task_wait_time", partition),
+            requested_bytes: MetricBuilder::new(metrics)
+                .counter("lance_requested_bytes", partition),
+            reads_by_size: READS_BY_SIZE
+                .map(|(_, name)| MetricBuilder::new(metrics).counter(name, partition)),
+            io_queue: MetricBuilder::new(metrics).subset_time("lance_io_queue_time", partition),
+            io_reserve: MetricBuilder::new(metrics).subset_time("lance_io_reserve_time", partition),
+            io_read: MetricBuilder::new(metrics).subset_time("lance_io_read_time", partition),
         }
     }
 
@@ -356,6 +379,17 @@ impl LanceMetrics {
                 self.rows_scanned.add(sum("rows_scanned"));
                 self.task_wait
                     .add_duration(Duration::from_nanos(sum("task_wait_time") as u64));
+                self.requested_bytes.add(sum("requested_bytes"));
+                for (&(lance, _), count) in READS_BY_SIZE.iter().zip(&self.reads_by_size) {
+                    count.add(sum(lance));
+                }
+                for (name, time) in [
+                    ("io_queue_nanos", &self.io_queue),
+                    ("io_reserve_nanos", &self.io_reserve),
+                    ("io_read_nanos", &self.io_read),
+                ] {
+                    time.add_duration(Duration::from_nanos(sum(name) as u64));
+                }
             }
             pending.extend(node.children().into_iter().cloned());
         }
