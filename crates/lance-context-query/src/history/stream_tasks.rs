@@ -169,6 +169,7 @@ mod tests {
             node: Default::default(),
             ops: Vec::new(),
             exchanges: Vec::new(),
+            sent: None,
         }
     }
 

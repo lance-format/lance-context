@@ -16,7 +16,7 @@ use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedExt, DistributedLeafExec,
-    ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, WorkerPlanRewriteEvent,
+    FlightSendMetrics, ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, WorkerPlanRewriteEvent,
     WorkerPlanRewriteEventResponse, WorkerQueryContext, WorkerSessionBuilder,
 };
 
@@ -313,7 +313,10 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
             move |event: WorkerPlanRewriteEvent<'_>| {
                 let plan = within_task(event.plan, event.session_config.options())?;
                 if let Some(((series, samples), runtime)) = &sampled {
-                    series.register(samples, &plan, runtime);
+                    // DataFusion Distributed counts what sending the task's
+                    // partitions costs in the task's session.
+                    let sent = event.session_config.get_extension::<FlightSendMetrics>();
+                    series.register(samples, &plan, runtime, sent);
                 }
                 Ok(WorkerPlanRewriteEventResponse::new(plan))
             },

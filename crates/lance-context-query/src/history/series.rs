@@ -28,7 +28,7 @@ use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_distributed::{DistributedExec, NetworkBoundaryExt};
+use datafusion_distributed::{DistributedExec, FlightSendMetrics, NetworkBoundaryExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::MissedTickBehavior;
 
@@ -43,13 +43,14 @@ use crate::scales::ScalesExec;
 /// as `task` lines of their own kind; version 4 the process's Lance reads
 /// to each sample's node figures, and version 5 what the process's Lance
 /// native pools hold and the exchange counters of operators that read other
-/// tasks' output. Their other lines are version 1's.
-pub const SERIES_VERSION: u32 = 5;
+/// tasks' output; version 6 what a streaming task sent to the tasks reading
+/// its partitions. Their other lines are version 1's.
+pub const SERIES_VERSION: u32 = 6;
 /// The version of the block a task reports to its owner. Its shape is the
-/// same in versions 2 to 5, but for the node figures versions 4 and 5 add
-/// and version 5's exchange counters, which owners of earlier versions
-/// ignore. So members write 2, which owners of any of these versions read,
-/// and owners read all four.
+/// same in versions 2 to 6, but for the node figures versions 4 and 5 add,
+/// version 5's exchange counters and version 6's sent counters, which owners
+/// of earlier versions ignore. So members write 2, which owners of any of
+/// these versions read, and owners read all five.
 pub(super) const TASK_BLOCK_VERSION: u32 = 2;
 pub(super) const MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const MAX_INTERVAL: Duration = Duration::from_secs(60);
@@ -195,6 +196,10 @@ pub struct Sample {
     /// first); absent before version 5.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exchanges: Vec<ExchangeSample>,
+    /// What the task sent to the tasks reading its partitions so far: only
+    /// in a streaming task's samples; absent before version 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<SentSample>,
 }
 
 /// `[id, rows, bytes, batches, compute_ns, spilled_bytes]`, cumulative:
@@ -243,6 +248,16 @@ impl ExchangeSample {
             == (other.1, other.2, other.3, other.4, other.5, other.6)
     }
 }
+
+/// `[bytes, encode_ns, wait_ns]`, cumulative, of a streaming task sending
+/// its partitions to the tasks that read them over the network (DataFusion
+/// Distributed's Arrow Flight), over every request for them: the encoded
+/// bytes it handed to the network, the time it spent encoding them (without
+/// the time its plan took to produce their batches), and the time encoded
+/// messages waited for memory before they were queued and for room in the
+/// queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentSample(pub u64, pub u64, pub u64);
 
 /// The owner process and node when a sample was taken: shared by every
 /// query on the node, not this query's alone, except `query_reserved_bytes`.
@@ -521,6 +536,7 @@ impl SeriesBlock {
                 "wait_ns",
                 "paused_ns"
             ],
+            "sent": ["bytes", "encode_ns", "wait_ns"],
         })];
         for plan in &self.plans {
             let mut line = serde_json::to_value(plan).unwrap_or_default();
@@ -610,10 +626,28 @@ impl SeriesBlock {
                 });
                 // Only samples that list exchanges give theirs.
                 let exchanged = !sample.exchanges.is_empty();
+                // A streaming task's samples give what it sent, against the
+                // sample before.
+                let sent = sample.sent.map(|now| {
+                    let then = previous
+                        .filter(|_| same_revision)
+                        .and_then(|last| last.sent);
+                    (now, then)
+                });
                 if export.deltas {
                     line["deltas"] = json!(changes);
                     if exchanged {
                         line["exchange_deltas"] = json!(exchange_changes);
+                    }
+                    if let Some((now, then)) = sent {
+                        line["sent_deltas"] = match then {
+                            Some(then) => json!([
+                                difference(Some(now.0), Some(then.0)),
+                                difference(Some(now.1), Some(then.1)),
+                                difference(Some(now.2), Some(then.2)),
+                            ]),
+                            None => serde_json::Value::Null,
+                        };
                     }
                 }
                 if export.rates {
@@ -621,6 +655,16 @@ impl SeriesBlock {
                     line["rates"] = json!(rates);
                     if exchanged {
                         line["exchange_rates"] = json!(exchange_rates);
+                    }
+                    if let Some((now, then)) = sent {
+                        line["sent_rates"] = match (then, rated_ms) {
+                            (Some(then), Some(elapsed)) => json!([
+                                per_second(Some(now.0), Some(then.0), elapsed),
+                                busy(Some(now.1), Some(then.1), elapsed),
+                                busy(Some(now.2), Some(then.2), elapsed),
+                            ]),
+                            _ => serde_json::Value::Null,
+                        };
                     }
                     line["node_rates"] = match (previous, rated_ms) {
                         (Some(last), Some(elapsed)) => {
@@ -798,6 +842,7 @@ pub(crate) struct Probe {
     node: Option<Arc<dyn MemoryPool>>,
     query: Arc<dyn MemoryPool>,
     disk: Arc<DiskManager>,
+    sent: Option<Arc<FlightSendMetrics>>,
 }
 
 impl Probe {
@@ -815,7 +860,29 @@ impl Probe {
         query: Arc<dyn MemoryPool>,
         disk: Arc<DiskManager>,
     ) -> Self {
-        Self { node, query, disk }
+        Self {
+            node,
+            query,
+            disk,
+            sent: None,
+        }
+    }
+
+    /// Also report what `sent` counts: a streaming task's sending of its
+    /// partitions.
+    pub(super) fn with_sent(mut self, sent: Option<Arc<FlightSendMetrics>>) -> Self {
+        self.sent = sent;
+        self
+    }
+
+    fn sent(&self) -> Option<SentSample> {
+        self.sent.as_ref().map(|sent| {
+            SentSample(
+                sent.bytes_sent() as u64,
+                sent.encode_time_nanos() as u64,
+                sent.send_wait_time_nanos() as u64,
+            )
+        })
     }
 
     fn read(&self) -> NodeSample {
@@ -1138,6 +1205,7 @@ impl Series {
         let started = Instant::now();
         let walked = catch_unwind(AssertUnwindSafe(|| walk(plan, self.max_nodes)));
         let node = catch_unwind(AssertUnwindSafe(|| probe.read())).unwrap_or_default();
+        let sent = catch_unwind(AssertUnwindSafe(|| probe.sent())).unwrap_or_default();
         let cost = started.elapsed();
         let at_ms = millis(started.saturating_duration_since(self.submitted));
         let mut state = self.lock();
@@ -1221,6 +1289,7 @@ impl Series {
             node,
             ops,
             exchanges,
+            sent,
         };
         state.bytes += serialized_bytes(&sample);
         state.block.samples.push(sample);
@@ -1380,6 +1449,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_a_task_sent_is_exported_with_deltas_and_rates() {
+        use serde_json::json;
+
+        let mut block = SeriesBlock::new(&SeriesConfig::new(Duration::from_millis(100)));
+        block.samples = vec![
+            Sample {
+                sent: Some(SentSample(0, 0, 0)),
+                ..sample(0, &[(0, 1)])
+            },
+            Sample {
+                sent: Some(SentSample(4000, 10_000_000, 50_000_000)),
+                ..sample(100, &[(0, 2)])
+            },
+            // Too soon after the sample before for rates.
+            Sample {
+                sent: Some(SentSample(5000, 10_000_000, 50_000_000)),
+                ..sample(105, &[(0, 3)])
+            },
+        ];
+        // An owner's sample has none, and writes none.
+        let written = serde_json::to_value(sample(0, &[(0, 1)])).unwrap();
+        assert!(written.get("sent").is_none(), "{written}");
+        let export = SeriesExport {
+            deltas: true,
+            rates: true,
+        };
+        let lines = block.export("node.instance.query", Outcome::Succeeded, export);
+        assert_eq!(lines[0]["sent"], json!(["bytes", "encode_ns", "wait_ns"]));
+        let samples: Vec<_> = lines
+            .iter()
+            .filter(|line| line["type"] == "sample")
+            .collect();
+        assert_eq!(samples[0]["sent"], json!([0, 0, 0]));
+        assert!(samples[0]["sent_deltas"].is_null(), "{}", samples[0]);
+        assert!(samples[0]["sent_rates"].is_null(), "{}", samples[0]);
+        assert_eq!(
+            samples[1]["sent_deltas"],
+            json!([4000, 10_000_000, 50_000_000])
+        );
+        // 4000 bytes in 100 ms, encoding a tenth of it and waiting half.
+        assert_eq!(samples[1]["sent_rates"], json!([40000.0, 0.1, 0.5]));
+        assert_eq!(samples[2]["sent_deltas"], json!([1000, 0, 0]));
+        assert!(samples[2]["sent_rates"].is_null(), "{}", samples[2]);
+        // Without deltas or rates, a sample gives only its counters.
+        let plain = block.export(
+            "node.instance.query",
+            Outcome::Succeeded,
+            SeriesExport::default(),
+        );
+        let plain: Vec<_> = plain
+            .iter()
+            .filter(|line| line["type"] == "sample")
+            .collect();
+        assert_eq!(plain[1]["sent"], json!([4000, 10_000_000, 50_000_000]));
+        assert!(plain[1].get("sent_deltas").is_none(), "{}", plain[1]);
+        assert!(plain[1].get("sent_rates").is_none(), "{}", plain[1]);
+    }
+
+    #[test]
     fn operator_totals_count_every_kind_of_metric() {
         use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
         use datafusion_distributed::BytesCounterMetric;
@@ -1419,6 +1547,7 @@ mod tests {
                 .map(|&(id, rows)| OpSample(id, Some(rows), None, None, Some(rows * 10), None))
                 .collect(),
             exchanges: Vec::new(),
+            sent: None,
         }
     }
 

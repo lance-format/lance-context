@@ -787,6 +787,13 @@ async fn history_samples_staged_task_attempts_where_they_run() {
         .any(|op| op.1.is_some_and(|rows| rows > 0)
             && op.2.is_some_and(|bytes| bytes > 0)
             && op.3.is_some_and(|batches| batches > 0)));
+    // Staged attempts send nothing over DataFusion Distributed's network.
+    assert!(block
+        .tasks
+        .iter()
+        .filter_map(|task| task.series.as_ref())
+        .flat_map(|series| &series.samples)
+        .all(|sample| sample.sent.is_none()));
     // The export lists each attempt after the owner's lines.
     let lines = block.lines(&info.query_id, outcome, true);
     let attempts = lines.iter().filter(|line| line["type"] == "task").count();
@@ -867,6 +874,16 @@ async fn history_samples_streaming_tasks_where_they_run() {
         .any(|exchange| exchange.1.is_some_and(|bytes| bytes > 0)
             && exchange.3.is_some()
             && exchange.5.is_some()));
+    // A task whose partitions a task on another member reads counts what it
+    // sent; the owner's samples have none.
+    assert!(block
+        .streaming
+        .iter()
+        .filter_map(|task| task.series.as_ref())
+        .flat_map(|series| &series.samples)
+        .filter_map(|sample| sample.sent)
+        .any(|sent| sent.0 > 0));
+    assert!(block.samples.iter().all(|sample| sample.sent.is_none()));
     // A stage below the head feeds the next one through the repartition its
     // member runs as a copy of its own, which the samples name.
     assert!(block
