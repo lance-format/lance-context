@@ -158,11 +158,8 @@ async fn tpcds_queries_match_sqlite_over_many_fragments() {
 }
 
 /// Every hash join that can be partitioned is, with three partitions per
-/// task and seven-row shuffle batches. Not with DataFusion Distributed's
-/// partial reduce: a worker runs a stage headed by one with a repartition
-/// above it that the coordinator's plan lacks, so the stage's operator
-/// metrics land one operator lower, and q38's and q87's exchange checks
-/// fail on the bytes their join stages report received.
+/// task, seven-row shuffle batches and DataFusion Distributed's partial
+/// reduce.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tpcds_queries_match_sqlite_with_partitioned_joins_over_many_fragments() {
     check(
@@ -172,6 +169,7 @@ async fn tpcds_queries_match_sqlite_with_partitioned_joins_over_many_fragments()
             partition_joins: true,
             target_partitions: 3,
             shuffle_batch_size: 7,
+            partial_reduce: true,
             ..Default::default()
         },
     )
