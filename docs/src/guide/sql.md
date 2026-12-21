@@ -2417,9 +2417,13 @@ sampled query executes, a task on the query runtime reads, once per
 interval, the cumulative counters of the operators the owner executes:
 output rows, bytes and batches, compute time and spilled bytes. Each sample
 also reads the owner process's CPU time and resident memory (Linux), what the
-node's memory pool and the query's part of it hold, and the node's spill
-bytes. These node figures are shared by every query on the node, except the
-query's reservation. The samples stay in memory, within
+node's memory pool and the query's part of it hold, the node's spill bytes,
+and the process's Lance reads so far (`lance`: bytes requested, read from
+storage and discarded as unwanted read-ahead, reads by size up to 64 KiB,
+1 MiB, 8 MiB and larger, and the time reads waited for an I/O slot, then for
+native memory, then for storage, summed over reads). These node figures are
+shared by every query on the node, except the query's reservation, and stay
+cumulative with `?deltas=true`. The samples stay in memory, within
 `SQL_HISTORY_SAMPLE_BYTES` and 4 096 samples. They join the query's history
 record in its final write, when the query settles, with no history write of
 their own. A query that settles before its execution stops, a cancelled one
@@ -2498,9 +2502,9 @@ query without samples returns `query_not_found`. The lines are, in order:
 
 | Line | Fields |
 | --- | --- |
-| `header` | `version` (3; 2 before streaming tasks were sampled), `query_id`, `clock` (`owner_monotonic_ms_since_submit`), `task_clock` (`member_monotonic_ms_since_task_start`), `status` (`sampled`, `truncated` or `shed`), `requested_interval_ms`, `interval_ms`, `stride`, and the names of the `ops` columns. |
+| `header` | `version` (4; 3 before node figures had Lance reads, 2 before streaming tasks were sampled), `query_id`, `clock` (`owner_monotonic_ms_since_submit`), `task_clock` (`member_monotonic_ms_since_task_start`), `status` (`sampled`, `truncated` or `shed`), `requested_interval_ms`, `interval_ms`, `stride`, and the names of the `ops` columns. |
 | `plan` | `revision`, `reason`, `at_ms`, `nodes` (`id`, `operator`, `children`, `observed`) and `edges` (`[parent, input, child, role]`, where `role` is `input`, or `build` or `probe` for a join's inputs). Operator ids are those of the record's `initial_plan`. |
-| `sample` | `revision`, `at_ms` since submission, `wall_ms`, `event_seq` (the last history event then), `cost_us`, `node`, and `ops`: `[id, rows, bytes, batches, compute_ns, spilled_bytes]` for each operator whose counters changed since the previous sample, null where the operator does not count it. With `?deltas=true`, `deltas` gives each change and `across_gap` marks a change that spans a gap. |
+| `sample` | `revision`, `at_ms` since submission, `wall_ms`, `event_seq` (the last history event then), `cost_us`, `node` (`cpu_ns`, `rss_bytes`, `pool_reserved_bytes`, `query_reserved_bytes`, `spill_bytes` and `lance`: `requested_bytes`, `read_bytes`, `discarded_bytes`, `reads_by_size`, `queue_ns`, `reserve_ns`, `read_ns`), and `ops`: `[id, rows, bytes, batches, compute_ns, spilled_bytes]` for each operator whose counters changed since the previous sample, null where the operator does not count it. With `?deltas=true`, `deltas` gives each change and `across_gap` marks a change that spans a gap. |
 | `gap` | `from_ms`, `to_ms` and `reason` (`late` or `failed`). |
 | `task` | A staged task attempt, in the order the owner learned how it ended: `stage`, `task`, `attempt`, `remote` (whether a member other than the owner ran it), `status` (`succeeded` or `failed`), `dispatched_ms` and `settled_ms` on the owner's clock, and `missing` when it has no samples. With samples: `series_status`, `requested_interval_ms`, `interval_ms`, `stride`, `kept`, `unobserved` and the attempt's own `footer`. After the attempts, each streaming task, with `"kind": "streaming"`, `attempt` 0, `tasks` (its stage's), `ended`, `head` (the operator its member ran above the plan it sampled) and no `status`: `dispatched_ms` is when the owner registered it, `settled_ms` when the owner read its samples. |
 | `task_plan`, `task_sample`, `task_gap` | The attempt's plan, samples and gaps, after its `task` line, as `plan`, `sample` and `gap` lines with the attempt's `stage`, `task` and `attempt` (and a streaming task's `kind`). They are timed on the `task_clock`, their operator ids number the attempt's own plan in the same order, and a task sample has no `event_seq`. |

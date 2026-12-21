@@ -40,11 +40,13 @@ use crate::scales::ScalesExec;
 
 /// The version of [`SeriesBlock`] and of its JSONL export. Version 2 adds
 /// the samples of staged task attempts; version 3 those of streaming tasks,
-/// as `task` lines of their own kind. Their other lines are version 1's.
-pub const SERIES_VERSION: u32 = 3;
+/// as `task` lines of their own kind; version 4 the process's Lance reads
+/// to each sample's node figures. Their other lines are version 1's.
+pub const SERIES_VERSION: u32 = 4;
 /// The version of the block a task reports to its owner. Its shape is the
-/// same in versions 2 and 3, so members write 2, which owners of either
-/// version read, and owners read both.
+/// same in versions 2 to 4, but for the Lance reads of version 4's node
+/// figures, which owners of earlier versions ignore. So members write 2,
+/// which owners of any of these versions read, and owners read all three.
 pub(super) const TASK_BLOCK_VERSION: u32 = 2;
 pub(super) const MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const MAX_INTERVAL: Duration = Duration::from_secs(60);
@@ -217,6 +219,50 @@ pub struct NodeSample {
     pub query_reserved_bytes: Option<u64>,
     /// The node's spill files.
     pub spill_bytes: Option<u64>,
+    /// The process's Lance reads so far; absent before version 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lance: Option<LanceReads>,
+}
+
+/// What every Lance reader of the process has read so far, as Lance's I/O
+/// schedulers count it: shared by every query in the process. The times are
+/// summed over reads, so concurrent reads count more time than passed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanceReads {
+    /// Bytes readers asked for, before nearby ranges were merged and large
+    /// ones split.
+    pub requested_bytes: u64,
+    /// Bytes read from storage.
+    pub read_bytes: u64,
+    /// Bytes read for requests whose readers had stopped waiting for them
+    /// (read-ahead a scan no longer wanted).
+    pub discarded_bytes: u64,
+    /// Reads from storage by size: at most 64 KiB, at most 1 MiB, at most
+    /// 8 MiB, and larger.
+    pub reads_by_size: [u64; 4],
+    /// Time reads waited to be issued: for an I/O slot, the read-ahead
+    /// budget and reads of higher priority.
+    pub queue_ns: u64,
+    /// Time reads then waited for native memory.
+    pub reserve_ns: u64,
+    /// Time reads then took in storage, retries included.
+    pub read_ns: u64,
+}
+
+impl LanceReads {
+    /// The process's totals now.
+    pub(crate) fn now() -> Self {
+        let detail = lance_io::scheduler::read_detail_counters();
+        Self {
+            requested_bytes: detail.requested_bytes,
+            read_bytes: lance_io::scheduler::bytes_read_counter(),
+            discarded_bytes: detail.discarded_bytes,
+            reads_by_size: detail.reads_by_size,
+            queue_ns: detail.queue_nanos,
+            reserve_ns: detail.reserve_nanos,
+            read_ns: detail.read_nanos,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,9 +593,9 @@ fn serialized_bytes(value: &impl Serialize) -> usize {
     serde_json::to_vec(value).map_or(0, |bytes| bytes.len()) + 1
 }
 
-/// What the node reports beside the operators: the process's CPU time and
-/// resident memory, what the node's pool and the query's view of it hold,
-/// and the node's spill files.
+/// What the node reports beside the operators: the process's CPU time,
+/// resident memory and Lance reads, what the node's pool and the query's
+/// view of it hold, and the node's spill files.
 pub(crate) struct Probe {
     node: Option<Arc<dyn MemoryPool>>,
     query: Arc<dyn MemoryPool>,
@@ -581,6 +627,7 @@ impl Probe {
             pool_reserved_bytes: self.node.as_ref().map(|node| node.reserved() as u64),
             query_reserved_bytes: Some(self.query.reserved() as u64),
             spill_bytes: Some(self.disk.used_disk_space()),
+            lance: Some(LanceReads::now()),
         }
     }
 }
@@ -1322,6 +1369,53 @@ mod tests {
         assert_eq!(
             lines[1]["ops"][0],
             serde_json::json!([0, 1, null, null, 10, null])
+        );
+    }
+
+    #[test]
+    fn node_figures_read_the_process_lance_reads() {
+        // Version 3's node figures have none, and read the same.
+        let earlier = r#"{"cpu_ns":1,"rss_bytes":2,"pool_reserved_bytes":3,"query_reserved_bytes":4,"spill_bytes":5}"#;
+        let node: NodeSample = serde_json::from_str(earlier).unwrap();
+        assert_eq!(node.lance, None);
+        assert_eq!(node.spill_bytes, Some(5));
+        assert_eq!(serde_json::to_string(&node).unwrap(), earlier);
+        // A sample reads them, and they only grow.
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(1 << 20),
+        );
+        let disk = Arc::new(
+            datafusion::execution::disk_manager::DiskManagerBuilder::default()
+                .with_mode(datafusion::execution::disk_manager::DiskManagerMode::Disabled)
+                .build()
+                .unwrap(),
+        );
+        let probe = Probe::new(Arc::clone(&pool), pool, disk);
+        let first = probe.read().lance.unwrap();
+        let second = probe.read().lance.unwrap();
+        assert!(second.requested_bytes >= first.requested_bytes);
+        assert!(second.read_bytes >= first.read_bytes);
+        assert!(second.discarded_bytes >= first.discarded_bytes);
+        assert!(second
+            .reads_by_size
+            .iter()
+            .zip(first.reads_by_size)
+            .all(|(later, earlier)| *later >= earlier));
+        assert!(second.queue_ns >= first.queue_ns);
+        assert!(second.reserve_ns >= first.reserve_ns);
+        assert!(second.read_ns >= first.read_ns);
+        let written = serde_json::to_value(NodeSample {
+            lance: Some(second),
+            ..NodeSample::default()
+        })
+        .unwrap();
+        assert_eq!(
+            written["lance"]["read_bytes"], second.read_bytes,
+            "{written}"
+        );
+        assert_eq!(
+            written["lance"]["reads_by_size"].as_array().unwrap().len(),
+            4
         );
     }
 

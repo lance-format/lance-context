@@ -16,7 +16,7 @@ mod types;
 
 pub(crate) use series::Probe;
 pub use series::{
-    Edge, EdgeRole, Footer, Gap, GapReason, NodeSample, OpSample, Sample, SeriesBlock,
+    Edge, EdgeRole, Footer, Gap, GapReason, LanceReads, NodeSample, OpSample, Sample, SeriesBlock,
     SeriesConfig, SeriesNode, SeriesPlan, SeriesStatus, Unobserved, UnobservedReason,
     MIN_SAMPLE_BYTES, SERIES_VERSION,
 };
