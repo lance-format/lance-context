@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::series::SeriesBlock;
+use super::series::{SeriesBlock, SeriesExport};
 use super::tasks::{parse, sampled_lines};
 
 /// Why a streaming task has no samples.
@@ -118,7 +118,7 @@ impl StreamTaskSeries {
     /// "streaming"` and attempt 0, then its plan, samples and gaps as
     /// `task_plan`, `task_sample` and `task_gap` lines with its stage, task
     /// and attempt.
-    pub(super) fn lines(&self, deltas: bool) -> Vec<serde_json::Value> {
+    pub(super) fn lines(&self, export: SeriesExport) -> Vec<serde_json::Value> {
         use serde_json::json;
         let mut task = json!({
             "type": "task",
@@ -144,7 +144,7 @@ impl StreamTaskSeries {
             ("task", json!(self.task)),
             ("attempt", json!(0)),
         ];
-        sampled_lines(task, self.series.as_ref(), &keys, deltas)
+        sampled_lines(task, self.series.as_ref(), &keys, export)
     }
 }
 
