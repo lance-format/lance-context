@@ -44,6 +44,7 @@ use super::handle::{
     AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, CachedStageStats, ExchangeStats,
     ExecutionCounters, KeptRangeWindowStats, RangeStageStats, ReusedStageStats, StageStats,
 };
+use super::order::JoinOrderFinalization;
 use super::streaming::{self, TaskPlacements};
 use super::topology::{Finalization, StageCap};
 use crate::codec::window_filter;
@@ -606,6 +607,10 @@ pub struct RoutingPolicy {
     /// into one hash table in every task that reads it (see
     /// [`super::build`]).
     pub build_collect_max_bytes: u64,
+    /// Orders a streaming query's trees of inner joins are chosen among,
+    /// the routed one included (see [`super::order`]); 1 joins every
+    /// streaming query's inputs in the order DataFusion plans them.
+    pub order_candidates: usize,
     /// Whether distributed candidates are priced on the CPUs the ready
     /// members report they share (see [`crate::cost::cpus`]), and auto
     /// runs on one node a query a distributed mode is estimated slower at;
@@ -625,6 +630,7 @@ impl Default for RoutingPolicy {
             topology_candidates: 3,
             build_candidates: 3,
             build_collect_max_bytes: 256 * 1024 * 1024,
+            order_candidates: 1,
             shared_cpus: true,
         }
     }
@@ -659,6 +665,11 @@ impl RoutingPolicy {
             return Err(QueryError::invalid_request(
                 "a streaming query's hash join builds need at least one candidate, the routed \
                  one",
+            ));
+        }
+        if self.order_candidates == 0 {
+            return Err(QueryError::invalid_request(
+                "a streaming query's join order needs at least one candidate, the routed one",
             ));
         }
         Ok(())
@@ -767,6 +778,10 @@ pub struct RoutingDecision {
     /// the ready members (see [`super::topology`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology: Option<Finalization>,
+    /// The order a streaming query joins its inputs in, chosen for its
+    /// topology (see [`super::order`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_order: Option<JoinOrderFinalization>,
     /// How a streaming query's hash joins build, chosen for its topology
     /// and the members' memory (see [`super::build`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -857,6 +872,7 @@ pub fn route(
             distribution: None,
             admission: None,
             topology: None,
+            join_order: None,
             build: None,
             cpus: capacity.cpus.cloned(),
         };

@@ -56,6 +56,9 @@ mod cpus;
 #[path = "pool_build/mod.rs"]
 mod build;
 
+#[path = "pool_join_order/mod.rs"]
+mod join_order;
+
 #[path = "pool_source_cleanup/mod.rs"]
 mod source_cleanup;
 
@@ -368,6 +371,9 @@ struct PoolOptions {
     /// The engine's `join_collect_max_bytes`, when not its default (and
     /// `partition_joins` is off).
     join_collect_max_bytes: Option<usize>,
+    /// Orders a streaming query's trees of inner joins are chosen among,
+    /// when not the routing default.
+    order_candidates: Option<usize>,
     /// The reference node's network bytes per second, when not its default.
     network_bytes_per_second: Option<f64>,
 }
@@ -409,6 +415,7 @@ impl Default for PoolOptions {
             build_candidates: None,
             join_collect_max_bytes: None,
             network_bytes_per_second: None,
+            order_candidates: None,
         }
     }
 }
@@ -458,6 +465,9 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     }
     if let Some(candidates) = options.build_candidates {
         config.routing.build_candidates = candidates;
+    }
+    if let Some(candidates) = options.order_candidates {
+        config.routing.order_candidates = candidates;
     }
     if let Some(network) = options.network_bytes_per_second {
         config.routing.reference.network_bytes_per_second = network;

@@ -495,6 +495,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_ROUTING_TOPOLOGY_CANDIDATES` | `3` | Stage task caps a streaming query's topology is chosen among, one task per ready member included (see [Routing](#routing)); `1` plans every streaming query with up to one task per ready member in each stage. |
 | `SQL_ROUTING_BUILD_CANDIDATES` | `3` | Plans of a streaming query's hash joins its build strategy is chosen among, for its topology and the members' memory, the routed one included (see [Routing](#routing)); `1` plans every streaming query's joins as routed. |
 | `SQL_ROUTING_BUILD_COLLECT_MAX_BYTES` | `268435456` | The largest build side, in estimated bytes, another plan of a streaming query's hash joins may collect into one hash table in every task that reads it (see [Routing](#routing)). |
+| `SQL_ROUTING_ORDER_CANDIDATES` | `1` | Orders a streaming query's trees of three to eight inner joins are chosen among, for its topology, the routed one included (see [Routing](#routing)); `1` joins every streaming query's inputs in the order DataFusion plans them. |
 | `SQL_ROUTING_SHARED_CPUS` | `true` | Whether distributed candidates are priced on the CPUs the ready members report they share (one container's CPU quota, one host), and `auto` runs a query on one node when a distributed mode is estimated slower there (see [Routing](#routing)); `false` prices every member as a reference node of its own. |
 | `SQL_RACE` | `off` | Which `auto` queries also run in the other of `single` and `streaming` when their first mode has not finished after `SQL_RACE_DELAY_MS`: `off`, `uncertain` (queries whose plausible estimated range spans the single threshold) or `always`. See [Racing](#racing). |
 | `SQL_RACE_DELAY_MS` | `1000` | How long a racing query's first mode runs alone. |
@@ -950,6 +951,64 @@ had the predicted stages (`replanned`), and the microseconds the check took;
 fewer than three ready members, or `SQL_ROUTING_TOPOLOGY_CANDIDATES=1`, every
 streaming query plans as routed. Staged (`scales`) queries always plan as
 routed.
+
+**Join order.** DataFusion joins a tree of inner joins in the order the
+query names its inputs, made connected (it joins next the first input that
+shares a key with what is already joined), and then only swaps each join's
+two inputs to build on the smaller one. A query that names a large table
+before the small, selective ones it joins with therefore joins, and moves
+between tasks, rows that later joins drop. With
+`SQL_ROUTING_ORDER_CANDIDATES` above `1`, once a query's topology is chosen
+(on two or more ready members), up to that many orders are priced for its
+trees of three to eight inner joins on keys whose nulls never match (seen
+through projections that only select columns), the routed one included.
+Each input of such a tree is planned on its own for its estimate, which reads
+no data. The orders listed are left-deep, and join at every step on a key
+presumed unique in one side, through the equalities the query writes between
+the two sides or, when there are none, those the equalities imply between
+columns of the same type (`a = b` and `b = c` imply `a = c`), so that no step
+can multiply rows. A key is presumed as the estimates presume it: of two
+inputs joined on columns, the one whose largest table has fewer rows holds
+it, and a column counts only when its input is that side of every equality
+it appears in; the group-by columns of an aggregation are a key of it. Their
+joins' output and moved bytes are estimated (a build side estimated at most
+the larger of `SQL_JOIN_COLLECT_MAX_BYTES` and
+`SQL_ROUTING_BUILD_COLLECT_MAX_BYTES`, or the former alone with
+`SQL_ROUTING_BUILD_CANDIDATES=1`, is sent to every task, otherwise both
+inputs move once), and the orders estimated below the routed one, best
+first, are planned again from the query's optimized logical plan with the
+tree rebuilt in that order: its inputs stay as they were, so do the bound
+table versions, parameters, constants, scan filters and session, and each
+other join condition is applied at the lowest join that reads every input it
+reads. A tree is kept as routed when it joins fewer than three or more than
+eight inputs, a key is not a column of one input, two inputs have a column of
+the same name, a join condition could fail or differ on rows another order
+joins (only comparisons, boolean logic, null tests, `LIKE` without an escape
+character, `IN` lists and `BETWEEN` of columns and literals qualify), or a
+join as routed joins on no presumed key. Each order is priced like a
+topology, with the chosen tasks per stage, once with the routed join
+threshold and, unless `SQL_ROUTING_BUILD_CANDIDATES=1`, once with the
+threshold the build step would try first for it, so that an order is
+credited with the build sides it makes small enough to collect; the routed
+order is priced alike. Among the plans that can run,
+those whose tasks fit the free slots come first, then those estimated to
+finish before the deadline, and an order's fastest plan stands for it;
+another order replaces the routed one only when it is estimated at least a
+fifth faster. Listing and planning stop after 250 ms or at the deadline. The
+build step below then chooses how the chosen order's hash joins build. When
+the plan DataFusion Distributed makes does not have the stages predicted for
+it, the query plans as routed. The mode, the routed estimates and the
+single-node estimate stay the routed plan's; a race runs the routed plan on
+one node, and admission holds the chosen plan's estimate. The decision's
+`join_order` reports the tasks per stage, each tree (its inputs, its joins as
+routed, how many orders were listed or why it was kept), the routed
+(`initial`) and `chosen` orders (each tree's order, the estimated bytes and
+the plans priced), the others priced, the reason, the microseconds listing,
+planning and pricing took, whether planning stopped early (`truncated`) and
+whether the plan had the predicted stages (`revalidated`); `EXPLAIN` prints
+the choice, and its logical plan shows the order. Orders are not tried for
+`single` and `scales` queries, joins planned without the estimates
+(`SQL_COST_BASED_JOINS=false`), or with fewer than two ready members.
 
 **Hash join builds.** A streaming query's hash joins are planned with the
 fixed `SQL_JOIN_COLLECT_MAX_BYTES` before routing (see

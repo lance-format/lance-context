@@ -33,6 +33,7 @@ pub mod build;
 mod explain;
 pub mod handle;
 pub mod id;
+pub mod order;
 mod pipeline;
 mod race;
 pub mod routing;
@@ -64,6 +65,7 @@ pub use handle::{
     StageStats, StreamEvent,
 };
 pub use id::{new_instance_id, validate_node_id, QueryId};
+pub use order::{JoinOrderFinalization, JoinRegionInfo, OrderVariant};
 pub use race::{RaceConfig, RaceInfo, RaceMode, RaceState};
 pub use routing::{
     route, Backend, Candidate, Capacity, DistributionInfo, ExecutionBackend, ExecutionMode,
@@ -731,17 +733,58 @@ impl QueryService {
             &config.routing,
             Some(remaining),
         );
-        // Other plans of the query's hash joins are made on the query
-        // runtime, as the query was, under the same planning permit.
-        let built = build::finalize(
+        // Other orders of the query's joins, and other plans of its hash
+        // joins, are made on the query runtime, as the query was, under the
+        // same planning permit.
+        let ordered = order::finalize(
             &routing,
             &prepared,
             &capacity,
             &members,
             &config.routing,
             Some(remaining),
+            || {
+                let listed = inner.runtime.spawn_scoped(prepared.join_regions());
+                async move {
+                    listed.await.map_err(|error| {
+                        QueryError::new(ErrorCode::Internal, format!("planning failed: {error}"))
+                    })?
+                }
+            },
+            |orders, joins| {
+                let planned = inner
+                    .runtime
+                    .spawn_scoped(prepared.reordered(orders, joins));
+                async move {
+                    planned.await.map_err(|error| {
+                        QueryError::new(ErrorCode::Internal, format!("planning failed: {error}"))
+                    })?
+                }
+            },
+        )
+        .await;
+        let reordered = ordered.and_then(|(order, reordered)| {
+            routing.join_order = Some(order);
+            reordered
+        });
+        // The build step chooses for the order the query joins in.
+        let base = reordered.as_ref().unwrap_or(&prepared);
+        let priced = routing
+            .join_order
+            .as_ref()
+            .and_then(JoinOrderFinalization::planned_with)
+            .cloned();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let built = build::finalize(
+            &routing,
+            base,
+            &capacity,
+            &members,
+            &config.routing,
+            Some(remaining),
+            priced.as_ref(),
             |joins| {
-                let planned = inner.runtime.spawn_scoped(prepared.replanned_with(joins));
+                let planned = inner.runtime.spawn_scoped(base.replanned_with(joins));
                 async move {
                     planned.await.map_err(|error| {
                         QueryError::new(ErrorCode::Internal, format!("planning failed: {error}"))
@@ -751,10 +794,12 @@ impl QueryService {
         )
         .await;
         drop(planning);
-        let variant = built.and_then(|(build, variant)| {
-            routing.build = Some(build);
-            variant
-        });
+        let variant = built
+            .and_then(|(build, variant)| {
+                routing.build = Some(build);
+                variant
+            })
+            .or(reordered);
         let backend = inner.backend(routing.mode)?;
         // `auto` may race the query in the other of single and streaming.
         let race_with = race::alternative(
@@ -1333,9 +1378,10 @@ impl QueryService {
 
 /// Plan the query (for `EXPLAIN`, the statement it explains) as routing
 /// chose: as `variant`, the plan of its hash joins chosen for it (see
-/// [`build`]), when the backend's plan of it has the stages predicted for
-/// it; otherwise as `prepared`, with the topology's stage task cap. Returns
-/// the query that runs, the routed one when that is not it, and its plan.
+/// [`build`]) or the order of its joins chosen for it (see [`order`]),
+/// when the backend's plan of it has the stages predicted for it;
+/// otherwise as `prepared`, with the topology's stage task cap. Returns the
+/// query that runs, the routed one when that is not it, and its plan.
 async fn plan_routed(
     backend: &dyn ExecutionBackend,
     prepared: PreparedQuery,
@@ -1344,7 +1390,11 @@ async fn plan_routed(
     query_id: &str,
 ) -> Result<(PreparedQuery, Option<PreparedQuery>, PlannedExecution), QueryError> {
     let build = routing.build.as_ref().and_then(BuildFinalization::cap);
-    if let (Some(variant), Some(cap)) = (variant, build) {
+    let ordered = routing
+        .join_order
+        .as_ref()
+        .and_then(JoinOrderFinalization::cap);
+    if let (Some(variant), Some(cap)) = (variant, build.or(ordered)) {
         let target = variant.explained().unwrap_or(&variant);
         let planned = backend.plan_predicted(target, query_id, &cap).await;
         match &planned {
@@ -1352,18 +1402,22 @@ async fn plan_routed(
             Ok(None) => tracing::info!(
                 query = %query_id,
                 predicted = ?cap.stages,
-                "a streaming plan of other hash join builds does not have its predicted \
-                 stages; planning it as routed"
+                "a streaming plan of another join order or other hash join builds does not \
+                 have its predicted stages; planning it as routed"
             ),
             Err(error) => tracing::info!(
                 query = %query_id,
                 error = %error.message,
-                "a streaming plan of other hash join builds failed; planning it as routed"
+                "a streaming plan of another join order or other hash join builds failed; \
+                 planning it as routed"
             ),
         }
         let planned = planned.ok().flatten();
         if let Some(build) = &mut routing.build {
             build.planned(planned.is_some());
+        }
+        if let Some(order) = &mut routing.join_order {
+            order.planned(planned.is_some());
         }
         if let Some(planned) = planned {
             routing.distribution = planned.distribution().cloned();
@@ -1393,16 +1447,22 @@ fn planned_topology(routing: &mut RoutingDecision) {
 /// What the query asks of the node's admission: the selected mode's
 /// estimate, at the end of its range the routing policy uses, and its state
 /// per member that cannot spill. A streaming query's chosen hash join plan,
-/// or else its chosen topology, replaces the routed candidate's.
+/// or else the plan of its chosen join order, or else its chosen topology,
+/// replaces the routed candidate's.
 fn admission_demand(
     routing: &RoutingDecision,
     queue: &Admission,
     policy: &RoutingPolicy,
 ) -> Demand {
-    let chosen = match (&routing.build, &routing.topology) {
-        (Some(build), _) => Some(&build.chosen.topology),
-        (None, Some(topology)) => Some(&topology.chosen),
-        (None, None) => None,
+    let ordered = routing
+        .join_order
+        .as_ref()
+        .and_then(JoinOrderFinalization::planned_with);
+    let chosen = match (&routing.build, ordered, &routing.topology) {
+        (Some(build), _, _) => Some(&build.chosen.topology),
+        (None, Some(ordered), _) => Some(ordered),
+        (None, None, Some(topology)) => Some(&topology.chosen),
+        (None, None, None) => None,
     };
     if let Some(chosen) = chosen.filter(|_| routing.mode == Backend::Streaming) {
         return queue.demand(

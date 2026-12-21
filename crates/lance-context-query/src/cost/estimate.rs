@@ -405,6 +405,21 @@ pub(crate) fn runtime_filter_kept(build: &NodeEstimate, base_rows: f64) -> f64 {
     }
 }
 
+/// The rows an inner join of `left` and `right` on equal keys is estimated
+/// to produce, before any other condition: the side with the smaller base
+/// table holds the key (a foreign key joined to a key), so each row of the
+/// other side finds the one partner that survived below the join; equal
+/// base tables (a self-join) have no key side.
+pub(crate) fn inner_join_rows(left: &NodeEstimate, right: &NodeEstimate) -> f64 {
+    if right.base_rows < left.base_rows {
+        left.rows * surviving_fraction(right)
+    } else if left.base_rows < right.base_rows {
+        right.rows * surviving_fraction(left)
+    } else {
+        left.rows.max(right.rows)
+    }
+}
+
 fn equi_join(
     join_type: JoinType,
     filtered: bool,
@@ -418,13 +433,7 @@ fn equi_join(
     // joined to a key); equal base tables (a self-join) have no key side.
     let key_side_is_right = right.base_rows < left.base_rows;
     let key_side_is_left = left.base_rows < right.base_rows;
-    let inner = if key_side_is_right {
-        left.rows * surviving_fraction(right)
-    } else if key_side_is_left {
-        right.rows * surviving_fraction(left)
-    } else {
-        left.rows.max(right.rows)
-    };
+    let inner = inner_join_rows(left, right);
     // The fraction of each side that finds a partner.
     let left_matched = if key_side_is_right {
         surviving_fraction(right)

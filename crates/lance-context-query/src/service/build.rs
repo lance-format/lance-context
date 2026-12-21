@@ -158,13 +158,17 @@ impl BuildFinalization {
 /// (each ready member's URL and task slots, in all and free), holds its
 /// hash joins' build sides, with the tasks per stage of the decision's
 /// topology. `capacity` is what routing priced with; `remaining` is the
-/// time left before the deadline; `replan` plans the query again with
-/// other join thresholds. Returns the choice, and the chosen plan when it is
-/// not the routed one. `None` when there is nothing to choose: another
-/// mode, a statement without an estimate, a single candidate allowed, fewer
-/// than two ready members, broadcasts off, thresholds that decide nothing
+/// time left before the deadline; `priced` is `prepared`'s plan priced with
+/// those tasks per stage when it is not the plan routing priced (the query
+/// joined in another order, see [`super::order`]); `replan` plans the
+/// query again with other join thresholds. Returns the choice, and the
+/// chosen plan when it is not the routed one. `None` when there is nothing
+/// to choose: another mode, a statement without an estimate, a single
+/// candidate allowed, fewer than two ready members, broadcasts off,
+/// thresholds that decide nothing
 /// ([`PreparedQuery::joins_follow_planning`]) or a routed threshold of 0,
 /// or no join a threshold decides.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn finalize<R, F>(
     decision: &RoutingDecision,
     prepared: &PreparedQuery,
@@ -172,6 +176,7 @@ pub(super) async fn finalize<R, F>(
     members: &[(Url, usize, usize)],
     policy: &RoutingPolicy,
     remaining: Option<Duration>,
+    priced: Option<&Topology>,
     replan: R,
 ) -> Option<(BuildFinalization, Option<PreparedQuery>)>
 where
@@ -227,10 +232,11 @@ where
         collect_max_bytes: routed.collect_max_bytes,
         joins: plan_joins(plan, broadcasts),
         planning_micros: None,
-        topology: match &decision.topology {
+        topology: match (priced, &decision.topology) {
+            (Some(priced), _) => priced.clone(),
             // Step 1 priced the routed plan with these tasks per stage.
-            Some(topology) => topology.chosen.clone(),
-            None => topology_of(plan),
+            (None, Some(topology)) => topology.chosen.clone(),
+            (None, None) => topology_of(plan),
         },
     };
     let budget = member_budget(capacity);
@@ -407,7 +413,7 @@ fn address(node: &Arc<dyn ExecutionPlan>) -> *const () {
 
 /// The hash joins of `plan`, outermost first, and how each holds its build
 /// side.
-fn plan_joins(plan: &Arc<dyn ExecutionPlan>, broadcasts: bool) -> Vec<JoinInfo> {
+pub(super) fn plan_joins(plan: &Arc<dyn ExecutionPlan>, broadcasts: bool) -> Vec<JoinInfo> {
     let estimates: HashMap<*const (), NodeEstimate> = estimate_plan(plan)
         .into_iter()
         .map(|(node, estimate)| (address(&node), estimate))
@@ -428,6 +434,36 @@ fn plan_joins(plan: &Arc<dyn ExecutionPlan>, broadcasts: bool) -> Vec<JoinInfo> 
         Ok(TreeNodeRecursion::Continue)
     });
     joins
+}
+
+/// The threshold [`finalize`] would try first for `plan`, routed with the
+/// threshold `routed`, with `tasks` tasks per stage, when it is priced to
+/// hold `required` bytes per member that cannot spill: the one whose joins
+/// are estimated to move the fewest bytes of those whose tables fit.
+/// `None` when no threshold but the routed one would be tried.
+pub(super) fn first_threshold(
+    plan: &Arc<dyn ExecutionPlan>,
+    routed: usize,
+    tasks: usize,
+    required: f64,
+    capacity: &Capacity,
+    policy: &RoutingPolicy,
+) -> Option<usize> {
+    let joins = eligible(plan, policy);
+    if joins.is_empty() || routed == 0 {
+        return None;
+    }
+    thresholds(
+        &joins,
+        routed,
+        tasks,
+        required,
+        member_budget(capacity),
+        policy.build_collect_max_bytes,
+        1,
+    )
+    .into_iter()
+    .next()
 }
 
 /// How a plan's joins build, whatever their order.
