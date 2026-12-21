@@ -59,6 +59,9 @@ mod build;
 #[path = "pool_join_order/mod.rs"]
 mod join_order;
 
+#[path = "pool_partitions/mod.rs"]
+mod partitions;
+
 #[path = "pool_source_cleanup/mod.rs"]
 mod source_cleanup;
 
@@ -374,6 +377,12 @@ struct PoolOptions {
     /// Orders a streaming query's trees of inner joins are chosen among,
     /// when not the routing default.
     order_candidates: Option<usize>,
+    /// Whether streaming tasks on members that share CPUs plan with the
+    /// partitions granted to them, when not the routing default.
+    granted_partitions: Option<bool>,
+    /// The most tasks one stage of a streaming query runs
+    /// (`SQL_STAGE_MAX_TASKS`), when not one per ready member.
+    max_tasks_per_stage: Option<usize>,
     /// The reference node's network bytes per second, when not its default.
     network_bytes_per_second: Option<f64>,
 }
@@ -416,6 +425,8 @@ impl Default for PoolOptions {
             join_collect_max_bytes: None,
             network_bytes_per_second: None,
             order_candidates: None,
+            granted_partitions: None,
+            max_tasks_per_stage: None,
         }
     }
 }
@@ -468,6 +479,9 @@ fn service_config(id: &str, options: &PoolOptions) -> ServiceConfig {
     }
     if let Some(candidates) = options.order_candidates {
         config.routing.order_candidates = candidates;
+    }
+    if let Some(granted) = options.granted_partitions {
+        config.routing.granted_partitions = granted;
     }
     if let Some(network) = options.network_bytes_per_second {
         config.routing.reference.network_bytes_per_second = network;
@@ -937,6 +951,9 @@ async fn start_node(
             config.shuffle_batch_size = options.shuffle_batch_size;
             if let Some(bytes) = options.connection_buffer_bytes {
                 config.connection_buffer_bytes = bytes;
+            }
+            if let Some(limit) = options.max_tasks_per_stage {
+                config.max_tasks_per_stage = limit;
             }
             config
         },

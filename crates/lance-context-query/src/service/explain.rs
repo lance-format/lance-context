@@ -26,6 +26,7 @@ use futures::StreamExt;
 
 use super::build::BuildFinalization;
 use super::order::JoinOrderFinalization;
+use super::parallelism::PartitionFinalization;
 use super::routing::{format_bytes, Backend, Candidate, RoutingDecision};
 use super::topology::Finalization;
 use crate::cost::StageMemory;
@@ -144,6 +145,9 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
     }
     if let Some(build) = &decision.build {
         let _ = writeln!(text, "{}", describe_build(build));
+    }
+    if let Some(partitions) = &decision.partitions {
+        let _ = writeln!(text, "{}", describe_partitions(partitions));
     }
     for warning in &decision.warnings {
         let _ = writeln!(text, "warning: {warning}");
@@ -315,6 +319,22 @@ builds priced with up to {} tasks per stage, planned in {} \
         build.pricing_micros,
         priced.join("; ")
     )
+}
+
+/// How many partitions a streaming query's tasks run, and why.
+fn describe_partitions(partitions: &PartitionFinalization) -> String {
+    let revalidated = match partitions.revalidated {
+        Some(true) => "; its plan has the predicted stages",
+        _ => "",
+    };
+    let timing = match (partitions.planning_micros, partitions.pricing_micros) {
+        (Some(planning), Some(checking)) => format!(
+            "; planned again in {planning} and its stages checked in {checking} microseconds"
+        ),
+        (Some(planning), None) => format!("; planned again in {planning} microseconds"),
+        _ => String::new(),
+    };
+    format!("partitions: {}{revalidated}{timing}", partitions.reason)
 }
 
 /// What a distributed candidate holds, from the stages its plan would run

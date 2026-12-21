@@ -817,6 +817,17 @@ pub struct SqlArgs {
         action = clap::ArgAction::Set
     )]
     pub sql_routing_shared_cpus: bool,
+    /// Whether a streaming query's tasks on members that share CPUs plan
+    /// with the partitions the CPUs granted to each allow (a stage's CPUs
+    /// over its tasks, rounded down to a power of two, at least two), when
+    /// that is fewer than `SQL_TARGET_PARTITIONS`.
+    #[arg(
+        long = "sql-routing-granted-partitions",
+        env = "SQL_ROUTING_GRANTED_PARTITIONS",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub sql_routing_granted_partitions: bool,
     /// A JSON file with the reference node routing estimates are expressed
     /// on (throughputs, overheads, operator weights); fields it leaves out
     /// keep their defaults.
@@ -1087,6 +1098,7 @@ pub fn start(
     config.routing.build_collect_max_bytes = args.sql_routing_build_collect_max_bytes;
     config.routing.order_candidates = args.sql_routing_order_candidates;
     config.routing.shared_cpus = args.sql_routing_shared_cpus;
+    config.routing.granted_partitions = args.sql_routing_granted_partitions;
     if let Some(path) = &args.sql_cost_profile {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("cannot read SQL_COST_PROFILE {}: {error}", path.display()))?;

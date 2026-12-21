@@ -497,6 +497,7 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_ROUTING_BUILD_COLLECT_MAX_BYTES` | `268435456` | The largest build side, in estimated bytes, another plan of a streaming query's hash joins may collect into one hash table in every task that reads it (see [Routing](#routing)). |
 | `SQL_ROUTING_ORDER_CANDIDATES` | `1` | Orders a streaming query's trees of three to eight inner joins are chosen among, for its topology, the routed one included (see [Routing](#routing)); `1` joins every streaming query's inputs in the order DataFusion plans them. |
 | `SQL_ROUTING_SHARED_CPUS` | `true` | Whether distributed candidates are priced on the CPUs the ready members report they share (one container's CPU quota, one host), and `auto` runs a query on one node when a distributed mode is estimated slower there (see [Routing](#routing)); `false` prices every member as a reference node of its own. |
+| `SQL_ROUTING_GRANTED_PARTITIONS` | `false` | Whether a streaming query's tasks on members that share CPUs plan with the partitions the CPUs granted to each allow (a stage's CPUs over its tasks, rounded down to a power of two, at least two), when that is fewer than `SQL_TARGET_PARTITIONS` (see [Routing](#routing)). |
 | `SQL_RACE` | `off` | Which `auto` queries also run in the other of `single` and `streaming` when their first mode has not finished after `SQL_RACE_DELAY_MS`: `off`, `uncertain` (queries whose plausible estimated range spans the single threshold) or `always`. See [Racing](#racing). |
 | `SQL_RACE_DELAY_MS` | `1000` | How long a racing query's first mode runs alone. |
 | `SQL_RACE_BUFFER_BYTES` | 64 MiB | Result bytes each attempt of a racing query may hold before one attempt's rows are published. |
@@ -1053,6 +1054,43 @@ With broadcasts off (`SQL_BROADCAST_JOINS=false`), joins planned without the
 estimates (`SQL_COST_BASED_JOINS=false`), `SQL_JOIN_COLLECT_MAX_BYTES=0`, or
 `SQL_ROUTING_BUILD_CANDIDATES=1`, every streaming query's joins plan as
 routed.
+
+**Partitions per task.** DataFusion plans a query with `SQL_TARGET_PARTITIONS`
+partitions, for the CPUs of one node, and a streaming query runs a task of
+each of its stages on each member at once, each with that many partitions, so
+members that share CPUs run several times more partitions than they have
+CPUs. With `SQL_ROUTING_GRANTED_PARTITIONS=true`, once a streaming query's
+topology, join order and hash join builds are chosen, its tasks on members
+that share CPUs plan with the partitions the CPUs granted to each allow: the
+members' worth of CPUs a stage's tasks run on (see the shared CPUs above;
+with `SQL_ROUTING_SHARED_CPUS=false` the step does not run), over the most
+tasks one of its predicted stages runs (one per ready member, or as the
+topology or `SQL_STAGE_MAX_TASKS` caps them), rounded down to a power of two
+and at least two. Two members of one 15-CPU pool grant each of a stage's two
+tasks 7.5 CPUs: four partitions. When that is fewer partitions than the query
+planned with, the query is planned again with them from its optimized plan,
+keeping its join order and builds, and that plan replaces the one chosen
+before unless its schema or output ordering differ, it would run in other
+stages, or the plan DataFusion Distributed makes from it does not have the
+stages predicted for it. The cost model prices fewer partitions as idle cores
+and does not price partitions contending for shared CPUs, so the choice
+follows the CPUs granted: the estimates, the mode, the topology and what
+admission holds stay those of the plan chosen before. The decision's
+`partitions` reports the tasks per stage, the CPUs they run on and those
+granted to each, the partitions the query planned with (`initial`) and runs
+with (`chosen`), the reason, the microseconds planning again and checking the
+stages took, and whether the plan had the predicted stages (`revalidated`);
+`EXPLAIN` prints it. Members that share no CPUs, or report none, queries
+planned with two partitions or fewer, and plans without stages (which run as
+one task on their owner) keep their partitions. Off by default.
+
+Several server processes that share one CPU quota each run their own query
+runtime (`SQL_THREADS`, one thread per CPU by default) and Lance's CPU pool
+(`LANCE_CPU_THREADS`, by default one thread per CPU less
+`LANCE_IO_CORE_RESERVATION`, two), and their threads together are several
+times the quota. Setting both to each process's share of the quota (for two
+processes on 15 CPUs, 8 each) lets the same CPUs do the work with less
+contention; `SQL_TARGET_PARTITIONS` follows `SQL_THREADS` unless it is set.
 
 Window aggregates with `FILTER`, such as
 `count(*) FILTER (WHERE v > 5) OVER (PARTITION BY k)`, never run in

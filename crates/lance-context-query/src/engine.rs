@@ -402,6 +402,54 @@ impl PreparedQuery {
         let optimizer = &mut state.config_mut().options_mut().optimizer;
         optimizer.hash_join_single_partition_threshold = joins.collect_max_bytes;
         optimizer.hash_join_single_partition_threshold_rows = joins.collect_max_rows;
+        self.planned_in(state, orders)
+    }
+
+    /// The query planned again from its optimized plan with `partitions`
+    /// partitions (DataFusion's target partitions, at least two) in a copy
+    /// of its session that keeps them, as [`PreparedQuery::replanned_with`]
+    /// keeps join options; the copy keeps the query's join options and
+    /// order too. DataFusion lets an input partitioned on some of the keys an
+    /// operator needs satisfy it only from its subset repartition threshold
+    /// (four partitions); below it, the input is partitioned again, which
+    /// adds a shuffle to a distributed plan. The copy keeps the query's side
+    /// of the threshold: a query planned at or above it lowers it to the
+    /// copy's partitions, so the copy repartitions what the query
+    /// repartitions and its distributed plan has the same stages.
+    pub fn replanned_with_partitions(
+        &self,
+        partitions: usize,
+    ) -> impl std::future::Future<Output = Result<PreparedQuery, QueryError>> + Send + 'static {
+        let partitions = partitions.max(2);
+        let mut state = self.session.state_ref().read().clone();
+        let options = state.config_mut().options_mut();
+        let threshold = options.optimizer.subset_repartition_threshold;
+        if options.execution.target_partitions >= threshold {
+            options.optimizer.subset_repartition_threshold = threshold.min(partitions);
+        }
+        options.execution.target_partitions = partitions;
+        self.planned_in(state, Vec::new())
+    }
+
+    /// The partitions the query plans with (DataFusion's target partitions).
+    pub fn target_partitions(&self) -> usize {
+        self.session
+            .state_ref()
+            .read()
+            .config()
+            .options()
+            .execution
+            .target_partitions
+    }
+
+    /// The query, and the statement it explains, planned again in `state`,
+    /// a copy of its session's state, with its regions of joins in
+    /// `orders` (none to keep them).
+    fn planned_in(
+        &self,
+        state: SessionState,
+        orders: Vec<Option<Vec<usize>>>,
+    ) -> impl std::future::Future<Output = Result<PreparedQuery, QueryError>> + Send + 'static {
         let mut copy = self.parts();
         let mut explained = self.explained.as_ref().map(|explained| explained.parts());
         async move {
@@ -884,6 +932,8 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::Partitioning;
     use futures::TryStreamExt as _;
     use lance::dataset::{Dataset, WriteMode, WriteParams};
 
@@ -1193,6 +1243,113 @@ mod tests {
         let text = rows(&explained).await.join("\n");
         assert!(text.contains("mode=Partitioned"), "{text}");
         assert!(!text.contains("mode=CollectLeft"), "{text}");
+    }
+
+    /// A query planned again with fewer partitions returns the same rows,
+    /// plans every repartition with them and repartitions what the query
+    /// repartitions, on either side of DataFusion's subset repartition
+    /// threshold; it keeps its join options, and a copy of it keeps the
+    /// partitions.
+    #[tokio::test]
+    async fn a_query_planned_with_fewer_partitions_keeps_its_rows_and_repartitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+        write(&uri, 0, WriteMode::Create).await;
+        let config = EngineConfig {
+            target_partitions: 8,
+            ..Default::default()
+        };
+        let engine = QueryEngine::new(
+            config,
+            Arc::new(StaticDirectory::new().with_table("generic", "t", uri.as_str())),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        );
+        // A join on k, then a grouping on (k, id % 2): k's partitioning
+        // satisfies the grouping at eight partitions.
+        let sql = "SELECT a.k, a.id % 2 AS odd, count(*) AS n FROM t a JOIN t b ON a.k = b.k \
+                   GROUP BY a.k, a.id % 2";
+        let prepared = engine
+            .prepare(&QueryRequest {
+                sql: sql.to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let partitioned = JoinPlanning {
+            collect_max_bytes: 0,
+            collect_max_rows: 0,
+        };
+        let prepared = prepared.replanned_with(partitioned).await.unwrap();
+        assert_eq!(prepared.target_partitions(), 8);
+        let hashed = |plan: &Arc<dyn ExecutionPlan>| {
+            operators(plan)
+                .into_iter()
+                .filter_map(|node| {
+                    let repartition = node.downcast_ref::<RepartitionExec>()?;
+                    match repartition.partitioning() {
+                        Partitioning::Hash(_, partitions) => Some(*partitions),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let configured = hashed(prepared.physical_plan());
+        assert!(
+            !configured.is_empty() && configured.iter().all(|&n| n == 8),
+            "{configured:?}"
+        );
+        // A physical plan runs once: its repartitions hand out each output
+        // partition once.
+        let original = rows(&prepared).await;
+        for partitions in [4, 2] {
+            let copy = prepared
+                .replanned_with_partitions(partitions)
+                .await
+                .unwrap();
+            assert_eq!(copy.target_partitions(), partitions);
+            assert_eq!(copy.join_planning(), partitioned);
+            assert_eq!(
+                hashed(copy.physical_plan()),
+                vec![partitions; configured.len()],
+                "{partitions} partitions"
+            );
+            assert_eq!(rows(&copy).await, original);
+            let again = copy.replanned().await.unwrap();
+            assert_eq!(again.target_partitions(), partitions);
+        }
+        // One partition is not a parallel plan: two at least.
+        let copy = prepared.replanned_with_partitions(1).await.unwrap();
+        assert_eq!(copy.target_partitions(), 2);
+
+        // Planned below the threshold, the query partitions the grouping
+        // again, and so does its copy with fewer partitions.
+        let below = QueryEngine::new(
+            EngineConfig {
+                target_partitions: 3,
+                ..Default::default()
+            },
+            Arc::new(StaticDirectory::new().with_table("generic", "t", uri.as_str())),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        );
+        let prepared = below
+            .prepare(&QueryRequest {
+                sql: sql.to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .replanned_with(partitioned)
+            .await
+            .unwrap();
+        let three = hashed(prepared.physical_plan());
+        assert!(
+            three.len() > configured.len() && three.iter().all(|&n| n == 3),
+            "{three:?} at three partitions, {configured:?} at eight"
+        );
+        let copy = prepared.replanned_with_partitions(2).await.unwrap();
+        assert_eq!(hashed(copy.physical_plan()), vec![2; three.len()]);
     }
 
     /// A query planned again with its joins in another order returns the
