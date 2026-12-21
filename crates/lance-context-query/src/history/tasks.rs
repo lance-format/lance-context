@@ -575,5 +575,6 @@ mod tests {
         let node = &block.samples[0].node;
         assert_eq!(node.pool_reserved_bytes, Some(0));
         assert_eq!(node.query_reserved_bytes, Some(0));
+        assert!(node.lance.is_some(), "{node:?}");
     }
 }

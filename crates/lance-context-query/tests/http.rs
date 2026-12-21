@@ -437,10 +437,19 @@ async fn history_samples_export_as_versioned_json_lines() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(!text.contains(&server._fixture.t), "{text}");
     assert_eq!(lines[0]["type"], "header", "{text}");
-    assert_eq!(lines[0]["version"], 3, "{text}");
+    assert_eq!(lines[0]["version"], 4, "{text}");
     assert_eq!(lines[0]["query_id"], id, "{text}");
     assert_eq!(lines[1]["type"], "plan", "{text}");
     assert!(samples(&lines) > 0, "{text}");
+    // Each sample reads the process's Lance reads, which only grow; the last
+    // comes once the scan of `t` read its fragments.
+    let reads = lines
+        .iter()
+        .filter(|line| line["type"] == "sample")
+        .map(|line| line["node"]["lance"]["read_bytes"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert!(reads.windows(2).all(|pair| pair[0] <= pair[1]), "{text}");
+    assert!(reads.last().is_some_and(|&bytes| bytes > 0), "{text}");
     assert!(lines
         .iter()
         .filter(|line| line["type"] == "sample")
