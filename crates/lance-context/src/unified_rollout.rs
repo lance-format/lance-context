@@ -34,9 +34,8 @@ impl RolloutStore {
             // multi-writer embedded deployment should thread a per-writer id
             // through here (see `RolloutStoreOptions::shard_id`).
             shard_id: None,
-            // Embedded use accumulates generations and unions at read time; a
-            // caller that wants count-triggered self-merge opens the core
-            // `RolloutStore` directly with `merge_after_generations` set.
+            // Embedded use accumulates generations and unions at read time
+            // until the caller merges them with `cleanup_wal`.
             merge_after_generations: None,
             ..Default::default()
         };
@@ -83,6 +82,26 @@ impl RolloutStore {
                 .map_err(|e| ContextError::Internal(e.to_string())),
             #[cfg(feature = "remote")]
             RolloutStore::Remote(_) => Ok(()),
+        }
+    }
+
+    /// Seal, then merge pending MemWAL generations into the base table.
+    /// Returns how many generations were merged.
+    ///
+    /// Until then, flushed rows are visible through this store but not to
+    /// other Lance readers (LanceDB, pylance), which read only the base table.
+    /// Local stores only: a remote store's server owns its own merge schedule.
+    pub async fn cleanup_wal(&mut self) -> Result<usize, ContextError> {
+        match self {
+            RolloutStore::Local(s) => s
+                .cleanup_own_shard()
+                .await
+                .map_err(|e| ContextError::Internal(e.to_string())),
+            #[cfg(feature = "remote")]
+            RolloutStore::Remote(_) => Err(ContextError::InvalidRequest(
+                "cleanup_wal is not available on a remote store; the server merges its own shard"
+                    .to_string(),
+            )),
         }
     }
 }
