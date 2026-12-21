@@ -49,6 +49,21 @@ async fn wait_until_seen_free(pool: &Pool, node: usize, free: usize) {
     });
 }
 
+/// Wait up to ten seconds until a query waits for `node`'s admission. Every
+/// query is `Queued` when submitted: whether it waits is decided once its
+/// task first asks to run, so a slot freed before then admits it at once,
+/// and it is not checked again.
+async fn wait_until_waiting_for_admission(pool: &Pool, node: usize) {
+    let service = &pool.nodes[node].service;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while service.queued_queries().iter().sum::<usize>() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the query never waited for node admission");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_with_too_few_slots_stream_with_fewer_tasks_per_stage() {
     let expected = common::row_multiset(&reference(GROUPED).await);
@@ -352,6 +367,7 @@ async fn an_admitted_query_runs_with_the_slots_freed_while_it_waited() {
         .await
         .unwrap();
     assert_eq!(waiting.state, QueryState::Queued);
+    wait_until_waiting_for_admission(&pool, 0).await;
     let topology = waiting.execution.topology.as_ref().unwrap();
     let planned = topology.chosen.tasks_per_stage;
     assert!(
@@ -427,6 +443,7 @@ async fn an_admitted_query_runs_in_the_slots_left_free_while_it_waited() {
         .await
         .unwrap();
     assert_eq!(waiting.state, QueryState::Queued);
+    wait_until_waiting_for_admission(&pool, 0).await;
     let topology = waiting.execution.topology.as_ref().unwrap();
     assert_eq!(topology.chosen, topology.initial, "{topology:?}");
     assert!(topology.initial.fits_free_slots, "{topology:?}");
@@ -500,6 +517,7 @@ async fn an_analyzed_query_that_waited_prints_the_check_once_admitted() {
         .await
         .unwrap();
     assert_eq!(waiting.state, QueryState::Queued);
+    wait_until_waiting_for_admission(&pool, 0).await;
     pool.nodes[0].service.cancel(&holder.query_id).unwrap();
 
     let (done, batches) = pool.nodes[0]
