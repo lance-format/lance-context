@@ -205,7 +205,7 @@ fn describe_topology(topology: &Finalization) -> String {
         Some(true) => "; its plan has the predicted stages",
         _ => "",
     };
-    format!(
+    let mut text = format!(
         "topology: {}{revalidated}\ntopologies priced in {} microseconds, for {} ready members \
          with {} of their {} task slots free: {}",
         topology.reason,
@@ -214,7 +214,19 @@ fn describe_topology(topology: &Finalization) -> String {
         topology.free_slots,
         topology.task_slots,
         priced.join("; ")
-    )
+    );
+    if let Some(admitted) = &topology.admitted {
+        let replanned = match admitted.replanned {
+            Some(true) => "; planned again, its plan has the predicted stages",
+            _ => "",
+        };
+        text.push_str(&format!(
+            "\ntopology once admitted, after waiting {} ms: {}{replanned} (checked in {} \
+             microseconds)",
+            admitted.waited_ms, admitted.reason, admitted.micros
+        ));
+    }
+    text
 }
 
 /// How a streaming query's hash joins build: the plan it runs and why, and
@@ -383,6 +395,11 @@ impl AppendRowsExec {
             rows,
             properties,
         })
+    }
+
+    /// The plan whose rows come first.
+    pub(crate) fn input(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.input
     }
 }
 

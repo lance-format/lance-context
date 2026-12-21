@@ -186,6 +186,15 @@ impl PlannedExecution {
         self.history = Some(history);
     }
 
+    /// Execute `planned`, the query planned again before it started, instead:
+    /// it records to this plan's history.
+    pub(crate) fn replace(&mut self, mut planned: PlannedExecution) {
+        if let Some(history) = self.history.take() {
+            planned.attach_history(history);
+        }
+        *self = planned;
+    }
+
     pub(crate) fn record_history_profile(&self) {
         if let Some(history) = &self.history {
             history.profile(&self.plan, Vec::new(), false);
@@ -269,6 +278,17 @@ impl PlannedExecution {
     pub(crate) fn append_rows(mut self, rows: &[(String, String)]) -> Result<Self, QueryError> {
         self.plan = Arc::new(super::explain::AppendRowsExec::try_new(self.plan, rows)?);
         Ok(self)
+    }
+
+    /// Replace the rows [`Self::append_rows`] added after an `EXPLAIN
+    /// ANALYZE` plan's own.
+    pub(crate) fn replace_rows(&mut self, rows: &[(String, String)]) -> Result<(), QueryError> {
+        let Some(appended) = self.plan.downcast_ref::<super::explain::AppendRowsExec>() else {
+            return Ok(());
+        };
+        let input = Arc::clone(appended.input());
+        self.plan = Arc::new(super::explain::AppendRowsExec::try_new(input, rows)?);
+        Ok(())
     }
 
     /// The plan that executes.

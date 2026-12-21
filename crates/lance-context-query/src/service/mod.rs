@@ -74,7 +74,7 @@ pub use runtime::{AbortOnDrop, QueryRuntime};
 pub use scales::ScalesBackend;
 pub use spool::{ReplayInfo, ResultSpoolConfig, ResultSpoolStatus};
 pub use streaming::{Compression, StreamingBackend, StreamingConfig};
-pub use topology::{Finalization, StageCap, Topology};
+pub use topology::{AdmittedTopology, Finalization, StageCap, Topology};
 
 use crate::codec::LanceQueryCodec;
 use crate::cost::{CpuSpread, ScanSizing, StageShape};
@@ -865,6 +865,26 @@ impl QueryService {
                 }
             }
         };
+        // A streaming query that waits for node admission checks its
+        // topology again once admitted (see [`topology`]), unless its plan is
+        // not the routed query's alone: EXPLAIN, a raced query, and one that
+        // runs other hash join builds keep their plan.
+        let recheck = match (self.pool(), &routing.topology) {
+            (Some(pool), Some(_))
+                if routing.mode == Backend::Streaming
+                    && prepared.explained().is_none()
+                    && race.is_none()
+                    && routed.is_none() =>
+            {
+                Some(Recheck {
+                    pool: Arc::clone(pool),
+                    backend: Arc::clone(&backend),
+                    planning: Arc::clone(&inner.planning),
+                    policy: config.routing.clone(),
+                })
+            }
+            _ => None,
+        };
         let planning_time = submitted.elapsed();
         let admitted = Arc::clone(&inner.admission)
             .try_acquire_owned()
@@ -954,6 +974,7 @@ impl QueryService {
             prepared,
             planned,
             race,
+            recheck,
             sink,
             Arc::clone(&inner.queue),
             demand,
@@ -1886,19 +1907,24 @@ struct RaceSetup {
 async fn produce(
     handle: Arc<QueryHandle>,
     prepared: PreparedQuery,
-    planned: PlannedExecution,
+    mut planned: PlannedExecution,
     race: Option<RaceSetup>,
+    recheck: Option<Recheck>,
     mut sink: ResultSink,
     queue: Arc<Admission>,
     demand: Demand,
     admitted: OwnedSemaphorePermit,
 ) {
     let (result, planned, prepared) = match race {
-        None => (
-            execute(&handle, &planned, &mut sink, queue, demand).await,
-            planned,
-            prepared,
-        ),
+        None => {
+            let admission = NodeAdmission {
+                queue,
+                demand,
+                recheck,
+            };
+            let result = execute(&handle, &mut planned, &prepared, admission, &mut sink).await;
+            (result, planned, prepared)
+        }
         Some(race) => {
             let primary = race::Contender {
                 plan: race::Plan {
@@ -2012,19 +2038,157 @@ async fn finish_replayable(
     }
 }
 
-async fn execute(
-    handle: &QueryHandle,
-    planned: &PlannedExecution,
-    sink: &mut ResultSink,
+/// What a query asks of its node's admission, and what it needs to check
+/// its topology once admitted after waiting.
+struct NodeAdmission {
     queue: Arc<Admission>,
     demand: Demand,
+    recheck: Option<Recheck>,
+}
+
+/// What a streaming query needs to check its topology once node admission
+/// admitted it after waiting (see [`topology::rechoose`]).
+struct Recheck {
+    pool: Arc<NodePool>,
+    backend: Arc<dyn ExecutionBackend>,
+    planning: Arc<Semaphore>,
+    policy: RoutingPolicy,
+}
+
+impl Recheck {
+    /// Choose the query's topology again for the members' slots now, after
+    /// waiting `waited` for node admission, and run `prepared` planned again
+    /// instead of `planned` when another topology wins and the plan made
+    /// with it has the stages predicted for it. Fails only when the query is
+    /// cancelled or its deadline passes meanwhile.
+    async fn run(
+        self,
+        handle: &QueryHandle,
+        planned: &mut PlannedExecution,
+        prepared: &PreparedQuery,
+        waited: Duration,
+    ) -> Result<(), QueryError> {
+        let Some(finalization) = &handle.meta.routing.topology else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let remaining = handle.deadline.saturating_duration_since(started);
+        let members = self.pool.ready_worker_capacity();
+        let rechoice = topology::rechoose(finalization, &members, &self.policy, Some(remaining));
+        let mut reason = rechoice.reason;
+        let mut tasks_per_stage = finalization.chosen.tasks_per_stage;
+        let mut replanned = None;
+        if let Some(topology) = &rechoice.replan {
+            let cap = StageCap {
+                tasks_per_stage: topology.tasks_per_stage,
+                stages: topology.stages.clone(),
+            };
+            let query_id = handle.meta.id.to_string();
+            // Planned under a planning permit, as when it was submitted.
+            let plan = async {
+                let _permit = Arc::clone(&self.planning)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| shutting_down())?;
+                self.backend.plan_predicted(prepared, &query_id, &cap).await
+            };
+            let deadline = tokio::time::Instant::from_std(handle.deadline);
+            let plan = tokio::select! {
+                biased;
+                _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
+                _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
+                plan = plan => plan,
+            };
+            match plan {
+                Ok(Some(plan)) => {
+                    tasks_per_stage = topology.tasks_per_stage;
+                    replanned = Some(plan);
+                }
+                Ok(None) => reason.push_str(&format!(
+                    "; the plan made with up to {} tasks per stage did not have the stages \
+                     predicted for it, so the query runs its plan with up to {tasks_per_stage}",
+                    topology.tasks_per_stage
+                )),
+                Err(error) => {
+                    tracing::info!(
+                        query = %query_id,
+                        tasks_per_stage = topology.tasks_per_stage,
+                        error = %error.message,
+                        "planning an admitted streaming query again failed; it runs its plan"
+                    );
+                    reason.push_str(&format!(
+                        "; planning it with up to {} tasks per stage failed, so the query runs \
+                         its plan with up to {tasks_per_stage}",
+                        topology.tasks_per_stage
+                    ));
+                }
+            }
+        }
+        let checked = AdmittedTopology {
+            waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            members: rechoice.members,
+            task_slots: rechoice.task_slots,
+            free_slots: rechoice.free_slots,
+            tasks_per_stage,
+            reason,
+            replanned: rechoice.replan.as_ref().map(|_| replanned.is_some()),
+            micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        };
+        let distribution = replanned
+            .as_ref()
+            .and_then(|plan| plan.distribution().cloned());
+        handle.admit_topology(checked, distribution);
+        // EXPLAIN ANALYZE prints the decision the query runs with: its rows,
+        // added when it was submitted, now carry the check.
+        let analyzed = handle.meta.kind == StatementKind::ExplainAnalyze;
+        match replanned {
+            Some(mut plan) => {
+                if analyzed {
+                    plan = plan.append_rows(&explain::routing_rows(&handle.routing(), None))?;
+                }
+                planned.replace(plan);
+            }
+            None if analyzed => {
+                planned.replace_rows(&explain::routing_rows(&handle.routing(), None))?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+}
+
+async fn execute(
+    handle: &QueryHandle,
+    planned: &mut PlannedExecution,
+    prepared: &PreparedQuery,
+    admission: NodeAdmission,
+    sink: &mut ResultSink,
 ) -> Result<(), QueryError> {
     let deadline = tokio::time::Instant::from_std(handle.deadline);
-    let _grant = tokio::select! {
-        biased;
-        _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
-        _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
-        grant = queue.admit(demand) => grant.map_err(|_| shutting_down())?,
+    let NodeAdmission {
+        queue,
+        demand,
+        recheck,
+    } = admission;
+    // A query admitted at once runs with the topology routing chose for the
+    // slots it saw a moment ago.
+    let _grant = match queue.try_admit(demand) {
+        Some(grant) => grant,
+        None => {
+            let waiting = Instant::now();
+            let grant = tokio::select! {
+                biased;
+                _ = handle.cancel.cancelled() => return Err(handle.terminal_error()),
+                _ = tokio::time::sleep_until(deadline) => return Err(handle.deadline_error()),
+                grant = queue.admit(demand) => grant.map_err(|_| shutting_down())?,
+            };
+            if let Some(recheck) = recheck {
+                recheck
+                    .run(handle, planned, prepared, waiting.elapsed())
+                    .await?;
+            }
+            grant
+        }
     };
     let pipeline = tokio::select! {
         biased;

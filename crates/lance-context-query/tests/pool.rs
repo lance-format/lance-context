@@ -1105,8 +1105,18 @@ async fn run_request(
         .service
         .collect(&info.query_id, 1_000_000, 1 << 30)
         .await?;
-    // The decision is fixed at submission.
-    assert_eq!(done.execution, info.execution);
+    // The decision is fixed at submission, but for a streaming query that
+    // waited for node admission: the check of its topology once admitted,
+    // and the plan it was planned again with.
+    let mut decided = done.execution.clone();
+    if let Some(topology) = &mut decided.topology {
+        if topology.admitted.take().is_some() {
+            decided
+                .distribution
+                .clone_from(&info.execution.distribution);
+        }
+    }
+    assert_eq!(decided, info.execution);
     assert_eq!(done.state, QueryState::Succeeded);
     Ok((done, batches))
 }

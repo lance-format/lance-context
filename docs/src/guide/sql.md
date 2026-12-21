@@ -908,9 +908,23 @@ routed. The decision's `topology` reports the members' slots, the routed
 feasibility), the other caps priced, the reason, the microseconds pricing
 took and whether the plan had the predicted stages (`revalidated`);
 `distribution.max_tasks_per_stage` is the cap the query planned with, and
-`EXPLAIN` prints the choice. With `SQL_STAGE_MAX_TASKS` set, fewer than three
-ready members, or `SQL_ROUTING_TOPOLOGY_CANDIDATES=1`, every streaming query
-plans as routed. Staged (`scales`) queries always plan as routed.
+`EXPLAIN` prints the choice. A query that waits for node admission (see
+[Admission](#admission)) is checked again once admitted, as the members'
+slots can change while it waits: the caps priced are chosen among again, as
+above, for the slots free then and the time left, and when another one wins,
+the query is planned again with it, once, under a planning permit. The
+prices stay; when the ready members or their slots in all changed, the query
+keeps its plan, as it does when the plan made again does not have the stages
+predicted for it. A query admitted at once, `EXPLAIN`, a raced query and one
+that runs other hash join builds keep their plan. The decision's
+`topology.admitted` then reports how long the query waited (`waited_ms`),
+the members' slots once it was admitted, the cap it runs with
+(`tasks_per_stage`), the reason, whether it was planned again and that plan
+had the predicted stages (`replanned`), and the microseconds the check took;
+`distribution` reports the plan it runs. With `SQL_STAGE_MAX_TASKS` set,
+fewer than three ready members, or `SQL_ROUTING_TOPOLOGY_CANDIDATES=1`, every
+streaming query plans as routed. Staged (`scales`) queries always plan as
+routed.
 
 **Hash join builds.** A streaming query's hash joins are planned with the
 fixed `SQL_JOIN_COLLECT_MAX_BYTES` before routing (see

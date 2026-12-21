@@ -22,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::id::QueryId;
 use super::race::RaceInfo;
-use super::routing::{Backend, RoutingDecision};
+use super::routing::{Backend, DistributionInfo, RoutingDecision};
 use super::spool::{ReplayInfo, Spool, SpoolReader};
+use super::topology::AdmittedTopology;
 use crate::catalog::TableBinding;
 use crate::distributed::Compression;
 use crate::engine::WorkEstimate;
@@ -531,6 +532,10 @@ struct Progress {
     /// holds results.
     open_slot: Option<OwnedSemaphorePermit>,
     race: Option<RaceInfo>,
+    /// A streaming query's topology as checked once node admission admitted
+    /// it, and the distribution of the plan it runs when it was planned
+    /// again.
+    admitted: Option<(AdmittedTopology, Option<DistributionInfo>)>,
 }
 
 impl Progress {
@@ -631,6 +636,7 @@ impl QueryHandle {
                 counters,
                 open_slot: Some(open_slot),
                 race: None,
+                admitted: None,
             }),
             results: Arc::new(tokio::sync::Mutex::new(Some(reader))),
             spool,
@@ -741,12 +747,21 @@ impl QueryHandle {
             kept_range_windows: progress.counters.kept_range_windows.clone(),
             peak_memory_bytes: self.meta.memory.peak() as u64,
         };
+        let mut execution = self.meta.routing.clone();
+        if let Some((admitted, distribution)) = &progress.admitted {
+            if let Some(topology) = &mut execution.topology {
+                topology.admitted = Some(admitted.clone());
+            }
+            if let Some(distribution) = distribution {
+                execution.distribution = Some(distribution.clone());
+            }
+        }
         QueryInfo {
             query_id: self.meta.id.to_string(),
             state: progress.state,
             results: progress.delivery,
             statement: self.meta.kind,
-            execution: self.meta.routing.clone(),
+            execution,
             format: self.meta.format,
             owner: OwnerInfo {
                 node: self.meta.id.node().to_string(),
@@ -763,6 +778,25 @@ impl QueryHandle {
             replay: self.spool.as_ref().map(|spool| spool.info()),
             race: progress.race.clone(),
         }
+    }
+
+    /// Report how the query's topology was checked once node admission
+    /// admitted it, and the distribution of the plan it runs when it was
+    /// planned again; its history records the decision.
+    pub(crate) fn admit_topology(
+        &self,
+        admitted: AdmittedTopology,
+        distribution: Option<DistributionInfo>,
+    ) {
+        self.progress().admitted = Some((admitted, distribution));
+        if let Some(recorder) = self.history.get() {
+            recorder.reroute(&self.info());
+        }
+    }
+
+    /// The routing decision as the query's status reports it now.
+    pub(crate) fn routing(&self) -> RoutingDecision {
+        self.info().execution
     }
 
     /// Report a race between the query's attempts.
