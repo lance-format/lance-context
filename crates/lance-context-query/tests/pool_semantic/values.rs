@@ -261,6 +261,33 @@ pub fn same_rows(actual: &[Row], expected: &[Row]) -> Result<(), String> {
     ))
 }
 
+/// Whether `actual` holds the rows of `expected` in the same order, with
+/// floating-point cells equal within a relative 1e-9; where they first
+/// differ otherwise.
+pub fn same_ordered_rows(actual: &[Row], expected: &[Row]) -> Result<(), String> {
+    if let Some(position) = actual
+        .iter()
+        .zip(expected)
+        .position(|(actual, expected)| !rows_close(actual, expected))
+    {
+        return Err(format!(
+            "row {position} is {:?} where the oracle has {:?} ({} rows, the oracle {})",
+            actual[position],
+            expected[position],
+            actual.len(),
+            expected.len()
+        ));
+    }
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "{} rows where the oracle has {}, the same as far as both go",
+            actual.len(),
+            expected.len()
+        ));
+    }
+    Ok(())
+}
+
 fn rows_close(actual: &Row, expected: &Row) -> bool {
     actual.len() == expected.len()
         && actual

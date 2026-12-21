@@ -1,14 +1,16 @@
 //! The oracle: the rows each generated query returns, computed in plain Rust
 //! from the generated rows by SQL's rules (three-valued logic, NULL groups,
 //! set operations whose NULLs are equal, outer joins that pad with NULLs,
-//! and NOT IN's treatment of NULLs). It shares nothing with the engine or
-//! DataFusion.
+//! NOT IN's treatment of NULLs, NULLs ordered as larger than any value
+//! unless a key says otherwise, and window frames and peers). It shares
+//! nothing with the engine or DataFusion.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::cases::{
-    Agg, Aggregate, Col, Expr, Func, Join, JoinKind, Query, Select, Semi, SetKind, SetOp, SubKind,
+    Agg, Aggregate, Col, Expr, Func, Join, JoinKind, Query, Select, Semi, SetKind, SetOp, SortKey,
+    Star, SubKind, TopK, Window, WindowFunc,
 };
 use super::data::{Table, Tables};
 use super::values::{compare, Row, Val};
@@ -20,6 +22,9 @@ pub fn evaluate(query: &Query, tables: &Tables) -> Vec<Row> {
         Query::SetOp(query) => set_op(query, tables),
         Query::Join(query) => join(query, tables),
         Query::Semi(query) => semi(query, tables),
+        Query::TopK(query) => top_k(query, tables),
+        Query::Window(query) => window(query, tables),
+        Query::Star(query) => star(query, tables),
     }
 }
 
@@ -331,8 +336,223 @@ fn semi(query: &Semi, tables: &Tables) -> Vec<Row> {
         .collect()
 }
 
+/// How two values order under `key`: NULLs before or after every value as
+/// the key says, whatever its direction; values by SQL's comparison,
+/// reversed when descending. Two NULLs are peers.
+fn sort_order(key: SortKey, a: &Val, b: &Val) -> Ordering {
+    match (a.is_null(), b.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) if key.nulls_first() => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (false, true) if key.nulls_first() => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let ordering = compare(a, b).expect("values of one column compare");
+            if key.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        }
+    }
+}
+
+/// How two rows of `table` order under `keys`.
+fn rows_order(keys: &[SortKey], table: &Table, a: &Row, b: &Row) -> Ordering {
+    keys.iter()
+        .map(|key| {
+            let index = table.index(key.column);
+            sort_order(*key, &a[index], &b[index])
+        })
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+/// The filtered rows sorted by the keys, then `offset` skipped and `limit`
+/// kept.
+fn top_k(query: &TopK, tables: &Tables) -> Vec<Row> {
+    let facts = &tables.facts;
+    let mut rows: Vec<&Row> = facts
+        .rows
+        .iter()
+        .filter(|row| passes(&query.filter, &reader(facts, row)))
+        .collect();
+    rows.sort_by(|a, b| rows_order(&query.keys, facts, a, b));
+    let columns: Vec<usize> = query.columns.iter().map(|name| facts.index(name)).collect();
+    rows.into_iter()
+        .skip(query.offset)
+        .take(query.limit)
+        .map(|row| columns.iter().map(|index| row[*index].clone()).collect())
+        .collect()
+}
+
+/// Each filtered row's `id` and window value. Rows partition by the
+/// partition columns (NULLs one partition) and sort by the order keys;
+/// peers are rows the keys do not order. row_number counts positions; rank
+/// is one more than the rows before the row's peers, dense_rank one more
+/// than the peer groups before; lag and lead read the row `offset`
+/// positions away, NULL past the partition's edge; an aggregate covers its
+/// ROWS frame, without a frame the partition up to the row's last peer
+/// when ordered, and the whole partition when not.
+fn window(query: &Window, tables: &Tables) -> Vec<Row> {
+    let facts = &tables.facts;
+    let partition: Vec<usize> = query
+        .partition
+        .iter()
+        .map(|name| facts.index(name))
+        .collect();
+    let mut partitions: HashMap<Row, Vec<&Row>> = HashMap::new();
+    for row in facts
+        .rows
+        .iter()
+        .filter(|row| passes(&query.filter, &reader(facts, row)))
+    {
+        let key: Row = partition.iter().map(|index| row[*index].clone()).collect();
+        partitions.entry(key).or_default().push(row);
+    }
+    let id = facts.index("id");
+    let mut out = Vec::new();
+    for mut members in partitions.into_values() {
+        members.sort_by(|a, b| rows_order(&query.order, facts, a, b));
+        let count = members.len();
+        let peers = |a: usize, b: usize| {
+            rows_order(&query.order, facts, members[a], members[b]) == Ordering::Equal
+        };
+        // The first and last positions of each row's peer group.
+        let mut first = vec![0; count];
+        for position in 1..count {
+            first[position] = if peers(position - 1, position) {
+                first[position - 1]
+            } else {
+                position
+            };
+        }
+        let mut last = vec![count.saturating_sub(1); count];
+        for position in (0..count.saturating_sub(1)).rev() {
+            last[position] = if peers(position, position + 1) {
+                last[position + 1]
+            } else {
+                position
+            };
+        }
+        let mut groups = 0;
+        for position in 0..count {
+            if first[position] == position {
+                groups += 1;
+            }
+            let value = match query.func {
+                WindowFunc::RowNumber => Val::Int(position as i64 + 1),
+                WindowFunc::Rank => Val::Int(first[position] as i64 + 1),
+                WindowFunc::DenseRank => Val::Int(groups),
+                WindowFunc::Lag(offset) => position.checked_sub(offset).map_or(Val::Null, |at| {
+                    members[at][facts.index(query.column)].clone()
+                }),
+                WindowFunc::Lead(offset) => members
+                    .get(position + offset)
+                    .map_or(Val::Null, |row| row[facts.index(query.column)].clone()),
+                WindowFunc::Agg(func) => {
+                    let (from, to) = match query.frame {
+                        Some(frame) => {
+                            let at = position as i64;
+                            (
+                                frame.start.map_or(0, |start| (at + start).max(0)),
+                                frame.end.map_or(count as i64 - 1, |end| {
+                                    (at + end).min(count as i64 - 1)
+                                }),
+                            )
+                        }
+                        None if query.order.is_empty() => (0, count as i64 - 1),
+                        None => (0, last[position] as i64),
+                    };
+                    let rows: &[&Row] = if from <= to {
+                        &members[from as usize..=to as usize]
+                    } else {
+                        &[]
+                    };
+                    compute(
+                        Agg {
+                            func,
+                            column: query.column,
+                        },
+                        facts,
+                        rows,
+                    )
+                }
+            };
+            out.push(vec![members[position][id].clone(), value]);
+        }
+    }
+    out
+}
+
+/// `facts` joined with `dims` on `k` and with `tags` on `g` (NULL keys join
+/// nothing; a left join keeps the pairs no tag matched, with NULLs for the
+/// tag), filtered, grouped by the keys, and aggregated over the joined
+/// rows' `facts` columns.
+fn star(query: &Star, tables: &Tables) -> Vec<Row> {
+    let (facts, dims, tags) = (&tables.facts, &tables.dims, &tables.tags);
+    let by_key = |table: &'_ Table, column: &str| {
+        let index = table.index(column);
+        let mut rows: HashMap<Val, Vec<usize>> = HashMap::new();
+        for (position, row) in table.rows.iter().enumerate() {
+            if !row[index].is_null() {
+                rows.entry(row[index].clone()).or_default().push(position);
+            }
+        }
+        rows
+    };
+    let (dims_by_k, tags_by_g) = (by_key(dims, "k"), by_key(tags, "g"));
+    let (k, g) = (facts.index("k"), facts.index("g"));
+    let none = Vec::new();
+    let mut groups: Vec<(Row, Vec<&Row>)> = Vec::new();
+    let mut positions: HashMap<Row, usize> = HashMap::new();
+    for fact in &facts.rows {
+        let matched_dims = dims_by_k.get(&fact[k]).unwrap_or(&none);
+        let matched_tags = tags_by_g.get(&fact[g]).unwrap_or(&none);
+        let mut tag_rows: Vec<Option<&Row>> = matched_tags
+            .iter()
+            .map(|position| Some(&tags.rows[*position]))
+            .collect();
+        if tag_rows.is_empty() && query.tags_join == JoinKind::Left {
+            tag_rows.push(None);
+        }
+        for dim in matched_dims.iter().map(|position| &dims.rows[*position]) {
+            for tag in &tag_rows {
+                let get = |col: Col| match col.alias {
+                    "f" => fact[facts.index(col.name)].clone(),
+                    "d" => dim[dims.index(col.name)].clone(),
+                    "t" => tag.map_or(Val::Null, |tag| tag[tags.index(col.name)].clone()),
+                    other => panic!("no table aliased {other}"),
+                };
+                if !passes(&query.filter, &get) {
+                    continue;
+                }
+                let key: Row = query.keys.iter().map(|col| get(*col)).collect();
+                let position = *positions.entry(key.clone()).or_insert_with(|| {
+                    groups.push((key, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[position].1.push(fact);
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(mut key, rows)| {
+            key.extend(
+                query
+                    .aggregates
+                    .iter()
+                    .map(|agg| compute(*agg, facts, &rows)),
+            );
+            key
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::cases::Frame;
     use super::super::data::{Column, Kind};
     use super::*;
 
@@ -643,5 +863,229 @@ mod tests {
         assert_eq!(semi(SubKind::In, None), one(&[3, 4]));
         assert_eq!(semi(SubKind::Exists, no_null()), one(&[3, 4]));
         assert_eq!(semi(SubKind::NotExists, None), one(&[1, 2]));
+    }
+
+    fn key(column: &'static str, descending: bool, nulls_first: Option<bool>) -> SortKey {
+        SortKey {
+            column,
+            descending,
+            nulls_first,
+        }
+    }
+
+    /// NULLs sort last ascending and first descending unless a key places
+    /// them; OFFSET skips before LIMIT keeps.
+    #[test]
+    fn the_oracle_orders_nulls_as_keys_place_them() {
+        let tables = tables();
+        let ordered = |keys: Vec<SortKey>, limit: usize, offset: usize| {
+            evaluate(
+                &Query::TopK(TopK {
+                    columns: vec!["id"],
+                    filter: None,
+                    keys,
+                    limit,
+                    offset,
+                }),
+                &tables,
+            )
+        };
+        let id = |descending| key("id", descending, None);
+        assert_eq!(
+            ordered(vec![key("k", false, None), id(false)], 10, 0),
+            one(&[1, 3, 4, 2])
+        );
+        assert_eq!(
+            ordered(vec![key("k", true, None), id(true)], 10, 0),
+            one(&[2, 4, 3, 1])
+        );
+        assert_eq!(
+            ordered(vec![key("k", false, Some(true)), id(true)], 10, 0),
+            one(&[2, 1, 4, 3])
+        );
+        assert_eq!(
+            ordered(vec![key("k", true, Some(false)), id(false)], 2, 1),
+            one(&[4, 1])
+        );
+        assert_eq!(ordered(vec![id(false)], 0, 0), one(&[]));
+    }
+
+    /// Peers (NULLs among them) share rank, dense_rank and the default
+    /// frame's aggregate; row_number, lag and lead count positions in a
+    /// partition, NULL past its edges; a ROWS frame wholly before or after
+    /// the row is empty at a partition's edge: a NULL sum and a zero count.
+    #[test]
+    fn the_oracle_numbers_window_rows_by_peers_and_frames() {
+        let tables = tables();
+        let window = |func, column, partition: Vec<&'static str>, order, frame| {
+            sorted(evaluate(
+                &Query::Window(Window {
+                    func,
+                    column,
+                    partition,
+                    order,
+                    frame,
+                    filter: None,
+                }),
+                &tables,
+            ))
+        };
+        let by_id = |values: &[Option<i64>]| -> Vec<Row> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| ints(&[Some(index as i64 + 1), *value]))
+                .collect()
+        };
+        let by_k = || vec![key("k", false, None)];
+        let by_id_order = || vec![key("id", false, None)];
+        // In k order: ids 1 (k 1), 3 and 4 (k 2, peers), then 2 (NULL).
+        assert_eq!(
+            window(WindowFunc::Rank, "", Vec::new(), by_k(), None),
+            by_id(&[Some(1), Some(4), Some(2), Some(2)])
+        );
+        assert_eq!(
+            window(WindowFunc::DenseRank, "", Vec::new(), by_k(), None),
+            by_id(&[Some(1), Some(3), Some(2), Some(2)])
+        );
+        assert_eq!(
+            window(WindowFunc::Agg(Func::Sum), "k", Vec::new(), by_k(), None),
+            by_id(&[Some(1), Some(5), Some(5), Some(5)])
+        );
+        assert_eq!(
+            window(
+                WindowFunc::Agg(Func::Count),
+                "k",
+                Vec::new(),
+                Vec::new(),
+                None
+            ),
+            by_id(&[Some(3), Some(3), Some(3), Some(3)])
+        );
+        assert_eq!(
+            window(WindowFunc::Lag(1), "k", Vec::new(), by_id_order(), None),
+            by_id(&[None, Some(1), None, Some(2)])
+        );
+        assert_eq!(
+            window(WindowFunc::Lead(2), "k", Vec::new(), by_id_order(), None),
+            by_id(&[Some(2), Some(2), None, None])
+        );
+        let before = Frame {
+            start: Some(-2),
+            end: Some(-1),
+        };
+        assert_eq!(
+            window(
+                WindowFunc::Agg(Func::Sum),
+                "k",
+                Vec::new(),
+                by_id_order(),
+                Some(before)
+            ),
+            by_id(&[None, Some(1), Some(1), Some(2)])
+        );
+        let after = Frame {
+            start: Some(1),
+            end: Some(3),
+        };
+        assert_eq!(
+            window(
+                WindowFunc::Agg(Func::Count),
+                "k",
+                Vec::new(),
+                by_id_order(),
+                Some(after)
+            ),
+            by_id(&[Some(2), Some(2), Some(1), Some(0)])
+        );
+        // Partitions by k: {1}, {NULL}, {3, 4}.
+        assert_eq!(
+            window(WindowFunc::RowNumber, "", vec!["k"], by_id_order(), None),
+            by_id(&[Some(1), Some(1), Some(1), Some(2)])
+        );
+    }
+
+    /// Star joins: NULL keys join no dimension; a fact two dimension rows
+    /// match counts twice; a left-joined tag pads with NULL, which groups.
+    #[test]
+    fn the_oracle_joins_stars_by_sql_null_rules() {
+        let facts = table(
+            "facts",
+            &[
+                ("id", Kind::Int64),
+                ("k", Kind::Int32),
+                ("g", Kind::Int32),
+                ("x", Kind::Int64),
+            ],
+            vec![
+                ints(&[Some(1), Some(1), Some(0), Some(10)]),
+                ints(&[Some(2), Some(1), None, Some(20)]),
+                ints(&[Some(3), Some(2), Some(1), Some(30)]),
+                ints(&[Some(4), None, Some(0), Some(40)]),
+            ],
+        );
+        let dims = table(
+            "dims",
+            &[
+                ("id", Kind::Int64),
+                ("k", Kind::Int64),
+                ("label", Kind::Utf8),
+            ],
+            vec![
+                vec![Val::Int(10), Val::Int(1), Val::str("a")],
+                vec![Val::Int(11), Val::Int(1), Val::str("b")],
+                vec![Val::Int(12), Val::Null, Val::str("c")],
+            ],
+        );
+        let tags = table(
+            "tags",
+            &[("g", Kind::Int32), ("name", Kind::Utf8)],
+            vec![
+                vec![Val::Int(0), Val::str("t0")],
+                vec![Val::Null, Val::str("tn")],
+            ],
+        );
+        let tables = Tables { facts, dims, tags };
+        let star = |tags_join, key| {
+            sorted(evaluate(
+                &Query::Star(Star {
+                    tags_join,
+                    filter: None,
+                    keys: vec![key],
+                    aggregates: vec![
+                        Agg {
+                            func: Func::CountStar,
+                            column: "",
+                        },
+                        Agg {
+                            func: Func::Sum,
+                            column: "x",
+                        },
+                    ],
+                }),
+                &tables,
+            ))
+        };
+        let name = Col {
+            alias: "t",
+            name: "name",
+        };
+        let label = Col {
+            alias: "d",
+            name: "label",
+        };
+        let group = |key: Val, count: i64, sum: i64| vec![key, Val::Int(count), Val::Int(sum)];
+        assert_eq!(
+            star(JoinKind::Inner, name),
+            vec![group(Val::str("t0"), 2, 20)]
+        );
+        assert_eq!(
+            star(JoinKind::Left, name),
+            vec![group(Val::Null, 2, 40), group(Val::str("t0"), 2, 20)]
+        );
+        assert_eq!(
+            star(JoinKind::Left, label),
+            vec![group(Val::str("a"), 2, 30), group(Val::str("b"), 2, 30)]
+        );
     }
 }
