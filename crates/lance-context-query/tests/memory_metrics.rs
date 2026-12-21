@@ -34,6 +34,30 @@ fn gauge(snapshotter: &Snapshotter, name: &str, pool: &str, value: f64) {
     assert_metric(snapshotter, name, pool, DebugValue::Gauge(value.into()));
 }
 
+/// Asserts `sql_memory_consumer_reserved_bytes{pool, consumer}`.
+fn consumer_gauge(snapshotter: &Snapshotter, pool: &str, consumer: &str, value: f64) {
+    let found = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .find(|(key, _, _, _)| {
+            let key = key.key();
+            key.name() == "sql_memory_consumer_reserved_bytes"
+                && key
+                    .labels()
+                    .any(|label| label.key() == "pool" && label.value() == pool)
+                && key
+                    .labels()
+                    .any(|label| label.key() == "consumer" && label.value() == consumer)
+        })
+        .map(|(_, _, _, value)| value);
+    assert_eq!(
+        found,
+        Some(DebugValue::Gauge(value.into())),
+        "sql_memory_consumer_reserved_bytes{{pool={pool}, consumer={consumer}}}"
+    );
+}
+
 fn operator_runtime(limit: usize) -> Arc<datafusion::execution::runtime_env::RuntimeEnv> {
     runtime_env(&ResourceConfig {
         memory_limit: limit,
@@ -134,12 +158,66 @@ fn native_metrics_follow_arrow_and_bytes_backing_after_the_opener_drops() {
         drop((arrow, bytes, pool));
         gauge(&snapshotter, "sql_memory_reserved_bytes", "native", 100.0);
         gauge(&snapshotter, "sql_memory_limit_bytes", "native", 100.0);
+        consumer_gauge(&snapshotter, "native", "Lance Decode", 32.0);
+        consumer_gauge(&snapshotter, "native", "Lance Read", 68.0);
+        consumer_gauge(&snapshotter, "native", "Lance Index", 0.0);
         assert_eq!(arrow_slice.typed_data::<u64>(), &[2]);
         drop(arrow_slice);
         gauge(&snapshotter, "sql_memory_reserved_bytes", "native", 68.0);
+        consumer_gauge(&snapshotter, "native", "Lance Decode", 0.0);
         drop(bytes_slice);
         gauge(&snapshotter, "sql_memory_reserved_bytes", "native", 0.0);
+        consumer_gauge(&snapshotter, "native", "Lance Read", 0.0);
         gauge(&snapshotter, "sql_memory_limit_bytes", "native", 0.0);
+    });
+}
+
+#[test]
+fn node_metrics_tell_the_kinds_of_consumers_apart() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        let runtime = operator_runtime(1000);
+        let query: Arc<dyn MemoryPool> = Arc::new(QueryMemoryPool::new(
+            Arc::clone(&runtime.memory_pool),
+            Some(500),
+        ));
+        let build = MemoryConsumer::new("HashJoinInput[3]").register(&query);
+        let collected = MemoryConsumer::new("HashJoinInput").register(&query);
+        let grouped =
+            MemoryConsumer::new("GroupedHashAggregateStream[0] (count(1))").register(&query);
+        let decoded = MemoryConsumer::new("WorkerFlightDecode").register(&query);
+        let manifests = MemoryConsumer::new("ScalesManifestRead").register(&query);
+        let unknown = MemoryConsumer::new("embedder buffer").register(&query);
+        build.try_grow(100).unwrap();
+        collected.grow(50);
+        grouped.try_grow(30).unwrap();
+        decoded.try_grow(20).unwrap();
+        manifests.try_grow(5).unwrap();
+        unknown.try_grow(3).unwrap();
+        consumer_gauge(&snapshotter, "operator", "HashJoinInput", 150.0);
+        consumer_gauge(&snapshotter, "operator", "GroupedHashAggregateStream", 30.0);
+        consumer_gauge(&snapshotter, "operator", "WorkerFlightDecode", 20.0);
+        consumer_gauge(&snapshotter, "operator", "Scales", 5.0);
+        consumer_gauge(&snapshotter, "operator", "other", 3.0);
+        consumer_gauge(&snapshotter, "operator", "ExternalSorter", 0.0);
+        gauge(&snapshotter, "sql_memory_reserved_bytes", "operator", 208.0);
+        // A refused reservation adds nothing.
+        assert!(unknown.try_grow(400).is_err());
+        consumer_gauge(&snapshotter, "operator", "other", 3.0);
+        build.shrink(60);
+        consumer_gauge(&snapshotter, "operator", "HashJoinInput", 90.0);
+        drop((build, collected, grouped, decoded, manifests, unknown));
+        for consumer in [
+            "HashJoinInput",
+            "GroupedHashAggregateStream",
+            "WorkerFlightDecode",
+            "Scales",
+            "other",
+        ] {
+            consumer_gauge(&snapshotter, "operator", consumer, 0.0);
+        }
+        gauge(&snapshotter, "sql_memory_reserved_bytes", "operator", 0.0);
     });
 }
 

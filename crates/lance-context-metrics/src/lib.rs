@@ -525,6 +525,11 @@ fn describe_metrics() {
         "Current reservation capacity in this process's SQL node pools. Label: pool (operator | native). Not allocated bytes or process RSS; the pools can account for the same Arrow backing."
     );
     describe_gauge!(
+        "sql_memory_consumer_reserved_bytes",
+        Unit::Bytes,
+        "sql_memory_reserved_bytes by the kind of consumer holding it. Labels: pool (operator | native), consumer (the name a consumer registers under up to its partition, one of a fixed set such as HashJoinInput, WorkerFlightDecode or Lance Read; Scales for the staged coordinator's other buffers; other)."
+    );
+    describe_gauge!(
         "sql_memory_limit_bytes",
         Unit::Bytes,
         "Total configured capacity of live SQL node pools, including those retained by buffers. Label: pool (operator | native)."
