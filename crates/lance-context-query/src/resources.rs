@@ -150,6 +150,13 @@ pub(crate) const SPILL_HEADROOM_DIVISOR: usize = 8;
 /// although the sort could have spilled. An operator that holds nothing has
 /// nothing to spill, so it still takes whatever fits.
 ///
+/// The node's eighth binds the operators of queries that hold more than an
+/// eighth of the node, so the queries holding the most give way to others.
+/// A query holding less would free little by spilling, and refusing it can
+/// fail it: DataFusion's aggregation spills by releasing its state and then
+/// reserving memory to sort that state, a reservation the eighth would
+/// refuse as well while other queries hold the node past seven eighths.
+///
 /// A nested-loop join's build side never spills either: its refusal reaches
 /// the join as an error DataFusion does not fall back on (see
 /// [`builds_nested_loop_join`]).
@@ -217,10 +224,10 @@ impl QueryMemoryPool {
     }
 
     /// Refuse a reservation of an operator that can spill when it would
-    /// leave the node's pool less than the headroom. Other queries can
-    /// reserve between this check and the node's admission, which still
-    /// enforces the pool's limit, so across queries the headroom is
-    /// approximate.
+    /// leave the node's pool less than the headroom and the query already
+    /// holds more than the headroom. Other queries can reserve between this
+    /// check and the node's admission, which still enforces the pool's
+    /// limit, so across queries the headroom is approximate.
     fn check_node_headroom(
         &self,
         reservation: &MemoryReservation,
@@ -230,13 +237,18 @@ impl QueryMemoryPool {
             return Ok(());
         };
         let headroom = limit / SPILL_HEADROOM_DIVISOR;
+        let held = self.reserved.load(Ordering::Acquire);
+        if held <= headroom {
+            return Ok(());
+        }
         let reserved = self.node.reserved();
         if reserved.saturating_add(additional) > limit - headroom {
             return Err(DataFusionError::ResourcesExhausted(format!(
-                "cannot reserve {additional} more bytes for {}: the node's pool \
-                 holds {reserved} bytes, and an operator that can spill leaves \
-                 the last {headroom} bytes of its {limit}-byte limit to \
-                 reservations that cannot (SQL_MEMORY_LIMIT_BYTES)",
+                "cannot reserve {additional} more bytes for {}: its query holds \
+                 {held} bytes and the node's pool {reserved}, and an operator \
+                 that can spill leaves the last {headroom} bytes of its \
+                 {limit}-byte limit to reservations that cannot once its query \
+                 holds more than that (SQL_MEMORY_LIMIT_BYTES)",
                 reservation.consumer().name()
             )));
         }
@@ -593,6 +605,46 @@ mod tests {
             "{refusal}"
         );
         assert!(refusal.contains("SQL_MEMORY_LIMIT_BYTES"), "{refusal}");
+        assert_eq!(runtime.memory_pool.reserved(), 800);
+    }
+
+    #[test]
+    fn the_node_headroom_binds_queries_that_hold_more_than_it() {
+        // One query holds most of the node's pool.
+        let runtime = node_runtime(800, 1 << 20);
+        let heavy: Arc<dyn MemoryPool> = Arc::new(QueryMemoryPool::for_runtime(&runtime, None));
+        let sort = spilling("ExternalSorter[0]", &heavy);
+        sort.try_grow(650).unwrap();
+        // Another query's aggregation holds less than the headroom, so it
+        // may take part of it.
+        let light = Arc::new(QueryMemoryPool::for_runtime(&runtime, None));
+        let light_pool: Arc<dyn MemoryPool> = light.clone();
+        let aggregate = spilling("GroupedHashAggregateStream[0] ()", &light_pool);
+        aggregate.try_grow(40).unwrap();
+        aggregate.try_grow(40).unwrap();
+        // So it can spill: it releases its state, then reserves memory to
+        // sort that state.
+        aggregate.shrink(70);
+        aggregate.try_grow(80).unwrap();
+        aggregate.try_grow(30).unwrap();
+        // Holding more than the headroom, the query leaves it too.
+        let refusal = aggregate.try_grow(10).unwrap_err().to_string();
+        assert!(
+            refusal.contains("its query holds 120 bytes and the node's pool 770"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("leaves the last 100 bytes of its 800-byte limit"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("SQL_MEMORY_LIMIT_BYTES"), "{refusal}");
+        let refusal = sort.try_grow(10).unwrap_err().to_string();
+        assert!(refusal.contains("its query holds 650 bytes"), "{refusal}");
+        // The rest stays for reservations that cannot spill.
+        let build = MemoryConsumer::new("HashJoinInput").register(&heavy);
+        build.try_grow(30).unwrap();
+        assert!(build.try_grow(1).is_err());
+        assert_eq!(light.reserved(), 120);
         assert_eq!(runtime.memory_pool.reserved(), 800);
     }
 

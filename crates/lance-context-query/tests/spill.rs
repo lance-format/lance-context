@@ -15,13 +15,14 @@ use std::time::Duration;
 use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance_context_query::catalog::StaticDirectory;
 use lance_context_query::engine::{EngineConfig, PreparedQuery, QueryEngine, QueryRequest};
 use lance_context_query::error::{ErrorCode, QueryError};
-use lance_context_query::resources::{runtime_env, ResourceConfig};
+use lance_context_query::resources::{runtime_env, QueryMemoryPool, ResourceConfig};
 use lance_context_query::service::{
     ExecutionMode, QueryRuntime, QueryService, QueryState, ResultFormat, ServiceConfig,
     SubmitRequest,
@@ -35,6 +36,8 @@ const ROWS: usize = GROUPS * 2;
 const SORT: &str = "SELECT id FROM t ORDER BY payload, id";
 const AGGREGATE: &str =
     "SELECT min(id) AS first_id, sum(v) AS total, count(*) AS n FROM t GROUP BY payload ORDER BY min(id)";
+const UNORDERED_AGGREGATE: &str =
+    "SELECT min(id) AS first_id, sum(v) AS total, count(*) AS n FROM t GROUP BY payload";
 
 struct Fixture {
     root: TempDir,
@@ -210,6 +213,42 @@ async fn external_aggregate_preserves_groups_and_releases_spill() {
     assert_eq!(column(&batches, 2), vec![2; GROUPS]);
     assert!(spilled_bytes(&prepared, "AggregateExec") > 0);
     assert!(prepared.memory().peak() <= 16 * MIB);
+    clean(&runtime).await;
+}
+
+/// Another query holds the node's pool past seven eighths. The aggregation,
+/// which spills by releasing its state and then reserving memory to sort
+/// that state, is not held to the node's last eighth while its query holds
+/// less than that eighth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_aggregate_spills_beside_a_query_holding_most_of_the_node() {
+    let fixture = Fixture::new().await;
+    let runtime = fixture.runtime(256 * MIB as u64);
+    let other: Arc<dyn MemoryPool> = Arc::new(QueryMemoryPool::for_runtime(&runtime, None));
+    let sort = MemoryConsumer::new("ExternalSorter[0]")
+        .with_can_spill(true)
+        .register(&other);
+    sort.try_grow(29 * MIB).unwrap();
+    let engine = fixture.engine(Arc::clone(&runtime));
+    // Without ORDER BY: a sort's merge reservation, which cannot spill,
+    // would not fit beside the other query.
+    let prepared = engine.prepare(&request(UNORDERED_AGGREGATE)).await.unwrap();
+    let batches: Vec<_> = prepared.execute().unwrap().try_collect().await.unwrap();
+    let mut rows: Vec<_> = column(&batches, 0)
+        .into_iter()
+        .zip(column(&batches, 1))
+        .zip(column(&batches, 2))
+        .map(|((first_id, total), n)| (first_id, total, n))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        (0..GROUPS)
+            .map(|id| (id as i64, ((id % 17) + ((id + GROUPS) % 17)) as i64, 2))
+            .collect::<Vec<_>>()
+    );
+    assert!(spilled_bytes(&prepared, "AggregateExec") > 0);
+    drop(sort);
     clean(&runtime).await;
 }
 

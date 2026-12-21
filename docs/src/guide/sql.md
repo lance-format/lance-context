@@ -24,7 +24,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_THREADS` | one per CPU | Threads of the dedicated query runtime. Query work never runs on the threads that serve the other routes. |
 | `SQL_TARGET_PARTITIONS` | `SQL_THREADS` | Parallelism of query plans. |
 | `SQL_BATCH_SIZE` | `8192` | Target rows per batch. |
-| `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill do so before they take its last eighth, which stays for those that cannot (see **Memory** below); others fail with `resources_exhausted` at the limit. |
+| `SQL_MEMORY_LIMIT_BYTES` | 25% of the effective memory limit | Memory pool shared by all queries. Operators that can spill, once their query holds more than an eighth of it, do so before they take its last eighth, which stays for those that cannot (see **Memory** below); others fail with `resources_exhausted` at the limit. |
 | `SQL_QUERY_MEMORY_LIMIT_BYTES` | `0` (the whole pool) | Memory one query may hold in this node's DataFusion pool, shared by its coordinator and all worker tasks on the node; within it, too, operators that can spill leave the last eighth to those that cannot, and the query fails with `resources_exhausted` at the limit. |
 | `SQL_NATIVE_MEMORY_LIMIT_BYTES` | 12.5% of the effective memory limit | Separate admission for Lance read, decode and index allocations across this node's SQL queries and worker tasks; `0` selects the default. Required allocations fail with `resources_exhausted` when they do not fit. |
 | `SQL_SCAN_IO_BUFFER_BYTES` | a share of the native budget, 8-512 MiB | Bytes each Lance scan stream reads ahead of decoding. `0` uses `LANCE_DEFAULT_IO_BUFFER_SIZE` when set, otherwise gives each stream an equal share of half of `SQL_NATIVE_MEMORY_LIMIT_BYTES` for four concurrent scans of `SQL_TARGET_PARTITIONS` streams (see below). |
@@ -84,10 +84,15 @@ most a sixteenth of the query's memory (`SQL_EXCHANGE_BUFFER_BYTES`). Without
 it, a sort could hold the whole limit just when an exchange buffer of the same
 query needs more, and the query would fail although the sort could have
 spilled. An operator that holds nothing still takes whatever fits, so it can
-always make progress. Reservations that cannot spill and need more than the
-eighth while spilling operators hold the rest still fail the query. With
-spilling disabled (`SQL_SPILL_LIMIT_BYTES` set to `0`), spilling operators fail
-instead of spilling, so they may use the whole limit.
+always make progress. The pool's eighth binds only queries that hold more than
+an eighth of the pool, so the queries holding the most spill first. A query
+holding less would free little, and its aggregations could not spill at all
+while other queries hold the pool past seven eighths: an aggregation spills by
+releasing its state and then reserving memory to sort it, and the eighth would
+refuse that reservation too. Reservations that cannot spill and need more than
+is left of the eighth while spilling operators hold the rest still fail the
+query. With spilling disabled (`SQL_SPILL_LIMIT_BYTES` set to `0`), spilling
+operators fail instead of spilling, so they may use the whole limit.
 
 A sort can still fail with `resources_exhausted` instead of spilling. Before
 each spill, a sorting partition merges the runs it buffered, and that merge
@@ -2609,7 +2614,8 @@ aggregations, which spill, never wait for memory. The last eighth of the pool
 stays for the operators that spill, which need memory to spill too (an
 aggregation sorts its state before writing it out), and for estimates that
 fall short. (While queries run, the pool also keeps an eighth the other way:
-operators that spill leave it to reservations that cannot; see **Memory**.)
+operators that spill, in queries holding more than an eighth, leave it to
+reservations that cannot; see **Memory**.)
 The first heavy query waiting for memory holds its place:
 interactive queries are admitted next to it only within what it leaves. A
 query estimated to need more than those seven eighths runs when nothing else
