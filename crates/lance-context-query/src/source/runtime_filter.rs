@@ -611,6 +611,25 @@ fn pays(evaluated: u64, kept: u64, nanos: u64, carry: f64) -> bool {
     removed * (cost * PROBE_SHARE + carry) >= cost
 }
 
+/// The most build rows whose keys DataFusion's hash join gives its filter
+/// as a list of values (the default of
+/// `datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values`),
+/// which the scan makes part of Lance's own filter.
+pub(crate) const LISTED_KEYS: f64 = 150.0;
+
+/// The most a residual runtime filter cost a row at TPC-H scale factor 100,
+/// in nanoseconds (see [`PROBE_SHARE`]).
+const HIGHEST_COST: f64 = 54.0;
+
+/// Whether a hash join's runtime filter that keeps `kept` of a scan's rows
+/// is sure to remove the others: a list of values (`listed`) is part of
+/// Lance's filter; any other filter stays on only while it pays for itself
+/// ([`pays`]), which it does at the highest cost measured when what it
+/// removes saves enough on its way to the join (`carry`, nanoseconds a row).
+pub(crate) fn stays_on(kept: f64, carry: f64, listed: bool) -> bool {
+    listed || (1.0 - kept) * (HIGHEST_COST * PROBE_SHARE + carry) >= HIGHEST_COST
+}
+
 /// A filter over the columns of a scan's batches it reads.
 #[derive(Debug)]
 struct Projected {
@@ -1403,6 +1422,28 @@ mod tests {
         assert!(!pays(rows, rows, nanos(1.0), 1e12));
         assert!(pays(rows, 0, nanos(20.0), 10.0));
         assert!(!pays(rows, 0, nanos(20.0), 9.0));
+    }
+
+    #[test]
+    fn listed_filters_and_those_that_pay_at_the_highest_cost_stay_on() {
+        // A list of values is part of Lance's filter, whatever it removes.
+        assert!(stays_on(0.99, 0.0, true));
+        // A residual filter that feeds only its own join does not pay at the
+        // highest cost measured, even removing every row; one that removes
+        // 92% of the rows on their way to another join's table does, and
+        // one that removes 40% of them does not.
+        assert!(!stays_on(0.0, 0.0, false));
+        assert!(stays_on(0.08, carry::BUILD, false));
+        assert!(!stays_on(0.6, carry::BUILD, false));
+        // Whatever stays on at the highest cost pays at any lower one.
+        for (kept, carry) in [(0.08, carry::BUILD), (0.2, 100.0), (0.5, 200.0)] {
+            assert!(stays_on(kept, carry, false));
+            let rows = TRIAL_ROWS;
+            let left = (kept * rows as f64) as u64;
+            for cost in [10.0, 25.0, HIGHEST_COST] {
+                assert!(pays(rows, left, (cost * rows as f64) as u64, carry));
+            }
+        }
     }
 
     #[test]

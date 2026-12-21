@@ -740,6 +740,25 @@ low, or the high, end of its own range. The query's memory is estimated too:
 hash join build sides (twice their size while they are concatenated) and
 window buffers cannot spill; aggregation and sort state can.
 
+One node's memory is also estimated as its memory pool reserves it: the
+`single` candidate's `reserved_memory`. Whether `single` fits rests on that
+estimate, which differs in two ways:
+
+- It counts the rows runtime filters are sure to remove. At a scan below a
+  hash join's probe side, the join's filter keeps the rows an equi-join with
+  the join's build side would keep. It counts when it is a list of keys that
+  Lance filters on, or a lookup that pays for itself even at the highest cost
+  measured. The operators between the scan and the join then see only those
+  rows, and a hash join whose build side holds that scan builds on fewer rows.
+- A hash join holds its build side as the pool reserves it: the batches it
+  collects, then those and its hash tables (one per partition, or one when it
+  collects its build side; each a power of two of buckets for eight sevenths
+  of its rows), but not the copy the batches are concatenated into.
+
+The reported estimate, its time and admission leave both out, so the
+single-node reference stays comparable. Distributed candidates leave them out
+too.
+
 Below `SQL_SINGLE_MAX_ESTIMATED_SECONDS` the query is a `single` candidate,
 below `SQL_STREAMING_MAX_ESTIMATED_SECONDS` a `streaming` candidate, and
 otherwise a `scales` candidate, which runs in `scales` mode only with
@@ -759,6 +778,7 @@ full, left semi, anti and mark joins), which then shuffles both of its inputs
 and builds in parallel:
 
 - A mode is infeasible when it needs more state that cannot spill per member
+  (for `single`, as its memory pool reserves it)
   than seven eighths of the smaller of the memory pool and the query's memory
   limit (`SQL_QUERY_MEMORY_LIMIT_BYTES`, which bounds the query on every
   member it runs on; seven eighths of the pool is the budget admission gives

@@ -940,6 +940,7 @@ mod tests {
             high_seconds: 20.0,
             required_bytes: 0.0,
             spill_bytes: 0.0,
+            reserved_memory: None,
             memory: None,
             budget_bytes: None,
             output_limits: None,

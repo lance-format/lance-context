@@ -1063,6 +1063,107 @@ async fn joins_filter_the_scans_of_their_probe_side_at_runtime() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_node_memory_counts_the_rows_runtime_filters_remove() {
+    use lance_context_query::cost::{Execution, PlanCost, ReferenceBudget};
+    let fixture = Fixture::new().await;
+    let live = common::live_count();
+    let budget = ReferenceBudget::default();
+    // dim's filter (the 13 keys of weight above 11) reaches the scan of t b,
+    // the build side of the join with t a, which then builds on the rows
+    // whose k survived. The optimizer builds each join on its narrower
+    // input: t b's rows are narrower than t a's, and dim's than the join's.
+    let sql = "SELECT a.id, a.v, a.s, dim.label FROM t b JOIN t a ON b.id = a.id \
+               JOIN dim ON b.k = dim.k WHERE dim.weight > 11";
+    // Joins that partition both inputs, and joins that collect their build
+    // side.
+    let partitioned = EngineConfig {
+        join_collect_max_bytes: 0,
+        join_collect_max_rows: 0,
+        ..Default::default()
+    };
+    for (config, collects) in [(partitioned, false), (EngineConfig::default(), true)] {
+        let with = fixture.engine_with(config.clone(), false);
+        let without = fixture.engine_with(
+            EngineConfig {
+                runtime_filters: false,
+                ..config
+            },
+            false,
+        );
+        let filtered = with.prepare(&request(sql)).await.unwrap();
+        let plain = without.prepare(&request(sql)).await.unwrap();
+        let plan = datafusion::physical_plan::displayable(filtered.physical_plan().as_ref())
+            .indent(true)
+            .to_string();
+        assert_eq!(plan.contains("mode=CollectLeft"), collects, "{plan}");
+        let cost = PlanCost::of(filtered.physical_plan());
+        let single = cost.mode(&budget, Execution::Single, None);
+        let reference = PlanCost::of(plain.physical_plan()).mode(&budget, Execution::Single, None);
+        // The reference leaves runtime filters out: the same time and memory.
+        assert_eq!(single.seconds, reference.seconds, "{plan}");
+        assert_eq!(single.memory, reference.memory, "{plan}");
+        assert_eq!(single.high_memory, reference.high_memory, "{plan}");
+        // Distributed estimates leave them out.
+        let streaming = cost.mode(&budget, Execution::Streaming { workers: 2 }, None);
+        assert_eq!(streaming.reserved_memory, None);
+        let counted = single.reserved_memory.expect("one node's reservation");
+        let uncounted = reference.reserved_memory.expect("one node's reservation");
+        // Either way, the filters do not change the answer.
+        let rows = common::row_multiset(&collect(&filtered).await.unwrap());
+        assert!(!rows.is_empty());
+        assert_eq!(rows, common::row_multiset(&collect(&plain).await.unwrap()));
+        let scans = scans_after_execution(&filtered);
+        let executed = datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(
+            filtered.physical_plan().as_ref(),
+        )
+        .indent(true)
+        .to_string();
+        let of_t: Vec<_> = scans
+            .iter()
+            .filter(|(table, _, _)| table == "lance.generic.t")
+            .collect();
+        assert_eq!(of_t.len(), 2, "{scans:?}");
+        assert!(of_t.iter().all(|(_, took, _)| *took), "{executed}");
+        if collects {
+            // The join with t a collects t b's partitions through a
+            // CoalescePartitionsExec, which starts reading them when the plan
+            // executes, before dim's join built its filter: the scan of t b
+            // returns any part of t, and what the pool reserves counts
+            // nothing there.
+            assert_eq!(
+                counted.required_bytes, uncounted.required_bytes,
+                "{counted:?} {uncounted:?}\n{plan}"
+            );
+            continue;
+        }
+        // Partitioned, t b's scan opens once the join with t a is polled,
+        // after dim's join built its filter: what the pool reserves counts
+        // the rows it removes, as the join with t a holds a part of t.
+        assert!(
+            counted.required_bytes < uncounted.required_bytes,
+            "{counted:?} {uncounted:?}\n{plan}"
+        );
+        let (low, high) = (
+            single.low_reserved_memory.unwrap(),
+            single.high_reserved_memory.unwrap(),
+        );
+        assert!(
+            low.required_bytes <= counted.required_bytes
+                && counted.required_bytes <= high.required_bytes,
+            "{single:?}"
+        );
+        assert!(
+            high.required_bytes <= reference.high_reserved_memory.unwrap().required_bytes,
+            "{single:?} {reference:?}"
+        );
+        // The scans of t return a small part of it.
+        for (_, _, returned) in of_t {
+            assert!(*returned * 5 < live, "{scans:?} of {live}\n{executed}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn joins_that_need_null_keys_leave_their_scans_unfiltered() {
     // A join's runtime filter rejects every probe row with a NULL key (`k`
     // is NULL for ids divisible by 13). Joins that match NULL to NULL need

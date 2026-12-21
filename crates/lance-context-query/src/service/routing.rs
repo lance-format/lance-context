@@ -714,6 +714,13 @@ pub struct Candidate {
     /// spill, at the end of the range the policy routes on.
     pub required_bytes: f64,
     pub spill_bytes: f64,
+    /// One node: what its memory pool reserves at the same end of the
+    /// range, counting the rows runtime filters are sure to remove and hash
+    /// join builds as they are reserved, which decides whether it fits.
+    /// `required_bytes` and `spill_bytes` leave both out, as the single-node
+    /// reference does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserved_memory: Option<MemoryEstimate>,
     /// Distributed modes: what the owner and the busiest other member hold,
     /// from the stages the plan would run in, at the same end of the range.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1313,11 +1320,17 @@ pub(super) fn candidate(
     capacity: &Capacity,
     policy: &RoutingPolicy,
 ) -> Candidate {
-    let (memory, stages) = match policy.uncertainty {
-        UncertaintyPolicy::Expected => (&cost.memory, &cost.stages),
-        UncertaintyPolicy::Low => (&cost.low_memory, &cost.low_stages),
-        UncertaintyPolicy::High => (&cost.high_memory, &cost.high_stages),
+    let (memory, reserved, stages) = match policy.uncertainty {
+        UncertaintyPolicy::Expected => (&cost.memory, cost.reserved_memory, &cost.stages),
+        UncertaintyPolicy::Low => (&cost.low_memory, cost.low_reserved_memory, &cost.low_stages),
+        UncertaintyPolicy::High => (
+            &cost.high_memory,
+            cost.high_reserved_memory,
+            &cost.high_stages,
+        ),
     };
+    // One node fits when what its pool reserves does.
+    let fits = reserved.as_ref().unwrap_or(memory);
     // Admission's budget: the rest of the pool stays for operators that
     // spill and for estimates that fall short. The query's own limit binds
     // it on every member the same way.
@@ -1349,27 +1362,27 @@ pub(super) fn candidate(
         ));
     } else if let Some((budget, of)) = budget
         .as_ref()
-        .filter(|(budget, _)| memory.required_bytes > *budget as f64)
+        .filter(|(budget, _)| fits.required_bytes > *budget as f64)
     {
         infeasible = Some(format!(
             "is estimated to need {} per member that cannot spill, more than the {} budget \
              (seven eighths of {of})",
-            format_bytes(memory.required_bytes),
+            format_bytes(fits.required_bytes),
             format_bytes(*budget as f64)
         ));
     } else if let Some(spill) = capacity
         .spill_bytes
-        .filter(|spill| memory.spill_bytes > *spill as f64)
+        .filter(|spill| fits.spill_bytes > *spill as f64)
     {
         infeasible = Some(if spill == 0 {
             format!(
                 "is estimated to spill {} per member, and spilling is disabled",
-                format_bytes(memory.spill_bytes)
+                format_bytes(fits.spill_bytes)
             )
         } else {
             format!(
                 "is estimated to spill {} per member, more than the {} of spill space left",
-                format_bytes(memory.spill_bytes),
+                format_bytes(fits.spill_bytes),
                 format_bytes(spill as f64)
             )
         });
@@ -1389,6 +1402,7 @@ pub(super) fn candidate(
         high_seconds: cost.high_seconds,
         required_bytes: memory.required_bytes,
         spill_bytes: memory.spill_bytes,
+        reserved_memory: reserved,
         memory: stages.clone(),
         budget_bytes: budget.map(|(budget, _)| budget as f64),
         output_limits,
@@ -1525,6 +1539,9 @@ mod tests {
             memory,
             low_memory: memory,
             high_memory: memory,
+            reserved_memory: None,
+            low_reserved_memory: None,
+            high_reserved_memory: None,
             stages: None,
             low_stages: None,
             high_stages: None,
@@ -1850,6 +1867,48 @@ mod tests {
         let weighed = costed(writing(5000.0, 1500.0, 5000), &capacity(), &policy);
         let (mode, _) = weighed.auto(5000.0, &capacity(), &policy, None);
         assert_eq!(mode, Backend::Scales);
+    }
+
+    #[test]
+    fn one_node_fits_on_what_its_pool_reserves() {
+        let capacity = capacity();
+        let mut policy = RoutingPolicy::default();
+        let held = |required: f64| MemoryEstimate {
+            required_bytes: required,
+            peak_bytes: required,
+            spill_bytes: 0.0,
+        };
+        // Single needs 900 B that cannot spill, more than the 875 B budget,
+        // but its pool reserves 300 B (900 B at the high end of the range).
+        let mut single = cost(100.0, 900.0, 0.0);
+        single.reserved_memory = Some(held(300.0));
+        single.low_reserved_memory = Some(held(100.0));
+        single.high_reserved_memory = Some(held(900.0));
+        let modes = [
+            (Backend::Single, single),
+            (Backend::Streaming, cost(60.0, 875.0, 0.0)),
+            (Backend::Scales, cost(80.0, 875.0, 0.0)),
+        ];
+        let weighed = costed(modes.clone(), &capacity, &policy);
+        let one = weighed.candidate(Backend::Single).unwrap();
+        assert!(one.infeasible.is_none(), "{one:?}");
+        // It reports the reference estimate.
+        assert_eq!(one.required_bytes, 900.0);
+        assert_eq!(one.reserved_memory, Some(held(300.0)));
+        let (mode, reason) = auto(modes.clone(), &capacity, &policy, None);
+        assert_eq!(mode, Backend::Single, "{reason}");
+        // At the high end of the range it does not fit.
+        policy.uncertainty = UncertaintyPolicy::High;
+        let weighed = costed(modes, &capacity, &policy);
+        let one = weighed.candidate(Backend::Single).unwrap();
+        assert_eq!(one.reserved_memory, Some(held(900.0)));
+        assert_eq!(
+            one.infeasible.as_deref(),
+            Some(
+                "is estimated to need 900 B per member that cannot spill, more than the 875 B \
+                 budget (seven eighths of the 1000 B memory pool)"
+            )
+        );
     }
 
     #[test]

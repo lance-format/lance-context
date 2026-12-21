@@ -31,6 +31,22 @@
 //! are concatenated, so they are *required* memory; aggregation and sort
 //! state spills.
 //!
+//! One node's memory is also estimated as its memory pool reserves it
+//! ([`ModeCost::reserved_memory`]), which decides whether one node fits:
+//! - Runtime filters remove rows at the scans that the operators above
+//!   would discard. The estimate counts the rows a hash join's filter is
+//!   sure to remove at a scan below its probe side: those an equi-join with
+//!   the join's build side would remove, when the filter is a list of keys
+//!   Lance filters on or a lookup that pays for itself at the highest cost
+//!   measured, on the rows' way up to the join, which discards them anyway.
+//! - A hash join reserves the batches it collects, then its hash tables (a
+//!   power of two of buckets each), but not the batch it concatenates them
+//!   into.
+//!
+//! The time estimates and the memory one node reports (the single-node
+//! reference) leave both out, as do the estimates of distributed modes,
+//! whose tasks push filters only within the task.
+//!
 //! Distributed modes divide scans and parallel compute among the workers,
 //! keep serial work and output on the owner, and add moving the bytes of
 //! every hash repartition between workers (over the network for streaming;
@@ -72,7 +88,10 @@
 use std::sync::Arc;
 
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::buffer::BufferExec;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
@@ -87,13 +106,37 @@ use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 
 use super::cpus::CpuSpread;
-use super::estimate::{estimate_node, row_width, Basis, NodeEstimate};
+use super::estimate::{estimate_node, row_width, runtime_filter_kept, Basis, NodeEstimate};
 use super::stages::{Boundary, NodeStage, StagePlan, StageShape};
 use crate::scales::READ_CHUNK_BYTES;
-use crate::source::LanceScanExec;
+use crate::source::{runtime_filter_stays_on, LanceScanExec, RUNTIME_FILTER_LISTED_KEYS};
+
+/// Whether `node` starts reading its input when the plan executes, before
+/// anything polls it: DataFusion's `CoalescePartitionsExec` and
+/// `SortPreservingMergeExec` spawn a task per input partition when they
+/// have several, and `BufferExec` starts filling its buffer. A hash join
+/// executes both inputs when it executes, and probes once it built its
+/// filter; a scan below such an operator in its probe side (as below the
+/// `CoalescePartitionsExec` of a nested join that collects its build side)
+/// may open before the filter is complete, and the filter then removes only
+/// the rows it reads after.
+fn starts_reading_when_executed(node: &Arc<dyn ExecutionPlan>) -> bool {
+    let partitioned_input = || {
+        node.children()
+            .first()
+            .is_some_and(|input| input.output_partitioning().partition_count() > 1)
+    };
+    node.downcast_ref::<BufferExec>().is_some()
+        || ((node.downcast_ref::<CoalescePartitionsExec>().is_some()
+            || node.downcast_ref::<SortPreservingMergeExec>().is_some())
+            && partitioned_input())
+}
 
 /// Bytes a hash table spends per build row besides the row itself.
 pub(crate) const HASH_ENTRY_BYTES: f64 = 16.0;
+/// Bytes a hash join reserves per bucket of a hash table: an entry and a
+/// control byte (DataFusion's `estimate_memory_size`).
+const HASH_BUCKET_BYTES: f64 = 17.0;
 /// Bytes an aggregation spends per group besides the group's values.
 const GROUP_OVERHEAD_BYTES: f64 = 32.0;
 /// Bytes a staged task keeps per output partition while it writes them,
@@ -352,6 +395,17 @@ pub struct ModeCost {
     /// range.
     pub low_memory: MemoryEstimate,
     pub high_memory: MemoryEstimate,
+    /// One node: what its memory pool reserves (expected, and at both ends
+    /// of the range), counting the rows runtime filters are sure to remove
+    /// and hash join builds as they are reserved, which decides whether it
+    /// fits. `memory` and its range leave both out, so that the single-node
+    /// reference stays comparable. `None` for distributed modes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserved_memory: Option<MemoryEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_reserved_memory: Option<MemoryEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high_reserved_memory: Option<MemoryEstimate>,
     /// Distributed modes: what the owner and the busiest other member hold,
     /// from the stages the plan would run in (expected, and at both ends of
     /// the range); `memory` is the larger of the two. `None` for one node.
@@ -548,15 +602,16 @@ impl PlanCost {
             let root = walk.node(&self.plan);
             let (mut time, memory) = walk.finish(&root, pool);
             let Some(distributed) = distributed else {
-                return (time, memory, None);
+                let reserved = self.reserved_memory(budget, pool, z);
+                return (time, memory, Some(reserved), None);
             };
             let (held, spill_seconds) = self.held(budget, distributed, pool, z);
             time.spill = spill_seconds;
-            (time, held.larger(), Some(held))
+            (time, held.larger(), None, Some(held))
         };
-        let (breakdown, memory, stages) = evaluate(0.0);
-        let (low, low_memory, low_stages) = evaluate(-1.0);
-        let (high, high_memory, high_stages) = evaluate(1.0);
+        let (breakdown, memory, reserved_memory, stages) = evaluate(0.0);
+        let (low, low_memory, low_reserved_memory, low_stages) = evaluate(-1.0);
+        let (high, high_memory, high_reserved_memory, high_stages) = evaluate(1.0);
         ModeCost {
             seconds: breakdown.total(),
             low_seconds: low.total(),
@@ -565,10 +620,29 @@ impl PlanCost {
             memory,
             low_memory,
             high_memory,
+            reserved_memory,
+            low_reserved_memory,
+            high_reserved_memory,
             stages,
             low_stages,
             high_stages,
         }
+    }
+
+    /// What one node's memory pool reserves running the plan with every
+    /// estimate `z` spreads from its expected value, on a node whose pool
+    /// holds `pool`: counting the rows runtime filters are sure to remove,
+    /// and hash join builds as they are reserved.
+    fn reserved_memory(
+        &self,
+        budget: &ReferenceBudget,
+        pool: Option<f64>,
+        z: f64,
+    ) -> MemoryEstimate {
+        let mut walk = Walk::new(budget, Execution::Single, z);
+        walk.reserved = true;
+        let root = walk.node(&self.plan);
+        walk.finish(&root, pool).1
     }
 
     /// What a distributed execution holds on its nodes with every estimate
@@ -795,6 +869,24 @@ fn memory(peak: Peak, pool: Option<f64>) -> MemoryEstimate {
     }
 }
 
+/// What DataFusion reserves for the hash tables of a join that builds on
+/// `rows` rows in `tables` tables of even shares: per table, a power of two
+/// of buckets for eight sevenths of its rows (`estimate_memory_size`).
+fn hash_tables_bytes(rows: f64, tables: usize) -> f64 {
+    if rows < 1.0 {
+        return 0.0;
+    }
+    let tables = tables.max(1) as f64;
+    let per_table = (rows / tables).max(1.0);
+    let buckets = (per_table * 8.0 / 7.0)
+        .floor()
+        .max(1.0)
+        .log2()
+        .ceil()
+        .exp2();
+    tables * buckets * HASH_BUCKET_BYTES
+}
+
 /// A distributed execution, for its memory.
 struct Distributed<'a> {
     stages: StagePlan,
@@ -927,6 +1019,41 @@ struct Visited {
     partitions: usize,
     /// The fields of its output.
     fields: usize,
+    /// In walks that count runtime filters: what `estimate` leaves out.
+    filtered: Option<Filtered>,
+}
+
+/// What a walk that counts runtime filters knows of a node beyond its
+/// estimate, which counts the rows they remove below it.
+#[derive(Debug, Clone)]
+struct Filtered {
+    /// The node's estimate without runtime filters.
+    plain: NodeEstimate,
+    /// The filters that removed rows below the node, of joins above it.
+    kept: Vec<Kept>,
+}
+
+/// A runtime filter that removed rows of a scan.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    /// The filter's expression id.
+    id: u64,
+    /// The share of the rows it keeps, and that share's spread.
+    share: f64,
+    sigma: f64,
+}
+
+/// The runtime filter of a hash join above the node a walk visits, which
+/// reaches the join's probe side.
+struct Reaching {
+    /// The filter's expression id.
+    id: u64,
+    /// The estimate of the join's build side.
+    build: NodeEstimate,
+    /// Whether the join collects its build side into one table: its filter
+    /// lists the keys of a small one; a partitioned join's routes each row
+    /// to its partition's lookup.
+    collected: bool,
 }
 
 /// One bottom-up pass over a plan, with every estimate taken `z` spreads
@@ -969,6 +1096,13 @@ struct Walk<'a> {
     /// is being charged.
     index: usize,
     current: usize,
+    /// Whether the walk estimates what the memory pool reserves: node
+    /// estimates count the rows runtime filters are sure to remove, and
+    /// hash joins hold their builds as they are reserved.
+    reserved: bool,
+    /// In such a walk, the filters of the hash joins above the next node
+    /// that reach it.
+    reaching: Vec<Reaching>,
 }
 
 impl<'a> Walk<'a> {
@@ -994,6 +1128,8 @@ impl<'a> Walk<'a> {
             cpus: None,
             index: 0,
             current: 0,
+            reserved: false,
+            reaching: Vec::new(),
         }
     }
 
@@ -1198,11 +1334,7 @@ impl<'a> Walk<'a> {
     }
 
     fn node(&mut self, node: &Arc<dyn ExecutionPlan>) -> Visited {
-        let children: Vec<Visited> = node
-            .children()
-            .into_iter()
-            .map(|child| self.node(child))
-            .collect();
+        let children = self.children(node);
         let index = self.index;
         self.index += 1;
         self.current = index;
@@ -1223,8 +1355,156 @@ impl<'a> Walk<'a> {
                 }
             }
         }
+        let (estimate, filtered) = self.estimate(node, &children);
+        let mut visited = self.operator(node, &children, estimate, index, partitions);
+        visited.filtered = filtered;
+        visited
+    }
+
+    /// Visits the children of `node`. In a walk that estimates what the
+    /// pool reserves, a hash join's filter reaches its probe side, which the
+    /// join reads after its build side, but not below an operator that
+    /// starts reading its input when the plan executes
+    /// ([`starts_reading_when_executed`]).
+    fn children(&mut self, node: &Arc<dyn ExecutionPlan>) -> Vec<Visited> {
+        let join = node
+            .downcast_ref::<HashJoinExec>()
+            .filter(|_| self.reserved);
+        let filter = join
+            .and_then(|join| join.dynamic_filter_expr())
+            .and_then(|filter| filter.expression_id());
+        // The scans below such an operator may open before the joins above
+        // built their filters, which then remove only the rows read after.
+        let eager = self.reserved && starts_reading_when_executed(node);
+        let above = if eager {
+            std::mem::take(&mut self.reaching)
+        } else {
+            Vec::new()
+        };
+        let mut visited: Vec<Visited> = Vec::new();
+        for (i, child) in node.children().into_iter().enumerate() {
+            let reaching = match (i, join, filter, visited.first()) {
+                (1, Some(join), Some(id), Some(build)) => Some(Reaching {
+                    id,
+                    build: build.estimate.clone(),
+                    collected: matches!(join.partition_mode(), PartitionMode::CollectLeft),
+                }),
+                _ => None,
+            };
+            let reaches = reaching.is_some();
+            self.reaching.extend(reaching);
+            visited.push(self.node(child));
+            if reaches {
+                self.reaching.pop();
+            }
+        }
+        if eager {
+            self.reaching = above;
+        }
+        visited
+    }
+
+    /// `node`'s estimate from its children's. In a walk that estimates what
+    /// the pool reserves, every node between a scan and the join whose
+    /// filter removed rows of it returns the share of its rows the filter
+    /// keeps, and the join what it would without the filter.
+    fn estimate(
+        &self,
+        node: &Arc<dyn ExecutionPlan>,
+        children: &[Visited],
+    ) -> (NodeEstimate, Option<Filtered>) {
+        if !self.reserved {
+            let estimates: Vec<NodeEstimate> =
+                children.iter().map(|c| c.estimate.clone()).collect();
+            return (estimate_node(node.as_ref(), &estimates), None);
+        }
+        let plains: Vec<NodeEstimate> = children
+            .iter()
+            .map(|child| {
+                child
+                    .filtered
+                    .as_ref()
+                    .map_or(&child.estimate, |filtered| &filtered.plain)
+                    .clone()
+            })
+            .collect();
+        let plain = estimate_node(node.as_ref(), &plains);
+        let mut kept: Vec<Kept> = Vec::new();
+        let below = children
+            .iter()
+            .filter_map(|child| child.filtered.as_ref())
+            .flat_map(|filtered| &filtered.kept);
+        for filter in below {
+            // A filter that reached several scans (below a union) keeps the
+            // least of any.
+            match kept.iter_mut().find(|known| known.id == filter.id) {
+                Some(known) if filter.share < known.share => *known = *filter,
+                Some(_) => {}
+                None => kept.push(*filter),
+            }
+        }
+        if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+            kept.extend(self.scan_kept(scan, &plain));
+        }
+        let built = node
+            .downcast_ref::<HashJoinExec>()
+            .and_then(|join| join.dynamic_filter_expr())
+            .and_then(|filter| filter.expression_id());
+        if let Some(id) = built {
+            kept.retain(|filter| filter.id != id);
+        }
+        // A filter removes rows: at this walk's end of the range, the node
+        // returns at most what it would without the filters.
+        let estimate = kept
+            .iter()
+            .fold(plain.clone(), |estimate, filter| {
+                estimate.keeping(filter.share, filter.sigma)
+            })
+            .at_most(&plain, self.z);
+        (estimate, Some(Filtered { plain, kept }))
+    }
+
+    /// The runtime filters reaching `scan` that are sure to remove rows of
+    /// it ([`runtime_filter_stays_on`]), its estimate without them `plain`.
+    fn scan_kept(&self, scan: &LanceScanExec, plain: &NodeEstimate) -> Vec<Kept> {
+        let taken: Vec<u64> = scan
+            .runtime_filters()
+            .iter()
+            .filter_map(|filter| filter.expression_id())
+            .collect();
+        self.reaching
+            .iter()
+            .filter(|reaching| taken.contains(&reaching.id))
+            .filter_map(|reaching| {
+                let build = &reaching.build;
+                let share = runtime_filter_kept(build, plain.base_rows);
+                let carry = scan
+                    .runtime_filter_carry()
+                    .get(&reaching.id)
+                    .copied()
+                    .unwrap_or(0.0);
+                let listed = reaching.collected && build.rows <= RUNTIME_FILTER_LISTED_KEYS;
+                (share < 1.0 && runtime_filter_stays_on(share, carry, listed)).then_some(Kept {
+                    id: reaching.id,
+                    share,
+                    sigma: build.sigma,
+                })
+            })
+            .collect()
+    }
+
+    /// The node at post-order position `index`, with `partitions` output
+    /// partitions, whose children returned `children`, estimated as
+    /// `estimate`: the work it is charged and the state it holds.
+    fn operator(
+        &mut self,
+        node: &Arc<dyn ExecutionPlan>,
+        children: &[Visited],
+        estimate: NodeEstimate,
+        index: usize,
+        partitions: usize,
+    ) -> Visited {
         let estimates: Vec<NodeEstimate> = children.iter().map(|c| c.estimate.clone()).collect();
-        let estimate = estimate_node(node.as_ref(), &estimates);
         self.basis = self.basis.union(estimate.basis);
         let divides = partitions > 1;
         let budget = self.budget;
@@ -1242,6 +1522,7 @@ impl<'a> Walk<'a> {
             index,
             partitions,
             fields,
+            filtered: None,
         };
 
         if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
@@ -1283,7 +1564,7 @@ impl<'a> Walk<'a> {
             );
         }
         if let Some(join) = node.downcast_ref::<HashJoinExec>() {
-            let [build, probe] = &children[..] else {
+            let [build, probe] = children else {
                 return self.other(node, estimate, below, input_rows, index, partitions);
             };
             let build_rows = self.rows(&build.estimate);
@@ -1316,20 +1597,35 @@ impl<'a> Walk<'a> {
                 .and_then(|view| view.distributed.stages.node(index))
                 .is_some_and(|node| node.partitioned_join);
             let divides = (divides && !collected) || partitioned;
-            let held = self.share(build_bytes + build_rows * HASH_ENTRY_BYTES, divides, index);
             let building = self.share(build_bytes, divides, index);
-            // Collecting the build side, concatenating it, then probing.
-            let peak = build
-                .peak
-                .plus(Peak::required(building))
-                .max(Peak::required(held + building))
-                .max(probe.peak.plus(Peak::required(held)));
+            let peak = if self.reserved {
+                // The pool holds the batches collected, then those and the
+                // hash tables: one per partition, or one collected.
+                let tables = if collected { 1 } else { partitions };
+                let held = self.share(
+                    build_bytes + hash_tables_bytes(build_rows, tables),
+                    divides,
+                    index,
+                );
+                build
+                    .peak
+                    .plus(Peak::required(building))
+                    .max(probe.peak.plus(Peak::required(held)))
+            } else {
+                let held = self.share(build_bytes + build_rows * HASH_ENTRY_BYTES, divides, index);
+                // Collecting the build side, concatenating it, then probing.
+                build
+                    .peak
+                    .plus(Peak::required(building))
+                    .max(Peak::required(held + building))
+                    .max(probe.peak.plus(Peak::required(held)))
+            };
             return visited(estimate, peak);
         }
         if node.downcast_ref::<NestedLoopJoinExec>().is_some()
             || node.downcast_ref::<CrossJoinExec>().is_some()
         {
-            let [left, right] = &children[..] else {
+            let [left, right] = children else {
                 return self.other(node, estimate, below, input_rows, index, partitions);
             };
             let pairs = self.rows(&left.estimate) * self.rows(&right.estimate);
@@ -1405,7 +1701,7 @@ impl<'a> Walk<'a> {
             return visited(estimate, below);
         }
         if node.downcast_ref::<UnionExec>().is_some() {
-            let peak = self.union_task_peak(&children).unwrap_or(below);
+            let peak = self.union_task_peak(children).unwrap_or(below);
             return self.other(node, estimate, peak, input_rows, index, partitions);
         }
         if node.downcast_ref::<BoundedWindowAggExec>().is_some() {
@@ -1499,6 +1795,7 @@ impl<'a> Walk<'a> {
             index,
             partitions,
             fields: node.schema().fields().len(),
+            filtered: None,
         }
     }
 
@@ -1784,6 +2081,58 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1024.0
+    }
+
+    #[test]
+    fn hash_tables_reserve_a_power_of_two_of_buckets() {
+        // 1,000 rows: 1,142 buckets round up to 2,048 of 17 bytes.
+        assert_eq!(hash_tables_bytes(1_000.0, 1), 2_048.0 * 17.0);
+        // Seven rows fill eight buckets.
+        assert_eq!(hash_tables_bytes(7.0, 1), 8.0 * 17.0);
+        // 15 million rows in 16 tables of 937,500: 1,071,428 buckets round
+        // up to 2^21 in each (TPC-H Q5's customer build at scale factor
+        // 100, of which DataFusion reserved 812 MB with its batches).
+        assert_eq!(hash_tables_bytes(15e6, 16), 16.0 * 2_097_152.0 * 17.0);
+        assert_eq!(hash_tables_bytes(0.0, 16), 0.0);
+    }
+
+    #[test]
+    fn one_node_reserves_build_batches_and_tables_without_the_copy() {
+        let budget = ReferenceBudget::default();
+        let collected = join(
+            rows("a", 1, 1_000_000, 1),
+            rows("b", 1, 2_000_000, 1),
+            JoinType::Inner,
+            PartitionMode::CollectLeft,
+        );
+        let single = PlanCost::of(&collected).mode(&budget, Execution::Single, None);
+        // The reference holds the build side twice while it is concatenated,
+        // and 16 bytes a row for its table.
+        let bytes = (single.memory.required_bytes - 16.0 * 1e6) / 2.0;
+        assert!(bytes > 0.0, "{single:?}");
+        // The pool reserves the batches and one table, not the copy.
+        let reserved = single.reserved_memory.unwrap();
+        assert!(
+            close(reserved.required_bytes, bytes + hash_tables_bytes(1e6, 1)),
+            "{reserved:?} {bytes}"
+        );
+        // A partitioned join reserves a table per partition.
+        let partitioned = join(
+            shuffle(rows("a", 1, 1_000_000, 1)),
+            shuffle(rows("b", 1, 2_000_000, 1)),
+            JoinType::Inner,
+            PartitionMode::Partitioned,
+        );
+        let single = PlanCost::of(&partitioned).mode(&budget, Execution::Single, None);
+        let reserved = single.reserved_memory.unwrap();
+        assert!(
+            close(reserved.required_bytes, bytes + hash_tables_bytes(1e6, 8)),
+            "{reserved:?} {bytes}"
+        );
+        // Distributed modes have no such estimate.
+        let streaming =
+            PlanCost::of(&partitioned).mode(&budget, Execution::Streaming { workers: 2 }, None);
+        assert_eq!(streaming.reserved_memory, None);
     }
 
     #[test]
