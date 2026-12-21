@@ -28,7 +28,7 @@ use bytes::Bytes;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_distributed::BroadcastExec;
+use datafusion_distributed::{BroadcastExec, FlightSendMetrics};
 use tonic::codegen::{http, BoxFuture, Service};
 use tonic::server::{NamedService, UnaryService};
 use tonic::{Request, Response, Status};
@@ -225,14 +225,15 @@ impl WorkerTaskSeries {
 
     /// Sample `plan`, as DataFusion Distributed decoded it for the task
     /// `samples` names, in the query's `runtime`, from now until the task
-    /// ends. A task already known (its end came first, or it was
-    /// registered before) and one past the member's running tasks are not
-    /// sampled.
+    /// ends, with what `sent` counts of the task sending its partitions. A
+    /// task already known (its end came first, or it was registered before)
+    /// and one past the member's running tasks are not sampled.
     pub(crate) fn register(
         &self,
         samples: &TaskSamples,
         plan: &Arc<dyn ExecutionPlan>,
         runtime: &RuntimeEnv,
+        sent: Option<Arc<FlightSendMetrics>>,
     ) {
         let mut state = self.lock();
         state.expire();
@@ -250,6 +251,7 @@ impl WorkerTaskSeries {
             &sampled,
             &runtime.memory_pool,
             Arc::clone(&runtime.disk_manager),
+            sent,
             "streaming_task",
         );
         state.tasks.insert(
@@ -606,7 +608,7 @@ mod tests {
         let series = WorkerTaskSeries::new(8);
         let plan = plan();
         let task = samples("q", 1, 0);
-        series.register(&task, &plan, &runtime());
+        series.register(&task, &plan, &runtime(), None);
         assert_eq!(series.counts().0, 1);
         series.end(&task.key);
         series.end(&task.key);
@@ -634,7 +636,7 @@ mod tests {
     async fn a_task_read_while_it_runs_is_sampled_then() {
         let series = WorkerTaskSeries::new(8);
         let plan = plan();
-        series.register(&samples("q", 1, 0), &plan, &runtime());
+        series.register(&samples("q", 1, 0), &plan, &runtime(), None);
         let read = series.read("q");
         assert!(!read[0].ended);
         assert_eq!(block(read[0].series.as_deref().unwrap()).samples.len(), 1);
@@ -646,7 +648,7 @@ mod tests {
         let series = WorkerTaskSeries::new(8);
         let task = samples("q", 2, 1);
         series.end(&task.key);
-        series.register(&task, &plan(), &runtime());
+        series.register(&task, &plan(), &runtime(), None);
         assert_eq!(series.counts().0, 0);
         let read = series.read("q");
         assert_eq!(read.len(), 1);
@@ -659,10 +661,10 @@ mod tests {
         let series = WorkerTaskSeries::new(2);
         let plan = plan();
         for task in 0..3 {
-            series.register(&samples("q", 1, task), &plan, &runtime());
+            series.register(&samples("q", 1, task), &plan, &runtime(), None);
         }
         assert_eq!(series.counts().0, 2);
-        series.register(&samples("q", 1, 0), &plan, &runtime());
+        series.register(&samples("q", 1, 0), &plan, &runtime(), None);
         assert_eq!(series.counts().0, 2, "a task is registered once");
     }
 
@@ -672,10 +674,10 @@ mod tests {
         let task = samples("q", 1, 0);
         {
             let plan = plan();
-            series.register(&task, &plan, &runtime());
+            series.register(&task, &plan, &runtime(), None);
         }
         // Dropped without its end: the next call ends it.
-        series.register(&samples("q", 1, 1), &plan(), &runtime());
+        series.register(&samples("q", 1, 1), &plan(), &runtime(), None);
         let state = series.lock();
         let entry = &state.tasks[&task.key];
         assert!(entry.sampler.is_none() && entry.ended.is_some());
@@ -717,7 +719,7 @@ mod tests {
         let series = Arc::new(WorkerTaskSeries::new(8));
         let plan = plan();
         let ended = samples("q", 1, 0);
-        series.register(&ended, &plan, &runtime());
+        series.register(&ended, &plan, &runtime(), None);
         let mut body = TaskEndBody::new(
             tonic::body::Body::empty(),
             Arc::clone(&series),
@@ -730,7 +732,7 @@ mod tests {
         assert_eq!(series.counts().1, 1);
 
         let dropped = samples("q", 1, 1);
-        series.register(&dropped, &plan, &runtime());
+        series.register(&dropped, &plan, &runtime(), None);
         let body = TaskEndBody::new(
             tonic::body::Body::empty(),
             Arc::clone(&series),

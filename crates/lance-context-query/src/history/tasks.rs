@@ -19,6 +19,7 @@ use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion_distributed::FlightSendMetrics;
 use serde::{Deserialize, Serialize};
 
 use super::series::{
@@ -264,17 +265,20 @@ impl TaskSampler {
             plan,
             context.memory_pool(),
             Arc::clone(&context.runtime_env().disk_manager),
+            None,
             "staged_task",
         )
     }
 
     /// As [`TaskSampler::start`], for a plan that executes for `reason`
-    /// with `memory`, the task's view of its node's pool, and `disk`.
+    /// with `memory`, the task's view of its node's pool, and `disk`. A
+    /// streaming task's samples also give what `sent` counts.
     pub(crate) fn start_on(
         sampling: &TaskSampling,
         plan: &Arc<dyn ExecutionPlan>,
         memory: &Arc<dyn MemoryPool>,
         disk: Arc<DiskManager>,
+        sent: Option<Arc<FlightSendMetrics>>,
         reason: &str,
     ) -> Self {
         let (config, max_nodes) = sampling.config();
@@ -284,7 +288,7 @@ impl TaskSampler {
             Instant::now(),
             Arc::new(AtomicU64::new(0)),
         ));
-        let probe = task_probe(memory, disk);
+        let probe = task_probe(memory, disk).with_sent(sent);
         let sampler =
             Sampler::start_after_interval(Arc::clone(&series), plan, probe, reason.to_string());
         Self {
@@ -391,6 +395,7 @@ mod tests {
             node: Default::default(),
             ops: Vec::new(),
             exchanges: Vec::new(),
+            sent: None,
         });
         let text = serde_json::to_string(&block).unwrap();
         let kept = entry().reported(Some(&text), false);
@@ -450,6 +455,7 @@ mod tests {
             node: Default::default(),
             ops: Vec::new(),
             exchanges: Vec::new(),
+            sent: None,
         });
         let text = serde_json::to_string(&task).unwrap();
         block
@@ -484,6 +490,7 @@ mod tests {
             node: Default::default(),
             ops: Vec::new(),
             exchanges: Vec::new(),
+            sent: None,
         };
         block.samples = (0..4).map(sample).collect();
         let mut task = SeriesBlock::new(&SeriesConfig::new(Duration::from_secs(1)));
@@ -528,6 +535,7 @@ mod tests {
                 node: Default::default(),
                 ops: Vec::new(),
                 exchanges: Vec::new(),
+                sent: None,
             })
             .collect();
         let text = serde_json::to_string(&task).unwrap();
