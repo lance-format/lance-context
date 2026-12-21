@@ -14,6 +14,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Maturin follows declared path dependencies when assembling the sdist; the
 # workspace patches alone do not include these transitive DataFusion dependencies.
 datafusion-execution = { version = "=54.1.0", path = "../vendor/datafusion-execution", default-features = false }
+datafusion-functions-aggregate = { version = "=54.1.0", path = "../vendor/datafusion-functions-aggregate", default-features = false }
 datafusion-optimizer = { version = "=54.1.0", path = "../vendor/datafusion-optimizer", default-features = false }
 lance-context = { path = "../crates/lance-context", features = ["remote"] }
 lance-context-api = { path = "../crates/lance-context-api" }

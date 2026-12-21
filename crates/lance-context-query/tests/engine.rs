@@ -1361,6 +1361,61 @@ fn in_list_combinations_keep_null_for_a_null_column() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sliding_min_and_max_are_null_over_frames_without_values() {
+    // DataFusion 54.1's sliding MIN kept its last value once every value in
+    // its frame had left it, so a frame of NULLs, or of rows a FILTER drops,
+    // returned that value instead of NULL
+    // (vendor/datafusion-functions-aggregate/BACKPORT.md). `k` is NULL on
+    // every 13th id, `v` on every 17th and `s` on every 19th. Each window
+    // over `t` returns what the same rows give without one.
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine_with(EngineConfig::default(), false);
+    let cases = [
+        (
+            "SELECT id, min(k) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t",
+            "SELECT id, k FROM t",
+        ),
+        (
+            "SELECT id, max(k) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t",
+            "SELECT id, k FROM t",
+        ),
+        (
+            "SELECT id, min(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) FROM t",
+            "SELECT id, lag(v) OVER (ORDER BY id) FROM t",
+        ),
+        (
+            "SELECT id, min(s) OVER (PARTITION BY \"order\" ORDER BY id \
+             ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t",
+            "SELECT id, s FROM t",
+        ),
+        (
+            "SELECT id, max(s) OVER (PARTITION BY \"order\" ORDER BY id \
+             ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) FROM t",
+            "SELECT id, lag(s) OVER (PARTITION BY \"order\" ORDER BY id) FROM t",
+        ),
+        (
+            "SELECT id, min(k) FILTER (WHERE id % 2 = 0) OVER (ORDER BY id \
+             ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t",
+            "SELECT id, CASE WHEN id % 2 = 0 THEN k END FROM t",
+        ),
+        (
+            "SELECT id, x, \
+             min(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), \
+             max(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+             FROM (VALUES (1, 3), (2, NULL), (3, NULL), (4, 7)) AS u(id, x)",
+            "VALUES (1, 3, 3, 3), (2, NULL, 3, 3), (3, NULL, NULL, NULL), (4, 7, 7, 7)",
+        ),
+    ];
+    for (sql, equivalent) in cases {
+        let mut actual = rows(&engine, sql).await;
+        let mut expected = rows(&engine, equivalent).await;
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn task_plans_filter_their_own_scans_where_they_run() {
     // A staged task's plan travels encoded, and its scans carry no runtime
     // filter. The worker that runs it decodes it: its joins and top-k sorts
