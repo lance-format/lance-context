@@ -1535,9 +1535,10 @@ fn planned_topology(routing: &mut RoutingDecision) {
 
 /// What the query asks of the node's admission: the selected mode's
 /// estimate, at the end of its range the routing policy uses, and its state
-/// per member that cannot spill. A streaming query's chosen hash join plan,
-/// or else the plan of its chosen join order, or else its chosen topology,
-/// replaces the routed candidate's.
+/// per member that cannot spill (for one node, as its memory pool reserves
+/// it). A streaming query's chosen hash join plan, or else the plan of its
+/// chosen join order, or else its chosen topology, replaces the routed
+/// candidate's.
 fn admission_demand(
     routing: &RoutingDecision,
     queue: &Admission,
@@ -1570,7 +1571,7 @@ fn admission_demand(
                 candidate.low_seconds,
                 candidate.high_seconds,
             )),
-            candidate.required_bytes,
+            candidate.admitted_bytes(),
         ),
         None => queue.demand(None, 0.0),
     }
