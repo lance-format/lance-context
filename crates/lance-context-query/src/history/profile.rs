@@ -187,5 +187,13 @@ pub(crate) fn numeric_metric(name: &str) -> bool {
             | "lance_iops"
             | "lance_rows_scanned"
             | "lance_task_wait_time"
+            | "lance_requested_bytes"
+            | "lance_reads_le_64k"
+            | "lance_reads_le_1m"
+            | "lance_reads_le_8m"
+            | "lance_reads_gt_8m"
+            | "lance_io_queue_time"
+            | "lance_io_reserve_time"
+            | "lance_io_read_time"
     )
 }

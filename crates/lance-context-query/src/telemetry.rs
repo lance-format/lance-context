@@ -123,6 +123,21 @@ pub const SCALES_IO_DELIVERED_BYTES: &str = "sql_scales_io_delivered_bytes_total
 /// The intermediate storage requests of staged task attempts, by how the
 /// attempt ended. Label `outcome`: `succeeded` | `failed` | `cancelled`.
 pub const SCALES_ATTEMPT_IO_REQUESTS: &str = "sql_scales_attempt_io_requests_total";
+/// Bytes this process's Lance reads asked for, before nearby ranges were
+/// merged and large ones split (`kind="requested"`), read (`read`), and read
+/// for requests whose callers had stopped waiting (`discarded`: read-ahead a
+/// scan no longer wanted). Set from the process's running totals when a
+/// query or a worker task ends and at each pool probe, like the two below.
+pub const LANCE_READ_BYTES: &str = "sql_lance_read_bytes_total";
+/// This process's physical Lance reads by size, each counted once under the
+/// upper bound of its bucket. Label `size`: `64KiB` | `1MiB` | `8MiB` |
+/// `larger`.
+pub const LANCE_READS: &str = "sql_lance_reads_total";
+/// Microseconds this process's Lance reads spent, summed over reads. Label
+/// `phase`: `queue` (waiting to be issued: for an I/O slot, the stream's
+/// read-ahead budget or reads of higher priority) | `reserve` (waiting for
+/// the native budget) | `read` (on storage, retries included).
+pub const LANCE_READ_TIME: &str = "sql_lance_read_time_microseconds_total";
 /// Spill directories of stopped processes that this node's sweeps removed.
 pub const SPILL_SWEPT_DIRECTORIES: &str = "sql_spill_swept_directories_total";
 /// Bytes of the files in the spill directories this node's sweeps removed.
@@ -185,6 +200,36 @@ pub(crate) fn query_finished(
         }
         if counters.recomputed_tasks > 0 {
             metrics::counter!(TASK_RECOMPUTES).increment(counters.recomputed_tasks);
+        }
+    }
+    lance_reads();
+}
+
+/// Publish the running totals of this process's Lance reads.
+pub(crate) fn lance_reads() {
+    #[cfg(feature = "metrics")]
+    {
+        use lance_io::scheduler::{bytes_read_counter, read_detail_counters};
+        let detail = read_detail_counters();
+        for (kind, bytes) in [
+            ("requested", detail.requested_bytes),
+            ("read", bytes_read_counter()),
+            ("discarded", detail.discarded_bytes),
+        ] {
+            metrics::counter!(LANCE_READ_BYTES, "kind" => kind).absolute(bytes);
+        }
+        for (size, reads) in ["64KiB", "1MiB", "8MiB", "larger"]
+            .into_iter()
+            .zip(detail.reads_by_size)
+        {
+            metrics::counter!(LANCE_READS, "size" => size).absolute(reads);
+        }
+        for (phase, nanos) in [
+            ("queue", detail.queue_nanos),
+            ("reserve", detail.reserve_nanos),
+            ("read", detail.read_nanos),
+        ] {
+            metrics::counter!(LANCE_READ_TIME, "phase" => phase).absolute(nanos / 1_000);
         }
     }
 }
@@ -329,6 +374,7 @@ impl Drop for WorkerTask {
     fn drop(&mut self) {
         #[cfg(feature = "metrics")]
         metrics::gauge!(WORKER_RUNNING_TASKS).decrement(1.0);
+        lance_reads();
     }
 }
 
@@ -343,6 +389,7 @@ pub(crate) fn worker_call_refused() {
 pub(crate) fn pool_probed(ready_members: usize) {
     #[cfg(feature = "metrics")]
     metrics::gauge!(POOL_READY_MEMBERS).set(ready_members as f64);
+    lance_reads();
 }
 
 /// How a capacity request left the worker's queue.
@@ -586,6 +633,38 @@ mod tests {
             .map(|(_, name, labels, _)| (name, labels))
             .collect();
         assert_eq!(names.len(), 17, "{names:?}");
+    }
+
+    #[test]
+    fn lance_reads_publish_the_process_totals() {
+        let before = lance_io::scheduler::read_detail_counters();
+        let read_before = lance_io::scheduler::bytes_read_counter();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, lance_reads);
+        let series = series(&snapshotter);
+        let counter = |name: &str, label: String| match value(&series, name, &[label.as_str()]) {
+            Some(DebugValue::Counter(value)) => *value,
+            other => panic!("{name} {label}: {other:?}"),
+        };
+        // Other tests read at the same time: the totals only grow.
+        assert!(counter(LANCE_READ_BYTES, "kind=requested".into()) >= before.requested_bytes);
+        assert!(counter(LANCE_READ_BYTES, "kind=read".into()) >= read_before);
+        assert!(counter(LANCE_READ_BYTES, "kind=discarded".into()) >= before.discarded_bytes);
+        for (size, reads) in ["64KiB", "1MiB", "8MiB", "larger"]
+            .into_iter()
+            .zip(before.reads_by_size)
+        {
+            assert!(counter(LANCE_READS, format!("size={size}")) >= reads);
+        }
+        for (phase, nanos) in [
+            ("queue", before.queue_nanos),
+            ("reserve", before.reserve_nanos),
+            ("read", before.read_nanos),
+        ] {
+            assert!(counter(LANCE_READ_TIME, format!("phase={phase}")) >= nanos / 1_000);
+        }
+        assert_eq!(series.len(), 10, "{series:?}");
     }
 
     #[test]

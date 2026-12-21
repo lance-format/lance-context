@@ -633,6 +633,19 @@ fn describe_metrics() {
         "Intermediate storage requests of staged SQL task attempts, by how the attempt ended. Label: outcome (succeeded | failed | cancelled)."
     );
     describe_counter!(
+        "sql_lance_read_bytes_total",
+        Unit::Bytes,
+        "Bytes this process's Lance reads asked for (kind=requested, before nearby ranges are merged and large ones split), read (read), and read for requests whose callers had stopped waiting (discarded: read-ahead a scan no longer wanted). Set from running totals when a query or worker task ends and at each pool probe."
+    );
+    describe_counter!(
+        "sql_lance_reads_total",
+        "This process's physical Lance reads, each counted once under the upper bound of its size bucket. Label: size (64KiB | 1MiB | 8MiB | larger)."
+    );
+    describe_counter!(
+        "sql_lance_read_time_microseconds_total",
+        "Microseconds this process's Lance reads spent, summed over reads. Label: phase (queue waiting to be issued | reserve waiting for the native budget | read on storage, retries included)."
+    );
+    describe_counter!(
         "sql_spill_swept_directories_total",
         "SQL spill directories of stopped processes that this node's sweeps removed."
     );

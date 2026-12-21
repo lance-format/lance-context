@@ -74,3 +74,9 @@ a committed local single-field segment and a fresh destination UUID, then return
 replacement metadata with the original coverage. Publication remains the caller's
 responsibility. Lance 14's file-metadata caching, native admission and row-ID
 remapping paths are retained.
+
+io/exec/utils.rs's `IoMetrics` also publishes the scheduler's read detail from
+../lance-io/BACKPORT.md as gauges (`requested_bytes`, `reads_le_64k`,
+`reads_le_1m`, `reads_le_8m`, `reads_gt_8m`, `io_queue_nanos`,
+`io_reserve_nanos`, `io_read_nanos`), recorded where and as its `iops`,
+`requests` and `bytes_read` are.

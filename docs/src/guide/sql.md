@@ -138,6 +138,20 @@ partitions. Lance's `LANCE_DEFAULT_IO_BUFFER_SIZE`, when set, replaces that
 default; `SQL_SCAN_IO_BUFFER_BYTES` replaces both. A larger buffer can help
 remote storage hide latency when the budget allows it.
 
+Each Lance scan reports what its reads asked for and where their time went,
+under `EXPLAIN ANALYZE` and in durable history: `lance_requested_bytes`, the
+bytes its decoders asked for, beside `lance_bytes_read`, the bytes read once
+nearby ranges are merged (within 4 KiB on local disks, 64 KiB on object
+stores) and large ones split; `lance_reads_le_64k`, `lance_reads_le_1m`,
+`lance_reads_le_8m` and `lance_reads_gt_8m`, its reads by size; and, summed
+over its reads, `lance_io_queue_time` (waiting to be issued: for one of the
+store's I/O slots, for room in the stream's I/O buffer, or behind reads of
+higher priority), `lance_io_reserve_time` (waiting for the native budget) and
+`lance_io_read_time` (on storage, retries included). A scan that stops early,
+under a `LIMIT` or when its query ends, still completes the reads it has
+issued and drops them; each node counts those bytes as
+`sql_lance_read_bytes_total{kind="discarded"}` (see [Metrics](#metrics)).
+
 This budget is independent of the DataFusion pool and the per-query limit:
 DataFusion operators can also account for batches retaining native buffers.
 Neither budget is an RSS cap. Uninstrumented Lance allocations, cache metadata,
@@ -2441,8 +2455,9 @@ cancelled or its deadline passes.
 ## Metrics
 
 The server's `/metrics` endpoint exports the SQL engine's series. Labels are
-bounded (mode, state, error code, placement, outcome, pool, and the phase,
-operation, object kind and size bucket of intermediate storage requests);
+bounded (mode, state, error code, placement, outcome, pool, the phase,
+operation, object kind and size bucket of intermediate storage requests, and
+the kind, size bucket and phase of Lance reads);
 per-query detail such as stages and their rows is in each query's `stats`, not
 in labels.
 
@@ -2480,6 +2495,9 @@ in labels.
 | `sql_scales_io_reader_events_total{phase, event}` | counter | What the readers of intermediate outputs did: `open` (opened an object), `empty_open` (for a partition without rows), `index_read` (one pass over an index that fetched it; a second pass over an index held from the first is not counted), `frame` (delivered a frame), `restart` (started a read over). |
 | `sql_scales_io_delivered_bytes_total{phase, delivery}` | counter | Frame bytes the readers delivered: `first`, or `again` after a read started over. GET bytes of `data` objects over `first` bytes is the data read amplification. |
 | `sql_scales_attempt_io_requests_total{outcome}` | counter | The intermediate storage requests of task attempts by how the attempt ended: `succeeded`, `failed` or `cancelled`. |
+| `sql_lance_read_bytes_total{kind}` | counter | Bytes this process's Lance reads asked for (`requested`, before nearby ranges are merged and large ones split), read (`read`), and read for requests whose callers had stopped waiting (`discarded`: read-ahead a scan no longer wanted). These three series are set from the process's running totals when a query or a worker task ends and at each pool probe. |
+| `sql_lance_reads_total{size}` | counter | This process's physical Lance reads, each counted once under the upper bound of its size bucket: `64KiB`, `1MiB`, `8MiB` or `larger`. |
+| `sql_lance_read_time_microseconds_total{phase}` | counter | Microseconds this process's Lance reads spent, summed over reads: `queue` (waiting to be issued), `reserve` (waiting for the native budget) and `read` (on storage, retries included). |
 | `sql_spill_swept_directories_total` | counter | Spill directories of stopped servers that this server's sweeps removed (see **Spill directories** under [Enabling SQL](#enabling-sql)). |
 | `sql_spill_swept_bytes_total` | counter | Bytes of the files in the spill directories this server's sweeps removed. |
 | `sql_spill_sweep_errors_total` | counter | Spill directories or roots a sweep could not list, lock or remove; each is tried again at the next sweep. |
