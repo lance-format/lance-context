@@ -218,7 +218,9 @@ impl PlannedExecution {
                     .history
                     .as_ref()
                     .map_or(0, |history| history.task_limit());
-                if let Some(profile) = streaming::exchanged(&self.plan, wait, task_limit).await {
+                if let Some(profile) =
+                    streaming::exchanged(&self.plan, wait, task_limit, placements.workers()).await
+                {
                     counters.shuffle_bytes = Some(profile.shuffle_bytes);
                     counters.exchange = profile.exchange.map(|exchange| ExchangeStats {
                         compression: self
@@ -372,6 +374,10 @@ fn staged_counters(progress: &ScalesProgress) -> ExecutionCounters {
             min_task_ms: stage.min_task_ms,
             max_task_ms: stage.max_task_ms,
             exchange: None,
+            // Not measured for staged tasks.
+            workers: None,
+            max_worker_tasks: None,
+            builds: None,
         })
         .collect();
     ExecutionCounters {
