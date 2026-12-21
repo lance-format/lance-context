@@ -14,7 +14,9 @@
 //! as staged tasks. Those subtrees are listed as unobserved, with a reason.
 //! Each staged task attempt samples its own plan where it runs and returns
 //! its samples with its report ([`super::tasks`]), keyed by stage, task and
-//! attempt.
+//! attempt. Each streaming task samples its own plan where it runs, and the
+//! owner reads the samples from its member once execution ends
+//! ([`super::stream_tasks`]), keyed by stage and task.
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -29,14 +31,20 @@ use datafusion_distributed::{DistributedExec, NetworkBoundaryExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::MissedTickBehavior;
 
+use super::stream_tasks::{StreamTaskMissing, StreamTaskSeries};
 use super::tasks::{TaskMissing, TaskSeries};
 use super::types::{now_ms, Outcome};
 use crate::error::QueryError;
 use crate::scales::ScalesExec;
 
 /// The version of [`SeriesBlock`] and of its JSONL export. Version 2 adds
-/// the samples of staged task attempts; its other lines are version 1's.
-pub const SERIES_VERSION: u32 = 2;
+/// the samples of staged task attempts; version 3 those of streaming tasks,
+/// as `task` lines of their own kind. Their other lines are version 1's.
+pub const SERIES_VERSION: u32 = 3;
+/// The version of the block a task reports to its owner. Its shape is the
+/// same in versions 2 and 3, so members write 2, which owners of either
+/// version read, and owners read both.
+pub(super) const TASK_BLOCK_VERSION: u32 = 2;
 pub(super) const MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const MAX_INTERVAL: Duration = Duration::from_secs(60);
 /// The least byte budget a query's samples may have.
@@ -47,7 +55,7 @@ const MAX_SAMPLES: usize = 4096;
 const MAX_OPERATORS: usize = 256;
 /// Gaps a query keeps: past them, the last gap absorbs the next.
 const MAX_GAPS: usize = 256;
-/// Staged task attempts whose samples a query keeps.
+/// Staged task attempts and streaming tasks whose samples a query keeps.
 const MAX_TASKS: usize = 512;
 
 /// How a node samples the queries that ask for it.
@@ -116,6 +124,11 @@ pub struct SeriesBlock {
     /// reports (or failures) came, each with its own samples.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskSeries>,
+    /// The streaming tasks the owner registered with pool members, each
+    /// with the samples its member took. A binary that predates them
+    /// ignores the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streaming: Vec<StreamTaskSeries>,
 }
 
 /// The operators one revision of the samples observes. Operator ids are the
@@ -254,8 +267,8 @@ pub struct Footer {
     /// Time spent sampling, and the longest sample.
     pub sampling_ns: u64,
     pub max_sample_ns: u64,
-    /// Staged task attempts not kept: past 512 of them, or once the record
-    /// was settled.
+    /// Staged task attempts and streaming tasks not kept: past 512 of
+    /// them, or once the record was settled.
     #[serde(default)]
     pub tasks_dropped: u64,
 }
@@ -274,13 +287,14 @@ impl SeriesBlock {
             unobserved: Vec::new(),
             footer: Footer::default(),
             tasks: Vec::new(),
+            streaming: Vec::new(),
         }
     }
 
     /// Make the block smaller for a history record over its bound: the
-    /// staged tasks' samples first (halved, then dropped, then the task
-    /// lines), then the owner's: halve them, then drop them, then the plans.
-    /// False once nothing is left.
+    /// tasks' samples first, staged and streaming (halved, then dropped,
+    /// then the task lines), then the owner's: halve them, then drop them,
+    /// then the plans. False once nothing is left.
     pub(crate) fn shed(&mut self) -> bool {
         if self.shed_tasks() {
             return true;
@@ -302,13 +316,19 @@ impl SeriesBlock {
         true
     }
 
-    /// Shed the staged tasks' samples: halve the largest task's, else drop
-    /// every task's samples, else the task lines. False when there are none.
+    /// Shed the tasks' samples, staged and streaming: halve the largest
+    /// task's, else drop every task's samples, else the task lines. False
+    /// when there are none.
     fn shed_tasks(&mut self) -> bool {
         if let Some(largest) = self
             .tasks
             .iter_mut()
             .filter_map(|task| task.series.as_mut())
+            .chain(
+                self.streaming
+                    .iter_mut()
+                    .filter_map(|task| task.series.as_mut()),
+            )
             .filter(|series| !series.samples.is_empty())
             .max_by_key(|series| series.samples.len())
         {
@@ -316,40 +336,51 @@ impl SeriesBlock {
                 return true;
             }
         }
-        if self.tasks.iter().any(|task| task.series.is_some()) {
+        let sampled = self.tasks.iter().any(|task| task.series.is_some())
+            || self.streaming.iter().any(|task| task.series.is_some());
+        if sampled {
             for task in &mut self.tasks {
                 if task.series.take().is_some() {
                     task.missing = Some(TaskMissing::Shed);
                 }
             }
+            for task in &mut self.streaming {
+                if task.series.take().is_some() {
+                    task.missing = Some(StreamTaskMissing::Shed);
+                }
+            }
             return true;
         }
-        if self.tasks.is_empty() {
+        let count = self.tasks.len() + self.streaming.len();
+        if count == 0 {
             return false;
         }
-        self.footer.tasks_dropped = self
-            .footer
-            .tasks_dropped
-            .saturating_add(self.tasks.len() as u64);
+        self.footer.tasks_dropped = self.footer.tasks_dropped.saturating_add(count as u64);
         self.tasks.clear();
+        self.streaming.clear();
         true
     }
 
     /// The JSONL export: a header, the plans, the samples and gaps in time
     /// order, each staged task attempt's line with its own plan, samples and
-    /// gaps, and a footer. With `deltas`, each sample also carries each
-    /// operator's change since the previous sample of its revision (of its
-    /// attempt, for a task's), flagged when a gap lies between them.
+    /// gaps, then each streaming task's (`"kind": "streaming"`), and a
+    /// footer. With `deltas`, each sample also carries each operator's
+    /// change since the previous sample of its revision (of its attempt, for
+    /// a task's), flagged when a gap lies between them.
     pub fn lines(&self, query_id: &str, outcome: Outcome, deltas: bool) -> Vec<serde_json::Value> {
         let mut lines = self.owner_lines(query_id, deltas);
         for task in &self.tasks {
+            lines.extend(task.lines(deltas));
+        }
+        for task in &self.streaming {
             lines.extend(task.lines(deltas));
         }
         let mut footer = serde_json::to_value(&self.footer).unwrap_or_default();
         footer["type"] = serde_json::json!("footer");
         footer["kept"] = serde_json::json!(self.samples.len());
         footer["unobserved"] = serde_json::to_value(&self.unobserved).unwrap_or_default();
-        footer["tasks"] = serde_json::json!(self.tasks.len());
+        footer["tasks"] = serde_json::json!(self.tasks.len() + self.streaming.len());
+        footer["streaming_tasks"] = serde_json::json!(self.streaming.len());
         footer["outcome"] = serde_json::json!(outcome);
         lines.push(footer);
         lines
@@ -701,7 +732,13 @@ struct State {
     interval: Duration,
     /// Set when the sampler stops: only its last sample is taken after.
     closing: bool,
+    /// Set once the sampler took its last sample: no sample is taken after.
     done: bool,
+    /// Set once the block is given to the query's final record: no task is
+    /// kept after. Tasks are kept after sampling stops, since the owner
+    /// reads the members' samples of a streaming query's tasks once its
+    /// execution ended.
+    closed: bool,
     /// Why the plan sampled is the one that executes.
     reason: String,
     /// About what the staged tasks' samples take serialized.
@@ -728,6 +765,7 @@ impl Series {
                 interval: config.interval,
                 closing: false,
                 done: false,
+                closed: false,
                 reason: String::new(),
                 task_bytes: 0,
             }),
@@ -747,7 +785,8 @@ impl Series {
         self.lock().block.clone()
     }
 
-    /// What each staged task attempt the query dispatches samples.
+    /// What each staged task attempt and streaming task of the query
+    /// samples where it runs.
     pub(crate) fn task_sampling(&self) -> super::tasks::TaskSampling {
         super::tasks::TaskSampling::new(&self.config, self.max_nodes)
     }
@@ -757,13 +796,14 @@ impl Series {
         millis(self.submitted.elapsed())
     }
 
-    /// Keep a staged task attempt within the attempts' budget, as much
-    /// again as the owner's samples take (`SQL_HISTORY_SAMPLE_BYTES`): an
-    /// attempt whose samples do not fit is kept with fewer, or with none,
-    /// and one that does not fit even so is counted as dropped.
+    /// Keep a staged task attempt within the tasks' budget, as much again
+    /// as the owner's samples take (`SQL_HISTORY_SAMPLE_BYTES`): an attempt
+    /// whose samples do not fit is kept with fewer, or with none, and one
+    /// that does not fit even so is counted as dropped. Attempts are kept
+    /// until the block is closed, also after sampling stops.
     pub(crate) fn add_task(&self, mut task: TaskSeries) {
         let mut state = self.lock();
-        if state.done || state.block.tasks.len() >= MAX_TASKS {
+        if state.closed || state.block.tasks.len() + state.block.streaming.len() >= MAX_TASKS {
             state.block.footer.tasks_dropped = state.block.footer.tasks_dropped.saturating_add(1);
             return;
         }
@@ -786,6 +826,35 @@ impl Series {
         }
         state.task_bytes = state.task_bytes.saturating_add(bytes);
         state.block.tasks.push(task);
+    }
+
+    /// Keep a streaming task within the same budget as the staged task
+    /// attempts, as [`Series::add_task`] keeps them.
+    pub(crate) fn add_stream_task(&self, mut task: StreamTaskSeries) {
+        let mut state = self.lock();
+        if state.closed || state.block.tasks.len() + state.block.streaming.len() >= MAX_TASKS {
+            state.block.footer.tasks_dropped = state.block.footer.tasks_dropped.saturating_add(1);
+            return;
+        }
+        let room = self.config.max_bytes.saturating_sub(state.task_bytes);
+        let mut bytes = serialized_bytes(&task);
+        while bytes > room {
+            match task.series.as_mut().map(SeriesBlock::shed) {
+                Some(true) => {}
+                Some(false) => {
+                    task.series = None;
+                    task.missing = Some(StreamTaskMissing::OwnerBudget);
+                }
+                None => {
+                    state.block.footer.tasks_dropped =
+                        state.block.footer.tasks_dropped.saturating_add(1);
+                    return;
+                }
+            }
+            bytes = serialized_bytes(&task);
+        }
+        state.task_bytes = state.task_bytes.saturating_add(bytes);
+        state.block.streaming.push(task);
     }
 
     /// Read the counters of `plan`'s operators that the owner runs. `last`
@@ -900,6 +969,7 @@ impl Series {
     pub(crate) fn close(&self) -> SeriesBlock {
         let mut state = self.lock();
         state.done = true;
+        state.closed = true;
         state.block.clone()
     }
 }
@@ -959,6 +1029,12 @@ impl Sampler {
             probe,
             task: Some(task),
         }
+    }
+
+    /// Whether it samples, and the plan it samples is still held by what
+    /// executes it.
+    pub(crate) fn plan_alive(&self) -> bool {
+        self.task.is_some() && self.plan.strong_count() > 0
     }
 
     pub(crate) fn stop(&mut self) {
@@ -1263,5 +1339,41 @@ mod tests {
         assert_eq!(gaps.len(), MAX_GAPS);
         let last = gaps.last().unwrap();
         assert_eq!((last.to_ms, last.reason), (end, GapReason::Failed));
+    }
+
+    #[test]
+    fn tasks_are_kept_after_sampling_stops_until_the_block_closes() {
+        let config = SeriesConfig::new(Duration::from_secs(1));
+        let series = Series::new(config, 64, Instant::now(), Arc::new(AtomicU64::new(0)));
+        // The owner's sampler stops when execution ends; it reads the
+        // members' samples of a streaming query's tasks after that.
+        series.finish();
+        series.add_stream_task(StreamTaskSeries::new(
+            1,
+            0,
+            2,
+            true,
+            0,
+            1,
+            StreamTaskMissing::NotCollected,
+        ));
+        series.add_task(TaskSeries::new(0, 0, 1, true, 0, 1));
+        let block = series.close();
+        assert_eq!(block.streaming.len(), 1);
+        assert_eq!(block.tasks.len(), 1);
+        assert_eq!(block.footer.tasks_dropped, 0);
+        // Closed, it keeps no more.
+        series.add_stream_task(StreamTaskSeries::new(
+            1,
+            1,
+            2,
+            true,
+            0,
+            1,
+            StreamTaskMissing::NotCollected,
+        ));
+        let settled = series.close();
+        assert_eq!(settled.streaming, block.streaming);
+        assert_eq!(settled.footer.tasks_dropped, 1);
     }
 }

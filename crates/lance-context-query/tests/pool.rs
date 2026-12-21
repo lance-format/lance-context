@@ -771,6 +771,93 @@ async fn history_samples_staged_task_attempts_where_they_run() {
     pool.wait_until_idle().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_samples_streaming_tasks_where_they_run() {
+    let history_dir = tempfile::tempdir().unwrap();
+    let mut history = HistoryConfig::new(history_dir.path());
+    history.samples = Some(SeriesConfig::new(Duration::from_millis(100)));
+    let pool = Pool::start(PoolOptions {
+        history: Some(history),
+        ..Default::default()
+    })
+    .await;
+    let sql = "SELECT k, count(*), sum(v) FROM t GROUP BY k ORDER BY k";
+    let expected = reference(sql).await;
+    let mut submitted = request(sql, ExecutionMode::Streaming);
+    submitted.history_samples = true;
+    let (info, rows) = run_request(&pool.nodes[0], submitted).await.unwrap();
+    assert_eq!(common::row_multiset(&rows), common::row_multiset(&expected));
+    assert_ran_distributed(&info);
+    let (_, outcome, block) = pool.nodes[0]
+        .service
+        .query_series(&info.query_id)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Succeeded);
+    assert!(block.tasks.is_empty(), "{:?}", block.tasks);
+    // Every task the owner registered is kept once, with the samples its
+    // member took where it ran: the owner's tasks and the other member's.
+    let distribution = info.execution.distribution.as_ref().unwrap();
+    let mut planned: Vec<(usize, usize, usize)> = distribution
+        .stages
+        .iter()
+        .flat_map(|stage| (0..stage.tasks).map(move |task| (stage.stage, task, stage.tasks)))
+        .collect();
+    let mut sampled: Vec<(usize, usize, usize)> = block
+        .streaming
+        .iter()
+        .map(|task| (task.stage, task.task, task.tasks))
+        .collect();
+    planned.sort_unstable();
+    sampled.sort_unstable();
+    assert_eq!(sampled, planned);
+    assert!(block.streaming.iter().any(|task| task.remote));
+    assert!(block.streaming.iter().any(|task| !task.remote));
+    for task in &block.streaming {
+        assert!(task.dispatched_ms <= task.settled_ms, "{task:?}");
+        assert_eq!(task.missing, None, "{task:?}");
+        let series = task.series.as_ref().unwrap();
+        assert_eq!(series.plans.len(), 1, "{task:?}");
+        assert!(!series.plans[0].nodes.is_empty(), "{task:?}");
+        // At least the last sample, taken when the task ended (or when its
+        // member gave its samples).
+        assert!(!series.samples.is_empty(), "{task:?}");
+    }
+    assert!(block
+        .streaming
+        .iter()
+        .filter_map(|task| task.series.as_ref())
+        .flat_map(|series| &series.samples)
+        .flat_map(|sample| &sample.ops)
+        .any(|op| op.1.is_some_and(|rows| rows > 0)));
+    // A stage below the head feeds the next one through the repartition its
+    // member runs as a copy of its own, which the samples name.
+    assert!(block
+        .streaming
+        .iter()
+        .any(|task| task.head.as_deref() == Some("RepartitionExec")));
+    // The export lists each task after the owner's lines.
+    let lines = block.lines(&info.query_id, outcome, true);
+    let tasks = lines
+        .iter()
+        .filter(|line| line["type"] == "task" && line["kind"] == "streaming")
+        .count();
+    assert_eq!(tasks, block.streaming.len());
+    assert!(lines
+        .iter()
+        .any(|line| line["type"] == "task_sample" && line["kind"] == "streaming"));
+    let footer = lines.last().unwrap();
+    assert_eq!(footer["tasks"], block.streaming.len());
+    assert_eq!(footer["streaming_tasks"], block.streaming.len());
+    // A query that did not ask for samples registers its tasks as before.
+    let (info, rows) = run(&pool.nodes[0], sql, ExecutionMode::Streaming)
+        .await
+        .unwrap();
+    assert_eq!(common::row_multiset(&rows), common::row_multiset(&expected));
+    assert_ran_distributed(&info);
+    pool.wait_until_idle().await;
+}
+
 fn pool_config(members: &[PoolMember], secret: Option<&str>) -> PoolConfig {
     let mut config = PoolConfig::new(members.to_vec());
     config.secret = secret.map(|secret| PoolSecret::new(secret).unwrap());

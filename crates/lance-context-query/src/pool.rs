@@ -1451,6 +1451,20 @@ impl PoolChannels {
         .map_err(crate::scales::quota::debit_error)
     }
 
+    /// The samples the worker at `url` kept of the streaming tasks of
+    /// `query`, which it forgets once read (see [`crate::worker_series`]).
+    /// The caller bounds how long it waits.
+    pub(crate) async fn task_series(
+        &self,
+        url: &Url,
+        query: String,
+    ) -> Result<crate::worker_series::TaskSeriesReply, tonic::Status> {
+        let unavailable = |error: DataFusionError| tonic::Status::unavailable(error.to_string());
+        let channel = self.control_channel(url).map_err(unavailable)?;
+        let transport = self.transport(url, None, channel).map_err(unavailable)?;
+        crate::worker_series::read_call(transport, query).await
+    }
+
     fn transport(
         &self,
         url: &Url,

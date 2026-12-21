@@ -47,7 +47,7 @@ SQL_ENABLED=true lance-context-server --data-dir s3://bucket/lance-context
 | `SQL_HISTORY_RETENTION_SECONDS` / `SQL_HISTORY_MAX_RECORDS` | 86400 / 10 000 | Age and count limits for retained history. |
 | `SQL_HISTORY_MAX_BYTES` / `SQL_HISTORY_RECORD_BYTES` | 512 MiB / 256 KiB | Retained/reserved payload bytes and maximum bytes per record. |
 | `SQL_HISTORY_PLAN_DETAILS` | `false` | Include bounded physical operator text, which can contain expressions, SQL literals and dataset URIs. |
-| `SQL_HISTORY_SAMPLE_INTERVAL_MS` / `SQL_HISTORY_SAMPLE_BYTES` | `0` (off) / half of `SQL_HISTORY_RECORD_BYTES`, up to 128 KiB | Sample the operators of queries submitted with `"history_samples": true` this often (100–60 000 ms) into their history records, within this budget: from 4 KiB to half of `SQL_HISTORY_RECORD_BYTES`, which must be at least 8 KiB. A staged query's task attempts sample where they run, within as much again (see [Operator samples](#operator-samples)). Needs `SQL_HISTORY_DIR`; the budget needs the interval. |
+| `SQL_HISTORY_SAMPLE_INTERVAL_MS` / `SQL_HISTORY_SAMPLE_BYTES` | `0` (off) / half of `SQL_HISTORY_RECORD_BYTES`, up to 128 KiB | Sample the operators of queries submitted with `"history_samples": true` this often (100–60 000 ms) into their history records, within this budget: from 4 KiB to half of `SQL_HISTORY_RECORD_BYTES`, which must be at least 8 KiB. A staged query's task attempts and a streaming query's tasks sample where they run, within as much again (see [Operator samples](#operator-samples)). Needs `SQL_HISTORY_DIR`; the budget needs the interval. |
 | `SQL_MAX_TABLES_PER_QUERY` | `256` | Tables one query may bind. |
 | `SQL_RUNTIME_FILTERS` | `true` | Lance scans apply the filters hash joins and top-k sorts derive while a query runs (see [Runtime filters](#runtime-filters)); `false` turns them off. |
 | `SQL_COST_BASED_JOINS` | `true` | Choose hash join build sides from estimates of what every plan node produces (see [Join planning](#join-planning)); `false` leaves DataFusion with the statistics of the Lance scans alone. |
@@ -1862,7 +1862,7 @@ curl -s http://localhost:3000/api/v1/sql -H 'content-type: application/json' -d 
 | `timeout_ms` | End-to-end deadline from submission, across planning, queueing, execution and result delivery. |
 | `default_catalog`, `default_schema` | Override the defaults for unqualified names. |
 | `exchange_compression` | `lz4`, `zstd` or `none`: how this query's streaming exchanges compress their messages, instead of the owner's `SQL_EXCHANGE_COMPRESSION`. A diagnostic override for comparing codecs on the same processes; it has no effect on `single` or `scales` execution. |
-| `history_samples` | `true` samples the operators the owner runs, and those of its staged task attempts where they run, into the query's history record while it executes (see [Operator samples](#operator-samples)). Needs `SQL_HISTORY_SAMPLE_INTERVAL_MS`; default `false`. |
+| `history_samples` | `true` samples the operators the owner runs, and those of its staged task attempts and streaming tasks where they run, into the query's history record while it executes (see [Operator samples](#operator-samples)). Needs `SQL_HISTORY_SAMPLE_INTERVAL_MS`; default `false`. |
 | `versions` | Pin dataset versions: `[{"schema": "generic", "table": "events", "version": 12}]` (`schema` and `catalog` default to the request's defaults). A pin that matches no table the query reads is an error. |
 
 The response describes the query:
@@ -2332,7 +2332,8 @@ query's stages run inside DataFusion Distributed's coordinator, which works
 from its own copy of the plan, and on pool members. A staged query's stages
 run as staged tasks. Those subtrees are listed as `unobserved`, with the
 reason (`streaming_stages`, `staged_tasks`, `remote_tasks`, or
-`operator_limit` past 256 sampled operators), and their counters do not move.
+`operator_limit` past 256 sampled operators), and their counters do not move
+in the owner's samples: their tasks sample them where they run (below).
 A raced query samples its primary attempt; if the alternative wins, the
 samples end when the primary stops, and the plan's `reason` says so.
 
@@ -2353,6 +2354,34 @@ record's bound removed them (`shed`). Owner and members must run the same
 version: the samples travel with the attempt's output (worker protocol
 `worker/14`).
 
+Each streaming task samples its own plan where it runs, the same way and
+within the same bounds. The owner's registration of the task asks its member
+for samples, and the member samples the plan it decoded for the task below
+the repartition or broadcast that heads it (DataFusion Distributed's producer
+head, which the member runs as a copy of its own and the task's `head`
+names), timed from when it decoded the plan: one interval in, then each
+interval, and once more when the task ends, which is when the owner's stream
+for it ends with the query's execution. A member samples at most as many
+streaming tasks at once as it has task slots (`SQL_WORKER_MAX_TASKS`), and
+keeps the samples of at most 256 ended tasks, 16 MiB in all, each for a
+minute, until their owner reads them. Once the query's execution ends, its
+owner reads each member's samples of its tasks, waiting at most 2 seconds
+(less when the query's deadline is closer), and keeps each task it registered,
+by stage and task, with when it registered the task and when it read the
+samples, within the attempts' budget and limit. A task still running when its
+member gives its samples is sampled once more then, and is not `ended`. A
+streaming task without samples says why (`missing`): its member did not
+answer in time, or its answer could not be read (`not_collected`), does not
+sample streaming tasks (`unsupported`: it runs an older version, which
+ignores the request), or could not be reached (`member_lost`: it left the
+pool, or another process took its place); it had none (`unreported`: the task's plan never came, every
+task slot of the member was being sampled, or the samples did not fit its
+bound) or none that could be read (`malformed`); or, as for an attempt,
+`owner_budget` or `shed`. A cancelled query does not read them, and a raced
+query reads those of the attempt whose statistics it reports. The worker
+protocol is unchanged: the request travels in a header of the task's
+registration, and the owner reads the samples in a call of their own.
+
 Sampling never fails a query. Past the byte budget, every other sample is
 dropped and one sample in `stride` is kept, plus the last. Each kept sample
 still lists every counter that changed since the previous kept sample. A
@@ -2360,8 +2389,9 @@ tick more than two intervals late leaves a `late` gap. A sample that cannot
 be read leaves a `failed` gap and makes the status `truncated`. When sampling
 takes more than 2% of the interval, the interval doubles, up to a minute.
 When a record reaches `SQL_HISTORY_RECORD_BYTES`, the samples are shed before
-any other detail: the task attempts' first (halved, then removed, then the
-attempts themselves), then the owner's: halved, then removed (status `shed`).
+any other detail: the tasks' first, staged and streaming (halved, then
+removed, then the tasks themselves), then the owner's: halved, then removed
+(status `shed`).
 
 `GET /api/v1/queries/{id}/series` exports the samples as `application/x-ndjson`
 with `Cache-Control: no-store`. Until the query settles, its owner serves the
@@ -2370,13 +2400,13 @@ query without samples returns `query_not_found`. The lines are, in order:
 
 | Line | Fields |
 | --- | --- |
-| `header` | `version` (2), `query_id`, `clock` (`owner_monotonic_ms_since_submit`), `task_clock` (`member_monotonic_ms_since_task_start`), `status` (`sampled`, `truncated` or `shed`), `requested_interval_ms`, `interval_ms`, `stride`, and the names of the `ops` columns. |
+| `header` | `version` (3; 2 before streaming tasks were sampled), `query_id`, `clock` (`owner_monotonic_ms_since_submit`), `task_clock` (`member_monotonic_ms_since_task_start`), `status` (`sampled`, `truncated` or `shed`), `requested_interval_ms`, `interval_ms`, `stride`, and the names of the `ops` columns. |
 | `plan` | `revision`, `reason`, `at_ms`, `nodes` (`id`, `operator`, `children`, `observed`) and `edges` (`[parent, input, child, role]`, where `role` is `input`, or `build` or `probe` for a join's inputs). Operator ids are those of the record's `initial_plan`. |
 | `sample` | `revision`, `at_ms` since submission, `wall_ms`, `event_seq` (the last history event then), `cost_us`, `node`, and `ops`: `[id, rows, bytes, batches, compute_ns, spilled_bytes]` for each operator whose counters changed since the previous sample, null where the operator does not count it. With `?deltas=true`, `deltas` gives each change and `across_gap` marks a change that spans a gap. |
 | `gap` | `from_ms`, `to_ms` and `reason` (`late` or `failed`). |
-| `task` | A staged task attempt, in the order the owner learned how it ended: `stage`, `task`, `attempt`, `remote` (whether a member other than the owner ran it), `status` (`succeeded` or `failed`), `dispatched_ms` and `settled_ms` on the owner's clock, and `missing` when it has no samples. With samples: `series_status`, `requested_interval_ms`, `interval_ms`, `stride`, `kept`, `unobserved` and the attempt's own `footer`. |
-| `task_plan`, `task_sample`, `task_gap` | The attempt's plan, samples and gaps, after its `task` line, as `plan`, `sample` and `gap` lines with the attempt's `stage`, `task` and `attempt`. They are timed on the `task_clock`, their operator ids number the attempt's own plan in the same order, and a task sample has no `event_seq`. |
-| `footer` | `taken`, `failed`, `decimations`, `backoffs`, `sampling_ns`, `max_sample_ns`, `kept`, `unobserved`, `tasks` (the attempts listed), `tasks_dropped` (those only counted), and the query's `outcome`. |
+| `task` | A staged task attempt, in the order the owner learned how it ended: `stage`, `task`, `attempt`, `remote` (whether a member other than the owner ran it), `status` (`succeeded` or `failed`), `dispatched_ms` and `settled_ms` on the owner's clock, and `missing` when it has no samples. With samples: `series_status`, `requested_interval_ms`, `interval_ms`, `stride`, `kept`, `unobserved` and the attempt's own `footer`. After the attempts, each streaming task, with `"kind": "streaming"`, `attempt` 0, `tasks` (its stage's), `ended`, `head` (the operator its member ran above the plan it sampled) and no `status`: `dispatched_ms` is when the owner registered it, `settled_ms` when the owner read its samples. |
+| `task_plan`, `task_sample`, `task_gap` | The attempt's plan, samples and gaps, after its `task` line, as `plan`, `sample` and `gap` lines with the attempt's `stage`, `task` and `attempt` (and a streaming task's `kind`). They are timed on the `task_clock`, their operator ids number the attempt's own plan in the same order, and a task sample has no `event_seq`. |
+| `footer` | `taken`, `failed`, `decimations`, `backoffs`, `sampling_ns`, `max_sample_ns`, `kept`, `unobserved`, `tasks` (the attempts and streaming tasks listed), `streaming_tasks` (the streaming tasks listed), `tasks_dropped` (those only counted), and the query's `outcome`. |
 
 Samples name operators only. They keep no SQL text, literals, column names or
 dataset locations, whatever `SQL_HISTORY_PLAN_DETAILS` says.

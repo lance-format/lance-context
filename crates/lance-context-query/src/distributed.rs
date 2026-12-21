@@ -25,6 +25,7 @@ use crate::error::QueryError;
 use crate::pool::PoolChannels;
 use crate::resources::QueryMemoryRegistry;
 use crate::source::{configure_runtime_filters, within_task, LanceScanExec, RuntimeFilterOptions};
+use crate::worker_series::{TaskSamples, WorkerTaskSeries};
 
 /// How a streaming query's exchanges compress Arrow Flight messages. The
 /// query's owner chooses it for every exchange of the query; readers decode
@@ -184,13 +185,16 @@ pub const TASK_REJECTED_HEADER: &str = "x-lance-query-task-rejected";
 /// filters, which the task plan's joins and top-k sorts then push to the
 /// task's scans) and the pool's worker connections. A
 /// task the worker endpoint had no slot for fails here with
-/// `resources_exhausted`, which reaches the coordinator as such.
+/// `resources_exhausted`, which reaches the coordinator as such. A sampled
+/// query's streaming task has its plan sampled where it runs
+/// ([`crate::worker_series`]).
 #[derive(Clone)]
 pub struct LanceWorkerSessionBuilder {
     codec: Arc<LanceQueryCodec>,
     channels: Option<PoolChannels>,
     max_tasks: Option<usize>,
     memory: Option<Arc<QueryMemoryRegistry>>,
+    task_series: Option<Arc<WorkerTaskSeries>>,
 }
 
 impl std::fmt::Debug for LanceWorkerSessionBuilder {
@@ -210,6 +214,7 @@ impl LanceWorkerSessionBuilder {
             channels: None,
             max_tasks: None,
             memory: None,
+            task_series: None,
         }
     }
 
@@ -227,6 +232,12 @@ impl LanceWorkerSessionBuilder {
 
     pub(crate) fn with_query_memory(mut self, memory: Arc<QueryMemoryRegistry>) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    /// Sample sampled queries' streaming tasks into `series`.
+    pub(crate) fn with_task_series(mut self, series: Arc<WorkerTaskSeries>) -> Self {
+        self.task_series = Some(series);
         self
     }
 }
@@ -265,11 +276,7 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
             .builder
             .with_distributed_user_codec_arc(Arc::clone(&self.codec) as _)
             .with_distributed_option_extension_from_headers::<LanceSessionOptions>(&ctx.headers)?
-            .with_distributed_option_extension_from_headers::<RuntimeFilterOptions>(&ctx.headers)?
-            .with_distributed_worker_plan_rewrite_handler(|event: WorkerPlanRewriteEvent<'_>| {
-                within_task(event.plan, event.session_config.options())
-                    .map(WorkerPlanRewriteEventResponse::new)
-            });
+            .with_distributed_option_extension_from_headers::<RuntimeFilterOptions>(&ctx.headers)?;
         if let Some(channels) = &self.channels {
             builder = builder.with_distributed_channel_resolver(channels.snapshot());
         }
@@ -287,12 +294,32 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
         tracing::debug!(query = %options.query_id, "starting a distributed task");
         config.options_mut().execution.time_zone = Some(options.time_zone);
         configure_runtime_filters(config.options_mut());
-        if let Some(memory) = &self.memory {
-            builder = builder.with_runtime_env(
+        let runtime = match &self.memory {
+            Some(memory) => Some(
                 memory
                     .runtime(&options.query_id)
                     .map_err(crate::error::wire_error)?,
-            );
+            ),
+            None => None,
+        };
+        // A sampled query's streaming task: its plan, as decoded and
+        // rewritten for the task, is sampled in the query's runtime.
+        let sampled = self
+            .task_series
+            .clone()
+            .zip(TaskSamples::from_headers(&ctx.headers))
+            .zip(runtime.clone());
+        builder = builder.with_distributed_worker_plan_rewrite_handler(
+            move |event: WorkerPlanRewriteEvent<'_>| {
+                let plan = within_task(event.plan, event.session_config.options())?;
+                if let Some(((series, samples), runtime)) = &sampled {
+                    series.register(samples, &plan, runtime);
+                }
+                Ok(WorkerPlanRewriteEventResponse::new(plan))
+            },
+        );
+        if let Some(runtime) = runtime {
+            builder = builder.with_runtime_env(runtime);
         }
         Ok(builder.build())
     }

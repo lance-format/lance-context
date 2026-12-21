@@ -29,7 +29,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -58,7 +58,9 @@ use uuid::Uuid;
 #[path = "pipeline_runtime_tests.rs"]
 mod runtime_tests;
 
+use super::stream_samples::StreamSamples;
 use crate::error::{ErrorCode, QueryError};
+use crate::history::{Recorder, TaskSampling};
 use crate::pool::{NodePool, PoolChannels, ReservationFailure, ReservationTokens};
 use crate::worker_protocol::split_worker_url;
 use crate::worker_reservations::{
@@ -75,6 +77,9 @@ pub(crate) struct PipelineRoutes {
     /// While the pipeline runs, where a failed task registration fails its
     /// query (see [`PipelineRoutes::registration_failed`]).
     failures: Mutex<Option<mpsc::Sender<QueryError>>>,
+    /// Set when the query asked for samples: each task registration asks
+    /// its worker to sample the task (see [`crate::worker_series`]).
+    samples: OnceLock<Arc<StreamSamples>>,
 }
 
 impl PipelineRoutes {
@@ -177,6 +182,10 @@ impl WorkerChannel for ClaimingChannel {
     ) -> datafusion::common::Result<
         BoxStream<'static, datafusion::common::Result<WorkerToCoordinatorMsg>>,
     > {
+        let (headers, c2w_stream) = match self.routes.samples.get() {
+            Some(samples) => sampled(samples, &self.url, headers, c2w_stream).await,
+            None => (headers, c2w_stream),
+        };
         match self.inner.coordinator_channel(headers, c2w_stream).await {
             Ok(replies) => {
                 self.routes.claimed(&self.url);
@@ -224,6 +233,28 @@ impl WorkerChannel for ClaimingChannel {
     }
 }
 
+/// Ask the worker at `url` to sample the task `stream` registers, which its
+/// first message names: DataFusion Distributed sends that message at once.
+async fn sampled(
+    samples: &StreamSamples,
+    url: &Url,
+    mut headers: HeaderMap,
+    mut stream: BoxStream<'static, CoordinatorToWorkerMsg>,
+) -> (HeaderMap, BoxStream<'static, CoordinatorToWorkerMsg>) {
+    let Some(first) = stream.next().await else {
+        return (headers, stream);
+    };
+    if let CoordinatorToWorkerMsg::SetPlanRequest(request) = &first {
+        if let Some(value) = samples.register(url, request) {
+            headers.insert(crate::worker_series::HEADER, value);
+        }
+    }
+    let stream = futures::stream::once(async move { first })
+        .chain(stream)
+        .boxed();
+    (headers, stream)
+}
+
 pub(crate) struct PipelineAdmission {
     pool: Arc<NodePool>,
     owner: Url,
@@ -267,6 +298,28 @@ impl PipelineAdmission {
             next_worker,
             started: AtomicBool::new(false),
         })
+    }
+
+    /// Sample the pipeline's streaming tasks where they run, as `sampling`
+    /// asks, for the query's `history`, which takes their samples once
+    /// execution ends ([`Self::collect_samples`]). Call before it executes.
+    pub(crate) fn arm_samples(&self, sampling: TaskSampling, history: Arc<Recorder>) {
+        let _ = self.routes.samples.set(Arc::new(StreamSamples::new(
+            &self.query_id,
+            sampling,
+            history,
+        )));
+    }
+
+    /// Read the samples the workers took of the pipeline's streaming tasks
+    /// into the query's history, waiting at most `wait` for them. Call once
+    /// the plan's stream is gone, which ends the tasks.
+    pub(crate) async fn collect_samples(&self, wait: Duration) {
+        if let Some(samples) = self.routes.samples.get() {
+            samples
+                .collect(&self.pool.channels(), &self.owner, wait)
+                .await;
+        }
     }
 
     pub fn execute(

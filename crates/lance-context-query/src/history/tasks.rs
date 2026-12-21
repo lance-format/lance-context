@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::series::{
     Probe, Sampler, Series, SeriesBlock, SeriesConfig, MAX_INTERVAL, MIN_INTERVAL, SERIES_VERSION,
+    TASK_BLOCK_VERSION,
 };
 use crate::resources::QueryMemoryPool;
 
@@ -38,7 +40,8 @@ pub const MAX_REPORTED_SAMPLE_BYTES: usize = MAX_TASK_SAMPLE_BYTES + 2 * REPORT_
 /// The most nodes of a task's plan the samples describe.
 const MAX_TASK_NODES: usize = 4096;
 
-/// What a sampled query's staged task attempts sample, sent with each one.
+/// What a sampled query's staged task attempts and streaming tasks sample,
+/// sent with each one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSampling {
     /// How often the attempt's operators are read (the owner's interval).
@@ -177,47 +180,70 @@ impl TaskSeries {
         if let Some(missing) = self.missing {
             task["missing"] = json!(missing);
         }
-        let Some(block) = &self.series else {
-            return vec![task];
-        };
-        task["series_status"] = json!(block.status);
-        task["requested_interval_ms"] = json!(block.requested_interval_ms);
-        task["interval_ms"] = json!(block.interval_ms);
-        task["stride"] = json!(block.stride);
-        task["kept"] = json!(block.samples.len());
-        task["unobserved"] = serde_json::to_value(&block.unobserved).unwrap_or_default();
-        task["footer"] = serde_json::to_value(&block.footer).unwrap_or_default();
-        let mut lines = vec![task];
-        // Past the owner's header: the plan, samples and gaps.
-        for mut line in block.owner_lines("", deltas).into_iter().skip(1) {
-            let kind = format!("task_{}", line["type"].as_str().unwrap_or_default());
-            if let Some(fields) = line.as_object_mut() {
-                fields.remove("event_seq");
-            }
-            line["type"] = json!(kind);
-            line["stage"] = json!(self.stage);
-            line["task"] = json!(self.task);
-            line["attempt"] = json!(self.attempt);
-            lines.push(line);
-        }
-        lines
+        let keys = [
+            ("stage", json!(self.stage)),
+            ("task", json!(self.task)),
+            ("attempt", json!(self.attempt)),
+        ];
+        sampled_lines(task, self.series.as_ref(), &keys, deltas)
     }
 }
 
-/// A reported block, if it is one a member sends: this version, within its
-/// bound, one plan and no attempts of its own.
-fn parse(text: &str) -> Option<SeriesBlock> {
+/// A task's `task` line, with what its samples kept, followed by its plan,
+/// samples and gaps as `task_plan`, `task_sample` and `task_gap` lines that
+/// carry `keys`. A task's samples carry no event sequence: the owner's
+/// history events are not the member's.
+pub(super) fn sampled_lines(
+    mut task: serde_json::Value,
+    block: Option<&SeriesBlock>,
+    keys: &[(&str, serde_json::Value)],
+    deltas: bool,
+) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let Some(block) = block else {
+        return vec![task];
+    };
+    task["series_status"] = json!(block.status);
+    task["requested_interval_ms"] = json!(block.requested_interval_ms);
+    task["interval_ms"] = json!(block.interval_ms);
+    task["stride"] = json!(block.stride);
+    task["kept"] = json!(block.samples.len());
+    task["unobserved"] = serde_json::to_value(&block.unobserved).unwrap_or_default();
+    task["footer"] = serde_json::to_value(&block.footer).unwrap_or_default();
+    let mut lines = vec![task];
+    // Past the owner's header: the plan, samples and gaps.
+    for mut line in block.owner_lines("", deltas).into_iter().skip(1) {
+        let kind = format!("task_{}", line["type"].as_str().unwrap_or_default());
+        if let Some(fields) = line.as_object_mut() {
+            fields.remove("event_seq");
+        }
+        line["type"] = json!(kind);
+        for (key, value) in keys {
+            line[*key] = value.clone();
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// A reported block, if it is one a member sends: a version from the one
+/// members write to this one, within its bound, one plan and no tasks of its
+/// own.
+pub(super) fn parse(text: &str) -> Option<SeriesBlock> {
     if text.len() > MAX_REPORTED_SAMPLE_BYTES {
         return None;
     }
     let block: SeriesBlock = serde_json::from_str(text).ok()?;
-    (block.version == SERIES_VERSION && block.tasks.is_empty() && block.plans.len() <= 1)
+    ((TASK_BLOCK_VERSION..=SERIES_VERSION).contains(&block.version)
+        && block.tasks.is_empty()
+        && block.streaming.is_empty()
+        && block.plans.len() <= 1)
         .then_some(block)
 }
 
-/// Samples a staged task attempt's plan where it runs. Dropped without
-/// [`TaskSampler::finish`] (the attempt failed), it stops and its samples
-/// are gone.
+/// Samples a staged task attempt's (or a streaming task's) plan where it
+/// runs. Dropped without [`TaskSampler::finish`] (the attempt failed), it
+/// stops and its samples are gone.
 pub(crate) struct TaskSampler {
     series: Arc<Series>,
     sampler: Sampler,
@@ -233,6 +259,24 @@ impl TaskSampler {
         plan: &Arc<dyn ExecutionPlan>,
         context: &TaskContext,
     ) -> Self {
+        Self::start_on(
+            sampling,
+            plan,
+            context.memory_pool(),
+            Arc::clone(&context.runtime_env().disk_manager),
+            "staged_task",
+        )
+    }
+
+    /// As [`TaskSampler::start`], for a plan that executes for `reason`
+    /// with `memory`, the task's view of its node's pool, and `disk`.
+    pub(crate) fn start_on(
+        sampling: &TaskSampling,
+        plan: &Arc<dyn ExecutionPlan>,
+        memory: &Arc<dyn MemoryPool>,
+        disk: Arc<DiskManager>,
+        reason: &str,
+    ) -> Self {
         let (config, max_nodes) = sampling.config();
         let series = Arc::new(Series::new(
             config,
@@ -240,16 +284,9 @@ impl TaskSampler {
             Instant::now(),
             Arc::new(AtomicU64::new(0)),
         ));
-        let probe = task_probe(
-            context.memory_pool(),
-            Arc::clone(&context.runtime_env().disk_manager),
-        );
-        let sampler = Sampler::start_after_interval(
-            Arc::clone(&series),
-            plan,
-            probe,
-            "staged_task".to_string(),
-        );
+        let probe = task_probe(memory, disk);
+        let sampler =
+            Sampler::start_after_interval(Arc::clone(&series), plan, probe, reason.to_string());
         Self {
             series,
             sampler,
@@ -257,11 +294,17 @@ impl TaskSampler {
         }
     }
 
+    /// Whether the plan it samples is still held by its task.
+    pub(crate) fn running(&self) -> bool {
+        self.sampler.plan_alive()
+    }
+
     /// Take the last sample and give the samples as the attempt reports
     /// them: shed to fit their bound, or none when they cannot be.
     pub(crate) fn finish(mut self) -> Option<String> {
         self.sampler.stop();
         let mut block = self.series.close();
+        block.version = TASK_BLOCK_VERSION;
         loop {
             let text = serde_json::to_string(&block).ok()?;
             if text.len() <= self.max_bytes {
@@ -276,10 +319,7 @@ impl TaskSampler {
 
 /// A task's probe: `memory` is the task's view of its node's pool, whose
 /// node pool it reads too when it is a query's view.
-fn task_probe(
-    memory: &Arc<dyn MemoryPool>,
-    disk: Arc<datafusion::execution::disk_manager::DiskManager>,
-) -> Probe {
+fn task_probe(memory: &Arc<dyn MemoryPool>, disk: Arc<DiskManager>) -> Probe {
     let any: &dyn Any = &**memory;
     let node = any
         .downcast_ref::<QueryMemoryPool>()
@@ -382,6 +422,13 @@ mod tests {
             entry().reported(Some(&other), false).missing,
             Some(TaskMissing::Malformed)
         );
+        // Members write version 2, and an owner reads 2 and its own.
+        for version in [TASK_BLOCK_VERSION, SERIES_VERSION] {
+            let mut known = block.clone();
+            known.version = version;
+            let known = serde_json::to_string(&known).unwrap();
+            assert_eq!(entry().reported(Some(&known), false).missing, None);
+        }
         let oversized = " ".repeat(MAX_REPORTED_SAMPLE_BYTES) + &text;
         assert_eq!(
             entry().reported(Some(&oversized), false).missing,
@@ -519,6 +566,7 @@ mod tests {
         let text = sampler.finish().unwrap();
         assert!(text.len() <= MAX_REPORTED_SAMPLE_BYTES);
         let block = parse(&text).unwrap();
+        assert_eq!(block.version, TASK_BLOCK_VERSION);
         assert_eq!(block.plans.len(), 1);
         assert_eq!(block.plans[0].reason, "staged_task");
         assert_eq!(block.plans[0].nodes[0].operator, "EmptyExec");
