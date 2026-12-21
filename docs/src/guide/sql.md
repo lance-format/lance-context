@@ -251,9 +251,11 @@ A hash join whose build input is estimated below `SQL_JOIN_COLLECT_MAX_BYTES`
 table, which the node's partitions share and distributed plans broadcast to
 every task. Any other hash join partitions both inputs by key, and each
 partition (each task, in distributed plans) builds its table from its share.
-`0` partitions every hash join that can be partitioned. Staged execution can
-choose the build side of partitioned joins again from the committed sizes of
-their inputs (see [Adaptive join selection](#adaptive-join-selection)).
+`0` partitions every hash join that can be partitioned. A streaming query can
+plan its joins with another threshold, chosen for its tasks per stage and the
+members' memory (see [Routing](#routing)). Staged execution can choose the
+build side of partitioned joins again from the committed sizes of their
+inputs (see [Adaptive join selection](#adaptive-join-selection)).
 
 ### Runtime filters
 
@@ -477,6 +479,8 @@ references immediately. Existing partition streams retain their own references.
 | `SQL_AUTO_SCALES` | `false` | Whether `auto` runs `scales` candidates in `scales` mode (three-way routing). Otherwise they stream, and the routing reason says so. |
 | `SQL_ROUTING_UNCERTAINTY` | `expected` | Which end of an estimate's plausible range `auto` compares with the thresholds, the memory pool and the deadline: `expected`, `low` or `high`. |
 | `SQL_ROUTING_TOPOLOGY_CANDIDATES` | `3` | Stage task caps a streaming query's topology is chosen among, one task per ready member included (see [Routing](#routing)); `1` plans every streaming query with up to one task per ready member in each stage. |
+| `SQL_ROUTING_BUILD_CANDIDATES` | `3` | Plans of a streaming query's hash joins its build strategy is chosen among, for its topology and the members' memory, the routed one included (see [Routing](#routing)); `1` plans every streaming query's joins as routed. |
+| `SQL_ROUTING_BUILD_COLLECT_MAX_BYTES` | `268435456` | The largest build side, in estimated bytes, another plan of a streaming query's hash joins may collect into one hash table in every task that reads it (see [Routing](#routing)). |
 | `SQL_ROUTING_SHARED_CPUS` | `true` | Whether distributed candidates are priced on the CPUs the ready members report they share (one container's CPU quota, one host), and `auto` runs a query on one node when a distributed mode is estimated slower there (see [Routing](#routing)); `false` prices every member as a reference node of its own. |
 | `SQL_RACE` | `off` | Which `auto` queries also run in the other of `single` and `streaming` when their first mode has not finished after `SQL_RACE_DELAY_MS`: `off`, `uncertain` (queries whose plausible estimated range spans the single threshold) or `always`. See [Racing](#racing). |
 | `SQL_RACE_DELAY_MS` | `1000` | How long a racing query's first mode runs alone. |
@@ -734,7 +738,11 @@ fewer tasks than there are members gains nothing from more) and their state
 held as the plan's stages would hold it (see below; other members are
 assumed to have this node's memory pool, spill space and settings),
 exchanges over the network (streaming) or through intermediate storage
-(staged), and the per-stage overheads:
+(staged), and the per-stage overheads. Streaming also sends a broadcast's
+bytes to every task that reads them, with the overhead of a stage, and
+partitions a collected hash join that emits unmatched build rows (left,
+full, left semi, anti and mark joins), which then shuffles both of its inputs
+and builds in parallel:
 
 - A mode is infeasible when it needs more state that cannot spill per member
   than seven eighths of the smaller of the memory pool and the query's memory
@@ -889,6 +897,50 @@ took and whether the plan had the predicted stages (`revalidated`);
 `EXPLAIN` prints the choice. With `SQL_STAGE_MAX_TASKS` set, fewer than three
 ready members, or `SQL_ROUTING_TOPOLOGY_CANDIDATES=1`, every streaming query
 plans as routed. Staged (`scales`) queries always plan as routed.
+
+**Hash join builds.** A streaming query's hash joins are planned with the
+fixed `SQL_JOIN_COLLECT_MAX_BYTES` before routing (see
+[Join planning](#join-planning)), which knows neither how many tasks a
+broadcast reaches nor the members' memory: a broadcast moves its build side
+once for every task of the join's stage and holds it whole in each, where
+partitioning moves both inputs once and divides the table among the tasks.
+Once a query's topology is chosen (on two or more ready members), up to
+`SQL_ROUTING_BUILD_CANDIDATES` thresholds are priced, the routed one
+included. The joins a threshold decides are those whose collected build side
+DataFusion Distributed would broadcast (inner, right, right semi, anti and
+mark joins once the smaller input is on the build side); ordered by the
+estimated bytes of that side, a threshold between two of them collects the
+smaller ones. Besides the routed threshold, these are tried: the one whose
+joins are estimated to move the fewest bytes among those whose tables fit the
+memory budget of each member, and the one that collects the most joins that
+fit; or, when the routed plan does not fit, the one that partitions the
+fewest joins to fit, and then collecting none. No join estimated above
+`SQL_ROUTING_BUILD_COLLECT_MAX_BYTES` is collected that the routed threshold
+does not collect. Each threshold's plan is made again from the query's
+optimized logical plan, keeping its bound table versions, parameters,
+constants and session, and reading no data (a scan's filter sample is taken
+once per query); it is priced like a topology, with the chosen tasks per
+stage, and a plan whose joins build as another's do, or whose schema or
+output ordering differ, is not priced. The query plans with a plan that can
+run, preferring one whose tasks fit the free slots, then one estimated to
+finish before the deadline; another plan replaces the routed one only when it
+is estimated at least a tenth faster, so close estimates do not flip the
+choice from one run to the next. Planning again stops after 250 ms or at the
+deadline. When the plan DataFusion Distributed makes from the chosen plan
+does not have the stages, and the boundaries between them, predicted for it,
+the query plans as routed. The mode, the routed estimates and the
+single-node estimate stay the routed plan's; a race (see [Racing](#racing))
+runs the routed plan on one node, and admission holds the chosen plan's
+estimate. The decision's `build` reports the tasks per stage the plans were
+priced with, the members' memory budget, the routed (`initial`) and `chosen`
+plans (their threshold, how each join builds, and their estimates as a
+topology's), the others priced, the reason, the microseconds planning and
+pricing took, whether planning stopped early (`truncated`) and whether the
+plan had the predicted stages (`revalidated`); `EXPLAIN` prints the choice.
+With broadcasts off (`SQL_BROADCAST_JOINS=false`), joins planned without the
+estimates (`SQL_COST_BASED_JOINS=false`), `SQL_JOIN_COLLECT_MAX_BYTES=0`, or
+`SQL_ROUTING_BUILD_CANDIDATES=1`, every streaming query's joins plan as
+routed.
 
 Window aggregates with `FILTER`, such as
 `count(*) FILTER (WHERE v > 5) OVER (PARTITION BY k)`, never run in
@@ -1857,11 +1909,23 @@ query on three or more ready members also reports how its topology was chosen (s
 6, "free_slots": 6, "initial": {"tasks_per_stage": 4, "task_slots": 8,
 "seconds": 2.41, ..., "fits_free_slots": false, "infeasible": "needs 8 task
 slots, more than the 6 of the ready members", "stages": [{"stage": 1,
-"tasks": 4}, {"stage": 2, "tasks": 4}]}, "chosen": {"tasks_per_stage": 3,
-"task_slots": 6, ...}, "alternatives": [...], "reason": "up to 3 tasks per
-stage instead of 4: ...", "pricing_micros": 412, "revalidated": true}`; its
-`distribution` then reports the cap it was planned with
-(`"max_tasks_per_stage": 3`). When the ready members share CPUs, the decision
+"tasks": 4, "boundary": "shuffle"}, {"stage": 2, "tasks": 4, "boundary":
+"shuffle"}]}, "chosen": {"tasks_per_stage": 3, "task_slots": 6, ...},
+"alternatives": [...], "reason": "up to 3 tasks per stage instead of 4: ...",
+"pricing_micros": 412, "revalidated": true}`; its `distribution` then reports
+the cap it was planned with (`"max_tasks_per_stage": 3`), and each of its
+stages how its output reaches the stage that reads it (`"boundary"`:
+`shuffle`, `broadcast` or `coalesce`). A streaming query with hash joins on
+two or more ready members also reports how they build (see
+[Routing](#routing)), for example `"build": {"tasks_per_stage": 2,
+"budget_bytes": 939524096.0, "initial": {"collect_max_bytes": 1048576,
+"joins": [{"build_bytes": 52428800.0, "build": "partitioned"}],
+"tasks_per_stage": 2, "seconds": 6.2, ...}, "chosen": {"collect_max_bytes":
+104857600, "joins": [{"build_bytes": 52428800.0, "build": "broadcast"}],
+"planning_micros": 2140, ...}, "reason": "collecting build sides below 100.0
+MiB (joins: 1 broadcast) instead of collecting build sides below 1.0 MiB
+(joins: 1 partitioned): ...", "planning_micros": 2140, "pricing_micros": 388,
+"revalidated": true}`. When the ready members share CPUs, the decision
 reports how (see [Routing](#routing)), for example `"cpus": {"members": 4,
 "reported": 4, "hosts": 1, "pools": 1, "member_cpus": 15.0, "nodes": [1.0,
 1.0, 1.0, 1.0]}`, where `nodes[t - 1]` is the members' worth of CPUs a stage

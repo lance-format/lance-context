@@ -778,6 +778,24 @@ pub struct SqlArgs {
         default_value_t = 3
     )]
     pub sql_routing_topology_candidates: usize,
+    /// Plans of a streaming query's hash joins its build strategy is chosen
+    /// among, for its topology and the members' memory, the routed one
+    /// included; 1 plans every streaming query's joins as routed.
+    #[arg(
+        long = "sql-routing-build-candidates",
+        env = "SQL_ROUTING_BUILD_CANDIDATES",
+        default_value_t = 3
+    )]
+    pub sql_routing_build_candidates: usize,
+    /// The largest build side, in estimated bytes, another plan of a
+    /// streaming query's hash joins may collect into one hash table in every
+    /// task that reads it (default 256 MiB).
+    #[arg(
+        long = "sql-routing-build-collect-max-bytes",
+        env = "SQL_ROUTING_BUILD_COLLECT_MAX_BYTES",
+        default_value_t = 256 * 1024 * 1024
+    )]
+    pub sql_routing_build_collect_max_bytes: u64,
     /// Whether distributed candidates are priced on the CPUs the ready
     /// members report they share, and `auto` runs a query on one node when
     /// a distributed mode is estimated slower there; otherwise every member
@@ -1055,6 +1073,8 @@ pub fn start(
         .parse()
         .map_err(|error| format!("SQL_ROUTING_UNCERTAINTY: {error}"))?;
     config.routing.topology_candidates = args.sql_routing_topology_candidates;
+    config.routing.build_candidates = args.sql_routing_build_candidates;
+    config.routing.build_collect_max_bytes = args.sql_routing_build_collect_max_bytes;
     config.routing.shared_cpus = args.sql_routing_shared_cpus;
     if let Some(path) = &args.sql_cost_profile {
         let text = std::fs::read_to_string(path)

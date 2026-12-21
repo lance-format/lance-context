@@ -26,4 +26,4 @@ pub use model::{
     StageMemory, StageOutput, StagePeak, TimeBreakdown,
 };
 pub use provider::{statistics_registry, LanceStatisticsProvider};
-pub use stages::{Boundary, ScanSizing, Stage, StagePlan, StageShape};
+pub use stages::{hash_join_build, Boundary, JoinBuild, ScanSizing, Stage, StagePlan, StageShape};

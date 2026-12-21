@@ -29,6 +29,7 @@
 //! it expires or is deleted. Results do not outlive the process.
 
 pub mod admission;
+pub mod build;
 mod explain;
 pub mod handle;
 pub mod id;
@@ -54,6 +55,7 @@ use futures::StreamExt;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub use admission::{Admission, AdmissionConfig, Admitted, Demand, QueryClass};
+pub use build::{BuildFinalization, BuildVariant, JoinInfo};
 pub use handle::{
     AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, BindingInfo, CachedStageStats,
     DeliveryState, ErrorInfo, ExchangeStats, KeptRangeWindowStats, OwnerInfo, QueryInfo,
@@ -658,7 +660,6 @@ impl QueryService {
         .map_err(|error| {
             QueryError::new(ErrorCode::Internal, format!("planning failed: {error}"))
         })??;
-        drop(planning);
 
         let runtime_env = inner.engine.runtime();
         // One view of the ready members, their task slots and their CPUs
@@ -729,7 +730,30 @@ impl QueryService {
             &config.routing,
             Some(remaining),
         );
-        let cap = routing.topology.as_ref().and_then(Finalization::cap);
+        // Other plans of the query's hash joins are made on the query
+        // runtime, as the query was, under the same planning permit.
+        let built = build::finalize(
+            &routing,
+            &prepared,
+            &capacity,
+            &members,
+            &config.routing,
+            Some(remaining),
+            |joins| {
+                let planned = inner.runtime.spawn_scoped(prepared.replanned_with(joins));
+                async move {
+                    planned.await.map_err(|error| {
+                        QueryError::new(ErrorCode::Internal, format!("planning failed: {error}"))
+                    })?
+                }
+            },
+        )
+        .await;
+        drop(planning);
+        let variant = built.and_then(|(build, variant)| {
+            routing.build = Some(build);
+            variant
+        });
         let backend = inner.backend(routing.mode)?;
         // `auto` may race the query in the other of single and streaming.
         let race_with = race::alternative(
@@ -739,9 +763,25 @@ impl QueryService {
             &routing,
             &config.routing,
         );
-        // The selected mode's estimate decides the query's class and the
-        // memory it holds in the node's budget. EXPLAIN reports the
-        // explained statement's, and itself runs as a small query.
+        let id = QueryId::new(&config.node_id, &inner.instance);
+        // EXPLAIN reads no data: the chosen backend plans the explained
+        // statement to describe it, and the EXPLAIN runs on this node.
+        let (prepared, routed, planned) = tokio::time::timeout_at(
+            deadline,
+            plan_routed(
+                backend.as_ref(),
+                prepared,
+                variant,
+                &mut routing,
+                &id.to_string(),
+            ),
+        )
+        .await
+        .map_err(|_| deadline_error())??;
+        // The selected mode's estimate, for the plan that runs, decides the
+        // query's class and the memory it holds in the node's budget.
+        // EXPLAIN reports the explained statement's, and itself runs as a
+        // small query.
         let demand = admission_demand(&routing, &inner.queue, &config.routing);
         routing.admission = Some(Admitted {
             class: demand.class,
@@ -755,40 +795,16 @@ impl QueryService {
         } else {
             demand
         };
-        let id = QueryId::new(&config.node_id, &inner.instance);
-        let mut planned = match prepared.explained() {
-            // EXPLAIN reads no data: the chosen backend plans the explained
-            // statement to describe it, and the EXPLAIN runs on this node.
-            Some(explained) => {
-                let described = tokio::time::timeout_at(
-                    deadline,
-                    backend.plan_with(explained, &id.to_string(), cap.as_ref()),
-                )
-                .await
-                .map_err(|_| deadline_error())??;
-                routing.distribution = described.distribution().cloned();
-                planned_topology(&mut routing);
-                let described = explain::shows_distribution(&routing).then(|| described.plan());
-                let rows = explain::routing_rows(&routing, described);
-                let plan =
-                    explain::AppendRowsExec::try_new(Arc::clone(prepared.physical_plan()), &rows)?;
-                PlannedExecution::new(Arc::new(plan), prepared.session().task_ctx(), None)
-            }
-            None => {
-                let planned = tokio::time::timeout_at(
-                    deadline,
-                    backend.plan_with(&prepared, &id.to_string(), cap.as_ref()),
-                )
-                .await
-                .map_err(|_| deadline_error())??;
-                routing.distribution = planned.distribution().cloned();
-                planned_topology(&mut routing);
-                if prepared.kind() == StatementKind::ExplainAnalyze {
-                    planned.append_rows(&explain::routing_rows(&routing, None))?
-                } else {
-                    planned
-                }
-            }
+        let mut planned = if prepared.explained().is_some() {
+            let described = explain::shows_distribution(&routing).then(|| planned.plan());
+            let rows = explain::routing_rows(&routing, described);
+            let plan =
+                explain::AppendRowsExec::try_new(Arc::clone(prepared.physical_plan()), &rows)?;
+            PlannedExecution::new(Arc::new(plan), prepared.session().task_ctx(), None)
+        } else if prepared.kind() == StatementKind::ExplainAnalyze {
+            planned.append_rows(&explain::routing_rows(&routing, None))?
+        } else {
+            planned
         };
         let mut race = match race_with {
             None => None,
@@ -831,11 +847,11 @@ impl QueryService {
                             alternative: race::Alternative {
                                 backend,
                                 demand,
-                                // The alternative runs a copy of the query
-                                // planned again, so that the attempts share
-                                // no operator. The copy is planned while the
-                                // primary runs (see [`race`]).
-                                replan: Box::pin(prepared.replanned()),
+                                // The alternative runs a copy of the routed
+                                // query planned again, so that the attempts
+                                // share no operator. The copy is planned
+                                // while the primary runs (see [`race`]).
+                                replan: Box::pin(routed.as_ref().unwrap_or(&prepared).replanned()),
                                 query_id: id.to_string(),
                                 planning: Arc::clone(&inner.planning),
                                 runtime: inner.runtime.handle().clone(),
@@ -1293,6 +1309,54 @@ impl QueryService {
     }
 }
 
+/// Plan the query (for `EXPLAIN`, the statement it explains) as routing
+/// chose: as `variant`, the plan of its hash joins chosen for it (see
+/// [`build`]), when the backend's plan of it has the stages predicted for
+/// it; otherwise as `prepared`, with the topology's stage task cap. Returns
+/// the query that runs, the routed one when that is not it, and its plan.
+async fn plan_routed(
+    backend: &dyn ExecutionBackend,
+    prepared: PreparedQuery,
+    variant: Option<PreparedQuery>,
+    routing: &mut RoutingDecision,
+    query_id: &str,
+) -> Result<(PreparedQuery, Option<PreparedQuery>, PlannedExecution), QueryError> {
+    let build = routing.build.as_ref().and_then(BuildFinalization::cap);
+    if let (Some(variant), Some(cap)) = (variant, build) {
+        let target = variant.explained().unwrap_or(&variant);
+        let planned = backend.plan_predicted(target, query_id, &cap).await;
+        match &planned {
+            Ok(Some(_)) => {}
+            Ok(None) => tracing::info!(
+                query = %query_id,
+                predicted = ?cap.stages,
+                "a streaming plan of other hash join builds does not have its predicted \
+                 stages; planning it as routed"
+            ),
+            Err(error) => tracing::info!(
+                query = %query_id,
+                error = %error.message,
+                "a streaming plan of other hash join builds failed; planning it as routed"
+            ),
+        }
+        let planned = planned.ok().flatten();
+        if let Some(build) = &mut routing.build {
+            build.planned(planned.is_some());
+        }
+        if let Some(planned) = planned {
+            routing.distribution = planned.distribution().cloned();
+            planned_topology(routing);
+            return Ok((variant, Some(prepared), planned));
+        }
+    }
+    let cap = routing.topology.as_ref().and_then(Finalization::cap);
+    let target = prepared.explained().unwrap_or(&prepared);
+    let planned = backend.plan_with(target, query_id, cap.as_ref()).await?;
+    routing.distribution = planned.distribution().cloned();
+    planned_topology(routing);
+    Ok((prepared, None, planned))
+}
+
 /// Record in `routing` the stage task cap its query was planned with.
 fn planned_topology(routing: &mut RoutingDecision) {
     let planned = routing
@@ -1306,19 +1370,19 @@ fn planned_topology(routing: &mut RoutingDecision) {
 
 /// What the query asks of the node's admission: the selected mode's
 /// estimate, at the end of its range the routing policy uses, and its state
-/// per member that cannot spill. A streaming query's chosen topology
-/// replaces the routed candidate's.
+/// per member that cannot spill. A streaming query's chosen hash join plan,
+/// or else its chosen topology, replaces the routed candidate's.
 fn admission_demand(
     routing: &RoutingDecision,
     queue: &Admission,
     policy: &RoutingPolicy,
 ) -> Demand {
-    if let Some(chosen) = routing
-        .topology
-        .as_ref()
-        .filter(|_| routing.mode == Backend::Streaming)
-        .map(|topology| &topology.chosen)
-    {
+    let chosen = match (&routing.build, &routing.topology) {
+        (Some(build), _) => Some(&build.chosen.topology),
+        (None, Some(topology)) => Some(&topology.chosen),
+        (None, None) => None,
+    };
+    if let Some(chosen) = chosen.filter(|_| routing.mode == Backend::Streaming) {
         return queue.demand(
             Some(
                 policy

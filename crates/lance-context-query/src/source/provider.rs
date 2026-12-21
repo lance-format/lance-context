@@ -1,8 +1,8 @@
 //! DataFusion table provider over one bound Lance dataset version.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use datafusion::physical_plan::ExecutionPlan;
 
 use super::binding::{BoundDataset, DatasetOpener};
 use super::exec::{LanceScanExec, ScanWork};
-use super::sample::{pick_fragments, sample_filter, SampleConfig};
+use super::sample::{pick_fragments, sample_filter, FilterSample, SampleConfig};
 use super::spec::{LanceScanSpec, ScanOptions};
 use super::split::{split_fragments, FragmentWork};
 use crate::cost::estimate::logical_selectivity;
@@ -42,6 +42,10 @@ pub struct LanceSqlTableProvider {
     bound: BoundDataset,
     opener: Arc<dyn DatasetOpener>,
     config: ScanConfig,
+    /// Each filter's sample, by the filter (unqualified): a query planned
+    /// again, with other join options, reads nothing, and its scans estimate
+    /// what the first planning's did.
+    samples: Mutex<HashMap<Expr, Option<FilterSample>>>,
 }
 
 impl fmt::Debug for LanceSqlTableProvider {
@@ -65,6 +69,7 @@ impl LanceSqlTableProvider {
             bound,
             opener,
             config,
+            samples: Mutex::default(),
         }
     }
 
@@ -103,7 +108,7 @@ impl LanceSqlTableProvider {
         filter: &Expr,
         fragments: &[FragmentWork],
         state: &dyn Session,
-    ) -> Option<super::sample::FilterSample> {
+    ) -> Option<FilterSample> {
         let config = &self.config.sample;
         if !config.enabled() || !logical_selectivity(filter).1 {
             return None;
@@ -112,6 +117,9 @@ impl LanceSqlTableProvider {
         if table_rows < config.min_table_rows {
             return None;
         }
+        if let Some(sampled) = self.sampled(filter) {
+            return sampled;
+        }
         let rows: Vec<Option<u64>> = fragments.iter().map(|fragment| fragment.rows).collect();
         // `fragments` lists the manifest's fragments in order.
         let manifest = &self.bound.dataset.manifest().fragments;
@@ -119,7 +127,24 @@ impl LanceSqlTableProvider {
             .into_iter()
             .filter_map(|index| manifest.get(index).cloned())
             .collect();
-        sample_filter(&self.bound.dataset, picked, filter, config, state).await
+        let sampled = sample_filter(&self.bound.dataset, picked, filter, config, state).await;
+        // Two scans that sampled the same filter at once keep the first
+        // answer, as every later scan does.
+        *self
+            .samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(filter.clone())
+            .or_insert(sampled)
+    }
+
+    /// The sample an earlier scan took of `filter`, if one did.
+    fn sampled(&self, filter: &Expr) -> Option<Option<FilterSample>> {
+        self.samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(filter)
+            .copied()
     }
 }
 
