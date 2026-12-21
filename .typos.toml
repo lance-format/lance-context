@@ -5,6 +5,8 @@ extend-exclude = ["vendor/**"]
 [default.extend-words]
 # Generalized advantage estimation in the rollout schema.
 GAE = "GAE"
+# One of TPC-DS's item classes, in the TPC-DS test tables and their answers.
+womens = "womens"
 
 [default.extend-identifiers]
 # DataFusion's trait name (datafusion_proto::bytes::Serializeable).
