@@ -1650,6 +1650,7 @@ mod history_tests {
                     topology: None,
                     join_order: None,
                     build: None,
+                    partitions: None,
                     cpus: None,
                 },
                 estimate: prepared.estimate(),

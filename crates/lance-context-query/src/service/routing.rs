@@ -45,6 +45,7 @@ use super::handle::{
     ExecutionCounters, KeptRangeWindowStats, RangeStageStats, ReusedStageStats, StageStats,
 };
 use super::order::JoinOrderFinalization;
+use super::parallelism::PartitionFinalization;
 use super::streaming::{self, TaskPlacements};
 use super::topology::{Finalization, StageCap};
 use crate::codec::window_filter;
@@ -616,6 +617,10 @@ pub struct RoutingPolicy {
     /// runs on one node a query a distributed mode is estimated slower at;
     /// otherwise every member is priced as a reference node of its own.
     pub shared_cpus: bool,
+    /// Whether a streaming query's tasks on members that share CPUs plan
+    /// with the partitions the CPUs granted to each allow, when that is
+    /// fewer than the query's (see [`super::parallelism`]).
+    pub granted_partitions: bool,
 }
 
 impl Default for RoutingPolicy {
@@ -632,6 +637,7 @@ impl Default for RoutingPolicy {
             build_collect_max_bytes: 256 * 1024 * 1024,
             order_candidates: 1,
             shared_cpus: true,
+            granted_partitions: false,
         }
     }
 }
@@ -786,6 +792,10 @@ pub struct RoutingDecision {
     /// and the members' memory (see [`super::build`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<BuildFinalization>,
+    /// How many partitions a streaming query's tasks run, chosen for the
+    /// CPUs granted to each (see [`super::parallelism`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partitions: Option<PartitionFinalization>,
     /// How the ready members share CPUs, when they do and distributed
     /// candidates were priced on them (see [`crate::cost::cpus`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -874,6 +884,7 @@ pub fn route(
             topology: None,
             join_order: None,
             build: None,
+            partitions: None,
             cpus: capacity.cpus.cloned(),
         };
         if let Some(costed) = &costed {
