@@ -22,8 +22,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use serde::{Deserialize, Serialize};
 
 use super::series::{
-    Probe, Sampler, Series, SeriesBlock, SeriesConfig, MAX_INTERVAL, MIN_INTERVAL, SERIES_VERSION,
-    TASK_BLOCK_VERSION,
+    Probe, Sampler, Series, SeriesBlock, SeriesConfig, SeriesExport, MAX_INTERVAL, MIN_INTERVAL,
+    SERIES_VERSION, TASK_BLOCK_VERSION,
 };
 use crate::resources::QueryMemoryPool;
 
@@ -165,7 +165,7 @@ impl TaskSeries {
     /// lines with the attempt's stage, task and attempt. A task's samples
     /// carry no event sequence: the owner's history events are not the
     /// member's.
-    pub(super) fn lines(&self, deltas: bool) -> Vec<serde_json::Value> {
+    pub(super) fn lines(&self, export: SeriesExport) -> Vec<serde_json::Value> {
         use serde_json::json;
         let mut task = json!({
             "type": "task",
@@ -185,7 +185,7 @@ impl TaskSeries {
             ("task", json!(self.task)),
             ("attempt", json!(self.attempt)),
         ];
-        sampled_lines(task, self.series.as_ref(), &keys, deltas)
+        sampled_lines(task, self.series.as_ref(), &keys, export)
     }
 }
 
@@ -197,7 +197,7 @@ pub(super) fn sampled_lines(
     mut task: serde_json::Value,
     block: Option<&SeriesBlock>,
     keys: &[(&str, serde_json::Value)],
-    deltas: bool,
+    export: SeriesExport,
 ) -> Vec<serde_json::Value> {
     use serde_json::json;
     let Some(block) = block else {
@@ -212,7 +212,7 @@ pub(super) fn sampled_lines(
     task["footer"] = serde_json::to_value(&block.footer).unwrap_or_default();
     let mut lines = vec![task];
     // Past the owner's header: the plan, samples and gaps.
-    for mut line in block.owner_lines("", deltas).into_iter().skip(1) {
+    for mut line in block.owner_lines("", export).into_iter().skip(1) {
         let kind = format!("task_{}", line["type"].as_str().unwrap_or_default());
         if let Some(fields) = line.as_object_mut() {
             fields.remove("event_seq");

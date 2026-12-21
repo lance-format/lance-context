@@ -574,6 +574,10 @@ struct SeriesParams {
     /// Add to each sample its operators' changes since the sample before.
     #[serde(default)]
     deltas: bool,
+    /// Add to each sample the time since the sample before, and the
+    /// operators' and the node's rates over it.
+    #[serde(default)]
+    rates: bool,
 }
 
 fn history_response(body: &impl serde::Serialize) -> Response {
@@ -626,12 +630,16 @@ async fn history_series(
     }
     let Query(params) = params.map_err(|error| {
         QueryError::invalid_request(format!(
-            "invalid query string: {error}; use deltas=true or deltas=false"
+            "invalid query string: {error}; use deltas and rates, each true or false"
         ))
     })?;
     let (query_id, outcome, block) = api.service.query_series(&id).await?;
     let mut body = Vec::new();
-    for line in block.lines(&query_id, outcome, params.deltas) {
+    let export = crate::history::SeriesExport {
+        deltas: params.deltas,
+        rates: params.rates,
+    };
+    for line in block.export(&query_id, outcome, export) {
         serde_json::to_writer(&mut body, &line).map_err(|error| {
             QueryError::new(
                 ErrorCode::Internal,

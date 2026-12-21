@@ -470,6 +470,33 @@ async fn history_samples_export_as_versioned_json_lines() {
     let (status, lines, _) = series(&server, id, "?deltas=maybe").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error_code(&lines[0]), "invalid_request");
+    let (status, lines, _) = series(&server, id, "?rates=maybe").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&lines[0]), "invalid_request");
+    // Rates: from the second sample on, the time since the one before and
+    // the node's CPU and Lance read rates over it.
+    let (status, lines, text) = series(&server, id, "?rates=true").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let sampled: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "sample")
+        .collect();
+    assert!(sampled
+        .iter()
+        .all(|line| line["rates"].is_array() && line.get("deltas").is_none()));
+    assert!(sampled[0]["elapsed_ms"].is_null() && sampled[0]["node_rates"].is_null());
+    // A sample taken less than 10 ms after the one before has none.
+    for line in sampled[1..]
+        .iter()
+        .filter(|line| !line["node_rates"].is_null())
+    {
+        assert!(line["elapsed_ms"].as_u64().unwrap() >= 10, "{text}");
+        assert!(line["node_rates"]["cpu"].as_f64().unwrap() >= 0.0, "{text}");
+        assert!(
+            line["node_rates"]["lance"]["read_bytes"].as_f64().unwrap() >= 0.0,
+            "{text}"
+        );
+    }
 
     // While a query runs, its owner exports the samples so far; cancelled,
     // it keeps them.

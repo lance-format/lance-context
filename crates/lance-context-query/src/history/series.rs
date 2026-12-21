@@ -58,6 +58,9 @@ const MAX_SAMPLES: usize = 4096;
 const MAX_OPERATORS: usize = 256;
 /// Gaps a query keeps: past them, the last gap absorbs the next.
 const MAX_GAPS: usize = 256;
+/// The least time between two samples the export gives rates over: samples
+/// are timed in whole milliseconds, so the rounding stays within a tenth.
+const MIN_RATE_MS: u64 = 10;
 /// Staged task attempts and streaming tasks whose samples a query keeps.
 const MAX_TASKS: usize = 512;
 
@@ -415,12 +418,31 @@ impl SeriesBlock {
     /// change since the previous sample of its revision (of its attempt, for
     /// a task's), flagged when a gap lies between them.
     pub fn lines(&self, query_id: &str, outcome: Outcome, deltas: bool) -> Vec<serde_json::Value> {
-        let mut lines = self.owner_lines(query_id, deltas);
+        let export = SeriesExport {
+            deltas,
+            ..SeriesExport::default()
+        };
+        self.export(query_id, outcome, export)
+    }
+
+    /// As [`SeriesBlock::lines`]. With `rates`, each sample also carries
+    /// the time since the sample before (`elapsed_ms`), each operator's
+    /// rates over it (per second, and its compute time per elapsed time)
+    /// when its change is known, and the node's: CPU time per elapsed time,
+    /// and the process's Lance reads per second and their waits per elapsed
+    /// time. Rates need [`MIN_RATE_MS`] between the two samples.
+    pub fn export(
+        &self,
+        query_id: &str,
+        outcome: Outcome,
+        export: SeriesExport,
+    ) -> Vec<serde_json::Value> {
+        let mut lines = self.owner_lines(query_id, export);
         for task in &self.tasks {
-            lines.extend(task.lines(deltas));
+            lines.extend(task.lines(export));
         }
         for task in &self.streaming {
-            lines.extend(task.lines(deltas));
+            lines.extend(task.lines(export));
         }
         let mut footer = serde_json::to_value(&self.footer).unwrap_or_default();
         footer["type"] = serde_json::json!("footer");
@@ -434,7 +456,11 @@ impl SeriesBlock {
     }
 
     /// The header, plans, samples and gaps, without the footer.
-    pub(super) fn owner_lines(&self, query_id: &str, deltas: bool) -> Vec<serde_json::Value> {
+    pub(super) fn owner_lines(
+        &self,
+        query_id: &str,
+        export: SeriesExport,
+    ) -> Vec<serde_json::Value> {
         use serde_json::json;
         let mut lines = vec![json!({
             "type": "header",
@@ -466,12 +492,16 @@ impl SeriesBlock {
             }
             let mut line = serde_json::to_value(sample).unwrap_or_default();
             line["type"] = json!("sample");
-            if deltas {
+            if export.deltas || export.rates {
                 let same_revision = previous.is_some_and(|last| last.revision == sample.revision);
                 if !same_revision {
                     current.clear();
                 }
+                let elapsed_ms = previous.map(|last| sample.at_ms.saturating_sub(last.at_ms));
+                // Too close to the sample before, the rates would be off.
+                let rated_ms = elapsed_ms.filter(|&elapsed| elapsed >= MIN_RATE_MS);
                 let mut changes = Vec::new();
+                let mut rates = Vec::new();
                 for op in &sample.ops {
                     if let Some(before) = current.get(&op.0).filter(|_| same_revision) {
                         changes.push(json!([
@@ -482,6 +512,16 @@ impl SeriesBlock {
                             difference(op.4, before.4),
                             difference(op.5, before.5),
                         ]));
+                        if let Some(elapsed) = rated_ms {
+                            rates.push(json!([
+                                op.0,
+                                per_second(op.1, before.1, elapsed),
+                                per_second(op.2, before.2, elapsed),
+                                per_second(op.3, before.3, elapsed),
+                                busy(op.4, before.4, elapsed),
+                                per_second(op.5, before.5, elapsed),
+                            ]));
+                        }
                     }
                     current.insert(op.0, *op);
                 }
@@ -490,7 +530,19 @@ impl SeriesBlock {
                         .iter()
                         .any(|gap| gap.overlaps(last.at_ms, sample.at_ms))
                 });
-                line["deltas"] = json!(changes);
+                if export.deltas {
+                    line["deltas"] = json!(changes);
+                }
+                if export.rates {
+                    line["elapsed_ms"] = json!(elapsed_ms);
+                    line["rates"] = json!(rates);
+                    line["node_rates"] = match (previous, rated_ms) {
+                        (Some(last), Some(elapsed)) => {
+                            node_rates(&sample.node, &last.node, elapsed)
+                        }
+                        _ => serde_json::Value::Null,
+                    };
+                }
                 line["across_gap"] = json!(across_gap);
             }
             lines.push(line);
@@ -515,6 +567,49 @@ impl Gap {
             self.from_ms < to_ms && self.to_ms > from_ms
         }
     }
+}
+
+/// The change of a counter per second over `elapsed_ms`, to the thousandth.
+fn per_second(after: Option<u64>, before: Option<u64>, elapsed_ms: u64) -> Option<f64> {
+    let change = i128::from(after?) - i128::from(before?);
+    Some(thousandths(change as f64 * 1000.0 / elapsed_ms as f64))
+}
+
+/// The change of a time counter per elapsed time over `elapsed_ms`, to the
+/// thousandth: how many threads (or reads) it kept busy on average.
+fn busy(after_ns: Option<u64>, before_ns: Option<u64>, elapsed_ms: u64) -> Option<f64> {
+    let change = i128::from(after_ns?) - i128::from(before_ns?);
+    Some(thousandths(change as f64 / (elapsed_ms as f64 * 1e6)))
+}
+
+fn thousandths(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+/// The node's rates between two of its figures `elapsed_ms` apart: its
+/// process's CPU time per elapsed time, and its Lance reads per second and
+/// their waits per elapsed time (the reads waiting on average). Memory and
+/// spill figures are levels, not counters: the samples give them.
+fn node_rates(after: &NodeSample, before: &NodeSample, elapsed_ms: u64) -> serde_json::Value {
+    use serde_json::json;
+    let lance = after.lance.zip(before.lance).map(|(now, then)| {
+        let reads = |lance: &LanceReads| lance.reads_by_size.iter().sum::<u64>();
+        let rate = |now: u64, then: u64| per_second(Some(now), Some(then), elapsed_ms);
+        let waiting = |now: u64, then: u64| busy(Some(now), Some(then), elapsed_ms);
+        json!({
+            "requested_bytes": rate(now.requested_bytes, then.requested_bytes),
+            "read_bytes": rate(now.read_bytes, then.read_bytes),
+            "discarded_bytes": rate(now.discarded_bytes, then.discarded_bytes),
+            "reads": rate(reads(&now), reads(&then)),
+            "queue": waiting(now.queue_ns, then.queue_ns),
+            "reserve": waiting(now.reserve_ns, then.reserve_ns),
+            "read": waiting(now.read_ns, then.read_ns),
+        })
+    });
+    json!({
+        "cpu": busy(after.cpu_ns, before.cpu_ns, elapsed_ms),
+        "lance": lance,
+    })
 }
 
 fn difference(after: Option<u64>, before: Option<u64>) -> Option<i64> {
@@ -591,6 +686,16 @@ fn nanos(duration: Duration) -> u64 {
 fn serialized_bytes(value: &impl Serialize) -> usize {
     // One separator besides the value itself.
     serde_json::to_vec(value).map_or(0, |bytes| bytes.len()) + 1
+}
+
+/// What the JSONL export adds to each sample (see [`SeriesBlock::export`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeriesExport {
+    /// Each operator's change since the sample before.
+    pub deltas: bool,
+    /// The time since the sample before, and the operators' and the node's
+    /// rates over it.
+    pub rates: bool,
 }
 
 /// What the node reports beside the operators: the process's CPU time,
@@ -1370,6 +1475,131 @@ mod tests {
             lines[1]["ops"][0],
             serde_json::json!([0, 1, null, null, 10, null])
         );
+    }
+
+    #[test]
+    fn rates_divide_each_change_by_the_time_since_the_sample_before() {
+        let mut block = SeriesBlock::new(&SeriesConfig::new(Duration::from_millis(100)));
+        let node = |cpu_ns: u64, read_bytes: u64, queue_ns: u64| NodeSample {
+            cpu_ns: Some(cpu_ns),
+            rss_bytes: Some(1 << 20),
+            lance: Some(LanceReads {
+                read_bytes,
+                reads_by_size: [read_bytes / 1024, 0, 0, 0],
+                queue_ns,
+                ..LanceReads::default()
+            }),
+            ..NodeSample::default()
+        };
+        block.samples = vec![
+            Sample {
+                node: node(0, 0, 0),
+                ..sample(0, &[(0, 1), (1, 1)])
+            },
+            Sample {
+                node: node(150_000_000, 4096, 50_000_000),
+                ..sample(100, &[(0, 3)])
+            },
+            Sample {
+                node: node(450_000_000, 4096, 50_000_000),
+                ..sample(400, &[(0, 4), (1, 2)])
+            },
+            // Planned again: its operators' counters start over.
+            Sample {
+                revision: 2,
+                node: node(650_000_000, 8192, 50_000_000),
+                ..sample(500, &[(0, 1)])
+            },
+        ];
+        let export = SeriesExport {
+            deltas: false,
+            rates: true,
+        };
+        let lines = block.export("node.instance.query", Outcome::Succeeded, export);
+        let samples: Vec<&serde_json::Value> = lines
+            .iter()
+            .filter(|line| line["type"] == "sample")
+            .collect();
+        assert_eq!(samples.len(), 4);
+        // Nothing before the first sample, and no deltas unless asked.
+        assert_eq!(samples[0]["elapsed_ms"], serde_json::Value::Null);
+        assert_eq!(samples[0]["rates"], serde_json::json!([]));
+        assert_eq!(samples[0]["node_rates"], serde_json::Value::Null);
+        assert!(samples[0].get("deltas").is_none());
+        // Two rows and 20 ns of compute in 100 ms.
+        assert_eq!(samples[1]["elapsed_ms"], 100);
+        assert_eq!(
+            samples[1]["rates"],
+            serde_json::json!([[0, 20.0, null, null, 0.0, null]])
+        );
+        assert_eq!(
+            samples[1]["node_rates"],
+            serde_json::json!({
+                "cpu": 1.5,
+                "lance": {
+                    "requested_bytes": 0.0, "read_bytes": 40960.0, "discarded_bytes": 0.0,
+                    "reads": 40.0, "queue": 0.5, "reserve": 0.0, "read": 0.0,
+                },
+            })
+        );
+        // Over 300 ms, across nothing missing.
+        assert_eq!(samples[2]["elapsed_ms"], 300);
+        assert_eq!(
+            samples[2]["rates"],
+            serde_json::json!([
+                [0, 3.333, null, null, 0.0, null],
+                [1, 3.333, null, null, 0.0, null]
+            ])
+        );
+        assert_eq!(samples[2]["node_rates"]["cpu"], 1.0);
+        assert_eq!(samples[2]["node_rates"]["lance"]["read_bytes"], 0.0);
+        assert_eq!(samples[2]["across_gap"], false);
+        // A new revision has no operator rates yet; the node's go on.
+        assert_eq!(samples[3]["elapsed_ms"], 100);
+        assert_eq!(samples[3]["rates"], serde_json::json!([]));
+        assert_eq!(samples[3]["node_rates"]["cpu"], 2.0);
+        assert_eq!(samples[3]["node_rates"]["lance"]["read_bytes"], 40960.0);
+        // A sample taken a few milliseconds after the one before has no
+        // rates: whole milliseconds would make them off.
+        let mut close = block.clone();
+        close.samples.push(Sample {
+            revision: 2,
+            node: node(660_000_000, 8192, 50_000_000),
+            ..sample(505, &[(0, 2)])
+        });
+        let lines = close.export("node.instance.query", Outcome::Succeeded, export);
+        let last = &lines[lines.len() - 2];
+        assert_eq!(last["elapsed_ms"], 5);
+        assert_eq!(last["rates"], serde_json::json!([]));
+        assert_eq!(last["node_rates"], serde_json::Value::Null);
+        // Deltas and rates together.
+        let both = block.export(
+            "node.instance.query",
+            Outcome::Succeeded,
+            SeriesExport {
+                deltas: true,
+                rates: true,
+            },
+        );
+        assert_eq!(
+            both[2]["deltas"],
+            serde_json::json!([[0, 2, null, null, 20, null]])
+        );
+        assert_eq!(both[2]["rates"], samples[1]["rates"]);
+        // Without Lance reads (version 3), the node's CPU rate alone.
+        let mut earlier = block.clone();
+        for sample in &mut earlier.samples {
+            sample.node.lance = None;
+        }
+        let lines = earlier.export("node.instance.query", Outcome::Succeeded, export);
+        assert_eq!(
+            lines[2]["node_rates"],
+            serde_json::json!({"cpu": 1.5, "lance": null})
+        );
+        // `lines` gives what it gave before: deltas, and no rates.
+        let plain = block.lines("node.instance.query", Outcome::Succeeded, true);
+        assert!(plain[2].get("rates").is_none() && plain[2].get("elapsed_ms").is_none());
+        assert_eq!(plain[2]["deltas"], both[2]["deltas"]);
     }
 
     #[test]
