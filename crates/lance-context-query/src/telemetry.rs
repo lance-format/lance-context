@@ -138,6 +138,17 @@ pub const LANCE_READS: &str = "sql_lance_reads_total";
 /// read-ahead budget or reads of higher priority) | `reserve` (waiting for
 /// the native budget) | `read` (on storage, retries included).
 pub const LANCE_READ_TIME: &str = "sql_lance_read_time_microseconds_total";
+/// Lookups in this node's caches of what Lance reads: the opened dataset
+/// versions it keeps for reuse (`cache="dataset"`), and Lance's metadata
+/// cache (`metadata`: manifests, deletion files, file metadata) and index
+/// cache (`index`). Label `outcome`: `hit` | `miss` (loaded instead). Set
+/// from the caches' running totals every quarter second, like the two below.
+pub const LANCE_CACHE_LOOKUPS: &str = "sql_lance_cache_lookups_total";
+/// Entries these caches hold. Label: `cache`.
+pub const LANCE_CACHE_ENTRIES: &str = "sql_lance_cache_entries";
+/// Bytes the entries of Lance's metadata and index caches take. Label:
+/// `cache`.
+pub const LANCE_CACHE_BYTES: &str = "sql_lance_cache_bytes";
 /// Spill directories of stopped processes that this node's sweeps removed.
 pub const SPILL_SWEPT_DIRECTORIES: &str = "sql_spill_swept_directories_total";
 /// Bytes of the files in the spill directories this node's sweeps removed.
@@ -230,6 +241,26 @@ pub(crate) fn lance_reads() {
             ("read", detail.read_nanos),
         ] {
             metrics::counter!(LANCE_READ_TIME, "phase" => phase).absolute(nanos / 1_000);
+        }
+    }
+}
+
+/// Publish what this node's caches of Lance reads hold, and their lookups
+/// so far.
+#[cfg(feature = "metrics")]
+pub(crate) fn lance_caches(caches: &crate::source::OpenerCaches) {
+    for (cache, figures) in [
+        ("dataset", &caches.datasets),
+        ("metadata", &caches.metadata),
+        ("index", &caches.index),
+    ] {
+        metrics::counter!(LANCE_CACHE_LOOKUPS, "cache" => cache, "outcome" => "hit")
+            .absolute(figures.hits);
+        metrics::counter!(LANCE_CACHE_LOOKUPS, "cache" => cache, "outcome" => "miss")
+            .absolute(figures.misses);
+        metrics::gauge!(LANCE_CACHE_ENTRIES, "cache" => cache).set(figures.entries as f64);
+        if let Some(bytes) = figures.bytes {
+            metrics::gauge!(LANCE_CACHE_BYTES, "cache" => cache).set(bytes as f64);
         }
     }
 }
@@ -665,6 +696,55 @@ mod tests {
             assert!(counter(LANCE_READ_TIME, format!("phase={phase}")) >= nanos / 1_000);
         }
         assert_eq!(series.len(), 10, "{series:?}");
+    }
+
+    #[test]
+    fn lance_caches_publish_their_lookups_entries_and_bytes() {
+        let figures = |n: u64, bytes| crate::source::CacheFigures {
+            hits: n,
+            misses: n + 1,
+            entries: n + 2,
+            bytes,
+        };
+        let caches = crate::source::OpenerCaches {
+            datasets: figures(1, None),
+            metadata: figures(10, Some(4096)),
+            index: figures(100, Some(0)),
+        };
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || lance_caches(&caches));
+        let series = series(&snapshotter);
+        for (cache, n) in [("dataset", 1), ("metadata", 10), ("index", 100)] {
+            let cache = format!("cache={cache}");
+            for (outcome, count) in [("hit", n), ("miss", n + 1)] {
+                let outcome = format!("outcome={outcome}");
+                assert_eq!(
+                    value(
+                        &series,
+                        LANCE_CACHE_LOOKUPS,
+                        &[cache.as_str(), outcome.as_str()]
+                    ),
+                    Some(&DebugValue::Counter(count)),
+                    "{cache} {outcome}"
+                );
+            }
+            assert_eq!(
+                value(&series, LANCE_CACHE_ENTRIES, &[cache.as_str()]),
+                Some(&DebugValue::Gauge(((n + 2) as f64).into()))
+            );
+        }
+        // Opened dataset versions are not weighed.
+        assert_eq!(value(&series, LANCE_CACHE_BYTES, &["cache=dataset"]), None);
+        assert_eq!(
+            value(&series, LANCE_CACHE_BYTES, &["cache=metadata"]),
+            Some(&DebugValue::Gauge(4096.0.into()))
+        );
+        assert_eq!(
+            value(&series, LANCE_CACHE_BYTES, &["cache=index"]),
+            Some(&DebugValue::Gauge(0.0.into()))
+        );
+        assert_eq!(series.len(), 11, "{series:?}");
     }
 
     #[test]

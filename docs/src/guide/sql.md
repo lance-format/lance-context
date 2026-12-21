@@ -2630,6 +2630,9 @@ in labels.
 | `sql_lance_read_bytes_total{kind}` | counter | Bytes this process's Lance reads asked for (`requested`, before nearby ranges are merged and large ones split), read (`read`), and read for requests whose callers had stopped waiting (`discarded`: read-ahead a scan no longer wanted). These three series are set from the process's running totals when a query or a worker task ends and at each pool probe. |
 | `sql_lance_reads_total{size}` | counter | This process's physical Lance reads, each counted once under the upper bound of its size bucket: `64KiB`, `1MiB`, `8MiB` or `larger`. |
 | `sql_lance_read_time_microseconds_total{phase}` | counter | Microseconds this process's Lance reads spent, summed over reads: `queue` (waiting to be issued), `reserve` (waiting for the native budget) and `read` (on storage, retries included). |
+| `sql_lance_cache_lookups_total{cache, outcome}` | counter | Lookups in this node's caches of what Lance reads: the opened dataset versions it keeps for reuse (`dataset`), and Lance's `metadata` cache (manifests, deletion files, file metadata) and `index` cache, which every dataset the node opens shares. `outcome`: `hit`, or `miss` (loaded instead). Published every quarter second. |
+| `sql_lance_cache_entries{cache}` | gauge | Entries these caches hold. |
+| `sql_lance_cache_bytes{cache}` | gauge | Bytes the entries of the `metadata` and `index` caches take (`SQL_METADATA_CACHE_BYTES` and `SQL_INDEX_CACHE_BYTES` bound them). |
 | `sql_spill_swept_directories_total` | counter | Spill directories of stopped servers that this server's sweeps removed (see **Spill directories** under [Enabling SQL](#enabling-sql)). |
 | `sql_spill_swept_bytes_total` | counter | Bytes of the files in the spill directories this server's sweeps removed. |
 | `sql_spill_sweep_errors_total` | counter | Spill directories or roots a sweep could not list, lock or remove; each is tried again at the next sweep. |

@@ -448,6 +448,8 @@ impl QueryService {
             Arc::downgrade(&inner),
             inner.config.maintenance_interval,
         ));
+        #[cfg(feature = "metrics")]
+        inner.runtime.spawn(publish_caches(Arc::downgrade(&inner)));
         if let Some(staged) = inner.distribution.as_ref().and_then(|d| d.scales.as_ref()) {
             inner.runtime.spawn(sweep_intermediate(
                 Arc::downgrade(&inner),
@@ -1940,6 +1942,32 @@ async fn maintain(inner: Weak<Inner>, interval: Duration) {
             return;
         };
         inner.maintain(Instant::now());
+    }
+}
+
+/// How often the node's caches of Lance reads are published.
+#[cfg(feature = "metrics")]
+const CACHE_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Publish what the node's caches of Lance reads hold, and their lookups,
+/// every [`CACHE_PUBLISH_INTERVAL`] while the service lives.
+#[cfg(feature = "metrics")]
+async fn publish_caches(inner: Weak<Inner>) {
+    let mut ticker = tokio::time::interval(CACHE_PUBLISH_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let Some(opener) = inner
+            .upgrade()
+            .map(|inner| Arc::clone(inner.engine.opener()))
+        else {
+            return;
+        };
+        // An opener without caches has none to publish.
+        let Some(caches) = opener.caches().await else {
+            return;
+        };
+        telemetry::lance_caches(&caches);
     }
 }
 
