@@ -168,6 +168,7 @@ mod tests {
             cost_us: 1,
             node: Default::default(),
             ops: Vec::new(),
+            exchanges: Vec::new(),
         }
     }
 

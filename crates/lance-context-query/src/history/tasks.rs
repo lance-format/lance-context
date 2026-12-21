@@ -390,6 +390,7 @@ mod tests {
             cost_us: 1,
             node: Default::default(),
             ops: Vec::new(),
+            exchanges: Vec::new(),
         });
         let text = serde_json::to_string(&block).unwrap();
         let kept = entry().reported(Some(&text), false);
@@ -448,6 +449,7 @@ mod tests {
             cost_us: 1,
             node: Default::default(),
             ops: Vec::new(),
+            exchanges: Vec::new(),
         });
         let text = serde_json::to_string(&task).unwrap();
         block
@@ -481,6 +483,7 @@ mod tests {
             cost_us: 1,
             node: Default::default(),
             ops: Vec::new(),
+            exchanges: Vec::new(),
         };
         block.samples = (0..4).map(sample).collect();
         let mut task = SeriesBlock::new(&SeriesConfig::new(Duration::from_secs(1)));
@@ -524,6 +527,7 @@ mod tests {
                 cost_us: 1,
                 node: Default::default(),
                 ops: Vec::new(),
+                exchanges: Vec::new(),
             })
             .collect();
         let text = serde_json::to_string(&task).unwrap();
@@ -576,5 +580,6 @@ mod tests {
         assert_eq!(node.pool_reserved_bytes, Some(0));
         assert_eq!(node.query_reserved_bytes, Some(0));
         assert!(node.lance.is_some(), "{node:?}");
+        assert!(node.native_reserved_bytes.is_some(), "{node:?}");
     }
 }

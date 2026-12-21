@@ -41,12 +41,15 @@ use crate::scales::ScalesExec;
 /// The version of [`SeriesBlock`] and of its JSONL export. Version 2 adds
 /// the samples of staged task attempts; version 3 those of streaming tasks,
 /// as `task` lines of their own kind; version 4 the process's Lance reads
-/// to each sample's node figures. Their other lines are version 1's.
-pub const SERIES_VERSION: u32 = 4;
+/// to each sample's node figures, and version 5 what the process's Lance
+/// native pools hold and the exchange counters of operators that read other
+/// tasks' output. Their other lines are version 1's.
+pub const SERIES_VERSION: u32 = 5;
 /// The version of the block a task reports to its owner. Its shape is the
-/// same in versions 2 to 4, but for the Lance reads of version 4's node
-/// figures, which owners of earlier versions ignore. So members write 2,
-/// which owners of any of these versions read, and owners read all three.
+/// same in versions 2 to 5, but for the node figures versions 4 and 5 add
+/// and version 5's exchange counters, which owners of earlier versions
+/// ignore. So members write 2, which owners of any of these versions read,
+/// and owners read all four.
 pub(super) const TASK_BLOCK_VERSION: u32 = 2;
 pub(super) const MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const MAX_INTERVAL: Duration = Duration::from_secs(60);
@@ -187,6 +190,11 @@ pub struct Sample {
     /// The operators whose counters changed since the previous sample kept
     /// (all of them in a revision's first).
     pub ops: Vec<OpSample>,
+    /// The operators reading other tasks' output whose exchange counters
+    /// changed since the previous sample kept (all of them in a revision's
+    /// first); absent before version 5.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchanges: Vec<ExchangeSample>,
 }
 
 /// `[id, rows, bytes, batches, compute_ns, spilled_bytes]`, cumulative:
@@ -208,6 +216,34 @@ impl OpSample {
     }
 }
 
+/// `[id, bytes, uncompressed_bytes, decode_ns, first_wait_ns, wait_ns,
+/// paused_ns]`, cumulative, of an operator that reads other tasks' output
+/// over the network (DataFusion Distributed's network shuffle, coalesce and
+/// broadcast): the bytes it received as sent and without body compression,
+/// the time it took to decode them (decompression included), the time until
+/// each of its inputs sent a first message, the time it then waited for
+/// later ones, and the time it stopped reading because its connection's
+/// budget was full. Summed over its partitions and inputs; partitions read
+/// on the same member count nothing. Null when the operator does not count
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeSample(
+    pub usize,
+    pub Option<u64>,
+    pub Option<u64>,
+    pub Option<u64>,
+    pub Option<u64>,
+    pub Option<u64>,
+    pub Option<u64>,
+);
+
+impl ExchangeSample {
+    fn same_counts(&self, other: &Self) -> bool {
+        (self.1, self.2, self.3, self.4, self.5, self.6)
+            == (other.1, other.2, other.3, other.4, other.5, other.6)
+    }
+}
+
 /// The owner process and node when a sample was taken: shared by every
 /// query on the node, not this query's alone, except `query_reserved_bytes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +256,9 @@ pub struct NodeSample {
     pub pool_reserved_bytes: Option<u64>,
     /// This query's part of it.
     pub query_reserved_bytes: Option<u64>,
+    /// What the process's Lance native pools hold; absent before version 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_reserved_bytes: Option<u64>,
     /// The node's spill files.
     pub spill_bytes: Option<u64>,
     /// The process's Lance reads so far; absent before version 4.
@@ -473,6 +512,15 @@ impl SeriesBlock {
             "interval_ms": self.interval_ms,
             "stride": self.stride,
             "ops": ["id", "rows", "bytes", "batches", "compute_ns", "spilled_bytes"],
+            "exchanges": [
+                "id",
+                "bytes",
+                "uncompressed_bytes",
+                "decode_ns",
+                "first_wait_ns",
+                "wait_ns",
+                "paused_ns"
+            ],
         })];
         for plan in &self.plans {
             let mut line = serde_json::to_value(plan).unwrap_or_default();
@@ -481,6 +529,7 @@ impl SeriesBlock {
         }
         let mut gaps = self.gaps.iter().peekable();
         let mut current: BTreeMap<usize, OpSample> = BTreeMap::new();
+        let mut current_exchanges: BTreeMap<usize, ExchangeSample> = BTreeMap::new();
         let mut previous: Option<&Sample> = None;
         for sample in &self.samples {
             // Gaps in order of their start: a gap starts at a sample (or
@@ -496,6 +545,7 @@ impl SeriesBlock {
                 let same_revision = previous.is_some_and(|last| last.revision == sample.revision);
                 if !same_revision {
                     current.clear();
+                    current_exchanges.clear();
                 }
                 let elapsed_ms = previous.map(|last| sample.at_ms.saturating_sub(last.at_ms));
                 // Too close to the sample before, the rates would be off.
@@ -525,17 +575,53 @@ impl SeriesBlock {
                     }
                     current.insert(op.0, *op);
                 }
+                let mut exchange_changes = Vec::new();
+                let mut exchange_rates = Vec::new();
+                for exchange in &sample.exchanges {
+                    let before = current_exchanges.get(&exchange.0).filter(|_| same_revision);
+                    if let Some(before) = before {
+                        exchange_changes.push(json!([
+                            exchange.0,
+                            difference(exchange.1, before.1),
+                            difference(exchange.2, before.2),
+                            difference(exchange.3, before.3),
+                            difference(exchange.4, before.4),
+                            difference(exchange.5, before.5),
+                            difference(exchange.6, before.6),
+                        ]));
+                        if let Some(elapsed) = rated_ms {
+                            exchange_rates.push(json!([
+                                exchange.0,
+                                per_second(exchange.1, before.1, elapsed),
+                                per_second(exchange.2, before.2, elapsed),
+                                busy(exchange.3, before.3, elapsed),
+                                busy(exchange.4, before.4, elapsed),
+                                busy(exchange.5, before.5, elapsed),
+                                busy(exchange.6, before.6, elapsed),
+                            ]));
+                        }
+                    }
+                    current_exchanges.insert(exchange.0, *exchange);
+                }
                 let across_gap = previous.is_some_and(|last| {
                     self.gaps
                         .iter()
                         .any(|gap| gap.overlaps(last.at_ms, sample.at_ms))
                 });
+                // Only samples that list exchanges give theirs.
+                let exchanged = !sample.exchanges.is_empty();
                 if export.deltas {
                     line["deltas"] = json!(changes);
+                    if exchanged {
+                        line["exchange_deltas"] = json!(exchange_changes);
+                    }
                 }
                 if export.rates {
                     line["elapsed_ms"] = json!(elapsed_ms);
                     line["rates"] = json!(rates);
+                    if exchanged {
+                        line["exchange_rates"] = json!(exchange_rates);
+                    }
                     line["node_rates"] = match (previous, rated_ms) {
                         (Some(last), Some(elapsed)) => {
                             node_rates(&sample.node, &last.node, elapsed)
@@ -640,6 +726,12 @@ fn decimate(block: &mut SeriesBlock) -> bool {
                     sample.ops.insert(at, op);
                 }
             }
+            for exchange in dropped.exchanges {
+                let kept = &mut sample.exchanges;
+                if let Err(at) = kept.binary_search_by_key(&exchange.0, |exchange| exchange.0) {
+                    kept.insert(at, exchange);
+                }
+            }
         }
         let last_of_revision = revisions
             .get(index + 1)
@@ -699,8 +791,9 @@ pub struct SeriesExport {
 }
 
 /// What the node reports beside the operators: the process's CPU time,
-/// resident memory and Lance reads, what the node's pool and the query's
-/// view of it hold, and the node's spill files.
+/// resident memory and Lance reads, what the node's pool, the query's view
+/// of it and the process's Lance native pools hold, and the node's spill
+/// files.
 pub(crate) struct Probe {
     node: Option<Arc<dyn MemoryPool>>,
     query: Arc<dyn MemoryPool>,
@@ -731,6 +824,7 @@ impl Probe {
             rss_bytes: resident_bytes(),
             pool_reserved_bytes: self.node.as_ref().map(|node| node.reserved() as u64),
             query_reserved_bytes: Some(self.query.reserved() as u64),
+            native_reserved_bytes: Some(crate::resources::native_reserved_bytes()),
             spill_bytes: Some(self.disk.used_disk_space()),
             lance: Some(LanceReads::now()),
         }
@@ -771,6 +865,7 @@ struct Walked {
     edges: Vec<Edge>,
     unobserved: Vec<Unobserved>,
     ops: Vec<OpSample>,
+    exchanges: Vec<ExchangeSample>,
     sampled: usize,
 }
 
@@ -822,6 +917,19 @@ fn walk(plan: &Arc<dyn ExecutionPlan>, max_nodes: usize) -> Walked {
                     metrics.elapsed_compute().map(|nanos| nanos as u64),
                     metrics.spilled_bytes().map(|bytes| bytes as u64),
                 ));
+                // DataFusion Distributed's readers of other tasks' output
+                // count what they received, decoded and waited for.
+                if plan.as_network_boundary().is_some() {
+                    walked.exchanges.push(ExchangeSample(
+                        id,
+                        total(&metrics, "bytes_transferred"),
+                        total(&metrics, "bytes_uncompressed"),
+                        total(&metrics, "decode_time"),
+                        total(&metrics, "receive_start_time"),
+                        total(&metrics, "receive_wait_time"),
+                        total(&metrics, "receive_paused_time"),
+                    ));
+                }
             }
         }
         walked.nodes.push(SeriesNode {
@@ -891,6 +999,9 @@ struct State {
     bytes: usize,
     /// The counters each operator had in the last sample kept.
     last: BTreeMap<usize, OpSample>,
+    /// The exchange counters each reader of other tasks' output had in the
+    /// last sample kept.
+    last_exchanges: BTreeMap<usize, ExchangeSample>,
     previous: Option<Instant>,
     interval: Duration,
     /// Set when the sampler stops: only its last sample is taken after.
@@ -924,6 +1035,7 @@ impl Series {
                 block: SeriesBlock::new(&config),
                 bytes: 0,
                 last: BTreeMap::new(),
+                last_exchanges: BTreeMap::new(),
                 previous: None,
                 interval: config.interval,
                 closing: false,
@@ -1086,6 +1198,20 @@ impl Series {
         for op in &ops {
             state.last.insert(op.0, *op);
         }
+        let exchanges: Vec<ExchangeSample> = walked
+            .exchanges
+            .into_iter()
+            .filter(|exchange| {
+                first
+                    || state
+                        .last_exchanges
+                        .get(&exchange.0)
+                        .is_none_or(|was| !was.same_counts(exchange))
+            })
+            .collect();
+        for exchange in &exchanges {
+            state.last_exchanges.insert(exchange.0, *exchange);
+        }
         let sample = Sample {
             revision: 1,
             at_ms,
@@ -1094,6 +1220,7 @@ impl Series {
             cost_us: cost.as_micros().min(u128::from(u64::MAX)) as u64,
             node,
             ops,
+            exchanges,
         };
         state.bytes += serialized_bytes(&sample);
         state.block.samples.push(sample);
@@ -1291,6 +1418,7 @@ mod tests {
                 .iter()
                 .map(|&(id, rows)| OpSample(id, Some(rows), None, None, Some(rows * 10), None))
                 .collect(),
+            exchanges: Vec::new(),
         }
     }
 
@@ -1603,11 +1731,96 @@ mod tests {
     }
 
     #[test]
+    fn exchange_counters_are_kept_and_exported_like_the_operators() {
+        let exchange = |bytes: u64, wait_ns: u64| {
+            ExchangeSample(
+                3,
+                Some(bytes),
+                Some(bytes * 2),
+                Some(bytes),
+                Some(1_000_000),
+                Some(wait_ns),
+                Some(0),
+            )
+        };
+        let mut block = SeriesBlock::new(&SeriesConfig::new(Duration::from_millis(100)));
+        block.samples = vec![
+            Sample {
+                exchanges: vec![exchange(0, 0)],
+                ..sample(0, &[(0, 1)])
+            },
+            // Unchanged, so not listed.
+            sample(100, &[(0, 2)]),
+            Sample {
+                exchanges: vec![exchange(1000, 50_000_000)],
+                ..sample(200, &[(0, 3)])
+            },
+            Sample {
+                exchanges: vec![exchange(3000, 150_000_000)],
+                ..sample(300, &[(0, 4)])
+            },
+        ];
+        // A sample without them writes none.
+        let written = serde_json::to_value(&block.samples[1]).unwrap();
+        assert!(written.get("exchanges").is_none(), "{written}");
+        let both = SeriesExport {
+            deltas: true,
+            rates: true,
+        };
+        let lines = block.export("node.instance.query", Outcome::Succeeded, both);
+        assert_eq!(
+            lines[0]["exchanges"],
+            serde_json::json!([
+                "id",
+                "bytes",
+                "uncompressed_bytes",
+                "decode_ns",
+                "first_wait_ns",
+                "wait_ns",
+                "paused_ns"
+            ])
+        );
+        // The first lists them, with nothing before; the second none.
+        assert_eq!(
+            lines[1]["exchanges"],
+            serde_json::json!([[3, 0, 0, 0, 1000000, 0, 0]])
+        );
+        assert_eq!(lines[1]["exchange_deltas"], serde_json::json!([]));
+        assert_eq!(lines[1]["exchange_rates"], serde_json::json!([]));
+        assert!(
+            lines[2].get("exchange_deltas").is_none() && lines[2].get("exchange_rates").is_none()
+        );
+        // Changes since the sample that last listed them, over the time
+        // since the sample before: they did not change in between.
+        assert_eq!(
+            lines[3]["exchange_deltas"],
+            serde_json::json!([[3, 1000, 2000, 1000, 0, 50000000, 0]])
+        );
+        assert_eq!(
+            lines[3]["exchange_rates"],
+            serde_json::json!([[3, 10000.0, 20000.0, 0.0, 0.0, 0.5, 0.0]])
+        );
+        assert_eq!(
+            lines[4]["exchange_rates"],
+            serde_json::json!([[3, 20000.0, 40000.0, 0.0, 0.0, 1.0, 0.0]])
+        );
+        // Dropping a sample carries its counters into the next one kept.
+        assert!(decimate(&mut block));
+        assert_eq!(block.samples.len(), 2);
+        assert_eq!(block.samples[0].exchanges, vec![exchange(0, 0)]);
+        assert_eq!(
+            block.samples[1].exchanges,
+            vec![exchange(3000, 150_000_000)]
+        );
+    }
+
+    #[test]
     fn node_figures_read_the_process_lance_reads() {
         // Version 3's node figures have none, and read the same.
         let earlier = r#"{"cpu_ns":1,"rss_bytes":2,"pool_reserved_bytes":3,"query_reserved_bytes":4,"spill_bytes":5}"#;
         let node: NodeSample = serde_json::from_str(earlier).unwrap();
         assert_eq!(node.lance, None);
+        assert_eq!(node.native_reserved_bytes, None);
         assert_eq!(node.spill_bytes, Some(5));
         assert_eq!(serde_json::to_string(&node).unwrap(), earlier);
         // A sample reads them, and they only grow.
@@ -1621,6 +1834,7 @@ mod tests {
                 .unwrap(),
         );
         let probe = Probe::new(Arc::clone(&pool), pool, disk);
+        assert!(probe.read().native_reserved_bytes.is_some());
         let first = probe.read().lance.unwrap();
         let second = probe.read().lance.unwrap();
         assert!(second.requested_bytes >= first.requested_bytes);

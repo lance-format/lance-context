@@ -437,7 +437,7 @@ async fn history_samples_export_as_versioned_json_lines() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(!text.contains(&server._fixture.t), "{text}");
     assert_eq!(lines[0]["type"], "header", "{text}");
-    assert_eq!(lines[0]["version"], 4, "{text}");
+    assert_eq!(lines[0]["version"], 5, "{text}");
     assert_eq!(lines[0]["query_id"], id, "{text}");
     assert_eq!(lines[1]["type"], "plan", "{text}");
     assert!(samples(&lines) > 0, "{text}");
@@ -450,6 +450,14 @@ async fn history_samples_export_as_versioned_json_lines() {
         .collect::<Vec<_>>();
     assert!(reads.windows(2).all(|pair| pair[0] <= pair[1]), "{text}");
     assert!(reads.last().is_some_and(|&bytes| bytes > 0), "{text}");
+    // And what the process's Lance native pools hold.
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line["type"] == "sample")
+            .all(|line| line["node"]["native_reserved_bytes"].is_u64()),
+        "{text}"
+    );
     assert!(lines
         .iter()
         .filter(|line| line["type"] == "sample")

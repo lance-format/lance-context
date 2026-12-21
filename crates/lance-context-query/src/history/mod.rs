@@ -16,9 +16,9 @@ mod types;
 
 pub(crate) use series::Probe;
 pub use series::{
-    Edge, EdgeRole, Footer, Gap, GapReason, LanceReads, NodeSample, OpSample, Sample, SeriesBlock,
-    SeriesConfig, SeriesExport, SeriesNode, SeriesPlan, SeriesStatus, Unobserved, UnobservedReason,
-    MIN_SAMPLE_BYTES, SERIES_VERSION,
+    Edge, EdgeRole, ExchangeSample, Footer, Gap, GapReason, LanceReads, NodeSample, OpSample,
+    Sample, SeriesBlock, SeriesConfig, SeriesExport, SeriesNode, SeriesPlan, SeriesStatus,
+    Unobserved, UnobservedReason, MIN_SAMPLE_BYTES, SERIES_VERSION,
 };
 pub use stream_tasks::{StreamTaskMissing, StreamTaskSeries};
 pub(crate) use tasks::TaskSampler;

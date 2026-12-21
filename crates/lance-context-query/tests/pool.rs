@@ -856,6 +856,17 @@ async fn history_samples_streaming_tasks_where_they_run() {
         .flat_map(|series| &series.samples)
         .flat_map(|sample| &sample.ops)
         .any(|op| op.1.is_some_and(|rows| rows > 0)));
+    // A task that reads another stage's output from another member counts
+    // what it received, decoded and waited for.
+    assert!(block
+        .streaming
+        .iter()
+        .filter_map(|task| task.series.as_ref())
+        .flat_map(|series| &series.samples)
+        .flat_map(|sample| &sample.exchanges)
+        .any(|exchange| exchange.1.is_some_and(|bytes| bytes > 0)
+            && exchange.3.is_some()
+            && exchange.5.is_some()));
     // A stage below the head feeds the next one through the repartition its
     // member runs as a copy of its own, which the samples name.
     assert!(block
