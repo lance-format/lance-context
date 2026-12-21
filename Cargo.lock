@@ -2208,8 +2208,6 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "54.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0635620b050b81bb92764e99250868f654e2cd5ad1bece413283b3f73c83179"
 dependencies = [
  "arrow",
  "chrono",
@@ -4406,6 +4404,7 @@ version = "0.6.7"
 dependencies = [
  "chrono",
  "datafusion-execution",
+ "datafusion-optimizer",
  "lance-context",
  "lance-context-api",
  "lance-context-client",
