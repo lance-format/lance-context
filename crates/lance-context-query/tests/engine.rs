@@ -1,7 +1,8 @@
 //! The query engine over a table directory: the SQL matrix through the
 //! catalog (no in-memory preload), query-scoped version bindings, version
 //! pins, discovery, EXPLAIN, read-only validation, error classification,
-//! typed parameters and the session time zone.
+//! typed parameters, the session time zone, and IN lists combined by SQL's
+//! NULL rules.
 
 mod common;
 
@@ -1209,6 +1210,154 @@ async fn joins_that_need_null_keys_leave_their_scans_unfiltered() {
         scans.iter().any(|(_, filtered, _)| *filtered),
         "{sql}: {scans:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_lists_over_one_column_combine_by_sql_null_rules() {
+    // DataFusion 54.1's simplifier combined IN lists over one column as
+    // sets, which holds only for lists of non-NULL literals and a non-NULL
+    // column (vendor/datafusion-optimizer/BACKPORT.md). `k IN (1, 2) AND k
+    // NOT IN (2, NULL)` became `k IN (1)`, though a NOT IN list with a NULL
+    // is never true; and `k NOT IN (1) OR k NOT IN (2)` became true, also
+    // for the rows where `k` is NULL and the predicate is. `k` is NULL on
+    // every 13th id and indexed in the first fragments, `s` NULL on every
+    // 19th. Each query returns what a predicate without lists to combine
+    // returns.
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine_with(EngineConfig::default(), false);
+    let cases = [
+        // Never true.
+        (
+            "SELECT id FROM t WHERE k IN (1, 2) AND k NOT IN (2, NULL)",
+            "SELECT id FROM t WHERE false",
+        ),
+        (
+            "SELECT id FROM t WHERE k NOT IN (2, NULL) AND k IN (1, 2)",
+            "SELECT id FROM t WHERE false",
+        ),
+        (
+            "SELECT id FROM t WHERE s IN ('s1', 's2') AND s NOT IN ('s2', NULL)",
+            "SELECT id FROM t WHERE false",
+        ),
+        // True only where the list without a NULL is.
+        (
+            "SELECT id FROM t WHERE k NOT IN (1, NULL) OR k NOT IN (2)",
+            "SELECT id FROM t WHERE k <> 2",
+        ),
+        // NULL, and so not true under NOT, where an IN list with a NULL
+        // does not hold the value.
+        (
+            "SELECT id FROM t WHERE NOT (k IN (1, NULL) AND k IN (1, 2))",
+            "SELECT id FROM t WHERE k NOT IN (1, 2)",
+        ),
+        // Lists with no value in common: NULL for a NULL `k`.
+        (
+            "SELECT id FROM t WHERE k NOT IN (1) OR k NOT IN (2)",
+            "SELECT id FROM t WHERE k IS NOT NULL",
+        ),
+        (
+            "SELECT id FROM t WHERE NOT (k IN (1) AND k IN (2))",
+            "SELECT id FROM t WHERE k IS NOT NULL",
+        ),
+        (
+            "SELECT id FROM t WHERE NOT (k IN (1, 2) AND k NOT IN (1, 2))",
+            "SELECT id FROM t WHERE k IS NOT NULL",
+        ),
+        (
+            "SELECT id, k IN (1) AND k IN (2) FROM t",
+            "SELECT id, CASE WHEN k IS NULL THEN NULL ELSE false END FROM t",
+        ),
+        // Lists of values still combine.
+        (
+            "SELECT id FROM t WHERE k IN (1, 2) AND k NOT IN (2)",
+            "SELECT id FROM t WHERE k = 1",
+        ),
+        (
+            "SELECT id FROM t WHERE k NOT IN (1) AND k NOT IN (2)",
+            "SELECT id FROM t WHERE k <> 1 AND k <> 2",
+        ),
+    ];
+    for (sql, equivalent) in cases {
+        let mut actual = rows(&engine, sql).await;
+        let mut expected = rows(&engine, equivalent).await;
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected, "{sql}");
+        if !equivalent.ends_with("WHERE false") {
+            assert!(!expected.is_empty(), "{equivalent}");
+        }
+    }
+}
+
+#[test]
+fn in_list_combinations_keep_null_for_a_null_column() {
+    // The forms the simplifier gives for IN lists over one column. The
+    // vendored crate's unit tests pin them too, but that crate is outside
+    // the workspace and its tests do not run with these. `k` and `o` are
+    // nullable, `n` is not; lists of four are not shortened into
+    // comparisons.
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::{DFSchema, ScalarValue};
+    use datafusion::logical_expr::{col, in_list, lit, Expr};
+    use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
+
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("n", DataType::Int32, false),
+        Field::new("o", DataType::Int32, true),
+    ]);
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::new(DFSchema::try_from(schema).unwrap()))
+            .build(),
+    );
+    let simplify = |expr: Expr| simplifier.simplify(expr).unwrap();
+    let list = |column: &str, items: &[Option<i32>], negated: bool| {
+        let items = items.iter().map(|item| lit(ScalarValue::Int32(*item)));
+        in_list(col(column), items.collect(), negated)
+    };
+    let null = || lit(ScalarValue::Boolean(None));
+    let (one_to_four, five_to_eight) = (
+        [Some(1), Some(2), Some(3), Some(4)],
+        [Some(5), Some(6), Some(7), Some(8)],
+    );
+
+    // No value left: false (true for NOT IN), but NULL for a NULL column.
+    let expr = list("k", &one_to_four, false).and(list("k", &five_to_eight, false));
+    assert_eq!(simplify(expr), col("k").is_null().and(null()));
+    let expr = list("n", &one_to_four, false).and(list("n", &five_to_eight, false));
+    assert_eq!(simplify(expr), lit(false));
+    let expr = list("k", &one_to_four, true).or(list("k", &five_to_eight, true));
+    assert_eq!(simplify(expr), col("k").is_not_null().or(null()));
+    let expr = list("n", &one_to_four, true).or(list("n", &five_to_eight, true));
+    assert_eq!(simplify(expr), lit(true));
+    let expr = list("k", &one_to_four[..3], false).and(list(
+        "k",
+        &[Some(1), Some(2), Some(3), Some(4), Some(5)],
+        true,
+    ));
+    assert_eq!(simplify(expr), col("k").is_null().and(null()));
+    // Values left: combined as before.
+    let expr =
+        list("k", &one_to_four, false).and(list("k", &[Some(4), Some(5), Some(6), Some(7)], false));
+    assert_eq!(simplify(expr), col("k").eq(lit(4)));
+    let expr = list("k", &one_to_four, false).and(list("k", &one_to_four[..3], true));
+    assert_eq!(simplify(expr), col("k").eq(lit(4)));
+    // A list with a NULL is not combined: `k NOT IN (5, 6, 7, NULL)` is
+    // never true.
+    let expr =
+        list("k", &one_to_four, false).and(list("k", &[Some(5), Some(6), Some(7), None], true));
+    assert_eq!(simplify(expr.clone()), expr);
+    let expr = list("k", &[Some(1), Some(2), Some(3), None], true).or(list(
+        "k",
+        &[Some(2), Some(3), Some(4), Some(5)],
+        true,
+    ));
+    assert_eq!(simplify(expr.clone()), expr);
+    // Nor a list of anything but literals.
+    let items = vec![lit(1), lit(2), lit(3), col("o")];
+    let expr = in_list(col("k"), items, false).and(list("k", &one_to_four, true));
+    assert_eq!(simplify(expr.clone()), expr);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -15,7 +15,7 @@ members = [
     "python",
 ]
 resolver = "2"
-exclude = ["vendor/datafusion-execution", "vendor/raft-engine", "vendor/lance-io", "vendor/lance-core", "vendor/lance", "vendor/lance-encoding", "vendor/lance-datafusion", "vendor/lance-file", "vendor/lance-index", "vendor/lance-index-core"]
+exclude = ["vendor/datafusion-execution", "vendor/datafusion-optimizer", "vendor/raft-engine", "vendor/lance-io", "vendor/lance-core", "vendor/lance", "vendor/lance-encoding", "vendor/lance-datafusion", "vendor/lance-file", "vendor/lance-index", "vendor/lance-index-core"]
 
 [workspace.package]
 edition = "2021"
@@ -28,6 +28,9 @@ license = "Apache-2.0"
 [patch.crates-io]
 # DataFusion 54.1 spill accounting recovery; see vendor/datafusion-execution/BACKPORT.md.
 datafusion-execution = { path = "vendor/datafusion-execution" }
+# DataFusion 54.1 IN-list simplification under three-valued logic; see
+# vendor/datafusion-optimizer/BACKPORT.md.
+datafusion-optimizer = { path = "vendor/datafusion-optimizer" }
 # DFD 3 receive admission, task/receiver cleanup, configurable client caps and
 # progress for a partition waiting behind a full connection budget.
 # Preserves DataFusion 54 / Arrow 58; provenance and scope are in this pin's BACKPORT.md.
