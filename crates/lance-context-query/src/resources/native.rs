@@ -1,5 +1,6 @@
 //! Admission for the native allocations instrumented by Lance.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use datafusion::execution::memory_pool::{
@@ -11,6 +12,17 @@ use lance_core::memory::{NativeMemoryKind, NativeMemoryPool, NativeMemoryReserva
 use super::observed::{observe, PoolKind};
 use super::{default_memory_limit, QueryMemoryPool};
 use crate::error::{ErrorCode, QueryError};
+
+/// What every [`LanceNativeMemoryPool`] of the process admitted and has not
+/// released.
+static NATIVE_RESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes the process's Lance native pools hold now: what every
+/// [`LanceNativeMemoryPool`] admitted, for pending reads and retained
+/// buffers, and has not released.
+pub fn native_reserved_bytes() -> u64 {
+    NATIVE_RESERVED.load(Ordering::Relaxed)
+}
 
 /// One eighth of effective memory, or 1 GiB when unknown.
 /// This budget is separate from the DataFusion operator pool.
@@ -95,6 +107,13 @@ impl NativeMemoryReservation for Reservation {
     }
 }
 
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // Its size never changes once admitted.
+        NATIVE_RESERVED.fetch_sub(self.0.size() as u64, Ordering::Relaxed);
+    }
+}
+
 impl NativeMemoryPool for LanceNativeMemoryPool {
     fn reserve(
         &self,
@@ -122,6 +141,7 @@ impl NativeMemoryPool for LanceNativeMemoryPool {
                 ),
             )))
         })?;
+        NATIVE_RESERVED.fetch_add(reservation.size() as u64, Ordering::Relaxed);
         Ok(Box::new(Reservation(reservation)))
     }
 }
@@ -136,6 +156,21 @@ mod tests {
 
     use super::*;
     use crate::error::find_error;
+
+    #[test]
+    fn the_process_total_counts_what_every_pool_holds() {
+        let pool = LanceNativeMemoryPool::new(1 << 20);
+        let other = LanceNativeMemoryPool::new(1 << 20);
+        let read = pool.try_reserve(NativeMemoryKind::Read, 1000).unwrap();
+        let decode = other.try_reserve(NativeMemoryKind::Decode, 24).unwrap();
+        // A refused reservation holds nothing.
+        assert!(pool.try_reserve(NativeMemoryKind::Read, 2 << 20).is_err());
+        // Other tests reserve at the same time: only a lower bound holds.
+        assert!(native_reserved_bytes() >= 1024);
+        drop(read);
+        drop(decode);
+        assert_eq!(pool.reserved() + other.reserved(), 0);
+    }
 
     #[test]
     fn scan_streams_share_half_the_native_budget() {

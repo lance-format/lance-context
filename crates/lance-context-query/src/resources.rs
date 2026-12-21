@@ -27,7 +27,8 @@ mod spill_dirs;
 pub use cpus::{CpuGroup, CpuShare};
 pub use limits::{default_memory_limit, effective_memory_bytes, DEFAULT_MEMORY_FRACTION};
 pub use native::{
-    default_native_memory_limit, default_scan_io_buffer_bytes, LanceNativeMemoryPool,
+    default_native_memory_limit, default_scan_io_buffer_bytes, native_reserved_bytes,
+    LanceNativeMemoryPool,
 };
 pub(crate) use registry::QueryMemoryRegistry;
 pub use spill_dirs::{
