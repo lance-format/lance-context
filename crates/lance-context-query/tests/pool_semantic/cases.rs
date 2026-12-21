@@ -1,7 +1,7 @@
 //! Generated queries. One description renders the SQL every mode runs and
 //! is what the oracle evaluates: filters, aggregates, DISTINCT and set
-//! operations, joins, and IN, EXISTS and NOT IN subqueries over the
-//! generated tables.
+//! operations, joins, IN, EXISTS and NOT IN subqueries, ORDER BY with LIMIT,
+//! window functions, and star joins over the generated tables.
 
 use std::cmp::Ordering;
 
@@ -164,7 +164,12 @@ pub struct Agg {
 
 impl Agg {
     fn sql(self) -> String {
-        let column = self.column;
+        self.over(self.column)
+    }
+
+    /// The aggregate of `column`, which names `self.column` (qualified by a
+    /// table alias, say).
+    fn over(self, column: &str) -> String {
         match self.func {
             Func::CountStar => "count(*)".to_string(),
             Func::Count => format!("count({column})"),
@@ -248,6 +253,179 @@ pub struct Semi {
     pub columns: Vec<&'static str>,
 }
 
+/// An ORDER BY key: a column, its direction, and where NULLs go when the
+/// query says so (`None`: last ascending and first descending, as if NULL
+/// were larger than every value).
+#[derive(Debug, Clone, Copy)]
+pub struct SortKey {
+    pub column: &'static str,
+    pub descending: bool,
+    pub nulls_first: Option<bool>,
+}
+
+impl SortKey {
+    fn sql(self) -> String {
+        let direction = if self.descending { " DESC" } else { "" };
+        let nulls = match self.nulls_first {
+            Some(true) => " NULLS FIRST",
+            Some(false) => " NULLS LAST",
+            None => "",
+        };
+        format!("{}{direction}{nulls}", self.column)
+    }
+
+    /// Whether NULLs come before values.
+    pub fn nulls_first(self) -> bool {
+        self.nulls_first.unwrap_or(self.descending)
+    }
+}
+
+fn order_sql(keys: &[SortKey]) -> String {
+    keys.iter()
+        .map(|key| key.sql())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `SELECT columns FROM facts [WHERE filter] ORDER BY keys LIMIT limit
+/// [OFFSET offset]`. The last key is `id`, so that the order is total and
+/// every mode must return the same rows in the same order.
+#[derive(Debug, Clone)]
+pub struct TopK {
+    pub columns: Vec<&'static str>,
+    pub filter: Option<Expr>,
+    pub keys: Vec<SortKey>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    /// `lag(column, offset)`.
+    Lag(usize),
+    /// `lead(column, offset)`.
+    Lead(usize),
+    /// An aggregate of `column` over the frame.
+    Agg(Func),
+}
+
+/// A `ROWS` frame: its bounds relative to the current row (negative ones
+/// precede it); `None` is unbounded.
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+}
+
+impl Frame {
+    fn sql(self) -> String {
+        let bound = |offset: Option<i64>, unbounded: &str| match offset {
+            None => format!("UNBOUNDED {unbounded}"),
+            Some(0) => "CURRENT ROW".to_string(),
+            Some(offset) if offset < 0 => format!("{} PRECEDING", -offset),
+            Some(offset) => format!("{offset} FOLLOWING"),
+        };
+        format!(
+            "ROWS BETWEEN {} AND {}",
+            bound(self.start, "PRECEDING"),
+            bound(self.end, "FOLLOWING")
+        )
+    }
+}
+
+/// `SELECT id, func OVER ([PARTITION BY partition] [ORDER BY order]
+/// [frame]) AS w FROM facts [WHERE filter]`. The functions whose values
+/// depend on how peers are ordered (row_number, lag, lead, and aggregates
+/// over a ROWS frame) order by `id` last; rank, dense_rank and aggregates
+/// over the default frame give peers one value.
+#[derive(Debug, Clone)]
+pub struct Window {
+    pub func: WindowFunc,
+    /// The column of lag, lead and aggregates; unused by the others and by
+    /// `count(*)`.
+    pub column: &'static str,
+    pub partition: Vec<&'static str>,
+    pub order: Vec<SortKey>,
+    pub frame: Option<Frame>,
+    pub filter: Option<Expr>,
+}
+
+impl Window {
+    fn func_sql(&self) -> String {
+        let column = self.column;
+        match self.func {
+            WindowFunc::RowNumber => "row_number()".to_string(),
+            WindowFunc::Rank => "rank()".to_string(),
+            WindowFunc::DenseRank => "dense_rank()".to_string(),
+            WindowFunc::Lag(offset) => format!("lag({column}, {offset})"),
+            WindowFunc::Lead(offset) => format!("lead({column}, {offset})"),
+            WindowFunc::Agg(func) => Agg { func, column }.sql(),
+        }
+    }
+
+    fn sql(&self) -> String {
+        let mut over = Vec::new();
+        if !self.partition.is_empty() {
+            over.push(format!("PARTITION BY {}", self.partition.join(", ")));
+        }
+        if !self.order.is_empty() {
+            over.push(format!("ORDER BY {}", order_sql(&self.order)));
+        }
+        if let Some(frame) = self.frame {
+            over.push(frame.sql());
+        }
+        format!(
+            "SELECT id, {} OVER ({}) AS w FROM facts{}",
+            self.func_sql(),
+            over.join(" "),
+            filter_sql("WHERE", &self.filter)
+        )
+    }
+}
+
+/// `SELECT keys, aggregates FROM facts f JOIN dims d ON f.k = d.k [LEFT]
+/// JOIN tags t ON f.g = t.g [WHERE filter] GROUP BY keys`: the fact table
+/// joined with two dimensions and grouped by their attributes, as a
+/// decision-support query is. The aggregates are of `facts` columns.
+#[derive(Debug, Clone)]
+pub struct Star {
+    /// Inner or left.
+    pub tags_join: JoinKind,
+    pub filter: Option<Expr>,
+    pub keys: Vec<Col>,
+    pub aggregates: Vec<Agg>,
+}
+
+impl Star {
+    fn sql(&self) -> String {
+        let keys: Vec<String> = self.keys.iter().map(|key| key.sql()).collect();
+        let mut items: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| format!("{key} AS k{index}"))
+            .collect();
+        items.extend(
+            self.aggregates.iter().enumerate().map(|(index, agg)| {
+                format!("{} AS a{index}", agg.over(&format!("f.{}", agg.column)))
+            }),
+        );
+        let tags_join = match self.tags_join {
+            JoinKind::Left => "LEFT JOIN",
+            _ => "JOIN",
+        };
+        format!(
+            "SELECT {} FROM facts f JOIN dims d ON f.k = d.k {tags_join} tags t ON f.g = t.g{} \
+             GROUP BY {}",
+            items.join(", "),
+            filter_sql("WHERE", &self.filter),
+            keys.join(", ")
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Query {
     Select(Select),
@@ -255,6 +433,9 @@ pub enum Query {
     SetOp(SetOp),
     Join(Join),
     Semi(Semi),
+    TopK(TopK),
+    Window(Window),
+    Star(Star),
 }
 
 impl Query {
@@ -266,7 +447,15 @@ impl Query {
             Query::SetOp(_) => "set operation",
             Query::Join(_) => "join",
             Query::Semi(_) => "subquery",
+            Query::TopK(_) => "top-k",
+            Query::Window(_) => "window",
+            Query::Star(_) => "star join",
         }
+    }
+
+    /// Whether the rows must come in the oracle's order.
+    pub fn ordered(&self) -> bool {
+        matches!(self, Query::TopK(_))
     }
 
     pub fn sql(&self) -> String {
@@ -380,6 +569,21 @@ impl Query {
                     columns.join(", ")
                 )
             }
+            Query::TopK(query) => {
+                let mut sql = format!(
+                    "SELECT {} FROM facts{} ORDER BY {} LIMIT {}",
+                    query.columns.join(", "),
+                    filter_sql("WHERE", &query.filter),
+                    order_sql(&query.keys),
+                    query.limit
+                );
+                if query.offset > 0 {
+                    sql.push_str(&format!(" OFFSET {}", query.offset));
+                }
+                sql
+            }
+            Query::Window(query) => query.sql(),
+            Query::Star(query) => query.sql(),
         }
     }
 
@@ -392,7 +596,10 @@ impl Query {
     /// NULL, and need not distribute a `UNION ALL`. Unless joins are
     /// partitioned, an outer join can be planned as one task too: when the
     /// side it collects is one whose unmatched rows it returns, only one
-    /// task sees every probe row.
+    /// task sees every probe row. A window with neither PARTITION BY nor
+    /// ORDER BY reads every row through a coalesce right above the scan,
+    /// and a stage ends only above a node with inputs: it runs on the
+    /// owner.
     pub fn distributes(&self, partitioned: bool) -> bool {
         match self {
             Query::Select(select) => !null_list(&select.filter),
@@ -416,6 +623,13 @@ impl Query {
                     && !null_list(&query.filter)
             }
             Query::Semi(query) => query.kind != SubKind::NotIn && !null_list(&query.inner),
+            // LIMIT 0 needs no scan.
+            Query::TopK(query) => query.limit > 0 && !null_list(&query.filter),
+            Query::Window(query) => {
+                (!query.partition.is_empty() || !query.order.is_empty())
+                    && !null_list(&query.filter)
+            }
+            Query::Star(query) => !null_list(&query.filter),
         }
     }
 }
@@ -688,8 +902,176 @@ fn semi(rng: &mut Rng, tables: &Tables, kind: SubKind) -> Semi {
     }
 }
 
+/// Columns a query can order by, besides `id`.
+const SORTABLE: [&str; 6] = ["k", "g", "x", "y", "s", "note"];
+
+fn sort_key(rng: &mut Rng, column: &'static str) -> SortKey {
+    SortKey {
+        column,
+        descending: rng.chance(0.5),
+        nulls_first: match rng.below(3) {
+            0 => None,
+            1 => Some(true),
+            _ => Some(false),
+        },
+    }
+}
+
+/// One or two keys, then `id` when `total`.
+fn sort_keys(rng: &mut Rng, low: usize, total: bool) -> Vec<SortKey> {
+    let mut keys: Vec<SortKey> = some(rng, &SORTABLE, low, 2)
+        .into_iter()
+        .map(|column| sort_key(rng, column))
+        .collect();
+    if total {
+        keys.push(sort_key(rng, "id"));
+    }
+    keys
+}
+
+fn top_k(rng: &mut Rng, tables: &Tables) -> TopK {
+    let keys = sort_keys(rng, 1, true);
+    let filtered = rng.chance(0.5);
+    TopK {
+        columns: some(rng, &FACTS, 2, 4),
+        filter: filtered.then(|| predicate(rng, &tables.facts, "", 1)),
+        keys,
+        limit: rng.pick(&[0, 1, 3, 10, 57, 400]),
+        offset: rng.pick(&[0, 0, 0, 2, 25]),
+    }
+}
+
+/// A ROWS frame around the current row; now and then one wholly before or
+/// after it, which is empty at a partition's edge.
+fn frame(rng: &mut Rng) -> Frame {
+    match rng.below(6) {
+        0 => Frame {
+            start: Some(-2),
+            end: Some(-1),
+        },
+        1 => Frame {
+            start: Some(1),
+            end: Some(3),
+        },
+        _ => Frame {
+            start: rng.pick(&[None, Some(-3), Some(-1), Some(0)]),
+            end: rng.pick(&[Some(0), Some(1), Some(2), None]),
+        },
+    }
+}
+
+fn window(rng: &mut Rng, tables: &Tables) -> Window {
+    let partition = some(rng, &["g", "k", "s"], 0, 1);
+    let (func, column, order, frame) = match rng.below(8) {
+        0 => (WindowFunc::RowNumber, "", sort_keys(rng, 0, true), None),
+        1 => (WindowFunc::Rank, "", sort_keys(rng, 1, false), None),
+        2 => (WindowFunc::DenseRank, "", sort_keys(rng, 1, false), None),
+        3 | 4 => {
+            let offset = rng.pick(&[1, 2]);
+            let func = if rng.chance(0.5) {
+                WindowFunc::Lag(offset)
+            } else {
+                WindowFunc::Lead(offset)
+            };
+            let column = rng.pick(&["k", "x", "y", "s"]);
+            (func, column, sort_keys(rng, 0, true), None)
+        }
+        _ => {
+            let Agg { func, column } = agg(rng);
+            // DISTINCT aggregates are not window functions everywhere.
+            let func = if func == Func::CountDistinct {
+                Func::Count
+            } else {
+                func
+            };
+            match rng.below(3) {
+                // The whole partition.
+                0 => (WindowFunc::Agg(func), column, Vec::new(), None),
+                // Up to the current row's last peer.
+                1 => (
+                    WindowFunc::Agg(func),
+                    column,
+                    sort_keys(rng, 1, false),
+                    None,
+                ),
+                _ => (
+                    WindowFunc::Agg(func),
+                    column,
+                    sort_keys(rng, 0, true),
+                    Some(frame(rng)),
+                ),
+            }
+        }
+    };
+    let filtered = rng.chance(0.4);
+    Window {
+        func,
+        column,
+        partition,
+        order,
+        frame,
+        filter: filtered.then(|| predicate(rng, &tables.facts, "", 1)),
+    }
+}
+
+/// Group keys of star joins: dimension attributes, and the fact table's
+/// own `g`.
+const STAR_KEYS: [Col; 4] = [
+    Col {
+        alias: "d",
+        name: "label",
+    },
+    Col {
+        alias: "d",
+        name: "g",
+    },
+    Col {
+        alias: "t",
+        name: "name",
+    },
+    Col {
+        alias: "f",
+        name: "g",
+    },
+];
+
+fn star(rng: &mut Rng, tables: &Tables) -> Star {
+    let tags_join = if rng.chance(0.3) {
+        JoinKind::Left
+    } else {
+        JoinKind::Inner
+    };
+    let count = 1 + rng.below(2);
+    let mut left = STAR_KEYS.to_vec();
+    let keys = (0..count)
+        .map(|_| left.remove(rng.below(left.len())))
+        .collect();
+    let mut conditions = Vec::new();
+    if rng.chance(0.6) {
+        conditions.push(atom(rng, &tables.dims, "d"));
+    }
+    if rng.chance(0.5) {
+        conditions.push(atom(rng, &tables.tags, "t"));
+    }
+    if rng.chance(0.4) {
+        conditions.push(atom(rng, &tables.facts, "f"));
+    }
+    let filter = conditions
+        .into_iter()
+        .reduce(|a, b| Expr::And(Box::new(a), Box::new(b)));
+    let count = 1 + rng.below(3);
+    Star {
+        tags_join,
+        filter,
+        keys,
+        aggregates: (0..count).map(|_| agg(rng)).collect(),
+    }
+}
+
 /// The queries of one profile: filters, aggregates, DISTINCT and set
-/// operations, joins and subqueries, each drawn again (up to 20 times)
+/// operations, joins and subqueries, then ORDER BY with LIMIT, windows and
+/// star joins (drawn after the others, so that a seed draws the others as
+/// it did before these were added), each drawn again (up to 20 times)
 /// until `accept` takes it.
 pub fn generate(rng: &mut Rng, tables: &Tables, accept: &dyn Fn(&Query) -> bool) -> Vec<Query> {
     let draw = |rng: &mut Rng, make: &dyn Fn(&mut Rng) -> Query| {
@@ -724,6 +1106,15 @@ pub fn generate(rng: &mut Rng, tables: &Tables, accept: &dyn Fn(&Query) -> bool)
         SubKind::NotIn,
     ] {
         queries.push(draw(rng, &|rng| Query::Semi(semi(rng, tables, kind))));
+    }
+    for _ in 0..4 {
+        queries.push(draw(rng, &|rng| Query::TopK(top_k(rng, tables))));
+    }
+    for _ in 0..6 {
+        queries.push(draw(rng, &|rng| Query::Window(window(rng, tables))));
+    }
+    for _ in 0..4 {
+        queries.push(draw(rng, &|rng| Query::Star(star(rng, tables))));
     }
     queries
 }

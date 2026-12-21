@@ -2,15 +2,19 @@
 //! layouts (fragment sizes, appends, a scalar index over some fragments,
 //! Lance file versions, deletions that empty a fragment), column widths and
 //! types, key cardinalities, skew, NULLs and duplicate keys; generated
-//! filters, aggregates, DISTINCT and set operations, joins, and IN, EXISTS
-//! and NOT IN subqueries over them return, in every mode, the rows a plain
-//! Rust oracle computes from the generated rows. Each query also returns the
-//! same column types in every mode, and every query that reads a table of
-//! several fragments, but those planned as one task, runs distributed in
-//! `streaming` and staged in `scales`. Every profile runs with the engine's
-//! defaults; two run again with partitioned hash joins, three partitions
-//! per task, seven-row shuffle batches and DataFusion Distributed's partial
-//! reduce.
+//! filters, aggregates, DISTINCT and set operations, joins, IN, EXISTS and
+//! NOT IN subqueries, ORDER BY with LIMIT, window functions and star joins
+//! over them return, in every mode, the rows a plain Rust oracle computes
+//! from the generated rows (in its order, for ORDER BY). Each query also
+//! returns the same column types in every mode, and every query that reads
+//! a table of several fragments, but those planned as one task, runs
+//! distributed in `streaming` and staged in `scales`. Every profile runs
+//! with the engine's defaults; two run again with partitioned hash joins,
+//! three partitions per task, seven-row shuffle batches and DataFusion
+//! Distributed's partial reduce; and two with partitioned joins and staged
+//! execution that adapts to what its stages committed: coalesced and split
+//! tasks, swapped join inputs, skipped empty stages, reused exchanges, and
+//! windows without PARTITION BY over ranges of their sort key.
 //!
 //! A failure names the profile, its seed, the case and the mode. The seed
 //! of every profile can be replaced with `SQL_SEMANTIC_SEED` (decimal, or
@@ -40,26 +44,69 @@ fn seeded(mut profile: Profile) -> Profile {
     profile
 }
 
+/// A configuration the queries run under: the pool's options, and what
+/// staged execution changes in its default configuration.
+struct Setup {
+    name: &'static str,
+    options: PoolOptions,
+    scales: fn(ScalesConfig) -> ScalesConfig,
+    /// Whether staged stages can run as other tasks than planned.
+    adapts: bool,
+}
+
 /// The engine's defaults: small hash-join inputs are collected and
 /// broadcast.
-fn defaults() -> (&'static str, PoolOptions) {
-    ("defaults", PoolOptions::default())
+fn defaults() -> Setup {
+    Setup {
+        name: "defaults",
+        options: PoolOptions::default(),
+        scales: |config| config,
+        adapts: false,
+    }
 }
 
 /// Every hash join that can be partitioned is, with three partitions per
 /// task, seven-row shuffle batches and DataFusion Distributed's partial
 /// reduce.
-fn partitioned() -> (&'static str, PoolOptions) {
-    (
-        "partitioned",
-        PoolOptions {
+fn partitioned() -> Setup {
+    Setup {
+        name: "partitioned",
+        options: PoolOptions {
             partition_joins: true,
             target_partitions: 3,
             shuffle_batch_size: 7,
             partial_reduce: true,
             ..Default::default()
         },
-    )
+        scales: |config| config,
+        adapts: false,
+    }
+}
+
+/// Partitioned hash joins as [`partitioned`] has them, and staged execution
+/// that adapts to what its stages committed: tasks coalesced up to 4 KiB of
+/// input and split where one reads more than three times its stage's
+/// median, join inputs swapped to build from the smaller, empty stages
+/// skipped; stages that compute the same rows run once; and windows
+/// without PARTITION BY in the head run over three ranges of their sort
+/// key.
+fn adaptive() -> Setup {
+    Setup {
+        name: "adaptive",
+        options: PoolOptions {
+            partition_joins: true,
+            target_partitions: 3,
+            shuffle_batch_size: 7,
+            ..Default::default()
+        },
+        scales: |config| {
+            let mut config = adaptive_config(config, 4096);
+            config.reuse_exchanges = true;
+            config.range_window_tasks = 3;
+            config
+        },
+        adapts: true,
+    }
 }
 
 /// Run `check`, one of the pool tests' assertions about a query, keeping
@@ -76,11 +123,9 @@ fn holds(failures: &mut Vec<String>, context: &str, check: impl FnOnce()) {
 }
 
 /// Write `profile`'s tables, draw its queries, and run each on a pool of
-/// two, configured as `configuration` says, in every mode against the
-/// oracle.
-async fn check(profile: Profile, configuration: (&'static str, PoolOptions)) {
-    let (setup, options) = configuration;
-    let partitioned = options.partition_joins;
+/// two, configured as `setup` says, in every mode against the oracle.
+async fn check(profile: Profile, setup: Setup) {
+    let partitioned = setup.options.partition_joins;
     let profile = seeded(profile);
     let dir = tempfile::tempdir().unwrap();
     let tables = data::write(&profile, dir.path()).await;
@@ -99,9 +144,9 @@ async fn check(profile: Profile, configuration: (&'static str, PoolOptions)) {
     });
     let intermediate = tempfile::tempdir().unwrap();
     let pool = Pool::start(PoolOptions {
-        scales: Some(scales_config(intermediate.path())),
+        scales: Some((setup.scales)(scales_config(intermediate.path()))),
         tables: tables.uris(),
-        ..options
+        ..setup.options
     })
     .await;
     let mut failures = Vec::new();
@@ -116,9 +161,10 @@ async fn check(profile: Profile, configuration: (&'static str, PoolOptions)) {
             ExecutionMode::Scales,
         ] {
             let context = format!(
-                "{} seed {:#x} ({setup}) case {number} ({}), {mode:?} on {}: {sql}",
+                "{} seed {:#x} ({}) case {number} ({}), {mode:?} on {}: {sql}",
                 profile.name,
                 profile.seed,
+                setup.name,
                 query.family(),
                 node.id
             );
@@ -144,7 +190,13 @@ async fn check(profile: Profile, configuration: (&'static str, PoolOptions)) {
                     None => types = Some(these),
                 }
             }
-            if let Err(difference) = values::same_rows(&values::rows(&batches), &expected) {
+            let rows = values::rows(&batches);
+            let compared = if query.ordered() {
+                values::same_ordered_rows(&rows, &expected)
+            } else {
+                values::same_rows(&rows, &expected)
+            };
+            if let Err(difference) = compared {
                 failures.push(format!("{context}: {difference}"));
             }
             if mode == ExecutionMode::Single {
@@ -152,6 +204,13 @@ async fn check(profile: Profile, configuration: (&'static str, PoolOptions)) {
             } else if info.execution.distribution.as_ref().unwrap().distributed {
                 if mode == ExecutionMode::Streaming {
                     holds(&mut failures, &context, || assert_ran_distributed(&info));
+                } else if setup.adapts {
+                    // Stages run as their decisions say, not as planned.
+                    holds(&mut failures, &context, || {
+                        checked_decisions(&context, &info);
+                        assert!(info.stats.execution_tasks > 0, "{:?}", info.stats);
+                        assert_eq!(info.stats.task_retries, 0, "{:?}", info.stats);
+                    });
                 } else {
                     holds(&mut failures, &context, || {
                         assert_ran_staged(&info);
@@ -205,4 +264,14 @@ async fn generated_queries_match_the_oracle_with_partitioned_joins_over_uneven_f
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn generated_queries_match_the_oracle_with_partitioned_joins_over_a_hot_key() {
     check(data::hot_wide(), partitioned()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generated_queries_match_the_oracle_with_adaptive_stages_over_a_hot_key() {
+    check(data::hot_wide(), adaptive()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generated_queries_match_the_oracle_with_adaptive_stages_over_many_small_fragments() {
+    check(data::null_heavy(), adaptive()).await;
 }
