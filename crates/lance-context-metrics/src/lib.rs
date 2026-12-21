@@ -646,6 +646,19 @@ fn describe_metrics() {
         "Microseconds this process's Lance reads spent, summed over reads. Label: phase (queue waiting to be issued | reserve waiting for the native budget | read on storage, retries included)."
     );
     describe_counter!(
+        "sql_lance_cache_lookups_total",
+        "Lookups in this SQL node's caches of what Lance reads: opened dataset versions kept for reuse (cache=dataset), Lance's metadata cache (metadata: manifests, deletion files, file metadata) and index cache (index). Label: outcome (hit | miss, loaded instead). Set from the caches' running totals every quarter second."
+    );
+    describe_gauge!(
+        "sql_lance_cache_entries",
+        "Entries this SQL node's caches of what Lance reads hold. Label: cache (dataset | metadata | index)."
+    );
+    describe_gauge!(
+        "sql_lance_cache_bytes",
+        Unit::Bytes,
+        "Bytes the entries of this SQL node's Lance metadata and index caches take. Label: cache (metadata | index)."
+    );
+    describe_counter!(
         "sql_spill_swept_directories_total",
         "SQL spill directories of stopped processes that this node's sweeps removed."
     );

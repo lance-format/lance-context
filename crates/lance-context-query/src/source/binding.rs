@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -126,6 +127,36 @@ pub trait DatasetOpener: fmt::Debug + Send + Sync {
     fn native_memory_bytes(&self) -> Option<u64> {
         None
     }
+
+    /// What the caches of this opener and of the datasets it opens hold,
+    /// and how often they were looked up; `None` when it keeps none.
+    async fn caches(&self) -> Option<OpenerCaches> {
+        None
+    }
+}
+
+/// One of a node's caches of what Lance reads: its lookups since the opener
+/// was created, and what it holds now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheFigures {
+    /// Lookups that found what they looked for.
+    pub hits: u64,
+    /// Lookups that did not, so it was loaded instead.
+    pub misses: u64,
+    /// Entries it holds.
+    pub entries: u64,
+    /// Bytes its entries take, when it weighs them.
+    pub bytes: Option<u64>,
+}
+
+/// The caches of a [`DatasetOpener`]: the opened dataset versions it keeps
+/// for reuse, and Lance's metadata cache (manifests, deletion files, file
+/// metadata) and index cache that every dataset it opens shares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenerCaches {
+    pub datasets: CacheFigures,
+    pub metadata: CacheFigures,
+    pub index: CacheFigures,
 }
 
 /// Bounds for [`LanceDatasetOpener`]'s native allocations and caches.
@@ -178,6 +209,9 @@ pub struct LanceDatasetOpener {
     native_memory: Arc<LanceNativeMemoryPool>,
     scan_io_buffer_bytes: Option<u64>,
     cache: moka::future::Cache<(String, u64), Arc<Dataset>>,
+    /// Opens that found their version in `cache`, and that loaded it.
+    reused: AtomicU64,
+    loaded: AtomicU64,
 }
 
 impl fmt::Debug for LanceDatasetOpener {
@@ -218,6 +252,8 @@ impl LanceDatasetOpener {
             native_memory,
             scan_io_buffer_bytes,
             cache,
+            reused: AtomicU64::new(0),
+            loaded: AtomicU64::new(0),
         }
     }
 
@@ -259,25 +295,34 @@ impl LanceDatasetOpener {
 impl DatasetOpener for LanceDatasetOpener {
     async fn open(&self, table: &str, reference: &VersionRef) -> Result<Arc<Dataset>> {
         let key = (reference.uri.clone(), reference.version);
-        let dataset = self
+        // Concurrent opens of one version load it once; the others wait for
+        // that load and count as reusing it, unless it failed.
+        let loading = AtomicBool::new(false);
+        let opened = self
             .cache
-            .try_get_with(
-                key.clone(),
-                self.load(&reference.uri, Some(reference.version)),
-            )
-            .await
-            .map_err(|error| {
-                if let Some(error) = find_error::<QueryError>(error.as_ref()) {
-                    return wire_error(error.clone());
-                }
-                SourceError::VersionUnavailable {
-                    table: table.to_string(),
-                    uri: reference.uri.clone(),
-                    version: reference.version,
-                    reason: error.to_string(),
-                }
-                .into_datafusion()
-            })?;
+            .try_get_with(key.clone(), async {
+                loading.store(true, Ordering::Relaxed);
+                self.load(&reference.uri, Some(reference.version)).await
+            })
+            .await;
+        let opens = if loading.load(Ordering::Relaxed) || opened.is_err() {
+            &self.loaded
+        } else {
+            &self.reused
+        };
+        opens.fetch_add(1, Ordering::Relaxed);
+        let dataset = opened.map_err(|error| {
+            if let Some(error) = find_error::<QueryError>(error.as_ref()) {
+                return wire_error(error.clone());
+            }
+            SourceError::VersionUnavailable {
+                table: table.to_string(),
+                uri: reference.uri.clone(),
+                version: reference.version,
+                reason: error.to_string(),
+            }
+            .into_datafusion()
+        })?;
         if let Err(error) = reference.verify(table, &dataset) {
             // Do not keep a handle that failed verification.
             self.cache.invalidate(&key).await;
@@ -320,5 +365,94 @@ impl DatasetOpener for LanceDatasetOpener {
 
     fn native_memory_bytes(&self) -> Option<u64> {
         Some(self.native_memory.limit() as u64)
+    }
+
+    async fn caches(&self) -> Option<OpenerCaches> {
+        // Settle the opened versions' pending inserts and evictions first,
+        // as Lance does for its caches.
+        self.cache.run_pending_tasks().await;
+        let metadata = self.session.metadata_cache_stats().await;
+        let index = self.session.index_cache_stats().await;
+        Some(OpenerCaches {
+            datasets: CacheFigures {
+                hits: self.reused.load(Ordering::Relaxed),
+                misses: self.loaded.load(Ordering::Relaxed),
+                entries: self.cache.entry_count(),
+                bytes: None,
+            },
+            metadata: CacheFigures {
+                hits: metadata.hits,
+                misses: metadata.misses,
+                entries: metadata.num_entries as u64,
+                bytes: Some(metadata.size_bytes as u64),
+            },
+            index: CacheFigures {
+                hits: index.hits,
+                misses: index.misses,
+                entries: index.num_entries as u64,
+                bytes: Some(index.size_bytes as u64),
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn opens_count_the_versions_they_load_and_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..10))],
+        )
+        .unwrap();
+        let written = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let reference = VersionRef::for_dataset(&uri, &written);
+        let opener = LanceDatasetOpener::new(DatasetOpenerConfig::default());
+        let caches = opener.caches().await.unwrap();
+        assert_eq!(caches.datasets, CacheFigures::default());
+
+        // Concurrent opens of a version the opener has not opened load it
+        // once; a later open reuses it.
+        let (first, second) =
+            tokio::join!(opener.open("t", &reference), opener.open("t", &reference));
+        assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+        opener.open("t", &reference).await.unwrap();
+        let caches = opener.caches().await.unwrap();
+        assert_eq!(
+            caches.datasets,
+            CacheFigures {
+                hits: 2,
+                misses: 1,
+                entries: 1,
+                bytes: None,
+            }
+        );
+        // Lance's caches are weighed.
+        assert!(caches.metadata.bytes.is_some());
+        assert!(caches.index.bytes.is_some());
+
+        // A version that cannot be opened is a miss too, and is not kept.
+        let missing = VersionRef {
+            version: reference.version + 1,
+            ..reference.clone()
+        };
+        opener.open("t", &missing).await.unwrap_err();
+        let caches = opener.caches().await.unwrap();
+        assert_eq!((caches.datasets.hits, caches.datasets.misses), (2, 2));
+        assert_eq!(caches.datasets.entries, 1);
     }
 }

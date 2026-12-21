@@ -10,7 +10,8 @@ mod split;
 mod timeline;
 
 pub use binding::{
-    BoundDataset, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener, VersionRef,
+    BoundDataset, CacheFigures, DatasetOpener, DatasetOpenerConfig, LanceDatasetOpener,
+    OpenerCaches, VersionRef,
 };
 pub use exec::{LanceScanExec, ScanWork};
 pub use provider::{LanceSqlTableProvider, ScanConfig};
