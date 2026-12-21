@@ -117,6 +117,11 @@ enum Command {
         /// processes.
         #[arg(long, value_parser = ["lz4", "zstd", "none"])]
         exchange_compression: Option<String>,
+        /// Ask the owners to sample every query's operators into its
+        /// history record; the nodes need `SQL_HISTORY_SAMPLE_INTERVAL_MS`
+        /// and `SQL_HISTORY_DIR`.
+        #[arg(long)]
+        history_samples: bool,
     },
     /// Summarize samples files.
     Summarize {
@@ -250,6 +255,7 @@ async fn main() -> anyhow::Result<()> {
             environment,
             engine_revision,
             exchange_compression,
+            history_samples,
         } => {
             let manifest = Manifest::read(&manifest)?;
             let queries = queries::parse_selection(&queries).map_err(anyhow::Error::msg)?;
@@ -270,6 +276,7 @@ async fn main() -> anyhow::Result<()> {
                 timeout: Duration::from_secs(timeout_secs),
                 verify,
                 exchange_compression,
+                history_samples,
             };
             if let Some(path) = environment {
                 let described =

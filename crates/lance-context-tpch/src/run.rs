@@ -110,6 +110,9 @@ pub struct RunOptions {
     /// `lz4`, `zstd` or `none` for every query's exchanges instead of the
     /// nodes' setting; `None` leaves it to the nodes.
     pub exchange_compression: Option<String>,
+    /// Ask the owners to sample every query's operators into its history
+    /// record (`history_samples`).
+    pub history_samples: bool,
 }
 
 /// One run of one query.
@@ -218,6 +221,7 @@ pub async fn environment(
             "streams": options.streams,
             "timeout_ms": u64::try_from(options.timeout.as_millis()).unwrap_or(u64::MAX),
             "exchange_compression": options.exchange_compression,
+            "history_samples": options.history_samples,
             "verify": match &options.verify {
                 Verify::None => "none".to_string(),
                 Verify::Official => "official".to_string(),
@@ -309,7 +313,7 @@ pub async fn run(
                         for (position, query) in order.iter().enumerate() {
                             let endpoint = &options.endpoints
                                 [(stream + position + iteration) % options.endpoints.len()];
-                            let submission = submission(
+                            let mut submission = submission(
                                 query,
                                 scale_factor,
                                 mode,
@@ -317,6 +321,7 @@ pub async fn run(
                                 &versions,
                                 options.exchange_compression.as_deref(),
                             )?;
+                            submission.history_samples = options.history_samples;
                             let started_at = chrono::Utc::now().to_rfc3339();
                             let mut run = client.run(endpoint, &submission).await;
                             let (verified, mismatch) = check(
@@ -379,6 +384,7 @@ fn submission(
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         versions: pins,
         exchange_compression: exchange_compression.map(str::to_string),
+        history_samples: false,
     })
 }
 
@@ -784,6 +790,21 @@ mod tests {
             .remove("exchange_compression");
         let older: Sample = serde_json::from_value(older).unwrap();
         assert_eq!(older.exchange_compression, None);
+    }
+
+    /// Operator samples are asked for only when the run asks for them.
+    #[test]
+    fn history_samples_are_asked_for_only_when_set() {
+        let versions: HashMap<String, u64> = ["lineitem", "orders", "customer"]
+            .into_iter()
+            .map(|table| (table.to_string(), 1))
+            .collect();
+        let query = crate::queries::query(3).unwrap();
+        let timeout = Duration::from_secs(5);
+        let mut sampled = submission(query, 1.0, "streaming", timeout, &versions, None).unwrap();
+        assert!(sampled.body().get("history_samples").is_none());
+        sampled.history_samples = true;
+        assert_eq!(sampled.body()["history_samples"], true);
     }
 
     #[test]
