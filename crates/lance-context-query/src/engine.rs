@@ -2,6 +2,7 @@
 //! validation, parameter binding, planning and execution.
 
 mod cooperative;
+pub mod join_order;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,8 +22,9 @@ use crate::catalog::{
     LanceCatalog, ListingScope, QueryBindings, TableBinding, TableDirectory, TableKey,
 };
 use crate::codec::EmptyJoinProjections;
+use crate::cost::{estimate_plan, NodeEstimate};
 use crate::distributed::Compression;
-use crate::error::QueryError;
+use crate::error::{ErrorCode, QueryError};
 use crate::resources::{query_runtime_env, QueryMemoryPool, SpillDirectories};
 use crate::source::{
     DatasetOpener, LanceScanExec, NullEqualJoinFilters, RuntimeFilterCarry, RuntimeFilterOptions,
@@ -310,13 +312,127 @@ impl PreparedQuery {
         &self,
         joins: JoinPlanning,
     ) -> impl std::future::Future<Output = Result<PreparedQuery, QueryError>> + Send + 'static {
+        self.planned_again(Vec::new(), joins)
+    }
+
+    /// The regions of inner joins in the plan the query runs (for
+    /// `EXPLAIN`, the statement it explains), in the order
+    /// [`PreparedQuery::reordered`] takes orders for them (see
+    /// [`join_order`]). Each region that may be joined in another order
+    /// comes with an estimate of each of its leaves, from the leaf's
+    /// physical plan, made on its own in the query's session: planning reads
+    /// no data. A region with a leaf that cannot be planned on its own is
+    /// not eligible. An `EXPLAIN` whose explanation is not of the plan of
+    /// the statement it explains has none.
+    pub fn join_regions(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<JoinRegion>, QueryError>> + Send + 'static
+    {
+        let state = self.session.state_ref().read().clone();
+        let plan = self
+            .explained
+            .as_deref()
+            .unwrap_or(self)
+            .optimized_plan
+            .clone();
+        let explains_it = match (&self.explained, &self.optimized_plan) {
+            (None, _) => true,
+            (Some(explained), LogicalPlan::Explain(explain)) => {
+                *explain.plan == explained.optimized_plan
+            }
+            (Some(_), _) => false,
+        };
+        async move {
+            if !explains_it {
+                return Ok(Vec::new());
+            }
+            let mut found = Vec::new();
+            for mut region in join_order::regions(&plan) {
+                let mut estimates = Vec::new();
+                if region.ineligible.is_none() {
+                    for (index, leaf) in region.leaves.iter().enumerate() {
+                        match plan_physically(&state, leaf).await {
+                            Ok(physical) => estimates.extend(
+                                estimate_plan(&physical)
+                                    .into_iter()
+                                    .next()
+                                    .map(|(_, estimate)| estimate),
+                            ),
+                            Err(error) => {
+                                region.ineligible = Some(format!(
+                                    "its input {} could not be planned on its own: {}",
+                                    region.names[index], error.message
+                                ));
+                                estimates.clear();
+                                break;
+                            }
+                        }
+                    }
+                }
+                found.push(JoinRegion { region, estimates });
+            }
+            Ok(found)
+        }
+    }
+
+    /// The query planned again with the regions of its inner joins joined
+    /// in `orders`, one for each region [`PreparedQuery::join_regions`]
+    /// lists (`None` keeps a region as routed; see [`join_order::rewrite`]),
+    /// and its hash joins planned as `joins` asks; otherwise as
+    /// [`PreparedQuery::replanned_with`] plans it. The copy keeps the plan
+    /// so joined as its optimized plan, which its own copies plan again
+    /// from. For `EXPLAIN`, the explanation and the statement it explains
+    /// are both joined in `orders`, so that it shows the plan that would
+    /// run.
+    pub fn reordered(
+        &self,
+        orders: Vec<Option<Vec<usize>>>,
+        joins: JoinPlanning,
+    ) -> impl std::future::Future<Output = Result<PreparedQuery, QueryError>> + Send + 'static {
+        self.planned_again(orders, joins)
+    }
+
+    /// See [`PreparedQuery::reordered`].
+    fn planned_again(
+        &self,
+        orders: Vec<Option<Vec<usize>>>,
+        joins: JoinPlanning,
+    ) -> impl std::future::Future<Output = Result<PreparedQuery, QueryError>> + Send + 'static {
         let mut state = self.session.state_ref().read().clone();
         let optimizer = &mut state.config_mut().options_mut().optimizer;
         optimizer.hash_join_single_partition_threshold = joins.collect_max_bytes;
         optimizer.hash_join_single_partition_threshold_rows = joins.collect_max_rows;
-        let copy = self.parts();
-        let explained = self.explained.as_ref().map(|explained| explained.parts());
+        let mut copy = self.parts();
+        let mut explained = self.explained.as_ref().map(|explained| explained.parts());
         async move {
+            if orders.iter().any(Option::is_some) {
+                match &mut explained {
+                    Some(explained) => {
+                        let LogicalPlan::Explain(explain) = &copy.optimized_plan else {
+                            return Err(QueryError::new(
+                                ErrorCode::Internal,
+                                "an EXPLAIN that explains a statement has no explain plan",
+                            ));
+                        };
+                        if *explain.plan != explained.optimized_plan {
+                            return Err(QueryError::new(
+                                ErrorCode::Internal,
+                                "an EXPLAIN does not explain the plan of its statement",
+                            ));
+                        }
+                        let rewritten =
+                            join_order::rewrite(&explained.optimized_plan, &orders, &state)?;
+                        let mut explain = explain.clone();
+                        explain.plan = Arc::new(rewritten.clone());
+                        copy.optimized_plan = LogicalPlan::Explain(explain);
+                        explained.optimized_plan = rewritten;
+                    }
+                    None => {
+                        copy.optimized_plan =
+                            join_order::rewrite(&copy.optimized_plan, &orders, &state)?;
+                    }
+                }
+            }
             let physical_plan = plan_physically(&state, &copy.optimized_plan).await?;
             let explained = match explained {
                 Some(explained) => {
@@ -346,6 +462,15 @@ impl PreparedQuery {
             exchange_compression: self.exchange_compression,
         }
     }
+}
+
+/// A region of a query's inner joins, and the estimates of its leaves (see
+/// [`PreparedQuery::join_regions`]): one for each leaf when the region is
+/// eligible, none otherwise.
+#[derive(Debug, Clone)]
+pub struct JoinRegion {
+    pub region: join_order::Region,
+    pub estimates: Vec<NodeEstimate>,
 }
 
 /// See [`PreparedQuery::parts`].
@@ -1068,5 +1193,107 @@ mod tests {
         let text = rows(&explained).await.join("\n");
         assert!(text.contains("mode=Partitioned"), "{text}");
         assert!(!text.contains("mode=CollectLeft"), "{text}");
+    }
+
+    /// A query planned again with its joins in another order returns the
+    /// same rows and reads nothing (its scans estimate with the samples the
+    /// first planning took); it keeps its bindings, memory pool,
+    /// authorization scope and exchange compression, and its own copies keep
+    /// the order. An `EXPLAIN` explains the plan in the new order.
+    #[tokio::test]
+    async fn a_query_joined_in_another_order_reads_nothing_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t.lance").to_str().unwrap().to_string();
+        write(&uri, 0, WriteMode::Create).await;
+        let mut config = EngineConfig {
+            target_partitions: 4,
+            ..Default::default()
+        };
+        // Sample the filter of a table this small.
+        config.scan.sample.min_table_rows = 0;
+        let engine = QueryEngine::new(
+            config,
+            Arc::new(StaticDirectory::new().with_table("generic", "t", uri.as_str())),
+            Arc::new(LanceDatasetOpener::new(DatasetOpenerConfig::default())),
+            Arc::new(RuntimeEnv::default()),
+        );
+        // Three scans of t, the last filtered, and a condition on the first
+        // and the last.
+        let sql = "SELECT a.id, b.k, c.k AS ck FROM t a JOIN t b ON a.id = b.id \
+                   JOIN t c ON b.id = c.id WHERE c.id % 3 = 0 AND a.k <> c.id";
+        let request = |sql: String| QueryRequest {
+            sql,
+            authorization_scope: Some("reader".to_string()),
+            exchange_compression: Some(Compression::Zstd),
+            ..Default::default()
+        };
+        let prepared = engine.prepare(&request(sql.to_string())).await.unwrap();
+        let explain = engine
+            .prepare(&request(format!("EXPLAIN {sql}")))
+            .await
+            .unwrap();
+        let regions = prepared.join_regions().await.unwrap();
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        let region = &regions[0].region;
+        assert!(region.ineligible.is_none(), "{:?}", region.ineligible);
+        assert_eq!(region.names, ["a", "b", "c"]);
+        assert_eq!(region.describe_routed(), "a ⋈ b ⋈ c");
+        assert_eq!(regions[0].estimates.len(), 3);
+        let sampled = samples(prepared.physical_plan());
+        assert!(sampled.iter().any(Option::is_some), "{sampled:?}");
+        // c first, joined to a on the key the equalities imply, then b.
+        let order = vec![Some(vec![2, 0, 1])];
+        let joins = prepared.join_planning();
+        let copy = prepared.reordered(order.clone(), joins).await.unwrap();
+        let original = rows(&prepared).await;
+        // Ids that are multiples of 3, but for 0, 3 and 6, whose k is the id.
+        assert_eq!(original.len(), 131);
+        assert_eq!(rows(&copy).await, original);
+
+        // With the table's data files gone, a sample would find nothing.
+        for entry in std::fs::read_dir(format!("{uri}/data")).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let copy = prepared.reordered(order.clone(), joins).await.unwrap();
+        let sorted = |mut samples: Vec<Option<FilterSample>>| {
+            samples.sort_by_key(|sample| format!("{sample:?}"));
+            samples
+        };
+        assert_eq!(
+            sorted(samples(copy.physical_plan())),
+            sorted(sampled.clone())
+        );
+        assert_eq!(copy.join_planning(), joins);
+        assert_eq!(copy.bindings(), prepared.bindings());
+        assert!(Arc::ptr_eq(copy.memory(), prepared.memory()));
+        assert_eq!(copy.authorization_scope(), Some("reader"));
+        assert_eq!(copy.exchange_compression(), Some(Compression::Zstd));
+        assert_eq!(copy.kind(), prepared.kind());
+        assert_eq!(copy.schema(), prepared.schema());
+        // The copy, and a copy of it, as a race makes, join in the order.
+        let joined = |query: &PreparedQuery| {
+            let regions = query.join_regions();
+            async move { regions.await.unwrap()[0].region.describe_routed() }
+        };
+        assert_eq!(joined(&copy).await, "c ⋈ a ⋈ b");
+        let again = copy.replanned().await.unwrap();
+        assert_eq!(joined(&again).await, "c ⋈ a ⋈ b");
+        assert_eq!(joined(&prepared).await, "a ⋈ b ⋈ c");
+        // Keeping every region as routed plans the query as it was.
+        let kept = prepared.reordered(vec![None], joins).await.unwrap();
+        assert_eq!(joined(&kept).await, "a ⋈ b ⋈ c");
+        // An order that is not one of the region's leaves fails.
+        assert!(prepared
+            .reordered(vec![Some(vec![0, 1])], joins)
+            .await
+            .is_err());
+
+        // The explanation and the statement it explains join in the order.
+        assert_eq!(joined(&explain).await, "a ⋈ b ⋈ c");
+        let explained = explain.reordered(order, joins).await.unwrap();
+        assert_eq!(joined(&explained).await, "c ⋈ a ⋈ b");
+        assert_eq!(joined(explained.explained().unwrap()).await, "c ⋈ a ⋈ b");
+        let text = rows(&explained).await.join("\n");
+        assert!(text.contains("Inner Join: c.id = a.id"), "{text}");
     }
 }

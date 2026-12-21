@@ -975,6 +975,7 @@ mod tests {
             distribution: None,
             admission: None,
             topology: None,
+            join_order: None,
             build: None,
             cpus: None,
         }

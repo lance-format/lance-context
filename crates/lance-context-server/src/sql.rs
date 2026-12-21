@@ -796,6 +796,16 @@ pub struct SqlArgs {
         default_value_t = 256 * 1024 * 1024
     )]
     pub sql_routing_build_collect_max_bytes: u64,
+    /// Orders a streaming query's trees of three to eight inner joins are
+    /// chosen among, for its topology, the routed one included; 1 (the
+    /// default) joins every streaming query's inputs in the order DataFusion
+    /// plans them.
+    #[arg(
+        long = "sql-routing-order-candidates",
+        env = "SQL_ROUTING_ORDER_CANDIDATES",
+        default_value_t = 1
+    )]
+    pub sql_routing_order_candidates: usize,
     /// Whether distributed candidates are priced on the CPUs the ready
     /// members report they share, and `auto` runs a query on one node when
     /// a distributed mode is estimated slower there; otherwise every member
@@ -1075,6 +1085,7 @@ pub fn start(
     config.routing.topology_candidates = args.sql_routing_topology_candidates;
     config.routing.build_candidates = args.sql_routing_build_candidates;
     config.routing.build_collect_max_bytes = args.sql_routing_build_collect_max_bytes;
+    config.routing.order_candidates = args.sql_routing_order_candidates;
     config.routing.shared_cpus = args.sql_routing_shared_cpus;
     if let Some(path) = &args.sql_cost_profile {
         let text = std::fs::read_to_string(path)

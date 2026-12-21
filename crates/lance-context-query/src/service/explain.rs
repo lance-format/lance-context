@@ -25,6 +25,7 @@ use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
 
 use super::build::BuildFinalization;
+use super::order::JoinOrderFinalization;
 use super::routing::{format_bytes, Backend, Candidate, RoutingDecision};
 use super::topology::Finalization;
 use crate::cost::StageMemory;
@@ -138,6 +139,9 @@ pub(crate) fn describe(decision: &RoutingDecision) -> String {
     if let Some(topology) = &decision.topology {
         let _ = writeln!(text, "{}", describe_topology(topology));
     }
+    if let Some(order) = &decision.join_order {
+        let _ = writeln!(text, "{}", describe_order(order));
+    }
     if let Some(build) = &decision.build {
         let _ = writeln!(text, "{}", describe_build(build));
     }
@@ -227,6 +231,51 @@ fn describe_topology(topology: &Finalization) -> String {
         ));
     }
     text
+}
+
+/// The order a streaming query joins its inputs in and why, its trees of
+/// joins, and every order priced.
+fn describe_order(order: &JoinOrderFinalization) -> String {
+    let regions: Vec<String> = order
+        .regions
+        .iter()
+        .map(|region| {
+            let listed = match (&region.kept, region.orders) {
+                (Some(why), _) => format!("kept: {why}"),
+                (None, Some(orders)) => format!("{orders} orders on keys"),
+                (None, None) => "not listed".to_string(),
+            };
+            format!("{} ({listed})", region.routed)
+        })
+        .collect();
+    let chosen = order.reordered().then_some(&order.chosen);
+    let priced: Vec<String> = std::iter::once(&order.initial)
+        .chain(chosen)
+        .chain(&order.alternatives)
+        .map(|variant| {
+            format!(
+                "{} ({} of joins and exchanges): {}",
+                variant.orders.join("; "),
+                format_bytes(variant.proxy_bytes),
+                super::order::describe_plans(variant)
+            )
+        })
+        .collect();
+    let revalidated = match order.revalidated {
+        Some(true) => "; its plan has the predicted stages",
+        _ => "",
+    };
+    format!(
+        "join order: {}{revalidated}\njoin trees: {}; orders listed in {}, planned in {} and \
+         priced in {} microseconds with up to {} tasks per stage: {}",
+        order.reason,
+        regions.join("; "),
+        order.listing_micros,
+        order.planning_micros,
+        order.pricing_micros,
+        order.tasks_per_stage,
+        priced.join("; ")
+    )
 }
 
 /// How a streaming query's hash joins build: the plan it runs and why, and

@@ -17,9 +17,11 @@ use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::datasource::MemTable;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use lance_context_core::RolloutRegistry;
 use lance_context_query::catalog::StaticDirectory;
-use lance_context_query::engine::{EngineConfig, QueryEngine};
+use lance_context_query::engine::join_order::{self, Pricing};
+use lance_context_query::engine::{EngineConfig, PreparedQuery, QueryEngine, QueryRequest};
 use lance_context_query::pool::{MemberState, NodePool, PoolConfig, PoolMember, PROTOCOL_VERSION};
 use lance_context_query::scales::{FaultInjector, FaultRates, ScalesConfig, SeededFaults};
 use lance_context_query::service::{
@@ -708,4 +710,99 @@ async fn official_answers_at_sf1() {
             Path::new(&answers).display()
         );
     }
+}
+
+/// A query's rows as text cells, and its column names.
+async fn cells(query: &PreparedQuery) -> (Vec<String>, Vec<Vec<Cell>>) {
+    let batches: Vec<_> = query.execute().unwrap().try_collect().await.unwrap();
+    let columns = query
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    let options = FormatOptions::default().with_null("NULL");
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let formatters: Vec<_> = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column.as_ref(), &options).unwrap())
+            .collect();
+        for row in 0..batch.num_rows() {
+            rows.push(
+                formatters
+                    .iter()
+                    .map(|formatter| Cell::Text(formatter.value(row).to_string()))
+                    .collect(),
+            );
+        }
+    }
+    (columns, rows)
+}
+
+/// Every order the join-order step may try for a TPC-H query's trees of
+/// inner joins returns the query's rows: each query is planned again on one
+/// node with each order estimated below the routed one (up to eight a
+/// tree), and its rows are checked against the routed plan's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_join_order_listed_returns_the_query_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = fixture::generate(&options(dir.path(), SCALE_FACTOR))
+        .await
+        .unwrap();
+    let engine = engine(&manifest);
+    let pricing = Pricing {
+        tasks: 2,
+        collect_max_bytes: 256.0 * 1024.0 * 1024.0,
+    };
+    let mut listed = BTreeMap::new();
+    let mut tried = 0;
+    for query in QUERIES {
+        let request = QueryRequest {
+            sql: query.sql_at(SCALE_FACTOR).into_owned(),
+            ..Default::default()
+        };
+        let prepared = engine.prepare(&request).await.unwrap();
+        let (columns, rows) = cells(&prepared).await;
+        let expected = Answer::from_rows(columns, &rows);
+        let regions = prepared.join_regions().await.unwrap();
+        let joins = prepared.join_planning();
+        for (index, region) in regions.iter().enumerate() {
+            let Ok(orders) = join_order::orders(&region.region, &region.estimates, pricing, 8)
+            else {
+                continue;
+            };
+            listed
+                .entry(query.number)
+                .or_insert_with(Vec::new)
+                .push((region.region.describe_routed(), orders.found));
+            for order in &orders.better {
+                let mut chosen = vec![None; regions.len()];
+                chosen[index] = Some(order.leaves.clone());
+                let reordered = prepared.reordered(chosen, joins).await.unwrap();
+                let (_, actual) = cells(&reordered).await;
+                if let Err(mismatch) = expected.check(&actual, query.order_by) {
+                    panic!(
+                        "Q{} joined as {}: {}",
+                        query.number,
+                        region.region.describe(&order.leaves),
+                        mismatch.0
+                    );
+                }
+                tried += 1;
+            }
+        }
+    }
+    // The trees the design was made for are listed, with orders to try.
+    for number in [5, 9] {
+        let trees = listed
+            .get(&number)
+            .unwrap_or_else(|| panic!("Q{number}: {listed:?}"));
+        assert!(
+            trees.iter().any(|(_, found)| *found > 1),
+            "Q{number}: {trees:?}"
+        );
+    }
+    assert!(tried > 0, "{listed:?}");
 }
