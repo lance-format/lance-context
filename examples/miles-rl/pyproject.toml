@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lance-miles-example"
+version = "0.1.0"
+description = "Train with Miles (RL) on data that goes through Lance, and write training signals back."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+# Miles itself is not on PyPI: install it from source (see README) in the same environment.
+dependencies = ["lance-context>=0.6.7", "lancedb>=0.42.1", "numpy"]
+
+[project.optional-dependencies]
+# What the CPU tests need to import Miles' buffer and sample types (MILES_SRC points at a Miles checkout).
+tests = ["pytest", "torch", "pydantic", "ray", "httpx", "pyyaml", "omegaconf", "safetensors"]
+
+[project.scripts]
+lance-miles-example = "lance_miles.example.run:main"
+
+# Miles finds run observers through this entry point group; installing the package is enough.
+[project.entry-points."miles.observers"]
+lance = "lance_miles.observer:LanceObserver"
+
+[tool.setuptools.packages.find]
+where = ["src"]
