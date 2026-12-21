@@ -1103,9 +1103,15 @@ async fn one_node_memory_counts_the_rows_runtime_filters_remove() {
         assert_eq!(single.seconds, reference.seconds, "{plan}");
         assert_eq!(single.memory, reference.memory, "{plan}");
         assert_eq!(single.high_memory, reference.high_memory, "{plan}");
-        // Distributed estimates leave them out.
+        // Distributed estimates leave them out: the same as without them.
         let streaming = cost.mode(&budget, Execution::Streaming { workers: 2 }, None);
         assert_eq!(streaming.reserved_memory, None);
+        let unfiltered = PlanCost::of(plain.physical_plan()).mode(
+            &budget,
+            Execution::Streaming { workers: 2 },
+            None,
+        );
+        assert_eq!(streaming.memory, unfiltered.memory, "{plan}");
         let counted = single.reserved_memory.expect("one node's reservation");
         let uncounted = reference.reserved_memory.expect("one node's reservation");
         // Either way, the filters do not change the answer.

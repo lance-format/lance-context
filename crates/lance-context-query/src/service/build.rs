@@ -56,7 +56,7 @@ use url::Url;
 use super::admission::memory_budget;
 use super::routing::{format_bytes, Backend, Capacity, RoutingDecision, RoutingPolicy};
 use super::topology::{price, StageCap, Topology};
-use crate::cost::model::HASH_ENTRY_BYTES;
+use crate::cost::model::hash_tables_bytes;
 use crate::cost::stages::broadcast_safe;
 use crate::cost::{estimate_plan, hash_join_build, JoinBuild, NodeEstimate, PlanCost};
 use crate::engine::{JoinPlanning, PreparedQuery};
@@ -390,8 +390,9 @@ fn eligible(plan: &Arc<dyn ExecutionPlan>, policy: &RoutingPolicy) -> Vec<Eligib
             joins.push(Eligible {
                 bytes: build.bytes.round().max(0.0),
                 probe_bytes: probe.bytes.max(0.0),
-                table_bytes: (build.bytes.max(0.0) + build.rows.max(0.0) * HASH_ENTRY_BYTES)
-                    * spread,
+                // The batches and one hash table, as the pool reserves them.
+                table_bytes: build.bytes.max(0.0) * spread
+                    + hash_tables_bytes(build.rows.max(0.0) * spread, 1),
             });
         }
         Ok(TreeNodeRecursion::Continue)

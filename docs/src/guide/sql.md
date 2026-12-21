@@ -756,8 +756,13 @@ estimate, which differs in two ways:
   of its rows), but not the copy the batches are concatenated into.
 
 The reported estimate, its time and admission leave both out, so the
-single-node reference stays comparable. Distributed candidates leave them out
-too.
+single-node reference stays comparable. Distributed candidates hold their
+hash join builds as the pool reserves them too, in every task that builds
+them: a build side collected whole has one table of all its rows in each
+task that collects it, and a partitioned join one table per partition in
+each task of its stage (every task runs all of the join's partitions, on its
+share of the rows). They leave runtime filters out: a join's filter reaches
+only the scans in its own task.
 
 Below `SQL_SINGLE_MAX_ESTIMATED_SECONDS` the query is a `single` candidate,
 below `SQL_STREAMING_MAX_ESTIMATED_SECONDS` a `streaming` candidate, and
