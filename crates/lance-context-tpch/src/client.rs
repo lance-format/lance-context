@@ -34,6 +34,10 @@ pub struct Submission {
     /// node's setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_compression: Option<String>,
+    /// Ask the owner to sample the query's operators into its history
+    /// record; the nodes need `SQL_HISTORY_SAMPLE_INTERVAL_MS`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_samples: bool,
 }
 
 impl Submission {
@@ -50,6 +54,9 @@ impl Submission {
         }
         if let Some(codec) = &self.exchange_compression {
             body["exchange_compression"] = Value::String(codec.clone());
+        }
+        if self.history_samples {
+            body["history_samples"] = Value::Bool(true);
         }
         body
     }

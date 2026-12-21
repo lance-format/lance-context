@@ -236,6 +236,7 @@ fn run_options(nodes: &[Node], modes: &[&str], verify: Verify) -> RunOptions {
         timeout: Duration::from_secs(300),
         verify,
         exchange_compression: None,
+        history_samples: false,
     }
 }
 
@@ -682,6 +683,7 @@ async fn official_answers_at_sf1() {
                 timeout_ms: 300_000,
                 versions: Vec::new(),
                 exchange_compression: None,
+                history_samples: false,
             },
         )
         .await;
