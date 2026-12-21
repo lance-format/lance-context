@@ -71,6 +71,9 @@ mod source_cleanup;
 #[path = "pool_progress/mod.rs"]
 mod progress;
 
+#[path = "pool_semantic/mod.rs"]
+mod semantic;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -247,9 +250,11 @@ impl Fixture {
         Self { dir }
     }
 
-    /// An engine over the fixture's tables, and the operator memory pool it
-    /// runs in. `join_collect_max_bytes` replaces the engine's default; 0
-    /// partitions every hash join that can be, whatever its rows.
+    /// An engine over the fixture's tables and `tables` (names and URIs),
+    /// and the operator memory pool it runs in. `join_collect_max_bytes`
+    /// replaces the engine's default; 0 partitions every hash join that can
+    /// be, whatever its rows.
+    #[allow(clippy::too_many_arguments)]
     fn engine(
         &self,
         opener: Arc<CountingOpener>,
@@ -258,6 +263,7 @@ impl Fixture {
         join_collect_max_bytes: Option<usize>,
         runtime_filters: bool,
         time_zone: Option<&str>,
+        tables: &[(String, String)],
     ) -> (QueryEngine, TrackedMemory) {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
         let directory = StaticDirectory::new()
@@ -265,6 +271,9 @@ impl Fixture {
             .with_table("generic", "dim", path("dim.lance"))
             .with_table("generic", "fk", path("fk.lance"))
             .with_table("generic", "fz", path("fz.lance"));
+        let directory = tables.iter().fold(directory, |directory, (name, uri)| {
+            directory.with_table("generic", name, uri)
+        });
         let mut config = EngineConfig {
             batch_size: 100,
             target_partitions,
@@ -388,6 +397,9 @@ struct PoolOptions {
     max_tasks_per_stage: Option<usize>,
     /// The reference node's network bytes per second, when not its default.
     network_bytes_per_second: Option<f64>,
+    /// Tables every node's catalog holds besides the fixture's, by name and
+    /// URI.
+    tables: Vec<(String, String)>,
 }
 
 impl Default for PoolOptions {
@@ -430,6 +442,7 @@ impl Default for PoolOptions {
             order_candidates: None,
             granted_partitions: None,
             max_tasks_per_stage: None,
+            tables: Vec::new(),
         }
     }
 }
@@ -1023,6 +1036,7 @@ async fn start_node(
         },
         options.runtime_filters,
         options.time_zones.get(index).copied(),
+        &options.tables,
     );
     let service =
         QueryService::with_pool(engine, runtime, service_config(&id, options), setup).unwrap();
