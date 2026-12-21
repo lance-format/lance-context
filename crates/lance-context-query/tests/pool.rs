@@ -770,7 +770,9 @@ async fn history_samples_staged_task_attempts_where_they_run() {
         .filter_map(|task| task.series.as_ref())
         .flat_map(|series| &series.samples)
         .flat_map(|sample| &sample.ops)
-        .any(|op| op.1.is_some_and(|rows| rows > 0)));
+        .any(|op| op.1.is_some_and(|rows| rows > 0)
+            && op.2.is_some_and(|bytes| bytes > 0)
+            && op.3.is_some_and(|batches| batches > 0)));
     // The export lists each attempt after the owner's lines.
     let lines = block.lines(&info.query_id, outcome, true);
     let attempts = lines.iter().filter(|line| line["type"] == "task").count();

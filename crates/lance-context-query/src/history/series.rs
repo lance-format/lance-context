@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{DistributedExec, NetworkBoundaryExt};
 use serde::{Deserialize, Serialize};
@@ -621,6 +622,21 @@ struct Walked {
     sampled: usize,
 }
 
+/// The total of an operator's metrics named `name`, whatever their kind.
+/// `MetricsSet::sum_by_name` leaves out DataFusion's typed counters (such as
+/// `output_bytes` and `output_batches`) and custom metrics (such as the bytes
+/// DataFusion Distributed counts), so it finds none of them.
+fn total(metrics: &MetricsSet, name: &str) -> Option<u64> {
+    let mut found = None;
+    for value in metrics.iter().map(|metric| metric.value()) {
+        if value.name() == name {
+            let total = found.get_or_insert(0_u64);
+            *total = total.saturating_add(value.as_usize() as u64);
+        }
+    }
+    found
+}
+
 fn walk(plan: &Arc<dyn ExecutionPlan>, max_nodes: usize) -> Walked {
     fn visit(
         plan: &Arc<dyn ExecutionPlan>,
@@ -646,16 +662,11 @@ fn walk(plan: &Arc<dyn ExecutionPlan>, max_nodes: usize) -> Walked {
         if counted {
             walked.sampled += 1;
             if let Some(metrics) = plan.metrics() {
-                let sum = |name: &str| {
-                    metrics
-                        .sum_by_name(name)
-                        .map(|value| value.as_usize() as u64)
-                };
                 walked.ops.push(OpSample(
                     id,
                     metrics.output_rows().map(|rows| rows as u64),
-                    sum("output_bytes"),
-                    sum("output_batches"),
+                    total(&metrics, "output_bytes"),
+                    total(&metrics, "output_batches"),
                     metrics.elapsed_compute().map(|nanos| nanos as u64),
                     metrics.spilled_bytes().map(|bytes| bytes as u64),
                 ));
@@ -1088,6 +1099,33 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_totals_count_every_kind_of_metric() {
+        use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+        use datafusion_distributed::BytesCounterMetric;
+
+        let set = ExecutionPlanMetricsSet::new();
+        MetricBuilder::new(&set).output_bytes(0).add(300);
+        MetricBuilder::new(&set).output_bytes(1).add(200);
+        MetricBuilder::new(&set).output_batches(1).add(4);
+        MetricBuilder::new(&set).counter("bytes_read", 0).add(7);
+        MetricBuilder::new(&set)
+            .subset_time("decode_time", 0)
+            .add_duration(Duration::from_nanos(9));
+        let mut metrics = set.clone_inner();
+        metrics.push(BytesCounterMetric::new_metric("bytes_transferred", 40));
+        metrics.push(BytesCounterMetric::new_metric("bytes_transferred", 2));
+        // What DataFusion's own lookup by name misses.
+        assert!(metrics.sum_by_name("output_bytes").is_none());
+        assert!(metrics.sum_by_name("bytes_transferred").is_none());
+        assert_eq!(total(&metrics, "output_bytes"), Some(500));
+        assert_eq!(total(&metrics, "output_batches"), Some(4));
+        assert_eq!(total(&metrics, "bytes_read"), Some(7));
+        assert_eq!(total(&metrics, "decode_time"), Some(9));
+        assert_eq!(total(&metrics, "bytes_transferred"), Some(42));
+        assert_eq!(total(&metrics, "spilled_bytes"), None);
+    }
 
     fn sample(at_ms: u64, ops: &[(usize, u64)]) -> Sample {
         Sample {
