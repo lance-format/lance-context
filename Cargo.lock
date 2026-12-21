@@ -1966,7 +1966,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "3.0.0"
-source = "git+https://github.com/jja725/datafusion-distributed?rev=c06e8333d95380f1408a6ba3e7bc1f021a31c92c#c06e8333d95380f1408a6ba3e7bc1f021a31c92c"
+source = "git+https://github.com/jja725/datafusion-distributed?rev=b450cf24b5b4db8791ad41cf529b57f1a71e0dfb#b450cf24b5b4db8791ad41cf529b57f1a71e0dfb"
 dependencies = [
  "arrow-flight",
  "arrow-ipc",
