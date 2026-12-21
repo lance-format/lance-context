@@ -26,7 +26,7 @@
 //! of the pool membership. A lease is released when the query ends or fails,
 //! which frees nothing a registered task holds.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -80,9 +80,44 @@ pub(crate) struct PipelineRoutes {
     /// Set when the query asked for samples: each task registration asks
     /// its worker to sample the task (see [`crate::worker_series`]).
     samples: OnceLock<Arc<StreamSamples>>,
+    /// The worker of each registered task.
+    workers: Arc<TaskWorkers>,
+}
+
+/// The worker each task of a streaming query was registered with, by stage
+/// and task number, as the task's registration names them.
+#[derive(Debug, Default)]
+pub(crate) struct TaskWorkers(Mutex<BTreeMap<(usize, usize), Url>>);
+
+impl TaskWorkers {
+    fn insert(&self, stage: usize, task: usize, url: &Url) {
+        // The worker's address: the process identity a task URL carries
+        // does not tell workers apart within one query.
+        let mut address = url.clone();
+        address.set_fragment(None);
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((stage, task), address);
+    }
+
+    /// The worker of each registered task of `stage`, by task number.
+    pub(crate) fn of_stage(&self, stage: usize) -> BTreeMap<usize, String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .range((stage, 0)..=(stage, usize::MAX))
+            .map(|((_, task), url)| (*task, url.to_string()))
+            .collect()
+    }
 }
 
 impl PipelineRoutes {
+    /// Where the pipeline's tasks were registered.
+    pub(crate) fn workers(&self) -> Arc<TaskWorkers> {
+        Arc::clone(&self.workers)
+    }
+
     /// The channels the pipeline's tasks are registered and read through:
     /// each call carries the reservation token of the worker it goes to.
     pub fn channels(self: &Arc<Self>, channels: &PoolChannels) -> PipelineChannels {
@@ -182,10 +217,7 @@ impl WorkerChannel for ClaimingChannel {
     ) -> datafusion::common::Result<
         BoxStream<'static, datafusion::common::Result<WorkerToCoordinatorMsg>>,
     > {
-        let (headers, c2w_stream) = match self.routes.samples.get() {
-            Some(samples) => sampled(samples, &self.url, headers, c2w_stream).await,
-            None => (headers, c2w_stream),
-        };
+        let (headers, c2w_stream) = registered(&self.routes, &self.url, headers, c2w_stream).await;
         match self.inner.coordinator_channel(headers, c2w_stream).await {
             Ok(replies) => {
                 self.routes.claimed(&self.url);
@@ -233,10 +265,12 @@ impl WorkerChannel for ClaimingChannel {
     }
 }
 
-/// Ask the worker at `url` to sample the task `stream` registers, which its
-/// first message names: DataFusion Distributed sends that message at once.
-async fn sampled(
-    samples: &StreamSamples,
+/// Read which task `stream` registers with the worker at `url` from its
+/// first message (DataFusion Distributed sends that message at once): keep
+/// the task's worker and, when the query asked for samples, ask the worker
+/// to sample the task.
+async fn registered(
+    routes: &PipelineRoutes,
     url: &Url,
     mut headers: HeaderMap,
     mut stream: BoxStream<'static, CoordinatorToWorkerMsg>,
@@ -245,7 +279,14 @@ async fn sampled(
         return (headers, stream);
     };
     if let CoordinatorToWorkerMsg::SetPlanRequest(request) = &first {
-        if let Some(value) = samples.register(url, request) {
+        routes
+            .workers
+            .insert(request.task_key.stage_id, request.task_key.task_number, url);
+        if let Some(value) = routes
+            .samples
+            .get()
+            .and_then(|samples| samples.register(url, request))
+        {
             headers.insert(crate::worker_series::HEADER, value);
         }
     }
@@ -2415,5 +2456,29 @@ mod tests {
         routes.failures.lock().unwrap().take();
         assert!(register(&mut channel).await.is_some());
         assert!(failed.try_recv().is_err());
+    }
+
+    #[test]
+    fn task_workers_are_kept_by_stage_without_process_identity() {
+        let workers = TaskWorkers::default();
+        let pinned =
+            Url::parse("http://127.0.0.1:2/#instance=6f8e1c2a-0b6d-4c39-9f0e-5a7d2b1c3e4f")
+                .unwrap();
+        workers.insert(1, 0, &Url::parse("http://127.0.0.1:1/").unwrap());
+        workers.insert(1, 1, &pinned);
+        workers.insert(2, 0, &pinned);
+        workers.insert(0, 3, &Url::parse("http://127.0.0.1:3/").unwrap());
+        assert_eq!(
+            workers.of_stage(1),
+            BTreeMap::from([
+                (0, "http://127.0.0.1:1/".to_string()),
+                (1, "http://127.0.0.1:2/".to_string()),
+            ])
+        );
+        assert_eq!(
+            workers.of_stage(2),
+            BTreeMap::from([(0, "http://127.0.0.1:2/".to_string())])
+        );
+        assert!(workers.of_stage(3).is_empty());
     }
 }

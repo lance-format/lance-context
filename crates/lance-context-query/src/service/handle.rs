@@ -218,6 +218,47 @@ pub struct StageStats {
     /// its tasks and their consumers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange: Option<ExchangeStats>,
+    /// Streaming execution only: how many workers the stage's tasks ran
+    /// on, and the most tasks of the stage one worker ran. Absent when a
+    /// task's worker is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_worker_tasks: Option<usize>,
+    /// Streaming execution only: the hash join tables the stage's tasks
+    /// built, and those another task of the stage built again on the same
+    /// worker. Absent for a stage without hash joins, or when a task's
+    /// worker is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builds: Option<BuildStats>,
+}
+
+/// The hash join tables a stage's tasks built, from DataFusion's build
+/// metrics (`build_input_rows`, `build_mem_used`, `build_time`). Every task
+/// builds a collected build side whole (in a stage of several tasks, the
+/// side is broadcast to them); a partitioned build side is built once per
+/// partition, from that partition's rows only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct BuildStats {
+    /// Tables built: one per task and collected join, one per partition and
+    /// partitioned join.
+    pub builds: u64,
+    /// Of `builds`, the tables of collected build sides.
+    pub collected: u64,
+    /// Build-side rows, the bytes the tables held, and the time building
+    /// them took in whole milliseconds, over all builds.
+    pub rows: u64,
+    pub bytes: u64,
+    pub ms: u64,
+    /// Collected tables that another task of the stage had built on the
+    /// same worker: for each join and worker, the tasks there that built
+    /// its table, less one.
+    pub repeated: u64,
+    /// The bytes and build time of the repeated tables: for each join and
+    /// worker, all builds but the largest. Building each table once per
+    /// worker would have saved at least that much.
+    pub repeated_bytes: u64,
+    pub repeated_ms: u64,
 }
 
 /// What a streaming query's exchanges cost: the Arrow Flight messages

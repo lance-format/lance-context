@@ -28,6 +28,7 @@ use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
@@ -38,8 +39,8 @@ use datafusion_distributed::{
 };
 use url::Url;
 
-use super::handle::{ExchangeStats, ExecutionCounters, StageStats};
-use super::pipeline::{PipelineAdmission, PipelineRoutes};
+use super::handle::{BuildStats, ExchangeStats, ExecutionCounters, StageStats};
+use super::pipeline::{PipelineAdmission, PipelineRoutes, TaskWorkers};
 use super::routing::{Backend, DistributionInfo, ExecutionBackend, PlannedExecution, StageInfo};
 use super::topology::StageCap;
 use crate::codec::{task_window_filter, LanceQueryCodec};
@@ -145,14 +146,23 @@ pub(crate) struct TaskPlacements {
     owner: Url,
     /// One URL per placed task, in placement order.
     urls: Mutex<Vec<Url>>,
+    /// The worker of each task, by stage and task number, as the task's
+    /// registration named it.
+    workers: Arc<TaskWorkers>,
 }
 
 impl TaskPlacements {
-    fn new(owner: Url) -> Self {
+    fn new(owner: Url, workers: Arc<TaskWorkers>) -> Self {
         Self {
             owner,
             urls: Mutex::new(Vec::new()),
+            workers,
         }
+    }
+
+    /// The worker of each registered task.
+    pub(crate) fn workers(&self) -> &TaskWorkers {
+        &self.workers
     }
 
     fn urls(&self) -> MutexGuard<'_, Vec<Url>> {
@@ -447,8 +457,11 @@ impl StreamingBackend {
         cap: Option<usize>,
     ) -> Result<PlannedExecution, QueryError> {
         let ready_workers = self.context.pool.ready_workers().len();
-        let placements = Arc::new(TaskPlacements::new(self.context.self_url.clone()));
         let routes = Arc::new(PipelineRoutes::default());
+        let placements = Arc::new(TaskPlacements::new(
+            self.context.self_url.clone(),
+            routes.workers(),
+        ));
         let route = {
             let routes = Arc::clone(&routes);
             let placements = Arc::clone(&placements);
@@ -585,6 +598,7 @@ pub(crate) async fn exchanged(
     plan: &Arc<dyn ExecutionPlan>,
     wait: Duration,
     task_limit: usize,
+    workers: &TaskWorkers,
 ) -> Option<ExchangeProfile> {
     let Some(coordinator) = coordinator_of(plan) else {
         return Some(ExchangeProfile {
@@ -637,6 +651,11 @@ pub(crate) async fn exchanged(
             let compute = head
                 .map(|head| stage_metric(head, "elapsed_compute"))
                 .unwrap_or_default();
+            // Where each task ran, when every task's registration was seen.
+            let placed = Some(workers.of_stage(stage.num()))
+                .filter(|placed| placed.len() == stage.task_count());
+            let joins = head.map(stage_joins).unwrap_or_default();
+            let built_by_task = task_builds(&joins);
             if task_limit > 0 {
                 if let Some(head) = head {
                     let spill = stage_metric(head, "spilled_bytes");
@@ -646,6 +665,8 @@ pub(crate) async fn exchanged(
                     truncated |= captured < stage.task_count();
                     for task in 0..captured {
                         let sent = sent.get(&(stage.num(), task)).copied().flatten();
+                        let built = (!joins.is_empty())
+                            .then(|| built_by_task.get(&task).copied().unwrap_or_default());
                         tasks.push(crate::history::TaskProfile {
                             stage: stage.num(),
                             output_rows: rows.get(&task.to_string()).copied(),
@@ -658,6 +679,12 @@ pub(crate) async fn exchanged(
                             encode_nanos: sent.map(|sent| sent.encode_nanos),
                             send_wait_nanos: sent.map(|sent| sent.send_wait_nanos),
                             attempt: None,
+                            worker: placed
+                                .as_ref()
+                                .and_then(|placed| placed.get(&task).cloned()),
+                            builds: built.map(|built| built.builds),
+                            build_bytes: built.map(|built| built.bytes),
+                            build_nanos: built.map(|built| built.nanos),
                         });
                     }
                 }
@@ -682,6 +709,14 @@ pub(crate) async fn exchanged(
                 min_task_ms: None,
                 max_task_ms: None,
                 exchange: None,
+                workers: placed.as_ref().map(|placed| worker_tasks(placed).len()),
+                max_worker_tasks: placed
+                    .as_ref()
+                    .and_then(|placed| worker_tasks(placed).into_values().max()),
+                builds: placed
+                    .as_ref()
+                    .filter(|_| !joins.is_empty())
+                    .map(|placed| stage_builds(&joins, placed)),
             }
         });
         stats.shuffle_bytes += bytes;
@@ -858,6 +893,152 @@ fn stage_metric(head: &Arc<dyn ExecutionPlan>, name: &str) -> BTreeMap<String, u
     result
 }
 
+/// The hash tables one hash join of a stage built, by task number.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct JoinBuilds {
+    /// Whether each task builds the whole build side (collected; in a stage
+    /// of several tasks, a broadcast one) rather than a table per partition.
+    collected: bool,
+    tasks: BTreeMap<usize, Built>,
+}
+
+/// The hash tables a task built: how many, their rows and bytes, and the
+/// time building them took.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Built {
+    builds: u64,
+    rows: u64,
+    bytes: u64,
+    nanos: u64,
+}
+
+impl Built {
+    fn add(&mut self, other: &Built) {
+        self.builds = self.builds.saturating_add(other.builds);
+        self.rows = self.rows.saturating_add(other.rows);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.nanos = self.nanos.saturating_add(other.nanos);
+    }
+}
+
+/// The hash joins of the stage whose plan starts at `head` (not those of the
+/// stages it reads), each with what its tasks built.
+fn stage_joins(head: &Arc<dyn ExecutionPlan>) -> Vec<JoinBuilds> {
+    let mut joins = Vec::new();
+    let _ = head.apply(|node| {
+        if node.is_network_boundary() {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+            let collected = matches!(join.partition_mode(), PartitionMode::CollectLeft);
+            joins.push(join_builds(collected, &node.metrics().unwrap_or_default()));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    joins
+}
+
+/// What each task built for one hash join, from the join's build metrics by
+/// task and partition. A task builds a collected build side once, whichever
+/// of its partitions polls it first: that partition counts the build's rows
+/// and bytes, and each partition counts the time it waited for the build,
+/// so the longest wait is the build's time. A partitioned build side is
+/// built once per partition.
+fn join_builds(collected: bool, metrics: &MetricsSet) -> JoinBuilds {
+    let mut partitions = BTreeMap::<(usize, Option<usize>), Built>::new();
+    for metric in metrics.iter() {
+        let value = metric.value();
+        let name = value.name();
+        if !matches!(name, "build_input_rows" | "build_mem_used" | "build_time") {
+            continue;
+        }
+        let Some(task) = task_label(metric).and_then(|task| task.parse::<usize>().ok()) else {
+            continue;
+        };
+        let partition = partitions.entry((task, metric.partition())).or_default();
+        let amount = value.as_usize() as u64;
+        match name {
+            "build_input_rows" => partition.rows = partition.rows.saturating_add(amount),
+            "build_mem_used" => partition.bytes = partition.bytes.saturating_add(amount),
+            _ => partition.nanos = partition.nanos.saturating_add(amount),
+        }
+    }
+    let mut tasks = BTreeMap::<usize, Built>::new();
+    for ((task, _), partition) in partitions {
+        let built = u64::from(partition.rows > 0 || partition.bytes > 0 || partition.nanos > 0);
+        let task = tasks.entry(task).or_default();
+        task.rows = task.rows.saturating_add(partition.rows);
+        task.bytes = task.bytes.saturating_add(partition.bytes);
+        if collected {
+            task.builds = task.builds.max(built);
+            task.nanos = task.nanos.max(partition.nanos);
+        } else {
+            task.builds = task.builds.saturating_add(built);
+            task.nanos = task.nanos.saturating_add(partition.nanos);
+        }
+    }
+    JoinBuilds { collected, tasks }
+}
+
+/// What each task of a stage built for all of the stage's hash joins.
+fn task_builds(joins: &[JoinBuilds]) -> BTreeMap<usize, Built> {
+    let mut tasks = BTreeMap::<usize, Built>::new();
+    for join in joins {
+        for (task, built) in &join.tasks {
+            tasks.entry(*task).or_default().add(built);
+        }
+    }
+    tasks
+}
+
+/// How many tasks of a stage each worker ran, from the worker of each task.
+fn worker_tasks(placed: &BTreeMap<usize, String>) -> BTreeMap<&str, usize> {
+    let mut workers = BTreeMap::<&str, usize>::new();
+    for worker in placed.values() {
+        *workers.entry(worker.as_str()).or_default() += 1;
+    }
+    workers
+}
+
+/// What a stage's tasks built for its hash joins, given the worker of each
+/// task, and which collected builds were repeated: for each join and worker,
+/// the tasks on that worker that built the join's table there, less one.
+/// Their bytes and time count all builds but the largest, at least what one
+/// build of each table per worker would have saved.
+fn stage_builds(joins: &[JoinBuilds], placed: &BTreeMap<usize, String>) -> BuildStats {
+    let mut stats = BuildStats::default();
+    let mut nanos = 0_u64;
+    let mut repeated_nanos = 0_u64;
+    for join in joins {
+        let mut on_worker = BTreeMap::<&str, Vec<Built>>::new();
+        for (task, built) in &join.tasks {
+            stats.builds = stats.builds.saturating_add(built.builds);
+            stats.rows = stats.rows.saturating_add(built.rows);
+            stats.bytes = stats.bytes.saturating_add(built.bytes);
+            nanos = nanos.saturating_add(built.nanos);
+            if join.collected && built.builds > 0 {
+                stats.collected = stats.collected.saturating_add(built.builds);
+                if let Some(worker) = placed.get(task) {
+                    on_worker.entry(worker.as_str()).or_default().push(*built);
+                }
+            }
+        }
+        for builds in on_worker.values() {
+            let bytes = builds.iter().map(|built| built.bytes);
+            let times = builds.iter().map(|built| built.nanos);
+            stats.repeated = stats.repeated.saturating_add(builds.len() as u64 - 1);
+            stats.repeated_bytes = stats
+                .repeated_bytes
+                .saturating_add(bytes.clone().sum::<u64>() - bytes.max().unwrap_or(0));
+            repeated_nanos = repeated_nanos
+                .saturating_add(times.clone().sum::<u64>() - times.max().unwrap_or(0));
+        }
+    }
+    stats.ms = nanos / 1_000_000;
+    stats.repeated_ms = repeated_nanos / 1_000_000;
+    stats
+}
+
 /// The rows each task of a stage produced: the output rows of the topmost
 /// node of the stage's plan that counts them (wrappers such as
 /// `CooperativeExec` count none and pass every row through).
@@ -925,7 +1106,7 @@ fn task_label(metric: &Metric) -> Option<&str> {
 mod tests {
     use std::borrow::Cow;
 
-    use datafusion::physical_plan::metrics::{Count, Label, Time};
+    use datafusion::physical_plan::metrics::{Count, Gauge, Label, Time};
 
     use super::*;
 
@@ -1165,5 +1346,176 @@ mod tests {
             }
         );
         assert_eq!(total.stats().encode_ms, 2);
+    }
+
+    /// The build metrics one partition of a task reported for a hash join.
+    /// A partition that never polled the build adds no time (DataFusion
+    /// records at least a nanosecond for each time it adds).
+    fn build(task: usize, partition: usize, rows: usize, bytes: usize, nanos: u64) -> MetricsSet {
+        let labels = || {
+            vec![Label::new(
+                DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
+                task.to_string(),
+            )]
+        };
+        let gauge = Gauge::new();
+        gauge.add(bytes);
+        let time = Time::new();
+        if nanos > 0 {
+            time.add_duration(Duration::from_nanos(nanos));
+        }
+        let mut set = MetricsSet::new();
+        for value in [
+            count("build_input_rows", rows),
+            MetricValue::Gauge {
+                name: Cow::Borrowed("build_mem_used"),
+                gauge,
+            },
+            MetricValue::Time {
+                name: Cow::Borrowed("build_time"),
+                time,
+            },
+        ] {
+            set.push(Arc::new(Metric::new_with_labels(
+                value,
+                Some(partition),
+                labels(),
+            )));
+        }
+        set
+    }
+
+    fn merged(sets: Vec<MetricsSet>) -> MetricsSet {
+        let mut all = MetricsSet::new();
+        for set in sets {
+            for metric in set.iter() {
+                all.push(Arc::clone(metric));
+            }
+        }
+        all
+    }
+
+    fn placed(workers: &[(usize, &str)]) -> BTreeMap<usize, String> {
+        workers
+            .iter()
+            .map(|(task, worker)| (*task, worker.to_string()))
+            .collect()
+    }
+
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn a_collected_build_side_is_built_once_per_task_and_repeated_per_worker() {
+        // Four tasks of two partitions each: the partition that polls the
+        // build first counts its rows and bytes, and both partitions count
+        // the time they waited for it. Task 3's table is the largest.
+        let mut sets = Vec::new();
+        for task in 0..4 {
+            let bytes = if task == 3 { 8192 } else { 4096 };
+            let nanos = if task == 3 { 7 * MS } else { 5 * MS };
+            sets.push(build(task, 0, 100, bytes, nanos));
+            sets.push(build(task, 1, 0, 0, 4 * MS));
+        }
+        // What the coordinator measured itself carries no task label, and
+        // other metrics of the join are not builds.
+        let mut extra = MetricsSet::new();
+        extra.push(Arc::new(Metric::new(count("build_input_rows", 9), Some(0))));
+        extra.push(metric(rows(5), &["0"]));
+        sets.push(extra);
+        let join = join_builds(true, &merged(sets));
+        assert_eq!(join.tasks.len(), 4);
+        assert_eq!(
+            join.tasks[&0],
+            Built {
+                builds: 1,
+                rows: 100,
+                bytes: 4096,
+                nanos: 5 * MS,
+            }
+        );
+        let joins = vec![join];
+        // Two tasks on each worker: each worker built the table twice.
+        let workers = placed(&[(0, "a"), (1, "a"), (2, "b"), (3, "b")]);
+        assert_eq!(
+            stage_builds(&joins, &workers),
+            BuildStats {
+                builds: 4,
+                collected: 4,
+                rows: 400,
+                bytes: 3 * 4096 + 8192,
+                ms: 22,
+                repeated: 2,
+                // All but the largest build on each worker.
+                repeated_bytes: 4096 + 4096,
+                repeated_ms: 5 + 5,
+            }
+        );
+        assert_eq!(worker_tasks(&workers), BTreeMap::from([("a", 2), ("b", 2)]));
+        // One task per worker repeats nothing.
+        let spread = placed(&[(0, "a"), (1, "b"), (2, "c"), (3, "d")]);
+        let stats = stage_builds(&joins, &spread);
+        assert_eq!(
+            (
+                stats.builds,
+                stats.repeated,
+                stats.repeated_bytes,
+                stats.repeated_ms
+            ),
+            (4, 0, 0, 0)
+        );
+        assert_eq!(task_builds(&joins)[&3].bytes, 8192);
+    }
+
+    #[test]
+    fn a_partitioned_build_side_is_built_per_partition_and_never_repeated() {
+        // Two tasks on one worker, with two partitions each. Partition 1 of
+        // task 1 had no build rows but still built (an empty table); a
+        // partition that reported nothing built nothing.
+        let sets = vec![
+            build(0, 0, 10, 1024, 2 * MS),
+            build(0, 1, 20, 2048, 3 * MS),
+            build(1, 0, 30, 1024, 2 * MS),
+            build(1, 1, 0, 0, MS),
+            build(1, 2, 0, 0, 0),
+        ];
+        let joins = vec![join_builds(false, &merged(sets))];
+        assert_eq!(
+            joins[0].tasks[&1],
+            Built {
+                builds: 2,
+                rows: 30,
+                bytes: 1024,
+                nanos: 3 * MS,
+            }
+        );
+        let workers = placed(&[(0, "a"), (1, "a")]);
+        assert_eq!(
+            stage_builds(&joins, &workers),
+            BuildStats {
+                builds: 4,
+                collected: 0,
+                rows: 60,
+                bytes: 4096,
+                ms: 8,
+                ..Default::default()
+            }
+        );
+        // With a collected join in the same stage, only its builds repeat.
+        let mut both = joins.clone();
+        both.push(join_builds(
+            true,
+            &merged(vec![build(0, 0, 5, 512, MS), build(1, 0, 5, 512, MS)]),
+        ));
+        let stats = stage_builds(&both, &workers);
+        assert_eq!(
+            (
+                stats.builds,
+                stats.collected,
+                stats.repeated,
+                stats.repeated_bytes
+            ),
+            (6, 2, 1, 512)
+        );
+        assert_eq!(task_builds(&both)[&0].builds, 3);
     }
 }

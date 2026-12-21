@@ -62,6 +62,9 @@ mod join_order;
 #[path = "pool_partitions/mod.rs"]
 mod partitions;
 
+#[path = "pool_repeated_builds/mod.rs"]
+mod repeated_builds;
+
 #[path = "pool_source_cleanup/mod.rs"]
 mod source_cleanup;
 
@@ -566,18 +569,29 @@ async fn history_preserves_all_modes_stage_lineage_and_task_retry_attempts() {
                         .iter()
                         .any(|task| task.compute_nanos.is_some_and(|value| value > 0)));
                     assert!(history.tasks.iter().any(|task| task.spill_bytes.is_some()));
+                    // Workers and builds are measured for streaming tasks only.
+                    assert!(
+                        history
+                            .tasks
+                            .iter()
+                            .all(|task| task.worker.is_none() && task.builds.is_none()),
+                        "{:?}",
+                        history.tasks
+                    );
                 }
                 if mode == ExecutionMode::Streaming {
                     // Each streaming task says what it sent and what encoding
-                    // and sending it took; the network boundaries of the plan
-                    // say what their readers received.
+                    // and sending it took, and which worker ran it; the
+                    // network boundaries of the plan say what their readers
+                    // received.
                     assert!(
                         history
                             .tasks
                             .iter()
                             .all(|task| task.exchange_bytes.is_some()
                                 && task.encode_nanos.is_some()
-                                && task.send_wait_nanos.is_some()),
+                                && task.send_wait_nanos.is_some()
+                                && task.worker.is_some()),
                         "{:?}",
                         history.tasks
                     );
@@ -1235,6 +1249,7 @@ fn assert_ran_distributed(info: &QueryInfo) {
             (None, None),
             "{stage:?}"
         );
+        assert_task_workers(stage);
     }
     // The tasks' metrics arrived, with the time their operators took.
     assert!(
@@ -1245,6 +1260,29 @@ fn assert_ran_distributed(info: &QueryInfo) {
         "{stats:?}"
     );
     assert_exchanges(info);
+}
+
+/// Every task of a streaming stage registered with a worker, and the hash
+/// join tables the stage built repeat no more than they were built.
+fn assert_task_workers(stage: &StageStats) {
+    let workers = stage.workers.expect("every task's worker is known");
+    let most = stage.max_worker_tasks.unwrap();
+    assert!(
+        workers >= 1 && workers <= stage.tasks && most * workers >= stage.tasks,
+        "{stage:?}"
+    );
+    if let Some(builds) = &stage.builds {
+        // A collected table built at all was built once before any repeat.
+        assert!(
+            builds.repeated <= builds.collected.saturating_sub(1)
+                && builds.collected <= builds.builds,
+            "{stage:?}"
+        );
+        assert!(
+            builds.repeated_bytes <= builds.bytes && builds.repeated_ms <= builds.ms,
+            "{stage:?}"
+        );
+    }
 }
 
 /// A streaming query's exchange costs agree with its exchanged bytes, over
@@ -3468,6 +3506,13 @@ fn assert_ran_staged(info: &QueryInfo) {
     assert_eq!(stats.exchange, None, "{stats:?}");
     assert!(
         stats.stages.iter().all(|stage| stage.exchange.is_none()),
+        "{stats:?}"
+    );
+    // Workers and builds are measured for streaming tasks only.
+    assert!(
+        stats.stages.iter().all(
+            |stage| (stage.workers, stage.max_worker_tasks, &stage.builds) == (None, None, &None)
+        ),
         "{stats:?}"
     );
     let distribution = info.execution.distribution.as_ref().unwrap();

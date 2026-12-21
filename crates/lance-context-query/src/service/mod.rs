@@ -60,10 +60,10 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 pub use admission::{Admission, AdmissionConfig, Admitted, Demand, QueryClass};
 pub use build::{BuildFinalization, BuildVariant, JoinInfo};
 pub use handle::{
-    AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, BindingInfo, CachedStageStats,
-    DeliveryState, ErrorInfo, ExchangeStats, KeptRangeWindowStats, OwnerInfo, QueryInfo,
-    QueryState, QueryStats, RangeStageStats, ResultFormat, ResultStream, ReusedStageStats,
-    StageStats, StreamEvent,
+    AdaptiveJoinStats, AdaptiveSplitStats, AdaptiveStats, BindingInfo, BuildStats,
+    CachedStageStats, DeliveryState, ErrorInfo, ExchangeStats, KeptRangeWindowStats, OwnerInfo,
+    QueryInfo, QueryState, QueryStats, RangeStageStats, ResultFormat, ResultStream,
+    ReusedStageStats, StageStats, StreamEvent,
 };
 pub use id::{new_instance_id, validate_node_id, QueryId};
 pub use order::{JoinOrderFinalization, JoinRegionInfo, OrderVariant};

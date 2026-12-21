@@ -251,6 +251,19 @@ pub struct TaskProfile {
     pub encode_nanos: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_wait_nanos: Option<u64>,
+    /// A streaming task's worker (its address), and the hash join tables
+    /// the task built, as stage statistics count them: how many, the bytes
+    /// they held and the time building them took. Builds are absent for a
+    /// task of a stage without hash joins; records written before these
+    /// were measured have none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_nanos: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
