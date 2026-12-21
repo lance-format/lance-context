@@ -73,6 +73,8 @@ mod progress;
 
 #[path = "pool_semantic/mod.rs"]
 mod semantic;
+#[path = "pool_tpcds/mod.rs"]
+mod tpcds;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

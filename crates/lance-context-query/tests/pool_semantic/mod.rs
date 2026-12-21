@@ -21,7 +21,7 @@
 //! hexadecimal after `0x`) to draw other tables and queries.
 
 mod cases;
-mod data;
+pub(crate) mod data;
 mod oracle;
 mod values;
 
@@ -111,7 +111,7 @@ fn adaptive() -> Setup {
 
 /// Run `check`, one of the pool tests' assertions about a query, keeping
 /// its panic message with `context` among `failures`.
-fn holds(failures: &mut Vec<String>, context: &str, check: impl FnOnce()) {
+pub(crate) fn holds(failures: &mut Vec<String>, context: &str, check: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
         let message = panic
             .downcast_ref::<String>()
