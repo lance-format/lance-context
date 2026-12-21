@@ -32,7 +32,16 @@
 //! The members' slots are a snapshot of their last probe answers (only their
 //! reservation replies grant slots), so a busy pool can change between the
 //! choice and the run, and slots freed since a member's last answer count as
-//! busy until its next one.
+//! busy until its next one. A query that waits for node admission
+//! ([`super::admission`]) is checked again once admitted (`rechoose`): the
+//! topologies priced are chosen among again for the members' free slots then
+//! and the time left, and when another one wins, the query is planned again
+//! with it, once. The prices do not depend on the free slots, so they stay;
+//! when the ready members or their slots in all changed, they no longer
+//! hold, and the query keeps its plan. The plan made again must have the
+//! stages predicted for it; otherwise the query runs the plan it was
+//! submitted with. EXPLAIN, a raced query and one that runs other hash join
+//! builds ([`super::build`]) keep their plan.
 
 use std::time::{Duration, Instant};
 
@@ -91,6 +100,44 @@ pub struct Finalization {
     /// planned again with the initial one, which is then the chosen one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revalidated: Option<bool>,
+    /// The check once node admission admitted the query, when it waited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admitted: Option<AdmittedTopology>,
+}
+
+/// How a streaming query's topology was checked once node admission
+/// admitted it, after waiting: the members' slots then, and the stage task
+/// cap it runs with.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AdmittedTopology {
+    /// Milliseconds the query waited for node admission.
+    pub waited_ms: u64,
+    /// Ready members once it was admitted, and their task slots, in all and
+    /// free.
+    pub members: usize,
+    pub task_slots: usize,
+    pub free_slots: usize,
+    /// The most tasks one stage runs.
+    pub tasks_per_stage: usize,
+    pub reason: String,
+    /// When another topology won: whether the plan made with it had the
+    /// stages predicted for it. When it did not, or planning failed, the
+    /// query runs the plan it was submitted with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replanned: Option<bool>,
+    /// Microseconds the check took, planning included.
+    pub micros: u64,
+}
+
+/// What [`rechoose`] decided: the members' slots it saw, and the topology
+/// to plan the query again with, when not the one it was planned with.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Rechoice {
+    pub members: usize,
+    pub task_slots: usize,
+    pub free_slots: usize,
+    pub replan: Option<Topology>,
+    pub reason: String,
 }
 
 /// A stage task cap a query plans with, and the stages predicted for it.
@@ -195,7 +242,78 @@ pub fn finalize(
         reason,
         pricing_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         revalidated: None,
+        admitted: None,
     })
+}
+
+/// Choose again among the topologies `finalization` priced, for the ready
+/// `members`' task slots (URL, in all, free) once the query was admitted
+/// and the time `remaining` before its deadline, as [`finalize`] chose. The
+/// query keeps the topology it was planned with when that one wins again,
+/// and when the ready members or their slots in all are not those the
+/// topologies were priced for. A topology whose plan did not have the
+/// stages predicted for it is not chosen again.
+pub(super) fn rechoose(
+    finalization: &Finalization,
+    members: &[(Url, usize, usize)],
+    policy: &RoutingPolicy,
+    remaining: Option<Duration>,
+) -> Rechoice {
+    let ready = members.len();
+    let task_slots = members
+        .iter()
+        .fold(0usize, |n, (_, total, _)| n.saturating_add(*total));
+    let free_slots = members
+        .iter()
+        .fold(0usize, |n, (_, _, free)| n.saturating_add(*free));
+    let planned = finalization.chosen.tasks_per_stage;
+    let keep = |reason: String| Rechoice {
+        members: ready,
+        task_slots,
+        free_slots,
+        replan: None,
+        reason,
+    };
+    if ready != finalization.members || task_slots != finalization.task_slots {
+        return keep(format!(
+            "up to {planned} tasks per stage, as planned: its topologies were priced for {} \
+             ready members with {} task slots, not {ready} with {task_slots}",
+            finalization.members, finalization.task_slots
+        ));
+    }
+    // A failed revalidation put the topology chosen first among the
+    // alternatives.
+    let failed = (finalization.revalidated == Some(false))
+        .then(|| finalization.alternatives.first())
+        .flatten()
+        .map(|topology| topology.tasks_per_stage);
+    let refit = |topology: &Topology| Topology {
+        fits_free_slots: topology.task_slots <= free_slots,
+        ..topology.clone()
+    };
+    let initial = refit(&finalization.initial);
+    let others: Vec<Topology> = std::iter::once(&finalization.chosen)
+        .chain(&finalization.alternatives)
+        .filter(|topology| {
+            topology.tasks_per_stage != initial.tasks_per_stage
+                && Some(topology.tasks_per_stage) != failed
+        })
+        .map(refit)
+        .collect();
+    let left = remaining.map(|left| left.as_secs_f64());
+    let (index, why) = choose(&initial, &others, policy, free_slots, left);
+    let now = index.map_or(&initial, |index| &others[index]);
+    let seen = format!("{free_slots} of the {task_slots} task slots free once admitted");
+    if now.tasks_per_stage == planned {
+        return keep(format!("as planned, with {seen}: {why}"));
+    }
+    Rechoice {
+        members: ready,
+        task_slots,
+        free_slots,
+        replan: Some(now.clone()),
+        reason: format!("with {seen}: {why}; it was planned with up to {planned}"),
+    }
 }
 
 /// Task slots a pipeline of `stages` reserves.
@@ -548,6 +666,7 @@ mod tests {
             reason: choose(&initial, &[topology(2, 6, 18.0, true)], &policy, 6, None).1,
             pricing_micros: 1,
             revalidated: None,
+            admitted: None,
         };
         let cap = finalization.cap().unwrap();
         assert_eq!(cap.tasks_per_stage, 2);
@@ -567,5 +686,142 @@ mod tests {
             "{}",
             finalization.reason
         );
+    }
+
+    /// Four members of four slots each, and the topologies priced for them.
+    fn finalization(
+        initial: Topology,
+        chosen: Topology,
+        alternatives: Vec<Topology>,
+        free_slots: usize,
+    ) -> Finalization {
+        Finalization {
+            members: 4,
+            task_slots: 16,
+            free_slots,
+            initial,
+            chosen,
+            alternatives,
+            reason: String::new(),
+            pricing_micros: 1,
+            revalidated: None,
+            admitted: None,
+        }
+    }
+
+    fn members(free: &[usize]) -> Vec<(Url, usize, usize)> {
+        free.iter()
+            .enumerate()
+            .map(|(i, free)| (Url::parse(&format!("http://m{i}:1")).unwrap(), 4, *free))
+            .collect()
+    }
+
+    #[test]
+    fn an_admitted_query_runs_with_the_topology_the_free_slots_then_choose() {
+        let policy = RoutingPolicy::default();
+        let two = topology(2, 6, 18.0, true);
+        let three = topology(3, 9, 12.0, false);
+        // Planned busy: the routed pipeline's 12 tasks did not fit the 6
+        // free slots, two tasks per stage did.
+        let mut busy = finalization(topology(4, 12, 10.0, false), two.clone(), vec![three], 6);
+        busy.revalidated = Some(true);
+        // Every slot free once admitted: as routed, planned again.
+        let rechoice = rechoose(&busy, &members(&[4, 4, 4, 4]), &policy, None);
+        assert_eq!(
+            (rechoice.members, rechoice.task_slots, rechoice.free_slots),
+            (4, 16, 16)
+        );
+        let replan = rechoice.replan.as_ref().expect("planned again");
+        assert_eq!(replan.tasks_per_stage, 4);
+        assert!(replan.fits_free_slots);
+        assert_eq!(
+            rechoice.reason,
+            "with 16 of the 16 task slots free once admitted: up to 4 tasks per stage (one per \
+             ready member), as routed: its 12 tasks fit the 16 free task slots; it was planned \
+             with up to 2"
+        );
+        // Nine free: three tasks per stage, the fastest that fits them.
+        let rechoice = rechoose(&busy, &members(&[3, 3, 3, 0]), &policy, None);
+        assert_eq!(rechoice.replan.map(|t| t.tasks_per_stage), Some(3));
+        // As busy as when it was planned: its plan stays.
+        let rechoice = rechoose(&busy, &members(&[2, 2, 2, 0]), &policy, None);
+        assert_eq!(rechoice.replan, None);
+        assert!(
+            rechoice.reason.starts_with(
+                "as planned, with 6 of the 16 task slots free once admitted: up to 2 tasks per \
+                 stage instead of 4"
+            ),
+            "{}",
+            rechoice.reason
+        );
+
+        // Planned as routed on an idle pool; busy once admitted: the
+        // fastest topology that fits the free slots instead of waiting.
+        let routed = topology(4, 12, 10.0, true);
+        let idle = finalization(
+            routed.clone(),
+            routed,
+            vec![topology(3, 9, 12.0, true), two],
+            16,
+        );
+        let rechoice = rechoose(&idle, &members(&[2, 2, 2, 0]), &policy, None);
+        assert_eq!(rechoice.replan.map(|t| t.tasks_per_stage), Some(2));
+        let rechoice = rechoose(&idle, &members(&[4, 4, 1, 0]), &policy, None);
+        assert_eq!(rechoice.replan.map(|t| t.tasks_per_stage), Some(3));
+        assert_eq!(
+            rechoose(&idle, &members(&[4, 4, 4, 0]), &policy, None).replan,
+            None
+        );
+        // The time left decides as when routing chose: the routed one's high
+        // end misses it.
+        let high = RoutingPolicy {
+            uncertainty: crate::service::routing::UncertaintyPolicy::High,
+            ..RoutingPolicy::default()
+        };
+        let quicker = finalization(
+            topology(4, 12, 10.0, true),
+            topology(4, 12, 10.0, true),
+            vec![topology(3, 9, 6.0, true)],
+            16,
+        );
+        let left = Some(Duration::from_secs(13));
+        let rechoice = rechoose(&quicker, &members(&[4, 4, 4, 4]), &high, left);
+        assert_eq!(rechoice.replan.map(|t| t.tasks_per_stage), Some(3));
+    }
+
+    #[test]
+    fn other_members_and_unpredicted_plans_keep_the_plan() {
+        let policy = RoutingPolicy::default();
+        let two = topology(2, 6, 18.0, true);
+        let busy = finalization(
+            topology(4, 12, 10.0, false),
+            two,
+            vec![topology(3, 9, 12.0, false)],
+            6,
+        );
+        // A fifth member, or a member with more slots: the prices were for
+        // other members.
+        let five = members(&[4, 4, 4, 4, 4]);
+        let rechoice = rechoose(&busy, &five, &policy, None);
+        assert_eq!(rechoice.replan, None);
+        assert_eq!(
+            rechoice.reason,
+            "up to 2 tasks per stage, as planned: its topologies were priced for 4 ready members \
+             with 16 task slots, not 5 with 20"
+        );
+        let mut larger = members(&[4, 4, 4, 4]);
+        larger[0].1 = 8;
+        assert_eq!(rechoose(&busy, &larger, &policy, None).replan, None);
+        // Two tasks per stage did not plan the stages predicted for it: the
+        // query was planned as routed, and two is not chosen again, though
+        // only it fits the free slots.
+        let mut unpredicted = busy.clone();
+        unpredicted.planned(None);
+        assert_eq!(unpredicted.chosen.tasks_per_stage, 4);
+        let rechoice = rechoose(&unpredicted, &members(&[2, 2, 2, 0]), &policy, None);
+        assert_eq!(rechoice.replan, None, "{}", rechoice.reason);
+        // With nine free, three tasks per stage fit them.
+        let rechoice = rechoose(&unpredicted, &members(&[3, 3, 3, 0]), &policy, None);
+        assert_eq!(rechoice.replan.map(|t| t.tasks_per_stage), Some(3));
     }
 }

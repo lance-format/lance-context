@@ -573,6 +573,20 @@ impl Recorder {
         self.progress();
     }
 
+    /// Record the query's routing decision again, which changed after the
+    /// query began: a streaming query's topology checked once node
+    /// admission admitted it. The next write keeps it.
+    pub(crate) fn reroute(&self, info: &QueryInfo) {
+        if self.sealed.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut routing) = serde_json::to_value(&info.execution) else {
+            return;
+        };
+        remove_descriptions(&mut routing);
+        self.lock().routing = routing;
+    }
+
     fn push_event(
         &self,
         record: &mut HistoryRecord,
