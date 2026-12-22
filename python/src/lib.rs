@@ -1525,7 +1525,7 @@ impl RemoteContext {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (role, content, data_type = None, embedding = None, bot_id = None, session_id = None, external_id = None, metadata_json = None, expires_at = None, retention_policy = None, supersedes_id = None, relationships_json = None, payload_uri = None, payload_size = None, payload_checksum = None, key = "external_id"))]
+    #[pyo3(signature = (role, content, data_type = None, embedding = None, bot_id = None, session_id = None, external_id = None, metadata_json = None, expires_at = None, retention_policy = None, supersedes_id = None, relationships_json = None, payload_uri = None, payload_size = None, payload_checksum = None, key = "external_id", *, state_metadata = None))]
     fn upsert(
         &mut self,
         py: Python<'_>,
@@ -1545,6 +1545,7 @@ impl RemoteContext {
         payload_size: Option<i64>,
         payload_checksum: Option<String>,
         key: &str,
+        state_metadata: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
         if key != "external_id" {
             return Err(PyRuntimeError::new_err(format!(
@@ -1570,7 +1571,7 @@ impl RemoteContext {
             bot_id,
             session_id,
             external_id,
-            state_metadata: None,
+            state_metadata: dto_state_metadata_from_dict(state_metadata)?,
             metadata: metadata_from_json(metadata_json)?,
             relationships: dto_relationships_from_json(relationships_json)?,
             expires_at: parse_optional_datetime(expires_at, "expires_at")?,
