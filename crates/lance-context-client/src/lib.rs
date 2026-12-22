@@ -1362,12 +1362,17 @@ impl ContextClient {
         item_id: &str,
         load_blobs: bool,
     ) -> Result<GetFoldedDatagenItemResponse, ClientError> {
-        let resp = self
+        let mut request = self
             .http
-            .get(self.url(&format!("/datagen/{}/items/{}", name, item_id)))
+            .get(self.url("/datagen"))
             .query(&[("load_blobs", load_blobs)])
-            .send()
-            .await?;
+            .build()?;
+        request
+            .url_mut()
+            .path_segments_mut()
+            .expect("HTTP URL has path segments")
+            .extend([name, "items", item_id]);
+        let resp = self.http.execute(request).await?;
         Self::handle_response(resp).await
     }
 
@@ -1376,11 +1381,13 @@ impl ContextClient {
         name: &str,
         item_id: &str,
     ) -> Result<ListDatagenFailuresResponse, ClientError> {
-        let resp = self
-            .http
-            .get(self.url(&format!("/datagen/{}/items/{}/failures", name, item_id)))
-            .send()
-            .await?;
+        let mut request = self.http.get(self.url("/datagen")).build()?;
+        request
+            .url_mut()
+            .path_segments_mut()
+            .expect("HTTP URL has path segments")
+            .extend([name, "items", item_id, "failures"]);
+        let resp = self.http.execute(request).await?;
         Self::handle_response(resp).await
     }
 
