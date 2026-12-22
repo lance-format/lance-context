@@ -5,3 +5,4 @@ nav:
   - SQL query owner recovery: sql-owner-recovery.md
   - SQL stage cache: sql-stage-cache.md
   - SQL result spool: sql-result-spool.md
+  - SQL pool elasticity: sql-elasticity.md
