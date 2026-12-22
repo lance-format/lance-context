@@ -762,6 +762,17 @@ pub struct Candidate {
     pub infeasible: Option<String>,
 }
 
+impl Candidate {
+    /// State per member that cannot spill, as admission holds it: for one
+    /// node, what its memory pool reserves (`reserved_memory`), which also
+    /// decides whether it fits; otherwise `required_bytes`.
+    pub fn admitted_bytes(&self) -> f64 {
+        self.reserved_memory
+            .as_ref()
+            .map_or(self.required_bytes, |reserved| reserved.required_bytes)
+    }
+}
+
 /// Which mode a query runs in, and why.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct RoutingDecision {
@@ -1925,9 +1936,13 @@ mod tests {
         let weighed = costed(modes.clone(), &capacity, &policy);
         let one = weighed.candidate(Backend::Single).unwrap();
         assert!(one.infeasible.is_none(), "{one:?}");
-        // It reports the reference estimate.
+        // It reports the reference estimate, and admission holds what its
+        // pool reserves.
         assert_eq!(one.required_bytes, 900.0);
         assert_eq!(one.reserved_memory, Some(held(300.0)));
+        assert_eq!(one.admitted_bytes(), 300.0);
+        let streaming = weighed.candidate(Backend::Streaming).unwrap();
+        assert_eq!(streaming.admitted_bytes(), streaming.required_bytes);
         let (mode, reason) = auto(modes.clone(), &capacity, &policy, None);
         assert_eq!(mode, Backend::Single, "{reason}");
         // At the high end of the range it does not fit.

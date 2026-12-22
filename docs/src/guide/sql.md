@@ -749,8 +749,9 @@ hash join build sides (twice their size while they are concatenated) and
 window buffers cannot spill; aggregation and sort state can.
 
 One node's memory is also estimated as its memory pool reserves it: the
-`single` candidate's `reserved_memory`. Whether `single` fits rests on that
-estimate, which differs in two ways:
+`single` candidate's `reserved_memory`. Whether `single` fits, and what a
+`single` query holds in admission's budget, rest on that estimate, which
+differs in two ways:
 
 - It counts the rows runtime filters are sure to remove. At a scan below a
   hash join's probe side, the join's filter keeps the rows an equi-join with
@@ -763,8 +764,8 @@ estimate, which differs in two ways:
   collects its build side; each a power of two of buckets for eight sevenths
   of its rows), but not the copy the batches are concatenated into.
 
-The reported estimate, its time and admission leave both out, so the
-single-node reference stays comparable. Distributed candidates hold their
+The reported estimate and its time leave both out, so the single-node
+reference stays comparable. Distributed candidates hold their
 hash join builds as the pool reserves them too, in every task that builds
 them: a build side collected whole has one table of all its rows in each
 task that collects it, and a partitioned join one table per partition in
@@ -2609,7 +2610,8 @@ slot, interactive queries leave it the last one.
 
 With `SQL_MEMORY_ADMISSION` (the default), a query also waits until seven
 eighths of the memory pool can hold the state its estimate says cannot spill
-(hash join build sides, window buffers), next to what the running queries'
+(hash join build sides, window buffers; for a `single` query, as its memory
+pool reserves it, see [Routing](#routing)), next to what the running queries'
 estimates hold; queries that hold no such state, such as scans, filters and
 aggregations, which spill, never wait for memory. The last eighth of the pool
 stays for the operators that spill, which need memory to spill too (an

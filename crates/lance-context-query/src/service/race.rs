@@ -111,8 +111,8 @@ use super::admission::{Admission, Demand, Grant};
 use super::handle::QueryHandle;
 use super::pipeline::ActivePipeline;
 use super::routing::{
-    format_bytes, Backend, ExecutionBackend, ExecutionMode, PlannedExecution, RoutingDecision,
-    RoutingPolicy,
+    format_bytes, Backend, Candidate, ExecutionBackend, ExecutionMode, PlannedExecution,
+    RoutingDecision, RoutingPolicy,
 };
 use super::runtime::AbortOnDrop;
 use super::{deliver, shutting_down, ResultSink};
@@ -253,9 +253,10 @@ pub(crate) fn runs_alone_reason(mode: Backend) -> String {
 /// What the routing reason adds when a query does not race `mode` because
 /// its memory could not hold both attempts: the state that cannot spill,
 /// which the estimates of the primary's mode and of `mode` expect on this
-/// node, needs more together than `limit`, the query's own limit
-/// (`SQL_QUERY_MEMORY_LIMIT_BYTES`), which both attempts share. `None` when
-/// the query has no limit of its own, an estimate is missing, or both fit.
+/// node (as admission holds it), needs more together than `limit`, the
+/// query's own limit (`SQL_QUERY_MEMORY_LIMIT_BYTES`), which both attempts
+/// share. `None` when the query has no limit of its own, an estimate is
+/// missing, or both fit.
 pub(crate) fn memory_conflict(
     routing: &RoutingDecision,
     mode: Backend,
@@ -267,7 +268,7 @@ pub(crate) fn memory_conflict(
             .candidates
             .iter()
             .find(|candidate| candidate.mode == mode)
-            .map(|candidate| candidate.required_bytes)
+            .map(Candidate::admitted_bytes)
             .filter(|bytes| bytes.is_finite())
     };
     let both = required(routing.mode)? + required(mode)?;
@@ -922,6 +923,7 @@ mod tests {
 
     use super::*;
     use crate::catalog::StaticDirectory;
+    use crate::cost::MemoryEstimate;
     use crate::engine::{EngineConfig, QueryEngine, QueryRequest, WorkEstimate};
     use crate::error::ErrorCode;
     use crate::resources::QueryMemoryPool;
@@ -1069,6 +1071,40 @@ mod tests {
         assert_eq!(memory_conflict(&routing, Backend::Single, Some(1)), None);
         routing.candidates.pop();
         assert_eq!(memory_conflict(&routing, Backend::Streaming, Some(1)), None);
+    }
+
+    /// One node's attempt counts what its memory pool reserves, as its
+    /// admission does, not the single-node reference.
+    #[test]
+    fn a_single_attempt_counts_what_its_pool_reserves() {
+        let mut routing = routing(Backend::Streaming, 5.0, 20.0, None);
+        routing.candidates[0].required_bytes = 900.0;
+        routing.candidates[0].reserved_memory = Some(MemoryEstimate {
+            required_bytes: 200.0,
+            peak_bytes: 200.0,
+            spill_bytes: 0.0,
+        });
+        routing.candidates[1].required_bytes = 300.0;
+        assert_eq!(memory_conflict(&routing, Backend::Single, Some(500)), None);
+        assert_eq!(
+            memory_conflict(&routing, Backend::Single, Some(499)).as_deref(),
+            Some(
+                "; it does not race single: its two attempts are estimated to need 500 B that \
+                 cannot spill, more than its 499 B memory limit, which they share"
+            )
+        );
+        let queue = Admission::new(AdmissionConfig {
+            slots: 2,
+            interactive_slots: 0,
+            interactive_max_estimated_seconds: 10.0,
+            memory_bytes: Some(1000),
+        });
+        routing.mode = Backend::Single;
+        let demand = super::super::admission_demand(&routing, &queue, &RoutingPolicy::default());
+        assert_eq!(demand.memory_bytes, 200);
+        routing.mode = Backend::Streaming;
+        let demand = super::super::admission_demand(&routing, &queue, &RoutingPolicy::default());
+        assert_eq!(demand.memory_bytes, 300);
     }
 
     #[test]
