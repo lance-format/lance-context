@@ -237,6 +237,10 @@ impl Service {
                 self.shared
                     .lookup_capture
                     .record(self, spec, &base, &prepared.keys, window);
+                if self.skip_history_lookup {
+                    let keys = spec.staged_only(base.dataset().clone(), prepared);
+                    return Ok(Some(Lookup { base, keys }));
+                }
                 let keys = match spec
                     .lookup_prepared_with_parallelism(
                         base.dataset().clone(),

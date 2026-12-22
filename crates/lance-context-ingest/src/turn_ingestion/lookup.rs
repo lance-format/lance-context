@@ -245,6 +245,38 @@ impl TurnIngestionSpec {
         }))
     }
 
+    /// Resolve a prepared window from staged and cached membership only,
+    /// without scanning the captured base. Keys not already known present are
+    /// reported absent. Used when the owner trades exact historical dedup for
+    /// throughput: a duplicate of a published turn may be written again.
+    pub(crate) fn staged_only(
+        &self,
+        base: Arc<Dataset>,
+        prepared: PreparedTurnLookup,
+    ) -> TurnLookup {
+        let PreparedTurnLookup {
+            keys,
+            cached_keys,
+            workspace,
+            started,
+            ..
+        } = prepared;
+        let known_keys = keys.values().filter(|present| **present).count();
+        let observation = TurnLookupObservation {
+            requested_keys: keys.len(),
+            staged_keys: known_keys - cached_keys,
+            cached_keys,
+            elapsed_us: started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+            ..Default::default()
+        };
+        TurnLookup {
+            base,
+            keys,
+            observation,
+            _workspace: workspace,
+        }
+    }
+
     pub(crate) async fn lookup_prepared(
         &self,
         base: Arc<Dataset>,
