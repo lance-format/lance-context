@@ -521,7 +521,8 @@ impl Collector {
                         .checked_mul(4)
                         .context("annotation manifest workspace overflow")?;
                     ensure!(
-                        page_charge + charge <= budget.limit(),
+                        // page_charge is already reserved and <= limit.
+                        charge <= budget.limit().saturating_sub(page_charge),
                         "annotation retained manifest exceeds collection workspace"
                     );
                     let _manifest = budget.reserve(charge).await;
