@@ -1254,6 +1254,11 @@ pub struct GetFoldedDatagenItemResponse {
     pub item: Option<FoldedDatagenItemDto>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DatagenRootItemStatusesRequest {
+    pub ids: Vec<String>,
+}
+
 /// Bulk startup classification of root items. A missing id means "never started".
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DatagenRootItemStatusesResponse {

@@ -177,7 +177,8 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route(
             "/api/v1/datagen/{name}/root-status",
-            get(datagen::datagen_root_item_statuses),
+            get(datagen::datagen_root_item_statuses)
+                .post(datagen::datagen_root_item_statuses_batch),
         )
         .route(
             "/api/v1/datagen/{name}/roots/{root_item_id}/events",
