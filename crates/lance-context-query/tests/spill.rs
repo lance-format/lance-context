@@ -20,7 +20,9 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance_context_query::catalog::StaticDirectory;
-use lance_context_query::engine::{EngineConfig, PreparedQuery, QueryEngine, QueryRequest};
+use lance_context_query::engine::{
+    EngineConfig, PreparedQuery, QueryEngine, QueryRequest, SpillCompression,
+};
 use lance_context_query::error::{ErrorCode, QueryError};
 use lance_context_query::resources::{runtime_env, QueryMemoryPool, ResourceConfig};
 use lance_context_query::service::{
@@ -99,11 +101,20 @@ impl Fixture {
     }
 
     fn engine(&self, runtime: Arc<RuntimeEnv>) -> QueryEngine {
+        self.engine_spilling(runtime, SpillCompression::default())
+    }
+
+    fn engine_spilling(
+        &self,
+        runtime: Arc<RuntimeEnv>,
+        spill_compression: SpillCompression,
+    ) -> QueryEngine {
         QueryEngine::new(
             EngineConfig {
                 target_partitions: 1,
                 batch_size: 1024,
                 query_memory_limit: Some(16 * MIB),
+                spill_compression,
                 ..Default::default()
             },
             Arc::new(StaticDirectory::new().with_table("generic", "t", &self.table)),
@@ -194,6 +205,34 @@ async fn external_sort_preserves_all_rows_and_releases_spill() {
     assert!(spilled_bytes(&prepared, "SortExec") > 0);
     assert!(prepared.memory().peak() <= 16 * MIB);
     clean(&runtime).await;
+}
+
+/// Compressed spill files hold the same rows in fewer bytes on disk, which
+/// is what the operators' `spilled_bytes` count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_spills_keep_every_row_in_fewer_bytes() {
+    let fixture = Fixture::new().await;
+    let mut expected: Vec<_> = (0..ROWS as i64).collect();
+    expected.sort_unstable_by_key(|id| ((*id as usize % GROUPS) * 8191 % GROUPS, *id));
+    let mut written = Vec::new();
+    for compression in [
+        SpillCompression::Uncompressed,
+        SpillCompression::Lz4Frame,
+        SpillCompression::Zstd,
+    ] {
+        let runtime = fixture.runtime(256 * MIB as u64);
+        let engine = fixture.engine_spilling(Arc::clone(&runtime), compression);
+        let prepared = engine.prepare(&request(SORT)).await.unwrap();
+        let batches: Vec<_> = prepared.execute().unwrap().try_collect().await.unwrap();
+        assert_eq!(column(&batches, 0), expected, "{compression:?}");
+        written.push(spilled_bytes(&prepared, "SortExec"));
+        clean(&runtime).await;
+    }
+    assert!(written[0] > 0, "{written:?}");
+    assert!(
+        written[1] < written[0] && written[2] < written[0],
+        "{written:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

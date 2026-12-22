@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::common::{extensions_options, Result};
-use datafusion::config::ConfigExtension;
+use datafusion::config::{ConfigExtension, SpillCompression};
 use datafusion::error::DataFusionError;
 use datafusion::execution::config::SessionConfig;
 use datafusion::execution::SessionState;
@@ -195,6 +195,7 @@ pub struct LanceWorkerSessionBuilder {
     max_tasks: Option<usize>,
     memory: Option<Arc<QueryMemoryRegistry>>,
     task_series: Option<Arc<WorkerTaskSeries>>,
+    spill_compression: SpillCompression,
 }
 
 impl std::fmt::Debug for LanceWorkerSessionBuilder {
@@ -203,6 +204,7 @@ impl std::fmt::Debug for LanceWorkerSessionBuilder {
             .field("channels", &self.channels)
             .field("max_tasks", &self.max_tasks)
             .field("memory", &self.memory)
+            .field("spill_compression", &self.spill_compression)
             .finish()
     }
 }
@@ -215,6 +217,7 @@ impl LanceWorkerSessionBuilder {
             max_tasks: None,
             memory: None,
             task_series: None,
+            spill_compression: SpillCompression::Uncompressed,
         }
     }
 
@@ -238,6 +241,12 @@ impl LanceWorkerSessionBuilder {
     /// Sample sampled queries' streaming tasks into `series`.
     pub(crate) fn with_task_series(mut self, series: Arc<WorkerTaskSeries>) -> Self {
         self.task_series = Some(series);
+        self
+    }
+
+    /// Tasks spill with `compression`, this node's setting.
+    pub fn with_spill_compression(mut self, compression: SpillCompression) -> Self {
+        self.spill_compression = compression;
         self
     }
 }
@@ -294,6 +303,8 @@ impl WorkerSessionBuilder for LanceWorkerSessionBuilder {
         tracing::debug!(query = %options.query_id, "starting a distributed task");
         config.options_mut().execution.time_zone = Some(options.time_zone);
         configure_runtime_filters(config.options_mut());
+        // Tasks spill as this node's own queries do.
+        config.options_mut().execution.spill_compression = self.spill_compression;
         let runtime = match &self.memory {
             Some(memory) => Some(
                 memory
@@ -426,6 +437,29 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(QueryError::from(error).code, ErrorCode::InvalidRequest);
+    }
+
+    /// A worker's task sessions spill with the node's compression.
+    #[tokio::test]
+    async fn worker_tasks_spill_with_the_nodes_compression() {
+        let codec = Arc::new(LanceQueryCodec::new(Arc::new(LanceDatasetOpener::new(
+            DatasetOpenerConfig::default(),
+        ))));
+        for compression in [
+            SpillCompression::Uncompressed,
+            SpillCompression::Lz4Frame,
+            SpillCompression::Zstd,
+        ] {
+            let state = LanceWorkerSessionBuilder::new(Arc::clone(&codec))
+                .with_spill_compression(compression)
+                .build_session_state(WorkerQueryContext::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                state.config().options().execution.spill_compression,
+                compression
+            );
+        }
     }
 
     /// A codec has one name, the same in configuration, requests and what
