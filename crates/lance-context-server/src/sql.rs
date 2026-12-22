@@ -147,6 +147,16 @@ pub struct SqlArgs {
         default_value_t = 10 * 1024 * 1024 * 1024
     )]
     pub sql_spill_limit_bytes: u64,
+    /// Compression of spill files: none, lz4 or zstd, as for
+    /// SQL_EXCHANGE_COMPRESSION. Compressed spills usually write and read
+    /// fewer bytes, for the CPU time to compress and decompress them. Each
+    /// node applies its own setting, to its queries and its worker's tasks.
+    #[arg(
+        long = "sql-spill-compression",
+        env = "SQL_SPILL_COMPRESSION",
+        default_value = "none"
+    )]
+    pub sql_spill_compression: String,
     /// Lance index cache shared by all queries.
     #[arg(
         long = "sql-index-cache-bytes",
@@ -957,6 +967,9 @@ pub fn start(
     } else {
         args.sql_threads
     };
+    let spill_compression =
+        lance_context_query::engine::spill_compression(&args.sql_spill_compression)
+            .map_err(|error| format!("SQL_SPILL_COMPRESSION: {}", error.message))?;
     let engine_config = EngineConfig {
         catalog: args.sql_catalog.clone(),
         default_schema: args.sql_default_schema.clone(),
@@ -972,6 +985,7 @@ pub fn start(
         join_collect_max_bytes: args.sql_join_collect_max_bytes,
         join_collect_max_rows: args.sql_join_collect_max_rows,
         runtime_filters: args.sql_runtime_filters,
+        spill_compression,
         query_memory_limit: (args.sql_query_memory_limit_bytes > 0)
             .then_some(args.sql_query_memory_limit_bytes),
         scan: ScanConfig {
@@ -1756,6 +1770,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spill_compression_reaches_the_engine() {
+        use lance_context_query::engine::SpillCompression;
+
+        let (state, dir) = test_state().await;
+        let spill = dir.path().join("spill");
+        std::fs::create_dir(&spill).unwrap();
+        let spill = spill.to_str().unwrap();
+        for (setting, expected) in [
+            (None, SpillCompression::Uncompressed),
+            (Some("none"), SpillCompression::Uncompressed),
+            (Some("lz4"), SpillCompression::Lz4Frame),
+            (Some("zstd"), SpillCompression::Zstd),
+        ] {
+            let mut argv = vec![
+                "--sql-enabled",
+                "--sql-threads",
+                "2",
+                "--sql-spill-dir",
+                spill,
+            ];
+            if let Some(name) = setting {
+                argv.extend(["--sql-spill-compression", name]);
+            }
+            let service = start(&args(&argv), &state, None).unwrap().unwrap();
+            assert_eq!(
+                service.engine().config().spill_compression,
+                expected,
+                "{setting:?}"
+            );
+            service.shutdown();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sql_history_settings_persist_diagnostics_through_the_server_adapter() {
         let (state, dir) = test_state().await;
         let history_dir = dir.path().join("history");
@@ -2180,6 +2228,10 @@ mod tests {
             (
                 vec!["--sql-pool", one, "--sql-exchange-compression", "brotli"],
                 "SQL_EXCHANGE_COMPRESSION",
+            ),
+            (
+                vec!["--sql-spill-compression", "brotli"],
+                "SQL_SPILL_COMPRESSION",
             ),
             (
                 vec!["--sql-pool", one, "--sql-worker-listen", &taken],

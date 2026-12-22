@@ -257,7 +257,8 @@ impl NodeWorker {
         let mut builder = LanceWorkerSessionBuilder::new(codec)
             .with_task_limit(config.max_tasks)
             .with_query_memory(Arc::clone(&memory))
-            .with_task_series(Arc::clone(&task_series));
+            .with_task_series(Arc::clone(&task_series))
+            .with_spill_compression(engine.config().spill_compression);
         if let Some(channels) = channels {
             builder = builder.with_channels(channels);
         }

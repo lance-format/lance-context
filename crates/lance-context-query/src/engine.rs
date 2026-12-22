@@ -34,6 +34,8 @@ use crate::sql::{parse_read_only, QueryParams, StatementKind, ValidatedStatement
 
 use self::cooperative::CooperativeJoins;
 
+pub use datafusion::common::config::SpillCompression;
+
 const INFORMATION_SCHEMA: &str = "information_schema";
 
 /// Node-level engine settings.
@@ -75,6 +77,11 @@ pub struct EngineConfig {
     /// Lance scans apply the filters hash joins and top-k sorts derive while
     /// the query runs (see `source::runtime_filter`).
     pub runtime_filters: bool,
+    /// How sorts, aggregations and sort-merge and nested-loop joins compress
+    /// the files they spill, in this node's queries and in the tasks its
+    /// worker runs (DataFusion's `datafusion.execution.spill_compression`;
+    /// repartitions spill uncompressed whatever it says).
+    pub spill_compression: SpillCompression,
 }
 
 impl Default for EngineConfig {
@@ -95,7 +102,21 @@ impl Default for EngineConfig {
             join_collect_max_rows: 128 * 1024,
             query_memory_limit: None,
             runtime_filters: true,
+            spill_compression: SpillCompression::Uncompressed,
         }
+    }
+}
+
+/// The spill compression a name selects, by the exchange codecs' names
+/// ([`Compression`]): `none`, `lz4` (LZ4 frames) or `zstd`.
+pub fn spill_compression(name: &str) -> Result<SpillCompression, QueryError> {
+    match name {
+        "none" => Ok(SpillCompression::Uncompressed),
+        "lz4" => Ok(SpillCompression::Lz4Frame),
+        "zstd" => Ok(SpillCompression::Zstd),
+        other => Err(QueryError::invalid_request(format!(
+            "unknown spill compression {other:?}; use none, lz4 or zstd"
+        ))),
     }
 }
 
@@ -827,6 +848,7 @@ impl QueryEngine {
             .with_target_partitions(self.config.target_partitions)
             .with_batch_size(self.config.batch_size);
         config.options_mut().execution.time_zone = Some(self.config.time_zone.clone());
+        config.options_mut().execution.spill_compression = self.config.spill_compression;
         // Plan uncorrelated scalar subqueries as joins, as DataFusion
         // Distributed requires, so the plan that is routed is also the plan a
         // distributed backend can run.
@@ -940,6 +962,27 @@ mod tests {
     use super::*;
     use crate::catalog::StaticDirectory;
     use crate::source::{DatasetOpenerConfig, FilterSample, LanceDatasetOpener};
+
+    /// `SQL_SPILL_COMPRESSION` takes the exchange codecs' names; by default
+    /// spills are uncompressed, as in DataFusion.
+    #[test]
+    fn spill_compression_takes_the_exchange_codecs_names() {
+        assert_eq!(
+            EngineConfig::default().spill_compression,
+            SpillCompression::Uncompressed
+        );
+        for (name, compression) in [
+            ("none", SpillCompression::Uncompressed),
+            ("lz4", SpillCompression::Lz4Frame),
+            ("zstd", SpillCompression::Zstd),
+        ] {
+            assert_eq!(spill_compression(name).unwrap(), compression);
+        }
+        for name in ["LZ4", "lz4_frame", "uncompressed", "gzip", ""] {
+            let error = spill_compression(name).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{name}");
+        }
+    }
 
     fn engine(directory: StaticDirectory) -> QueryEngine {
         QueryEngine::new(
